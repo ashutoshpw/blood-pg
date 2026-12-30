@@ -1,0 +1,59 @@
+# SQL literal subset
+
+This independent Blood 0.0.26 package recognizes one `SELECT` containing one
+signed decimal int4 literal, optional SQL whitespace, and an optional final
+semicolon. It returns the signed value and PostgreSQL-style column descriptor
+metadata. It does not execute statements, resolve names, accept expressions or
+produce wire rows.
+
+`ParseError.position` is a one-based UTF-8 character position. `Syntax` covers
+empty input and a few missing-expression forms after a recognized `SELECT`.
+`Unsupported` means the input is outside this package's accepted shape; it is
+not a general PostgreSQL grammar diagnosis or a SQLSTATE mapping.
+
+## Local checks
+
+From the package directory, use the pinned Blood 0.0.26 compiler:
+
+```sh
+blood check
+blood test
+```
+
+From the repository root, run:
+
+```sh
+BLOOD="$HOME/.blood/blood" scripts/check
+```
+
+## Oracle evidence and provenance
+
+The local behavioral oracle was PostgreSQL 18.6 from
+`/tmp/bpg-ref/pg/bin`, started only in a private temporary data directory and
+Unix socket with `listen_addresses` empty. The query
+
+```sql
+SELECT pg_typeof(2147483647)::text,
+       pg_typeof(-2147483648)::text,
+       pg_typeof(2147483648)::text,
+       pg_typeof(-2147483649)::text;
+```
+
+returned `integer|integer|bigint|bigint`. PostgreSQL 18.6 accepted the int4
+casts for `-2147483648`, `-2147483647`, `0`, and `2147483647`; casts of
+`2147483648` and `-2147483649` to int4 failed with SQLSTATE `22003` (`integer
+out of range`). The minimum literal is therefore handled as int4 even though
+its unsigned magnitude exceeds the positive int4 maximum.
+
+A local libpq query of `SELECT -2147483648` reported the descriptor fields in
+this order: name, relation OID, attribute number, type OID, type length,
+typmod, format code. The returned values were
+`?column?|0|0|23|4|-1|0`, matching `int4_descriptor()`.
+
+The implementation is original and imports no PostgreSQL or pgrust code. The
+behavioral references are PostgreSQL 18.6 `src/backend/parser/parse_node.c`
+(`make_const`, natural integer type selection and source positions),
+`src/backend/parser/gram.y` (unary sign expression location), and
+`src/include/catalog/pg_type.dat` (int4 OID 23 and four-byte length). These
+files are covered by PostgreSQL's permissive PostgreSQL License; no text or
+fixtures from them are copied here.
