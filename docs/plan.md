@@ -275,3 +275,22 @@ the locked file adapters, collect actual SQL responses in a separate parent
 and compare both tables after two independent process reopens. Then interrupt
 publication and repair at controlled boundaries and reconcile acknowledged
 commits. A clean process exit cannot establish crash or power-loss durability.
+
+### M3 clean Linux process restarts
+
+On 2026-12-30 at `bf39d66ad48ca43989d5729ec6af4a26e2d9d191`, the local
+run on Linux 5.15.0-198-generic x86-64 with Python 3.14.5 passed
+222 Blood tests in both builds and 30 synthetic ledger and controller tests.
+The separate [real-file run](testing.md#clean-linux-process-restarts) passed
+both schedules with Blood 0.0.26. Each fresh process returned seven actual
+SQL responses. After replacing the derived data with a dirty image, two new
+processes each returned both expected SELECT responses.
+
+- COMMIT recovered items (7,80) and created (9,90).
+- ROLLBACK recovered items (7,70) and the missing-relation error for created.
+
+The two recovered images agreed byte-for-byte in each schedule. WAL and
+control stayed unchanged across reads. These finite processes buffer replies
+until clean close. M3 remains open for interruption during publication,
+response delivery and recovery, including repeated repair interruption and
+reconciliation of acknowledged commits. Power loss requires separate evidence.

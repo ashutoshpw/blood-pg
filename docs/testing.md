@@ -176,3 +176,25 @@ A failed probe fails the shared gate. Keep their evidence separate.
 
 These runs do not interrupt a process or inject sync errors. They cannot
 establish survival of acknowledged SQL commits across a crash.
+
+## Clean Linux process restarts
+
+On Linux, `scripts/check` builds the [Blood driver](../tests/int4/linux.md)
+and runs the [parent ledger](../tests/process_ledger/linux.md) against it.
+Reproduce just this step from the repository root in Bash.
+
+```sh
+(
+  set -eu
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  BLOOD_NO_VERDICT_CACHE=1 "${BLOOD:-$HOME/.blood/blood}" build int4_probe.linux.main -o "$tmp/probe"
+  python3 tests/process_ledger/check_linux.py "$tmp/probe"
+)
+```
+
+The controller uses a new private root per schedule. It checks wire responses
+and file contents across ordinary process exits with the Linux kernel and
+page cache still running. This check is independent of the simulated restart
+replay and the synthetic controller tests. It does not kill a process or
+establish power-loss durability.

@@ -81,10 +81,8 @@ inconsistent repeated recovery.
 
 These are synthetic controls only. They are not actual BloodPG process
 responses and make no claim about process durability, filesystem behavior,
-marker ordering, or real engine integration. The next dependency is a reviewed
-parent process controller and storage adapter that can supply this API with
-the scheduled boundary, exact response bytes, and repeated post-restart
-responses. Power-loss behavior remains a separate gate.
+marker ordering, or real engine integration. The [Linux controller](linux.md) separately checks actual
+Blood responses across clean process exits and reopens. Power-loss behavior remains a separate gate.
 
 ## Provenance
 
@@ -98,8 +96,9 @@ present in this checkout, so no project license is asserted here.
 
 ## Shared simulated restart gate
 
-The current `scripts/check` runs the 15 synthetic controls, including rejection
-of both tables agreeing on the wrong state for a known outcome. It then builds
+The shared `scripts/check` runs 15 synthetic ledger controls and 15 Linux
+controller controls. The ledger rejects both tables agreeing on the wrong
+state for a known outcome. The script also builds
 `int4_probe.restart.main` and runs `check_simulated.py` separately. For each
 of COMMIT and ROLLBACK, one Blood process receives three simple-query streams.
 The first two Terminate frames fence the session and trigger
@@ -110,5 +109,6 @@ accepts one stream only.
 
 The parent splits actual responses at ReadyForQuery and checks all seven
 operation replies and both SELECT pairs against the ledger. This exercises
-one process with in-memory files. The process-crash gate still requires
-independent OS processes, scheduled interruptions and a real file adapter.
+one process with in-memory files. On Linux the shared gate also runs the real-file
+controller with separate processes. Scheduled interruptions remain a
+separate gate.
