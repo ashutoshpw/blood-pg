@@ -10,13 +10,17 @@ implement SQL, WAL, publication, or repair algorithms.
 ## Build and smoke check
 
 ```sh
+build_dir="$(mktemp -d "/tmp/bloodpg-linux-interrupt-build.XXXXXXXX")"
+trap 'rm -rf "$build_dir"' EXIT
 BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 \
-  python3 tests/linux_interrupt/build.py /tmp/bpg-linux-interrupt-probe-final
-python3 tests/linux_interrupt/check.py /tmp/bpg-linux-interrupt-probe-final
+  python3 tests/linux_interrupt/build.py "$build_dir/probe"
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s tests/linux_interrupt -p 'test_*.py'
+python3 tests/linux_interrupt/check.py "$build_dir/probe"
 ```
 
-The output path must be absolute, its parent must exist, and the builder refuses
-to overwrite an existing file. `BLOOD` must report exactly
+The private `mktemp` directory supplies an absolute output path whose parent
+exists. The builder refuses to overwrite an existing file. `BLOOD` must report exactly
 `blood 0.0.26 (#9278c48e, store vintage #33f2e756)`. The build uses Blood's
 `--offline` mode. If an anchor is missing or appears an unexpected number of
 times, the build fails before invoking the compiler.
@@ -55,15 +59,31 @@ Write events bracket the existing complete write operation (`write_all_at` for
 publication and the full repair write loop). Sync events bracket the existing
 sync call. They do not interrupt a short write halfway through the operation.
 The harness waits with a bounded timeout, confirms the child is in a waitable
-`SIGSTOP` state, sends `SIGKILL`, and counts complete `ReadyForQuery` frames
-from bytes already written to stdout.
+`SIGSTOP` state and sends `SIGKILL`. It parses each reply as an exact
+`CommandComplete`/`ReadyForQuery` pair, checks all seven command tags and
+transaction statuses, and compares publication-stop stdout byte-for-byte with
+the corresponding prefix from a clean COMMIT run. Repair stops require raw
+stdout to be empty. Captured stdout and stderr are each capped at 1 MiB while
+draining, and every drain checks the process deadline, so continuous output
+cannot extend the wait beyond its timeout.
+
+The focused unit tests reject a `CommandComplete` without `ReadyForQuery`, a
+trailing `CommandComplete` after reply six, a status-less `ReadyForQuery`, an
+early COMMIT, and any repair stdout. They also accept the six-reply prefix and
+the complete seven-reply sequence with COMMIT only in reply seven.
 
 ## Evidence and limits
 
 On Linux with Python 3.14.5 and Blood 0.0.26, the staged binary built offline.
-The independent local smoke harness passed all 18 event stops: 13 showed six
-replies, one showed seven, and four repair stops showed zero. It used private
-temporary roots owned by the test process and only local child processes.
+The strict local smoke harness passed all 18 event stops: 13 showed six exact
+replies matching the clean-run prefix, one showed all seven exact replies, and
+four repair stops showed empty stdout. Each stop was confirmed through
+`waitid`, then the child received `SIGKILL`. The harness used private temporary
+roots owned by the test process and only local child processes.
+
+The focused `test_check.py` suite passed 9 tests for exact reply order,
+malformed and trailing response rejection, empty repair output, and both drain
+bounds.
 
 On 2026-12-30, the requested uncached shared check also exited zero:
 

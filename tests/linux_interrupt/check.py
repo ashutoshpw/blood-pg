@@ -39,6 +39,7 @@ REPAIR_EVENTS = (
     "after_repair_sync",
 )
 PROCESS_TIMEOUT_SECONDS = 8.0
+MAX_CAPTURE_BYTES = 1_048_576
 CONTROL_BYTES = 65_536
 DATA_BYTES = 65_536
 QUERY_SCHEDULE = (
@@ -51,6 +52,15 @@ QUERY_SCHEDULE = (
     "COMMIT",
 )
 REOPEN_QUERIES = ("SELECT * FROM items", "SELECT * FROM created")
+EXPECTED_COMMAND_STATUS = (
+    ("CREATE TABLE", b"I"),
+    ("INSERT 0 1", b"I"),
+    ("BEGIN", b"T"),
+    ("UPDATE 1", b"T"),
+    ("CREATE TABLE", b"T"),
+    ("INSERT 0 1", b"T"),
+    ("COMMIT", b"I"),
+)
 
 
 class CheckError(RuntimeError):
@@ -77,16 +87,25 @@ def query_stream(queries: tuple[str, ...]) -> bytes:
     return b"".join(query_frame(query) for query in queries) + terminate_frame()
 
 
-def count_ready_frames(raw: bytes, context: str) -> int:
-    """Count complete ReadyForQuery replies and reject malformed stdout."""
+def parse_operation_replies(raw: bytes, expected_count: int, context: str) -> tuple[bytes, ...]:
+    """Validate complete command/status replies and reject all trailing bytes."""
+    if type(raw) is not bytes:
+        fail(f"{context}: stdout must be bytes")
+    if len(raw) > MAX_CAPTURE_BYTES:
+        fail(f"{context}: stdout exceeds the {MAX_CAPTURE_BYTES}-byte capture bound")
+    if not 0 <= expected_count <= len(EXPECTED_COMMAND_STATUS):
+        fail(f"{context}: unsupported expected reply count {expected_count}")
+
     offset = 0
-    ready = 0
+    response_start = 0
+    frames: list[bytes] = []
+    replies: list[bytes] = []
     while offset < len(raw):
         remaining = len(raw) - offset
         if remaining < 5:
             fail(f"{context}: truncated backend frame header at byte {offset}")
         length = struct.unpack_from("!I", raw, offset + 1)[0]
-        if length < 4:
+        if length < 4 or length > MAX_CAPTURE_BYTES:
             fail(f"{context}: invalid backend frame length {length} at byte {offset}")
         end = offset + length + 1
         if end > len(raw):
@@ -94,10 +113,52 @@ def count_ready_frames(raw: bytes, context: str) -> int:
                 f"{context}: frame at byte {offset} declares {length} bytes, "
                 f"only {remaining - 1} remain"
             )
-        if raw[offset : offset + 1] == b"Z":
-            ready += 1
+        frame = raw[offset:end]
+        frames.append(frame)
+        if frame[:1] == b"Z":
+            if length != 5:
+                fail(f"{context}: ReadyForQuery must contain exactly one status byte")
+            status = frame[5:]
+            if status not in (b"I", b"T", b"E"):
+                fail(f"{context}: invalid ReadyForQuery status {status!r}")
+            if len(replies) >= expected_count:
+                fail(f"{context}: stdout contains more than {expected_count} replies")
+            kinds = tuple(item[:1] for item in frames)
+            if kinds != (b"C", b"Z"):
+                fail(f"{context}: expected one CommandComplete followed by ReadyForQuery, got {kinds!r}")
+            command_payload = frames[0][5:]
+            if not command_payload.endswith(b"\0") or b"\0" in command_payload[:-1]:
+                fail(f"{context}: malformed CommandComplete tag")
+            try:
+                command = command_payload[:-1].decode("ascii")
+            except UnicodeDecodeError as error:
+                fail(f"{context}: CommandComplete tag is not ASCII: {error}")
+            expected_command, expected_status = EXPECTED_COMMAND_STATUS[len(replies)]
+            if command != expected_command:
+                fail(
+                    f"{context}: reply {len(replies) + 1} expected {expected_command!r}, "
+                    f"received {command!r}"
+                )
+            if status != expected_status:
+                fail(
+                    f"{context}: reply {len(replies) + 1} expected status {expected_status!r}, "
+                    f"received {status!r}"
+                )
+            replies.append(raw[response_start:end])
+            response_start = end
+            frames = []
         offset = end
-    return ready
+
+    if frames or response_start != len(raw):
+        fail(f"{context}: stdout has bytes after its last complete ReadyForQuery")
+    if len(replies) != expected_count:
+        fail(f"{context}: expected {expected_count} complete replies, received {len(replies)}")
+    return tuple(replies)
+
+
+def require_empty_stdout(raw: bytes, context: str) -> None:
+    if type(raw) is not bytes or raw:
+        fail(f"{context}: expected empty stdout, received {raw[:256]!r}")
 
 
 def private_environment(parent: Path) -> dict[str, str]:
@@ -124,18 +185,28 @@ def create_empty_root(root: Path) -> None:
         fail(f"fresh root was not empty before child start: {root}")
 
 
-def drain_available(stream: object, destination: bytearray) -> bool:
+def drain_available(
+    stream: object,
+    destination: bytearray,
+    context: str,
+    deadline: float,
+) -> bool:
     """Read all currently available pipe bytes; return whether EOF was seen."""
     descriptor = stream.fileno()  # type: ignore[attr-defined]
     while True:
+        if time.monotonic() >= deadline:
+            fail(f"{context}: output drain exceeded its deadline")
+        remaining_budget = MAX_CAPTURE_BYTES - len(destination)
         try:
-            chunk = os.read(descriptor, 65_536)
+            chunk = os.read(descriptor, min(65_536, remaining_budget + 1))
         except BlockingIOError:
             return False
         except OSError as error:
-            fail(f"could not read child pipe: {error}")
+            fail(f"{context}: could not read child pipe: {error}")
         if not chunk:
             return True
+        if len(chunk) > remaining_budget:
+            fail(f"{context}: captured output exceeds the {MAX_CAPTURE_BYTES}-byte bound")
         destination.extend(chunk)
 
 
@@ -188,7 +259,7 @@ def run_stopped_child(
                 fail(f"{event}: child did not reach the selected boundary in time")
             for key, _ in ready_items:
                 destination = stdout if key.data == "stdout" else stderr
-                if drain_available(key.fileobj, destination):
+                if drain_available(key.fileobj, destination, f"{event}: {key.data}", deadline):
                     selector.unregister(key.fileobj)
                     if key.data == "stderr" and stop_line not in stderr:
                         fail(f"{event}: child exited before writing the exact stop marker")
@@ -213,8 +284,9 @@ def run_stopped_child(
                 state_ready.set()
 
         waiter = Thread(target=wait_for_stop, name="bloodpg-stop-confirm", daemon=True)
+        stop_deadline = time.monotonic() + PROCESS_TIMEOUT_SECONDS
         waiter.start()
-        if not state_ready.wait(PROCESS_TIMEOUT_SECONDS):
+        if not state_ready.wait(max(0.0, stop_deadline - time.monotonic())):
             fail(f"{event}: child did not enter a waitable stop state")
         waiter.join(timeout=1.0)
         if not result:
@@ -227,18 +299,19 @@ def run_stopped_child(
                 f"{event}: child was not stopped with SIGSTOP: "
                 f"si_code={status.si_code}, si_status={status.si_status}"
             )
-        drain_available(process.stdout, stdout)
-        drain_available(process.stderr, stderr)
+        drain_available(process.stdout, stdout, f"{event}: stdout", stop_deadline)
+        drain_available(process.stderr, stderr, f"{event}: stderr", stop_deadline)
         if bytes(stderr) != stop_line:
             fail(f"{event}: expected exactly {stop_line!r} on stderr, received {bytes(stderr)!r}")
 
         os.kill(process.pid, signal.SIGKILL)
+        kill_deadline = time.monotonic() + PROCESS_TIMEOUT_SECONDS
         try:
-            returncode = process.wait(timeout=PROCESS_TIMEOUT_SECONDS)
+            returncode = process.wait(timeout=max(0.0, kill_deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             fail(f"{event}: SIGKILL did not terminate the stopped child")
-        drain_available(process.stdout, stdout)
-        drain_available(process.stderr, stderr)
+        drain_available(process.stdout, stdout, f"{event}: stdout", kill_deadline)
+        drain_available(process.stderr, stderr, f"{event}: stderr", kill_deadline)
         if returncode != -signal.SIGKILL:
             fail(f"{event}: expected SIGKILL exit, received {returncode}")
         if bytes(stderr) != stop_line:
@@ -335,32 +408,34 @@ def check(executable: Path) -> tuple[int, int, int]:
             fail(f"temporary workspace is not private: {parent}")
         if parent_info.st_uid != os.geteuid():
             fail(f"temporary workspace is not owned by the smoke harness: {parent}")
+        reference_root = parent / "fresh-clean-reference"
+        create_empty_root(reference_root)
+        reference_stdout = run_clean_fresh(executable, reference_root)
+        reference_replies = parse_operation_replies(reference_stdout, 7, "clean COMMIT fixture")
+
         for event in PUBLISH_EVENTS:
             root = parent / f"fresh-{event}"
             create_empty_root(root)
             stdout = run_stopped_child(executable, "fresh", root, event, QUERY_SCHEDULE)
-            replies = count_ready_frames(stdout, event)
             expected = 7 if event == "after_reply" else 6
-            if replies != expected:
-                fail(f"{event}: expected {expected} actual replies, received {replies}")
+            replies = parse_operation_replies(stdout, expected, event)
+            expected_prefix = b"".join(reference_replies[:expected])
+            if stdout != expected_prefix:
+                fail(f"{event}: stopped stdout differs from the clean COMMIT reply prefix")
             if expected == 7:
                 after_terminal += 1
             else:
                 before_terminal += 1
-            print(f"{event}: stopped child after {replies} actual replies and was SIGKILLed")
+            print(f"{event}: stopped child after {len(replies)} exact replies and was SIGKILLed")
 
         for event in REPAIR_EVENTS:
             root = parent / f"reopen-{event}"
             create_empty_root(root)
             fixture_stdout = run_clean_fresh(executable, root)
-            fixture_replies = count_ready_frames(fixture_stdout, f"fixture for {event}")
-            if fixture_replies != 7:
-                fail(f"fixture for {event}: expected 7 actual replies, received {fixture_replies}")
+            parse_operation_replies(fixture_stdout, 7, f"fixture for {event}")
             seed_dirty_data(root)
             stdout = run_stopped_child(executable, "reopen", root, event, REOPEN_QUERIES)
-            replies = count_ready_frames(stdout, event)
-            if replies != 0:
-                fail(f"{event}: expected zero replies before first repair completed, received {replies}")
+            require_empty_stdout(stdout, event)
             repair_stops += 1
             print(f"{event}: stopped first reopen repair before any reply and was SIGKILLed")
 
