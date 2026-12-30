@@ -1,0 +1,394 @@
+namespace storage.wal_control_tests
+
+fn image_bytes(value: u8) -> Vec<u8> {
+    Vec.filled<u8>(storage.wal_codec.PAGE_IMAGE_BYTES, value)
+}
+
+fn transaction(first_lsn: u64, transaction_id: u64, abort: bool) -> Vec<u8> {
+    let page = storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn: first_lsn,
+        transaction_id,
+        kind: .PageImage { page_id: 7, image: image_bytes(0x5a) },
+    })
+    let terminal = storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn: first_lsn + 1,
+        transaction_id,
+        kind: if abort { .Abort } else { .Commit },
+    })
+    let .Ok(page_bytes) = page else { assert false }
+    let .Ok(terminal_bytes) = terminal else { assert false }
+    join(page_bytes, terminal_bytes)
+}
+
+fn join(left: [u8], right: [u8]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(left.len() + right.len())
+    bytes.push_bytes(left)
+    bytes.push_bytes(right)
+    bytes.into_vec()
+}
+
+fn publish(control: [u8], prepared: storage.wal_control.PreparedSlot) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(control.len())
+    bytes.push_bytes(control)
+    for offset in 0..prepared.body.len() {
+        bytes.set(prepared.slot_offset + offset, prepared.body[offset])
+    }
+    bytes.set(prepared.marker_offset, 0xa5)
+    bytes.into_vec()
+}
+
+fn prepare_and_publish(
+    control: Vec<u8>,
+    wal: Vec<u8>,
+    prospective_end: u64,
+) -> Vec<u8> {
+    let .Ok(prepared) = storage.wal_control.prepare_next(control.clone(), wal, prospective_end) else {
+        assert false
+    }
+    publish(control, prepared)
+}
+
+fn set_u32(input: [u8], at: u64, value: u32) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(input.len())
+    bytes.push_bytes(input)
+    bytes.set(at, ((value >> 24) & 0xff).to_u8())
+    bytes.set(at + 1, ((value >> 16) & 0xff).to_u8())
+    bytes.set(at + 2, ((value >> 8) & 0xff).to_u8())
+    bytes.set(at + 3, (value & 0xff).to_u8())
+    bytes.into_vec()
+}
+
+fn set_u64(input: [u8], at: u64, value: u64) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(input.len())
+    bytes.push_bytes(input)
+    bytes.set(at, ((value >> 56) & 0xff).to_u8())
+    bytes.set(at + 1, ((value >> 48) & 0xff).to_u8())
+    bytes.set(at + 2, ((value >> 40) & 0xff).to_u8())
+    bytes.set(at + 3, ((value >> 32) & 0xff).to_u8())
+    bytes.set(at + 4, ((value >> 24) & 0xff).to_u8())
+    bytes.set(at + 5, ((value >> 16) & 0xff).to_u8())
+    bytes.set(at + 6, ((value >> 8) & 0xff).to_u8())
+    bytes.set(at + 7, (value & 0xff).to_u8())
+    bytes.into_vec()
+}
+
+fn reseal_slot(control: [u8], slot: u64) -> Vec<u8> {
+    let base = storage.wal_control.CONTROL_HEADER_BYTES + slot * storage.wal_control.CONTROL_SLOT_BYTES
+    let checksum = storage.wal_codec.crc32c(control[base..base + 28])
+    set_u32(control, base + 28, checksum)
+}
+
+fn manually_publish(
+    control: [u8],
+    slot: u64,
+    end: u64,
+    terminal_lsn: u64,
+    transaction_id: u64,
+    wal_checksum: u32,
+) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(storage.wal_control.CONTROL_SLOT_BODY_BYTES)
+    body.push_u32_be((slot + 1).to_u32())
+    body.push_u32_be(end.to_u32())
+    body.push_u64_be(terminal_lsn)
+    body.push_u64_be(transaction_id)
+    body.push_u32_be(wal_checksum)
+    let slot_checksum = storage.wal_codec.crc32c(body.view_of())
+    body.push_u32_be(slot_checksum)
+    let encoded = body.into_vec()
+    let base = storage.wal_control.CONTROL_HEADER_BYTES + slot * storage.wal_control.CONTROL_SLOT_BYTES
+    let output = std.bytes.Bytes.with_capacity(control.len())
+    output.push_bytes(control)
+    for offset in 0..encoded.len() { output.set(base + offset, encoded[offset]) }
+    output.set(base + storage.wal_control.CONTROL_SLOT_BYTES - 1, 0xa5)
+    output.into_vec()
+}
+
+fn extend_test_crc32c(mut state: u32, input: [u8]) -> u32 {
+    for byte in input {
+        state = state ^ byte.to_u32()
+        for _ in 0..8 {
+            if (state & 1) != 0 { state = (state >> 1) ^ 0x82f6_3b78u32 }
+            else { state = state >> 1 }
+        }
+    }
+    state
+}
+
+fn full_control_fixture() -> (Vec<u8>, Vec<u8>) {
+    let wal = std.bytes.Bytes.new()
+    let control = storage.wal_control.initialized_bytes()
+    let crc_state = 0xffff_ffffu32
+    let lsn = 1u64
+    for slot in 0..storage.wal_control.MAX_PUBLICATIONS {
+        let transaction_id = slot + 1
+        let page = storage.wal_codec.encode(storage.wal_codec.Record {
+            lsn,
+            transaction_id,
+            kind: .PageImage { page_id: 7, image: image_bytes(0) },
+        })
+        let terminal = storage.wal_codec.encode(storage.wal_codec.Record {
+            lsn: lsn + 1,
+            transaction_id,
+            kind: .Commit,
+        })
+        let .Ok(page_bytes) = page else { assert false }
+        let .Ok(terminal_bytes) = terminal else { assert false }
+        let start = wal.len()
+        wal.push_bytes(page_bytes)
+        wal.push_bytes(terminal_bytes)
+        let end = wal.len()
+        crc_state = extend_test_crc32c(mut crc_state, wal.view_of()[start..end])
+        control = manually_publish(
+            control,
+            slot,
+            end,
+            lsn + 1,
+            transaction_id,
+            crc_state ^ 0xffff_ffffu32,
+        )
+        lsn += 2
+    }
+    (control, wal.into_vec())
+}
+
+test "initialization is exact and empty validation returns a bounded scan" {
+    let control = storage.wal_control.initialized_bytes()
+    assert control.len() == storage.wal_control.CONTROL_FILE_BYTES
+    assert control[..8] == b"BPGCTL01"
+    for offset in 8..control.len() { assert control[offset] == 0 }
+
+    let .Ok(result) = storage.wal_control.validate(control, b"ignored suffix") else { assert false }
+    assert result.certified_end == 0
+    assert result.published_slot_count == 0
+    assert result.scan.committed_images.is_empty()
+    assert result.scan.last_terminal_lsn.is_none()
+    assert result.scan.max_transaction_id == 0
+    assert result.scan.trailing_byte_count == 14
+}
+
+test "control CRC extension matches the WAL codec CRC-32C convention" {
+    let vector: [u8] = b"123456789"
+    let initial_state = 0xffff_ffffu32
+    let state = extend_test_crc32c(mut initial_state, vector)
+    assert (state ^ 0xffff_ffffu32) == 0xe306_9283u32
+    assert storage.wal_codec.crc32c(vector) == 0xe306_9283u32
+}
+
+test "published commit and abort slots certify exactly one transaction each" {
+    let first = transaction(1, 5, false)
+    let second = transaction(3, 11, true)
+    let first_end = first.len()
+    let wal = join(first, second)
+    let control = prepare_and_publish(
+        storage.wal_control.initialized_bytes(),
+        wal.clone(),
+        first_end,
+    )
+    let control = prepare_and_publish(control, wal.clone(), wal.len())
+
+    let .Ok(result) = storage.wal_control.validate(control, wal.clone()) else { assert false }
+    assert result.certified_end == wal.len()
+    assert result.published_slot_count == 2
+    assert result.scan.committed_images.len() == 1
+    assert result.scan.committed_images[0].transaction_id == 5
+    assert result.scan.last_terminal_lsn == .Some(4)
+    assert result.scan.max_transaction_id == 11
+    assert result.scan.trailing_byte_count == 0
+}
+
+test "stale suffix is ignored and explicit prospective end prepares only its prefix" {
+    let first = transaction(1, 5, false)
+    let control = prepare_and_publish(
+        storage.wal_control.initialized_bytes(),
+        first.clone(),
+        first.len(),
+    )
+    let stale = join(first.clone(), b"\x00broken")
+    let .Ok(existing) = storage.wal_control.validate(control.clone(), stale.clone()) else { assert false }
+    assert existing.certified_end == first.len()
+    assert existing.scan.trailing_byte_count == 7
+
+    let second = transaction(3, 11, true)
+    let prospective_end = first.len() + second.len()
+    let stale_suffix: [u8] = b"\xffold suffix"
+    let with_stale = join(join(first, second), stale_suffix)
+    let .Ok(prepared) = storage.wal_control.prepare_next(control.clone(), with_stale.clone(), prospective_end) else {
+        assert false
+    }
+    assert prepared.slot_index == 1
+    assert prepared.generation == 2
+    assert prepared.slot_offset == storage.wal_control.CONTROL_HEADER_BYTES + storage.wal_control.CONTROL_SLOT_BYTES
+    assert prepared.marker_offset == prepared.slot_offset + 39
+    assert prepared.body.len() == storage.wal_control.CONTROL_SLOT_BODY_BYTES
+    assert prepared.wal_end == prospective_end
+    assert prepared.terminal_lsn == 4
+    assert prepared.transaction_id == 11
+
+    let published = publish(control, prepared)
+    let .Ok(result) = storage.wal_control.validate(published, with_stale) else { assert false }
+    assert result.certified_end == prospective_end
+    assert result.published_slot_count == 2
+    assert result.scan.trailing_byte_count == stale_suffix.len()
+}
+
+test "semantic mismatches with a recomputed slot CRC are rejected" {
+    let wal = transaction(1, 5, false)
+    let control = prepare_and_publish(storage.wal_control.initialized_bytes(), wal.clone(), wal.len())
+    let base = storage.wal_control.CONTROL_HEADER_BYTES
+
+    let bad_generation = reseal_slot(set_u32(control.clone(), base, 9), 0)
+    assert match storage.wal_control.validate(bad_generation, wal.clone()) {
+        .Err(.InvalidGeneration { slot: 0, expected: 1, found: 9 }) => true
+        _ => false,
+    }
+    let bad_transaction = reseal_slot(set_u64(control.clone(), base + 16, 8), 0)
+    assert match storage.wal_control.validate(bad_transaction, wal.clone()) {
+        .Err(.TransactionIdMismatch { slot: 0, expected: 8, found: 5 }) => true
+        _ => false,
+    }
+    let bad_terminal = reseal_slot(set_u64(control, base + 8, 99), 0)
+    assert match storage.wal_control.validate(bad_terminal, wal) {
+        .Err(.TerminalLsnMismatch { slot: 0, expected: 99, found: 2 }) => true
+        _ => false,
+    }
+}
+
+test "slot and WAL CRC failures are detected, including published reserved bytes" {
+    let wal = transaction(1, 5, false)
+    let control = prepare_and_publish(storage.wal_control.initialized_bytes(), wal.clone(), wal.len())
+    let base = storage.wal_control.CONTROL_HEADER_BYTES
+
+    let bad_slot_crc = set_u32(control.clone(), base + 28, 0)
+    assert match storage.wal_control.validate(bad_slot_crc, wal.clone()) {
+        .Err(.SlotChecksumMismatch { slot: 0, .. }) => true
+        _ => false,
+    }
+    let bad_wal_crc = reseal_slot(set_u32(control.clone(), base + 24, 0), 0)
+    assert match storage.wal_control.validate(bad_wal_crc, wal.clone()) {
+        .Err(.WalChecksumMismatch { slot: 0, .. }) => true
+        _ => false,
+    }
+    let reserved = set_u32(control.clone(), base + 32, 0x0100_0000u32)
+    assert match storage.wal_control.validate(reserved, wal) {
+        .Err(.NonZeroReserved { slot: 0, offset: 32, found: 1 }) => true
+        _ => false,
+    }
+}
+
+test "a bad earlier published slot fails closed despite a later valid slot" {
+    let first = transaction(1, 5, false)
+    let second = transaction(3, 11, false)
+    let first_end = first.len()
+    let wal = join(first, second)
+    let control = prepare_and_publish(storage.wal_control.initialized_bytes(), wal.clone(), first_end)
+    let control = prepare_and_publish(control, wal.clone(), wal.len())
+    let base = storage.wal_control.CONTROL_HEADER_BYTES
+    let corrupt_earlier = reseal_slot(set_u32(control, base, 2), 0)
+    assert match storage.wal_control.validate(corrupt_earlier, wal) {
+        .Err(.InvalidGeneration { slot: 0, expected: 1, found: 2 }) => true
+        _ => false,
+    }
+}
+
+test "first unused body may be staged but holes, reserved bytes, and later staging fail" {
+    let staged_offset = storage.wal_control.CONTROL_HEADER_BYTES
+    let mut_staged = storage.wal_control.initialized_bytes()
+    mut_staged[staged_offset] = 0x7f
+    mut_staged[staged_offset + 31] = 0xc3
+    assert storage.wal_control.validate(mut_staged.clone(), []).is_ok()
+
+    let mut_reserved = mut_staged.clone()
+    mut_reserved[staged_offset + 32] = 1
+    assert match storage.wal_control.validate(mut_reserved, []) {
+        .Err(.NonZeroReserved { slot: 0, offset: 32, found: 1 }) => true
+        _ => false,
+    }
+
+    let mut_later_staged = storage.wal_control.initialized_bytes()
+    mut_later_staged[staged_offset + storage.wal_control.CONTROL_SLOT_BYTES] = 1
+    assert match storage.wal_control.validate(mut_later_staged, []) {
+        .Err(.NonZeroUnusedSlot { slot: 1, offset: 0, found: 1 }) => true
+        _ => false,
+    }
+
+    let mut_unknown_marker = storage.wal_control.initialized_bytes()
+    mut_unknown_marker[staged_offset + 39] = 1
+    assert match storage.wal_control.validate(mut_unknown_marker, []) {
+        .Err(.InvalidMarker { slot: 0, marker: 1 }) => true
+        _ => false,
+    }
+
+    let mut_hole = storage.wal_control.initialized_bytes()
+    mut_hole[staged_offset + storage.wal_control.CONTROL_SLOT_BYTES + 39] = 0xa5
+    assert match storage.wal_control.validate(mut_hole, []) {
+        .Err(.MarkerHole { slot: 1 }) => true
+        _ => false,
+    }
+
+    let padding = storage.wal_control.CONTROL_HEADER_BYTES +
+        storage.wal_control.MAX_PUBLICATIONS * storage.wal_control.CONTROL_SLOT_BYTES
+    let mut_padding = storage.wal_control.initialized_bytes()
+    mut_padding[padding] = 1
+    assert match storage.wal_control.validate(mut_padding, []) {
+        .Err(.NonZeroControlPadding { offset, found: 1 }) => offset == padding
+        _ => false,
+    }
+}
+
+test "control and WAL bounds plus partial prospective prefixes fail closed" {
+    let empty = storage.wal_control.initialized_bytes()
+    assert match storage.wal_control.validate(empty[..empty.len() - 1], []) {
+        .Err(.InvalidControlLength { actual }) => actual == storage.wal_control.CONTROL_FILE_BYTES - 1
+        _ => false,
+    }
+    let oversized_control = join(empty.clone(), b"\x00")
+    assert match storage.wal_control.validate(oversized_control, []) {
+        .Err(.InvalidControlLength { actual }) => actual == storage.wal_control.CONTROL_FILE_BYTES + 1
+        _ => false,
+    }
+    assert match storage.wal_control.validate(empty.clone(), Vec.filled<u8>(storage.wal_control.MAX_WAL_BYTES + 1, 0)) {
+        .Err(.WalInputTooLarge { actual, maximum }) =>
+            actual == storage.wal_control.MAX_WAL_BYTES + 1 && maximum == storage.wal_control.MAX_WAL_BYTES
+        _ => false,
+    }
+    assert match storage.wal_control.prepare_next(empty.clone(), [], 1) {
+        .Err(.ProspectiveEndBeyondInput { end: 1, input_length: 0 }) => true
+        _ => false,
+    }
+    assert match storage.wal_control.prepare_next(empty.clone(), [], 0) {
+        .Err(.ProspectiveEndNotAfterCertified { certified_end: 0, proposed_end: 0 }) => true
+        _ => false,
+    }
+
+    let wal = transaction(1, 5, false)
+    assert storage.wal_control.prepare_next(empty, wal.clone(), wal.len() - 1).is_err()
+
+    let two_transactions = join(wal.clone(), transaction(3, 11, false))
+    assert storage.wal_control.prepare_next(
+        storage.wal_control.initialized_bytes(),
+        two_transactions.clone(),
+        two_transactions.len(),
+    ).is_err()
+
+    let control = prepare_and_publish(storage.wal_control.initialized_bytes(), wal.clone(), wal.len())
+    let base = storage.wal_control.CONTROL_HEADER_BYTES
+    let end_beyond_input = reseal_slot(set_u32(control, base + 4, wal.len().to_u32() + 1), 0)
+    assert match storage.wal_control.validate(end_beyond_input, wal) {
+        .Err(.WalEndBeyondInput { slot: 0, end, input_length }) => end == input_length + 1
+        _ => false,
+    }
+}
+
+test "all 251 publication slots validate and the next preparation is exhausted" {
+    let (control, wal) = full_control_fixture()
+    assert wal.len() == storage.wal_control.MAX_PUBLICATIONS * 4_168
+    let .Ok(result) = storage.wal_control.validate(control.clone(), wal.clone()) else { assert false }
+    assert result.certified_end == wal.len()
+    assert result.published_slot_count == storage.wal_control.MAX_PUBLICATIONS
+    assert result.scan.committed_images.len() == storage.wal_control.MAX_PUBLICATIONS
+
+    assert match storage.wal_control.prepare_next(control, wal.clone(), wal.len()) {
+        .Err(.PublicationExhausted) => true
+        _ => false,
+    }
+}
