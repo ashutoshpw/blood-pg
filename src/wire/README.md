@@ -215,7 +215,9 @@ error types, boundary choices, and byte vectors are original BloodPG work.
 
 ### M2 decoder evidence
 
-Captured on 2026-12-30 with Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`) in this package:
+Historical evidence for tested revision
+`6f3125a5aa06a4fc34ac81e3322e0d6b1de01069`, captured on 2026-12-30 with Blood 0.0.26
+(`#9278c48e`, store vintage `#33f2e756`) in this package:
 
 - `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" check` passed.
 - `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test` passed 25 tests (25 executed, 0 failed,
@@ -228,7 +230,7 @@ short and oversized declared lengths, Query NUL layout, invalid UTF-8 pass-throu
 declared-length cap are covered. This is offline decoder evidence; it does not prove socket,
 session, SQL, or live PostgreSQL behavior.
 
-The requested repository gate also passed on this branch with
+The requested repository gate also passed for that revision with
 `BLOOD="$HOME/.blood/blood" PG_BIN=/tmp/bpg-ref/pg/bin scripts/check`. The gate reported 25 wire
 tests from cache after the uncached package runs above, 6 SQL tests, 9 storage tests, 6 oracle
 regressions, 3 live fixtures against a temporary private PostgreSQL 18.6 cluster, and 31 benchmark
@@ -237,16 +239,18 @@ input only; it did not connect to a database or run a performance trial.
 
 ### M2 test-only startup vector evidence
 
-Captured on 2026-12-30 with Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`):
+Implementation tested at revision `80564cc133a785b7712eafc5053cbadc88b0ffdd`, captured on
+2026-12-30 with Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`):
 
 - From this directory, `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" check` passed.
-- `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test` passed all 42 tests, and the same command
-  with `--release` passed all 42 tests.
+- Blood test discovery from this directory ran all 42 workspace tests uncached: 27 wire tests,
+  6 SQL tests, and 9 storage tests. Both normal and release runs passed.
 - From the repository root,
   `BLOOD_NO_VERDICT_CACHE=1 BLOOD="$HOME/.blood/blood" PG_BIN=/tmp/bpg-ref/pg/bin scripts/check`
-  passed. It ran the 42 wire tests, 12 oracle unit tests, 12 live fixtures against a temporary
-  private PostgreSQL 18.6 cluster, seven exact int4 response comparisons, two syntax-position
-  checks, and 31 benchmark tests. The cluster was stopped and removed.
+  passed. It ran the 42 workspace Blood tests (27 wire, 6 SQL, 9 storage), 12 oracle unit tests,
+  12 live fixtures against a temporary private PostgreSQL 18.6 cluster, seven exact int4 response
+  comparisons, two syntax-position checks, and 31 benchmark tests. The cluster was stopped and
+  removed.
 
 The new startup vectors pin `N`, AuthenticationOk, a UTF-8 ParameterStatus, fixed synthetic 3.0
 BackendKeyData, and idle ReadyForQuery bytes. The malformed-input tests cover empty, oversized,
