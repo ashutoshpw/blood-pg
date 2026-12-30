@@ -85,8 +85,9 @@ these statements and process/reopen boundaries.
 
 ## Local results
 
-On 2026-12-30, the focused run used Blood 0.0.26, PostgreSQL 18.6 and Python
-3.14.5 on Linux 5.15.0-198-generic x86_64. The unmodified probe SHA-256 was
+At source commit `6f3ef96b4ce438fd1e7a0b695ef25c35d0578203` on 2026-12-30, the
+focused run used Blood 0.0.26, PostgreSQL 18.6 and Python 3.14.5 on Linux
+5.15.0-198-generic x86_64. The unmodified probe SHA-256 was
 `78f10a07d523805e6ed7660b3a25ed8a3ebceff505f935a6252d438bc0f5b024`. Seeds
 3, 13 and 29 each passed 14 sessions and 31 replies, including four dirty-data
 repair reopens. All 42 session transcripts and 93 query replies matched. Each
@@ -97,14 +98,14 @@ one rollback-restored row, zero rows after delete-to-empty, and one row after
 reinsertion. The observed PostgreSQL/probe relation OIDs were 16385/16384,
 16389/16384 and 16393/16384. Both accepted normalization controls and all eight
 drift controls passed. The private evidence bundle is
-`tests/linux_delete/evidence/run-m12_87t9`; it is ignored by Git and stores
+`tests/linux_delete/evidence/run-9l1hwneg`; it is ignored by Git and stores
 private raw reply artifacts.
 
 The focused command built `int4_probe.linux.main` from `tests/int4` and then
 ran:
 
 ```sh
-PG_BIN=/tmp/bpg-ref/pg/bin python3 tests/linux_delete/check.py /tmp/bpg-linux-delete.q1CU9H/probe
+PG_BIN=/tmp/bpg-ref/pg/bin python3 tests/linux_delete/check.py /tmp/bpg-linux-delete-final.gauBxX/probe
 ```
 
 All 10 owner-slice offline regressions passed with:
