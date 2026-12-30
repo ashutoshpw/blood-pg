@@ -1,0 +1,163 @@
+{
+  "oracle_version": "18.6",
+  "protocol_version": "3.0",
+  "environment": {
+    "encoding": "UTF8",
+    "locale": "C",
+    "timezone": "UTC",
+    "client_message_locale": "C"
+  },
+  "provenance": {
+    "source": "PostgreSQL source release 18.6",
+    "source_url": "https://ftp.postgresql.org/pub/source/v18.6/postgresql-18.6.tar.bz2",
+    "license": "PostgreSQL License",
+    "capture_client": "tests/oracle/check; Python standard library only",
+    "captured_at": "2026-12-30",
+    "capture_method": "raw PostgreSQL protocol 3.0 over a private Unix socket; backend frames retained verbatim",
+    "capture_environment": "PostgreSQL 18.6 in a disposable local-only cluster via PG_BIN=/tmp/bpg-ref/pg/bin",
+    "capture_scope": "unnamed Parse, zero-parameter text Bind, portal Describe, unlimited Execute, Sync",
+    "exclusions": [
+      "No BloodPG execution claim",
+      "No TCP listener, production endpoint, user data, or real secret",
+      "No named statement or portal",
+      "No bound parameter values",
+      "No binary result format",
+      "No pipeline mode, cancellation, authentication matrix, TLS, or concurrency claim",
+      "No PostgreSQL or pgrust implementation code, fixtures, or generated translations copied"
+    ]
+  },
+  "session": {
+    "id": "extended-query-unnamed-parse-bind-describe-execute-sync",
+    "case_ids": [
+      "extended-select-42",
+      "extended-parse-error-queued-operations",
+      "extended-select-42-recovery"
+    ],
+    "connection_count": 1,
+    "recovery_case_id": "extended-select-42-recovery",
+    "recovery_after_case_id": "extended-parse-error-queued-operations"
+  },
+  "cases": [
+    {
+      "id": "extended-select-42",
+      "kind": "positive",
+      "sql": "SELECT 42",
+      "frontend_message_kinds": ["P", "B", "D", "E", "S"],
+      "frontend_raw_frames": [
+        "50000000110053454c454354203432000000",
+        "420000000e00000000000000010000",
+        "44000000065000",
+        "45000000090000000000",
+        "5300000004"
+      ],
+      "queued_messages_after_parse_error": [],
+      "expected": {
+        "command": "SELECT 1",
+        "descriptor": [
+          {
+            "name": "?column?",
+            "table_oid": 0,
+            "attribute_number": 0,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0
+          }
+        ],
+        "rows": [["42"]],
+        "error": null,
+        "raw_backend_frames": [
+          "3100000004",
+          "3200000004",
+          "540000002100013f636f6c756d6e3f00000000000000000000170004ffffffff0000",
+          "440000000c0001000000023432",
+          "430000000d53454c454354203100",
+          "5a0000000549"
+        ],
+        "protocol": {
+          "message_kinds": ["1", "2", "T", "D", "C", "Z"],
+          "ready_status": "I"
+        }
+      }
+    },
+    {
+      "id": "extended-parse-error-queued-operations",
+      "kind": "negative",
+      "sql": "SELECT -",
+      "frontend_message_kinds": ["P", "B", "D", "E", "S"],
+      "frontend_raw_frames": [
+        "50000000100053454c454354202d000000",
+        "420000000e00000000000000010000",
+        "44000000065000",
+        "45000000090000000000",
+        "5300000004"
+      ],
+      "queued_messages_after_parse_error": ["Bind", "Describe", "Execute"],
+      "expected": {
+        "command": null,
+        "descriptor": [],
+        "rows": [],
+        "error": {
+          "severity": "ERROR",
+          "severity_nonlocalized": "ERROR",
+          "sqlstate": "42601",
+          "message": "syntax error at end of input",
+          "position": "9",
+          "file": "scan.l",
+          "line": "1228",
+          "routine": "scanner_yyerror"
+        },
+        "raw_backend_frames": [
+          "450000005a534552524f5200564552524f5200433432363031004d73796e746178206572726f7220617420656e64206f6620696e70757400503900467363616e2e6c004c3132323800527363616e6e65725f79796572726f720000",
+          "5a0000000549"
+        ],
+        "protocol": {
+          "message_kinds": ["E", "Z"],
+          "ready_status": "I"
+        }
+      }
+    },
+    {
+      "id": "extended-select-42-recovery",
+      "kind": "positive",
+      "sql": "SELECT 42",
+      "frontend_message_kinds": ["P", "B", "D", "E", "S"],
+      "frontend_raw_frames": [
+        "50000000110053454c454354203432000000",
+        "420000000e00000000000000010000",
+        "44000000065000",
+        "45000000090000000000",
+        "5300000004"
+      ],
+      "queued_messages_after_parse_error": [],
+      "expected": {
+        "command": "SELECT 1",
+        "descriptor": [
+          {
+            "name": "?column?",
+            "table_oid": 0,
+            "attribute_number": 0,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0
+          }
+        ],
+        "rows": [["42"]],
+        "error": null,
+        "raw_backend_frames": [
+          "3100000004",
+          "3200000004",
+          "540000002100013f636f6c756d6e3f00000000000000000000170004ffffffff0000",
+          "440000000c0001000000023432",
+          "430000000d53454c454354203100",
+          "5a0000000549"
+        ],
+        "protocol": {
+          "message_kinds": ["1", "2", "T", "D", "C", "Z"],
+          "ready_status": "I"
+        }
+      }
+    }
+  ]
+}

@@ -24,11 +24,10 @@ from libpq_live import (
     pinned_library_path,
     run_live_driver_check,
 )
-
-
 EXPECTED_VERSION = "18.6"
 EXPECTED_SERVER_VERSION_NUM = "180006"
 FIXTURE_PATH = Path(__file__).with_name("fixtures.json")
+EXTENDED_FIXTURE_PATH = Path(__file__).with_name("extended_query_fixtures.json")
 MAX_MESSAGE_SIZE = 64 * 1024 * 1024
 BOUNDED_SESSION_ID = "simple-query-int4-and-syntax-recovery"
 BOUNDED_SESSION_CASE_IDS = [
@@ -52,6 +51,13 @@ BOUNDED_RECOVERY_PAIRS = [
         "success_case_id": "successful-query-after-eof-error",
     },
 ]
+EXTENDED_SESSION_ID = "extended-query-unnamed-parse-bind-describe-execute-sync"
+EXTENDED_CASE_IDS = [
+    "extended-select-42",
+    "extended-parse-error-queued-operations",
+    "extended-select-42-recovery",
+]
+EXTENDED_FRONTEND_KINDS = ["P", "B", "D", "E", "S"]
 
 
 class OracleError(Exception):
@@ -530,6 +536,208 @@ def data_row_payload(row: list[str | None]) -> bytes:
     return bytes(payload)
 
 
+def encode_extended_exchange(sql: str) -> list[bytes]:
+    query = sql.encode("utf-8")
+    parse = encode_backend_frame(b"P", b"\0" + query + b"\0" + struct.pack("!H", 0))
+    bind_payload = (
+        b"\0\0"  # unnamed portal and unnamed statement
+        + struct.pack("!H", 0)  # zero parameter format codes
+        + struct.pack("!H", 0)  # zero parameters
+        + struct.pack("!H", 1)  # one result format code
+        + struct.pack("!H", 0)  # text result format
+    )
+    bind = encode_backend_frame(b"B", bind_payload)
+    describe = encode_backend_frame(b"D", b"P\0")
+    execute = encode_backend_frame(b"E", b"\0" + struct.pack("!I", 0))
+    sync = encode_backend_frame(b"S", b"")
+    return [parse, bind, describe, execute, sync]
+
+
+def parse_extended_query_response(messages: list[tuple[bytes, bytes, bytes]]) -> dict[str, Any]:
+    if not messages or messages[-1][0] != b"Z":
+        fail("PostgreSQL extended-query response has no final ReadyForQuery")
+    if any(kind == b"Z" for kind, _, _ in messages[:-1]):
+        fail("PostgreSQL extended-query response contains messages after ReadyForQuery")
+
+    result: dict[str, Any] = {
+        "command": None,
+        "descriptor": [],
+        "rows": [],
+        "error": None,
+        "raw_backend_frames": [frame.hex() for _, _, frame in messages],
+        "protocol": {
+            "message_kinds": [kind.decode("ascii", errors="backslashreplace") for kind, _, _ in messages],
+            "ready_status": parse_ready_status(messages[-1][1], "extended query"),
+        },
+    }
+    for kind, payload, frame in messages:
+        if frame != encode_backend_frame(kind, payload):
+            fail("raw PostgreSQL backend frame does not match its decoded kind and payload")
+        if kind in {b"1", b"2"}:
+            if payload:
+                fail(f"PostgreSQL {kind.decode('ascii')} completion has an unexpected payload")
+        elif kind == b"T":
+            result["descriptor"] = parse_row_description(payload)
+        elif kind == b"D":
+            result["rows"].append(parse_data_row(payload))
+        elif kind == b"C":
+            tag, offset = cstring(payload, 0)
+            if offset != len(payload):
+                fail("trailing bytes in PostgreSQL CommandComplete")
+            result["command"] = decode_text(tag)
+        elif kind == b"E":
+            result["error"] = parse_error(payload)
+        elif kind != b"Z":
+            fail(f"unexpected PostgreSQL message {kind!r} in extended-query response")
+
+    if (result["command"] is None) == (result["error"] is None):
+        fail("extended-query response must contain exactly one CommandComplete or ErrorResponse")
+    return result
+
+
+def assert_extended_capture_matches(expected: dict[str, Any], actual: dict[str, Any], case_id: str) -> None:
+    mismatch = differences(expected, actual)
+    if mismatch:
+        rendered = json.dumps(actual, ensure_ascii=False, indent=2, sort_keys=True)
+        fail(
+            f"extended-query fixture {case_id} differs from PostgreSQL {EXPECTED_VERSION}:\n"
+            + "\n".join(mismatch)
+            + "\nactual protocol capture:\n"
+            + rendered
+        )
+
+
+def read_extended_query_fixtures(path: Path = EXTENDED_FIXTURE_PATH) -> dict[str, Any]:
+    try:
+        fixtures = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        fail(f"cannot read {path}: {error}")
+    if not isinstance(fixtures, dict) or fixtures.get("oracle_version") != EXPECTED_VERSION:
+        fail(f"extended-query fixture oracle_version must be {EXPECTED_VERSION}")
+    if fixtures.get("protocol_version") != "3.0":
+        fail("extended-query fixture protocol_version must be 3.0")
+    expected_environment = {
+        "encoding": "UTF8",
+        "locale": "C",
+        "timezone": "UTC",
+        "client_message_locale": "C",
+    }
+    if fixtures.get("environment") != expected_environment:
+        fail(f"extended-query fixture environment must be {expected_environment!r}")
+    provenance = fixtures.get("provenance")
+    required_provenance = {
+        "source": "PostgreSQL source release 18.6",
+        "source_url": "https://ftp.postgresql.org/pub/source/v18.6/postgresql-18.6.tar.bz2",
+        "license": "PostgreSQL License",
+        "capture_client": "tests/oracle/check; Python standard library only",
+        "capture_method": "raw PostgreSQL protocol 3.0 over a private Unix socket; backend frames retained verbatim",
+        "captured_at": "2026-12-30",
+        "capture_environment": "PostgreSQL 18.6 in a disposable local-only cluster via PG_BIN=/tmp/bpg-ref/pg/bin",
+        "capture_scope": "unnamed Parse, zero-parameter text Bind, portal Describe, unlimited Execute, Sync",
+    }
+    if not isinstance(provenance, dict) or any(provenance.get(key) != value for key, value in required_provenance.items()):
+        fail("extended-query fixture must record PostgreSQL 18.6 provenance, environment, scope, and license")
+    if not isinstance(provenance.get("exclusions"), list) or not provenance["exclusions"]:
+        fail("extended-query fixture must record its exclusions")
+
+    cases = fixtures.get("cases")
+    if (
+        not isinstance(cases, list)
+        or any(not isinstance(case, dict) for case in cases)
+        or [case["id"] for case in cases] != EXTENDED_CASE_IDS
+    ):
+        fail("extended-query fixtures must contain the three required cases in session order")
+    for case in cases:
+        identifier = case["id"]
+        is_error = identifier == "extended-parse-error-queued-operations"
+        if case.get("kind") != ("negative" if is_error else "positive"):
+            fail(f"extended-query fixture {identifier} has the wrong case kind")
+        if case.get("frontend_message_kinds") != EXTENDED_FRONTEND_KINDS:
+            fail(f"extended-query fixture {identifier} must send Parse, Bind, Describe, Execute, Sync in order")
+        frontend = [frame.hex() for frame in encode_extended_exchange(case.get("sql", ""))]
+        if case.get("frontend_raw_frames") != frontend:
+            fail(f"extended-query fixture {identifier} frontend bytes do not match its declared request")
+        expected_queued = ["Bind", "Describe", "Execute"] if is_error else []
+        if case.get("queued_messages_after_parse_error", []) != expected_queued:
+            fail(f"extended-query fixture {identifier} has an invalid Parse error queue declaration")
+        expected = case.get("expected")
+        if not isinstance(expected, dict) or set(expected) != {
+            "command",
+            "descriptor",
+            "rows",
+            "error",
+            "raw_backend_frames",
+            "protocol",
+        }:
+            fail(f"extended-query fixture {identifier} must pin parsed results and raw backend frames")
+        actual = parse_extended_query_response(decode_backend_frames(expected["raw_backend_frames"]))
+        assert_extended_capture_matches(expected, actual, identifier)
+        if expected["protocol"]["ready_status"] != "I":
+            fail(f"extended-query fixture {identifier} must finish idle")
+        if is_error:
+            if (
+                case.get("sql") != "SELECT -"
+                or expected["error"].get("sqlstate") != "42601"
+                or expected["error"].get("message") != "syntax error at end of input"
+                or expected["protocol"]["message_kinds"] != ["E", "Z"]
+                or expected["command"] is not None
+                or expected["descriptor"]
+                or expected["rows"]
+            ):
+                fail("extended-query Parse error must pin syntax failure and skip queued work until Sync")
+        elif (
+            case.get("sql") != "SELECT 42"
+            or expected["command"] != "SELECT 1"
+            or expected["descriptor"] != [
+                {
+                    "name": "?column?",
+                    "table_oid": 0,
+                    "attribute_number": 0,
+                    "type_oid": 23,
+                    "type_size": 4,
+                    "type_modifier": -1,
+                    "format_code": 0,
+                }
+            ]
+            or expected["rows"] != [["42"]]
+            or expected["error"] is not None
+        ):
+            fail(f"extended-query fixture {identifier} must return text int4 42")
+    if fixtures.get("session") != {
+        "id": EXTENDED_SESSION_ID,
+        "case_ids": EXTENDED_CASE_IDS,
+        "connection_count": 1,
+        "recovery_case_id": "extended-select-42-recovery",
+        "recovery_after_case_id": "extended-parse-error-queued-operations",
+    }:
+        fail("extended-query fixture must record one connection and same-connection syntax recovery")
+    return fixtures
+
+
+def run_live_extended_query_check(connection: socket.socket) -> dict[str, Any]:
+    fixtures = read_extended_query_fixtures()
+    for identifier in fixtures["session"]["case_ids"]:
+        case = next(case for case in fixtures["cases"] if case["id"] == identifier)
+        connection.sendall(b"".join(encode_extended_exchange(case["sql"])))
+        messages = []
+        while True:
+            message = receive_message(connection)
+            messages.append(message)
+            if message[0] == b"Z":
+                break
+        actual = parse_extended_query_response(messages)
+        assert_extended_capture_matches(case["expected"], actual, identifier)
+    return {
+        "cases": len(fixtures["cases"]),
+        "positive_cases": 2,
+        "negative_cases": 1,
+        "connections": fixtures["session"]["connection_count"],
+        "idle_after_each_case": True,
+        "parse_error_queue_skipped_until_sync": True,
+        "recovery_after_parse_error": True,
+    }
+
+
 class ProtocolRegressionTests(unittest.TestCase):
     fixtures: dict[str, Any] = {}
 
@@ -677,12 +885,106 @@ class ProtocolRegressionTests(unittest.TestCase):
             require_startup_idle(b"E")
 
 
+class ExtendedQueryRegressionTests(unittest.TestCase):
+    fixtures: dict[str, Any] = {}
+
+    def case(self, identifier: str) -> dict[str, Any]:
+        return next(case for case in self.fixtures["cases"] if case["id"] == identifier)
+
+    def test_extended_session_has_three_ordered_same_connection_exchanges(self) -> None:
+        self.assertEqual(self.fixtures["session"]["case_ids"], EXTENDED_CASE_IDS)
+        self.assertEqual(self.fixtures["session"]["connection_count"], 1)
+        self.assertEqual(len(self.fixtures["cases"]), 3)
+
+    def test_bind_has_zero_parameters_and_explicit_text_results(self) -> None:
+        for case in self.fixtures["cases"]:
+            frames = [bytes.fromhex(value) for value in case["frontend_raw_frames"]]
+            self.assertEqual([frame[:1].decode("ascii") for frame in frames], EXTENDED_FRONTEND_KINDS)
+            bind = frames[1]
+            self.assertEqual(bind[:1], b"B")
+            self.assertEqual(struct.unpack_from("!I", bind, 1)[0], len(bind) - 1)
+            payload = bind[5:]
+            self.assertEqual(payload, b"\0\0\0\0\0\0\0\1\0\0")
+            self.assertEqual(struct.unpack_from("!H", payload, 4)[0], 0)
+            self.assertEqual(struct.unpack_from("!H", payload, 6)[0], 1)
+            self.assertEqual(struct.unpack_from("!H", payload, 8)[0], 0)
+
+    def test_select_42_exact_text_transcript(self) -> None:
+        expected = self.case("extended-select-42")["expected"]
+        self.assertEqual(expected["command"], "SELECT 1")
+        self.assertEqual(expected["rows"], [["42"]])
+        self.assertEqual(expected["descriptor"][0]["format_code"], 0)
+        self.assertEqual(expected["protocol"]["message_kinds"], ["1", "2", "T", "D", "C", "Z"])
+        self.assertEqual(expected["protocol"]["ready_status"], "I")
+
+    def test_parse_error_skips_queued_operations_until_sync(self) -> None:
+        case = self.case("extended-parse-error-queued-operations")
+        expected = case["expected"]
+        self.assertEqual(case["sql"], "SELECT -")
+        self.assertEqual(case["queued_messages_after_parse_error"], ["Bind", "Describe", "Execute"])
+        self.assertEqual(expected["error"]["sqlstate"], "42601")
+        self.assertEqual(expected["error"]["message"], "syntax error at end of input")
+        self.assertEqual(expected["protocol"]["message_kinds"], ["E", "Z"])
+        self.assertEqual(expected["protocol"]["ready_status"], "I")
+
+    def test_successful_query_recovers_after_parse_error(self) -> None:
+        expected = self.case("extended-select-42-recovery")["expected"]
+        self.assertEqual(expected["command"], "SELECT 1")
+        self.assertEqual(expected["rows"], [["42"]])
+        self.assertEqual(expected["protocol"]["ready_status"], "I")
+
+    def test_comparator_rejects_missing_backend_frame(self) -> None:
+        expected = self.case("extended-select-42")["expected"]
+        actual = json.loads(json.dumps(expected))
+        actual["raw_backend_frames"].pop()
+        with self.assertRaises(OracleError):
+            assert_extended_capture_matches(expected, actual, "missing-frame")
+
+    def test_comparator_rejects_extra_backend_frame(self) -> None:
+        expected = self.case("extended-select-42")["expected"]
+        actual = json.loads(json.dumps(expected))
+        actual["raw_backend_frames"].append(expected["raw_backend_frames"][-1])
+        with self.assertRaises(OracleError):
+            assert_extended_capture_matches(expected, actual, "extra-frame")
+
+    def test_comparator_rejects_backend_byte_drift(self) -> None:
+        expected = self.case("extended-select-42")["expected"]
+        actual = json.loads(json.dumps(expected))
+        first_frame = actual["raw_backend_frames"][0]
+        actual["raw_backend_frames"][0] = ("00" if first_frame[:2] != "00" else "01") + first_frame[2:]
+        with self.assertRaises(OracleError):
+            assert_extended_capture_matches(expected, actual, "byte-drift")
+
+    def test_comparator_rejects_wrong_idle_status(self) -> None:
+        expected = self.case("extended-select-42")["expected"]
+        actual = json.loads(json.dumps(expected))
+        actual["protocol"]["ready_status"] = "E"
+        with self.assertRaises(OracleError):
+            assert_extended_capture_matches(expected, actual, "wrong-idle")
+
+    def test_comparator_rejects_message_order_drift(self) -> None:
+        expected = self.case("extended-select-42")["expected"]
+        actual = json.loads(json.dumps(expected))
+        actual["protocol"]["message_kinds"][0:2] = ["2", "1"]
+        with self.assertRaises(OracleError):
+            assert_extended_capture_matches(expected, actual, "message-order-drift")
+
+    def test_comparator_rejects_error_field_drift(self) -> None:
+        expected = self.case("extended-parse-error-queued-operations")["expected"]
+        actual = json.loads(json.dumps(expected))
+        actual["error"]["sqlstate"] = "42602"
+        with self.assertRaises(OracleError):
+            assert_extended_capture_matches(expected, actual, "error-field-drift")
+
+
 def run_offline_regression_tests(fixtures: dict[str, Any]) -> int:
     ProtocolRegressionTests.fixtures = fixtures
     LibpqRegressionTests.fixtures = fixtures
+    ExtendedQueryRegressionTests.fixtures = read_extended_query_fixtures()
     suite = unittest.TestSuite()
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ProtocolRegressionTests))
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(LibpqRegressionTests))
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ExtendedQueryRegressionTests))
     result = unittest.TextTestRunner(stream=sys.stderr, verbosity=0).run(suite)
     if not result.wasSuccessful():
         fail(f"offline protocol regression tests failed: {len(result.failures)} failures, {len(result.errors)} errors")
@@ -798,6 +1100,7 @@ def live_check(fixtures: dict[str, Any], pg_bin: Path) -> None:
         log_path = root / "postgres.log"
         started = False
         driver_report: dict[str, Any] | None = None
+        extended_report: dict[str, Any] | None = None
         try:
             run_tool(
                 [str(tool_paths["pg_ctl"]), "--pgdata", str(data), "--log", str(log_path), "--options", options, "--wait", "start"],
@@ -825,6 +1128,7 @@ def live_check(fixtures: dict[str, Any], pg_bin: Path) -> None:
                             + "\nactual protocol capture:\n"
                             + rendered
                         )
+                extended_report = run_live_extended_query_check(connection.connection)
             finally:
                 connection.close()
 
@@ -849,8 +1153,16 @@ def live_check(fixtures: dict[str, Any], pg_bin: Path) -> None:
                     environment,
                     timeout=60,
                 )
-        if driver_report is None:
-            fail("libpq driver check did not run against the private PostgreSQL cluster")
+        if driver_report is None or extended_report is None:
+            fail("raw protocol or libpq checks did not run against the private PostgreSQL cluster")
+        print(
+            "oracle extended-query checks passed: "
+            f"exchanges={extended_report['cases']} positive={extended_report['positive_cases']} "
+            f"negative={extended_report['negative_cases']} connections={extended_report['connections']} "
+            f"idle_after_each_case={extended_report['idle_after_each_case']} "
+            f"parse_error_queue_skipped_until_sync={extended_report['parse_error_queue_skipped_until_sync']} "
+            f"recovery_after_parse_error={extended_report['recovery_after_parse_error']}"
+        )
         print(
             "oracle libpq checks passed: "
             f"libpq=18.6 ({driver_report['libpq_version']}) protocol={driver_report['protocol']} "
@@ -871,7 +1183,8 @@ def main() -> int:
         regression_count = check_self_tests(fixtures)
         if args.offline:
             print(
-                f"oracle offline checks passed: fixtures={len(fixtures['cases'])} protocol_regressions={regression_count} "
+                f"oracle offline checks passed: fixtures={len(fixtures['cases'])} extended_exchanges=3 "
+                f"protocol_regressions={regression_count} "
                 "version_mismatch=rejected descriptor_mismatch=rejected raw_frame_mismatch=rejected"
             )
             return 0
@@ -886,7 +1199,8 @@ def main() -> int:
             print(f"oracle live checks passed: PostgreSQL {EXPECTED_VERSION}, fixtures={len(fixtures['cases'])}, private_cluster=stopped_and_removed")
         else:
             print(
-                f"oracle offline checks passed: fixtures={len(fixtures['cases'])} protocol_regressions={regression_count} "
+                f"oracle offline checks passed: fixtures={len(fixtures['cases'])} extended_exchanges=3 "
+                f"protocol_regressions={regression_count} "
                 "version_mismatch=rejected descriptor_mismatch=rejected raw_frame_mismatch=rejected (set PG_BIN for live checks)"
             )
         return 0
