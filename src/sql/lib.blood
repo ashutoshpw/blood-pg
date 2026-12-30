@@ -10,6 +10,15 @@ pub struct ParseError {
     pub kind: RejectKind,
     // PostgreSQL-style one-based character position, not a byte offset.
     pub position: u64,
+    // Present only when this subset identifies an incomplete unary sign.
+    pub diagnostic: Option<SqlDiagnostic>,
+}
+
+pub struct SqlDiagnostic {
+    pub sqlstate: str,
+    pub message: str,
+    // PostgreSQL-style one-based character position, not a byte offset.
+    pub position: u64,
 }
 
 pub struct ColumnDescriptor {
@@ -75,8 +84,26 @@ fn character_position(query: str, byte_offset: u64) -> u64 {
     position
 }
 
-fn reject(query: str, kind: RejectKind, byte_offset: u64) -> ParseError {
-    ParseError { kind, position: character_position(query, byte_offset) }
+fn reject_unsupported(query: str, byte_offset: u64) -> ParseError {
+    ParseError {
+        kind: RejectKind.Unsupported,
+        position: character_position(query, byte_offset),
+        diagnostic: .None,
+    }
+}
+
+fn reject_syntax(query: str, byte_offset: u64, at_semicolon: bool) -> ParseError {
+    let position = character_position(query, byte_offset)
+    let message = if at_semicolon {
+        r#"syntax error at or near ";""#
+    } else {
+        "syntax error at end of input"
+    }
+    ParseError {
+        kind: RejectKind.Syntax,
+        position,
+        diagnostic: .Some(SqlDiagnostic { sqlstate: "42601", message, position }),
+    }
 }
 
 fn matches_select(query: str) -> bool {
@@ -94,20 +121,20 @@ fn matches_select(query: str) -> bool {
 pub fn parse_int4_select(query: str) -> Result<SelectInt4, ParseError> {
     let at = skip_space(query, 0)
     if at == query.len() {
-        return .Err(reject(query, RejectKind.Unsupported, at))
+        return .Err(reject_unsupported(query, at))
     }
     if !matches_select(query[at..query.len()]) {
-        return .Err(reject(query, RejectKind.Unsupported, at))
+        return .Err(reject_unsupported(query, at))
     }
     at = at + 6
     at = skip_space(query, at)
     if at == query.len() {
-        return .Err(reject(query, RejectKind.Unsupported, at))
+        return .Err(reject_unsupported(query, at))
     }
 
     let expression_start = at
     if query.byte(at) == 59 {
-        return .Err(reject(query, RejectKind.Unsupported, at))
+        return .Err(reject_unsupported(query, at))
     }
     let negative = false
     let first = query.byte(at)
@@ -115,15 +142,15 @@ pub fn parse_int4_select(query: str) -> Result<SelectInt4, ParseError> {
         negative = first == 45
         at = skip_space(query, at + 1)
         if at == query.len() {
-            return .Err(reject(query, RejectKind.Syntax, at))
+            return .Err(reject_syntax(query, at, false))
         }
         if query.byte(at) == 59 {
-            return .Err(reject(query, RejectKind.Syntax, at))
+            return .Err(reject_syntax(query, at, true))
         }
     }
 
     if !is_digit(query.byte(at)) {
-        return .Err(reject(query, RejectKind.Unsupported, expression_start))
+        return .Err(reject_unsupported(query, expression_start))
     }
 
     let limit: i64 = if negative { 2147483648 } else { 2147483647 }
@@ -131,7 +158,7 @@ pub fn parse_int4_select(query: str) -> Result<SelectInt4, ParseError> {
     while at < query.len() && is_digit(query.byte(at)) {
         let digit = (query.byte(at) - 48).to_i64()
         if magnitude > (limit - digit) / 10 {
-            return .Err(reject(query, RejectKind.Unsupported, expression_start))
+            return .Err(reject_unsupported(query, expression_start))
         }
         magnitude = magnitude * 10 + digit
         at = at + 1
@@ -143,7 +170,7 @@ pub fn parse_int4_select(query: str) -> Result<SelectInt4, ParseError> {
         let next = query.byte(at)
         if next == 46 || next == 101 || next == 69 || next == 95 || next == 36 ||
             (next >= 65 && next <= 90) || (next >= 97 && next <= 122) || next >= 128 {
-            return .Err(reject(query, RejectKind.Unsupported, expression_start))
+            return .Err(reject_unsupported(query, expression_start))
         }
     }
 
@@ -155,7 +182,7 @@ pub fn parse_int4_select(query: str) -> Result<SelectInt4, ParseError> {
         at = skip_space(query, at + 1)
     }
     if at < query.len() {
-        return .Err(reject(query, RejectKind.Unsupported, at))
+        return .Err(reject_unsupported(query, at))
     }
 
     .Ok(SelectInt4 { value, descriptor: int4_descriptor() })
@@ -169,18 +196,27 @@ fn expect_unsupported(query: str, position: u64) {
                 RejectKind.Unsupported => true,
                 RejectKind.Syntax => false,
             }
+            assert error.diagnostic.is_none()
         },
         .Ok(_) => assert false,
     }
 }
 
-fn expect_syntax(query: str, position: u64) {
+fn expect_syntax(query: str, position: u64, message: str) {
     match parse_int4_select(query) {
         .Err(error) => {
             assert error.position == position
             assert match error.kind {
                 RejectKind.Syntax => true,
                 RejectKind.Unsupported => false,
+            }
+            match error.diagnostic {
+                .Some(diagnostic) => {
+                    assert diagnostic.sqlstate == "42601"
+                    assert diagnostic.message == message
+                    assert diagnostic.position == position
+                },
+                .None => assert false,
             }
         },
         .Ok(_) => assert false,
@@ -242,11 +278,16 @@ test "empty and zero-column statements are outside the int4 subset" {
 }
 
 test "incomplete unary signs are syntax errors at the unexpected token" {
-    expect_syntax("SELECT +", 9)
-    expect_syntax("SELECT -", 9)
-    expect_syntax("SELECT +   ", 12)
-    expect_syntax("SELECT +;", 9)
-    expect_syntax("SELECT -;", 9)
-    expect_syntax("SELECT + ;", 10)
-    expect_syntax("SELECT -  ;", 11)
+    let at_end = "syntax error at end of input"
+    let at_semicolon = r#"syntax error at or near ";""#
+    expect_syntax("SELECT +", 9, at_end)
+    expect_syntax("SELECT -", 9, at_end)
+    expect_syntax("SELECT +   ", 12, at_end)
+    expect_syntax("SELECT -   ", 12, at_end)
+    expect_syntax("SELECT +;", 9, at_semicolon)
+    expect_syntax("SELECT -;", 9, at_semicolon)
+    expect_syntax("SELECT + ;", 10, at_semicolon)
+    expect_syntax("SELECT -  ;", 11, at_semicolon)
+    expect_syntax("  SELECT + ;", 12, at_semicolon)
+    expect_syntax("  SELECT -   ", 14, at_end)
 }
