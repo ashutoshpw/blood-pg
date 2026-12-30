@@ -1,0 +1,264 @@
+namespace storage.int4_heap_tests
+
+fn replace_u8(input: [u8], at: u64, value: u8) -> Vec<u8> {
+    let output = std.bytes.Bytes.with_capacity(input.len())
+    output.push_bytes(input[..at])
+    output.push_byte(value)
+    output.push_bytes(input[at + 1..])
+    output.into_vec()
+}
+
+fn replace_u16_be(input: [u8], at: u64, value: u16) -> Vec<u8> {
+    let output = std.bytes.Bytes.with_capacity(input.len())
+    output.push_bytes(input[..at])
+    output.push_u16_be(value)
+    output.push_bytes(input[at + 2..])
+    output.into_vec()
+}
+
+fn replace_u32_be(input: [u8], at: u64, value: u32) -> Vec<u8> {
+    let output = std.bytes.Bytes.with_capacity(input.len())
+    output.push_bytes(input[..at])
+    output.push_u32_be(value)
+    output.push_bytes(input[at + 4..])
+    output.into_vec()
+}
+
+test "empty payload is canonical and relation OIDs are bounded" {
+    let .Ok(heap) = storage.int4_heap.new(0x1122_3344u32) else { assert false }
+    assert storage.int4_heap.row_count(heap) == 0
+    assert storage.int4_heap.relation_oid(heap) == 0x1122_3344u32
+    assert storage.int4_heap.read_all(heap).is_empty()
+
+    let encoded = storage.int4_heap.encode(heap)
+    let expected: [u8; 12] = b"\x49\x34\x48\x50\x01\x00\x00\x00\x11\x22\x33\x44"
+    assert std.bytes.eq(encoded, expected)
+    assert encoded.len() == storage.int4_heap.HEADER_BYTES
+
+    assert match storage.int4_heap.new(16_383) {
+        .Err(.InvalidRelationOid { oid: 16_383 }) => true
+        _ => false,
+    }
+    assert storage.int4_heap.new(16_384).is_ok()
+    assert storage.int4_heap.new(u32.MAX).is_ok()
+}
+
+test "encoding is explicit big endian and round trips signed int4 boundaries" {
+    let .Ok(empty) = storage.int4_heap.new(0x1122_3344u32) else { assert false }
+    let .Ok(first) = storage.int4_heap.insert(empty, storage.int4_heap.Row {
+        first: i32.MIN,
+        second: i32.MAX
+    }) else { assert false }
+    let .Ok(heap) = storage.int4_heap.insert(first, storage.int4_heap.Row {
+        first: 0,
+        second: -1
+    }) else { assert false }
+
+    let expected: [u8; 28] = b"\x49\x34\x48\x50\x01\x00\x00\x02\x11\x22\x33\x44\x80\x00\x00\x00\x7f\xff\xff\xff\x00\x00\x00\x00\xff\xff\xff\xff"
+    let encoded = storage.int4_heap.encode(heap)
+    assert std.bytes.eq(encoded, expected)
+    let .Ok(decoded) = storage.int4_heap.decode(encoded, 0x1122_3344u32) else { assert false }
+    assert storage.int4_heap.read_all(decoded) == [
+        storage.int4_heap.Row { first: i32.MIN, second: i32.MAX },
+        storage.int4_heap.Row { first: 0, second: -1 }
+    ]
+}
+
+test "insert, read, update, and delete preserve deterministic order and exact matches" {
+    let .Ok(empty) = storage.int4_heap.new(16_384) else { assert false }
+    let .Ok(one) = storage.int4_heap.insert(empty, storage.int4_heap.Row { first: 1, second: 10 }) else { assert false }
+    let .Ok(two) = storage.int4_heap.insert(one, storage.int4_heap.Row { first: 2, second: 20 }) else { assert false }
+    let .Ok(three) = storage.int4_heap.insert(two, storage.int4_heap.Row { first: 1, second: 30 }) else { assert false }
+    let .Ok(heap) = storage.int4_heap.insert(three, storage.int4_heap.Row { first: 1, second: 10 }) else { assert false }
+
+    let expected_matches = [
+        storage.int4_heap.Row { first: 1, second: 10 },
+        storage.int4_heap.Row { first: 1, second: 30 },
+        storage.int4_heap.Row { first: 1, second: 10 }
+    ]
+    assert storage.int4_heap.read(heap, .First, 1) == expected_matches
+    assert storage.int4_heap.read(heap, .Second, 20) == [
+        storage.int4_heap.Row { first: 2, second: 20 }
+    ]
+
+    let same_column = storage.int4_heap.update_equal(
+        heap,
+        .First,
+        1,
+        .First,
+        7
+    )
+    assert same_column.affected == 3
+    assert storage.int4_heap.read_all(heap) == [
+        storage.int4_heap.Row { first: 1, second: 10 },
+        storage.int4_heap.Row { first: 2, second: 20 },
+        storage.int4_heap.Row { first: 1, second: 30 },
+        storage.int4_heap.Row { first: 1, second: 10 }
+    ]
+    assert storage.int4_heap.read_all(same_column.heap) == [
+        storage.int4_heap.Row { first: 7, second: 10 },
+        storage.int4_heap.Row { first: 2, second: 20 },
+        storage.int4_heap.Row { first: 7, second: 30 },
+        storage.int4_heap.Row { first: 7, second: 10 }
+    ]
+
+    let first_to_second = storage.int4_heap.update_equal(
+        same_column.heap,
+        .First,
+        7,
+        .Second,
+        70
+    )
+    assert first_to_second.affected == 3
+    assert storage.int4_heap.read_all(first_to_second.heap) == [
+        storage.int4_heap.Row { first: 7, second: 70 },
+        storage.int4_heap.Row { first: 2, second: 20 },
+        storage.int4_heap.Row { first: 7, second: 70 },
+        storage.int4_heap.Row { first: 7, second: 70 }
+    ]
+
+    let second_to_first = storage.int4_heap.update_equal(
+        first_to_second.heap,
+        .Second,
+        20,
+        .First,
+        9
+    )
+    assert second_to_first.affected == 1
+    assert storage.int4_heap.read_all(second_to_first.heap) == [
+        storage.int4_heap.Row { first: 7, second: 70 },
+        storage.int4_heap.Row { first: 9, second: 20 },
+        storage.int4_heap.Row { first: 7, second: 70 },
+        storage.int4_heap.Row { first: 7, second: 70 }
+    ]
+
+    let unchanged = storage.int4_heap.update_equal(
+        second_to_first.heap,
+        .First,
+        7,
+        .First,
+        7
+    )
+    assert unchanged.affected == 3
+    assert unchanged.heap == second_to_first.heap
+
+    let no_update = storage.int4_heap.update_equal(
+        unchanged.heap,
+        .Second,
+        -1,
+        .First,
+        4
+    )
+    assert no_update.affected == 0
+    assert no_update.heap == unchanged.heap
+
+    let deleted = storage.int4_heap.delete_equal(unchanged.heap, .Second, 70)
+    assert deleted.affected == 3
+    assert storage.int4_heap.read_all(deleted.heap) == [
+        storage.int4_heap.Row { first: 9, second: 20 }
+    ]
+
+    let no_match = storage.int4_heap.delete_equal(deleted.heap, .Second, -1)
+    assert no_match.affected == 0
+    assert no_match.heap == deleted.heap
+}
+
+test "full capacity is bounded and failed insertion leaves the input unchanged" {
+    assert storage.int4_heap.MAX_ROWS == 506
+    let .Ok(empty) = storage.int4_heap.new(16_777_216) else { assert false }
+    let heap = empty
+    for index in 0..storage.int4_heap.MAX_ROWS {
+        let .Ok(next) = storage.int4_heap.insert(heap, storage.int4_heap.Row {
+            first: index.to_i32(),
+            second: -index.to_i32()
+        }) else { assert false }
+        heap = next
+    }
+
+    assert storage.int4_heap.row_count(heap) == storage.int4_heap.MAX_ROWS
+    let encoded = storage.int4_heap.encode(heap)
+    assert encoded.len() == storage.int4_heap.HEADER_BYTES + storage.int4_heap.MAX_ROWS * storage.int4_heap.ROW_BYTES
+    assert encoded.len() <= storage.page_codec.MAX_PAYLOAD_BYTES
+    let .Ok(decoded) = storage.int4_heap.decode(encoded, 16_777_216) else { assert false }
+    assert decoded == heap
+
+    let full_before = heap
+    assert match storage.int4_heap.insert(heap, storage.int4_heap.Row { first: 9, second: 9 }) {
+        .Err(.HeapFull { capacity }) => capacity == storage.int4_heap.MAX_ROWS
+        _ => false,
+    }
+    assert heap == full_before
+    assert storage.int4_heap.row_count(heap) == storage.int4_heap.MAX_ROWS
+}
+
+test "decoder rejects malformed counts, lengths, fields, and relation identities" {
+    let .Ok(heap) = storage.int4_heap.new(16_384) else { assert false }
+    let empty = storage.int4_heap.encode(heap)
+    let short: [u8] = b""
+    assert storage.int4_heap.decode(short, 16_384) == .Err(
+        .InvalidPayloadLength { expected: storage.int4_heap.HEADER_BYTES, actual: 0 }
+    )
+
+    let oversized = Vec.filled<u8>(storage.page_codec.MAX_PAYLOAD_BYTES + 1, 0)
+    assert storage.int4_heap.decode(oversized, 16_384) == .Err(
+        .PayloadTooLarge {
+            actual: storage.page_codec.MAX_PAYLOAD_BYTES + 1,
+            maximum: storage.page_codec.MAX_PAYLOAD_BYTES
+        }
+    )
+
+    let bad_magic = replace_u8(empty, 0, 'X')
+    let bad_version = replace_u8(empty, 4, 2)
+    let bad_reserved = replace_u8(empty, 5, 1)
+    let too_many = replace_u16_be(empty, 6, 507)
+    let bad_oid = replace_u32_be(empty, 8, 16_383)
+    let trailing = Vec.with_capacity(empty.len() + 1)
+    trailing.push_bytes(empty)
+    trailing.push_byte(0)
+
+    assert storage.int4_heap.decode(bad_magic, 16_384) == .Err(.InvalidMagic { offset: 0 })
+    assert storage.int4_heap.decode(bad_version, 16_384) == .Err(.UnsupportedVersion { version: 2 })
+    assert storage.int4_heap.decode(bad_reserved, 16_384) == .Err(.InvalidReserved { value: 1 })
+    assert storage.int4_heap.decode(too_many, 16_384) == .Err(
+        .InvalidRowCount { declared: 507, maximum: storage.int4_heap.MAX_ROWS }
+    )
+    assert storage.int4_heap.decode(bad_oid, 16_384) == .Err(.InvalidRelationOid { oid: 16_383 })
+    assert storage.int4_heap.decode(trailing, 16_384) == .Err(
+        .InvalidPayloadLength { expected: storage.int4_heap.HEADER_BYTES, actual: storage.int4_heap.HEADER_BYTES + 1 }
+    )
+    assert storage.int4_heap.decode(empty, 1) == .Err(.InvalidRelationOid { oid: 1 })
+    assert storage.int4_heap.decode(empty, 16_385) == .Err(
+        .RelationOidMismatch { expected: 16_385, found: 16_384 }
+    )
+}
+
+test "heap payload round trips inside a page and rejects bad structure with a valid outer checksum" {
+    let .Ok(empty) = storage.int4_heap.new(16_384) else { assert false }
+    let .Ok(heap) = storage.int4_heap.insert(empty, storage.int4_heap.Row { first: -42, second: 42 }) else { assert false }
+    let page = storage.page_codec.Page {
+        kind: .Heap,
+        page_id: 0x0102_0304_0506_0708u64,
+        page_lsn: 9,
+        payload: storage.int4_heap.encode(heap)
+    }
+    let .Ok(page_bytes) = storage.page_codec.encode(page) else { assert false }
+    let .Ok(decoded_page) = storage.page_codec.decode(page_bytes, 0x0102_0304_0506_0708u64) else { assert false }
+    assert decoded_page.kind == .Heap
+    assert decoded_page.page_lsn == 9
+    let .Ok(decoded_heap) = storage.int4_heap.decode(decoded_page.payload, 16_384) else { assert false }
+    assert decoded_heap == heap
+
+    let malformed_payload = replace_u16_be(storage.int4_heap.encode(empty), 6, 1)
+    let malformed_page = storage.page_codec.Page {
+        kind: .Heap,
+        page_id: 77,
+        page_lsn: 10,
+        payload: malformed_payload
+    }
+    let .Ok(malformed_page_bytes) = storage.page_codec.encode(malformed_page) else { assert false }
+    let .Ok(verified_outer_page) = storage.page_codec.decode(malformed_page_bytes, 77) else { assert false }
+    assert match storage.int4_heap.decode(verified_outer_page.payload, 16_384) {
+        .Err(.InvalidPayloadLength { expected: 20, actual: 12 }) => true
+        _ => false,
+    }
+}

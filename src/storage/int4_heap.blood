@@ -1,0 +1,242 @@
+namespace storage.int4_heap
+
+/// Bytes occupied by the fixed payload header.
+pub const HEADER_BYTES: u64 = 12
+/// Bytes occupied by one row containing two signed int4 values.
+pub const ROW_BYTES: u64 = 8
+/// Maximum row count that fits inside a page-codec payload.
+pub const MAX_ROWS: u64 = (storage.page_codec.MAX_PAYLOAD_BYTES - HEADER_BYTES) / ROW_BYTES
+
+const VERSION: u8 = 1
+const RESERVED: u8 = 0
+
+@derive(Copy, Eq)
+pub struct Row {
+    pub first: i32,
+    pub second: i32
+}
+
+@derive(Copy, Eq)
+pub enum Column {
+    First,
+    Second
+}
+
+@derive(Eq)
+pub struct Heap {
+    relation_oid: u32,
+    rows: Vec<Row>
+}
+
+@derive(Eq)
+pub struct Mutation {
+    pub heap: Heap,
+    /// Number of rows matched, including rows replaced by equal values.
+    pub affected: u64
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    InvalidRelationOid { oid: u32 },
+    HeapFull { capacity: u64 },
+    PayloadTooLarge { actual: u64, maximum: u64 },
+    InvalidPayloadLength { expected: u64, actual: u64 },
+    InvalidMagic { offset: u64 },
+    UnsupportedVersion { version: u8 },
+    InvalidReserved { value: u8 },
+    InvalidRowCount { declared: u16, maximum: u64 },
+    RelationOidMismatch { expected: u32, found: u32 }
+}
+
+/// Create an empty heap for a user relation. System relation OIDs are outside
+/// this bounded user-heap subset.
+pub fn new(relation_oid: u32) -> Result<Heap, Error> {
+    if relation_oid < 16_384 {
+        return .Err(.InvalidRelationOid { oid: relation_oid })
+    }
+    .Ok(Heap { relation_oid, rows: [] })
+}
+
+pub fn row_count(heap: Heap) -> u64 {
+    heap.rows.len()
+}
+
+pub fn relation_oid(heap: Heap) -> u32 {
+    heap.relation_oid
+}
+
+/// Return every row in insertion order.
+pub fn read_all(heap: Heap) -> Vec<Row> {
+    copy_rows(heap.rows)
+}
+
+/// Return matching rows in insertion order, including duplicates.
+pub fn read(heap: Heap, column: Column, equals: i32) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for row in heap.rows {
+        if column_value(row, column) == equals {
+            rows.push(row)
+        }
+    }
+    rows
+}
+
+/// Return a new heap with `row` appended. A full-page error leaves `heap`
+/// unchanged because this API only reads its input and builds a new value.
+pub fn insert(heap: Heap, row: Row) -> Result<Heap, Error> {
+    if heap.rows.len() >= MAX_ROWS {
+        return .Err(.HeapFull { capacity: MAX_ROWS })
+    }
+
+    let rows = copy_rows(heap.rows)
+    rows.push(row)
+    .Ok(Heap { relation_oid: heap.relation_oid, rows })
+}
+
+/// Assign `assignment_value` to `assignment_column` in every row whose
+/// `predicate_column` equals `equals`. The other field in each row is retained.
+/// Affected counts include every match, even when the value is unchanged.
+pub fn update_equal(
+    heap: Heap,
+    predicate_column: Column,
+    equals: i32,
+    assignment_column: Column,
+    assignment_value: i32
+) -> Mutation {
+    let rows: Vec<Row> = []
+    let affected: u64 = 0
+    for row in heap.rows {
+        if column_value(row, predicate_column) == equals {
+            rows.push(assign_column(row, assignment_column, assignment_value))
+            affected += 1
+        } else {
+            rows.push(row)
+        }
+    }
+    Mutation {
+        heap: Heap { relation_oid: heap.relation_oid, rows },
+        affected
+    }
+}
+
+/// Remove every row whose selected column equals `equals`, preserving the
+/// order of all rows that remain.
+pub fn delete_equal(heap: Heap, column: Column, equals: i32) -> Mutation {
+    let rows: Vec<Row> = []
+    let affected: u64 = 0
+    for row in heap.rows {
+        if column_value(row, column) == equals {
+            affected += 1
+        } else {
+            rows.push(row)
+        }
+    }
+    Mutation {
+        heap: Heap { relation_oid: heap.relation_oid, rows },
+        affected
+    }
+}
+
+/// Encode a canonical versioned opaque payload. Multi-byte fields use
+/// big-endian byte order and each int4 is encoded as its two's-complement bits.
+pub fn encode(heap: Heap) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(HEADER_BYTES + heap.rows.len() * ROW_BYTES)
+    bytes.push_bytes(b"I4HP")
+    bytes.push_byte(VERSION)
+    bytes.push_byte(RESERVED)
+    bytes.push_u16_be(heap.rows.len().to_u16())
+    bytes.push_u32_be(heap.relation_oid)
+    for row in heap.rows {
+        bytes.push_u32_be(std.i32.cast_unsigned(row.first))
+        bytes.push_u32_be(std.i32.cast_unsigned(row.second))
+    }
+    bytes.into_vec()
+}
+
+/// Decode one exact payload and require the embedded relation OID to match.
+pub fn decode(input: [u8], expected_relation_oid: u32) -> Result<Heap, Error> {
+    if input.len() > storage.page_codec.MAX_PAYLOAD_BYTES {
+        return .Err(.PayloadTooLarge {
+            actual: input.len(),
+            maximum: storage.page_codec.MAX_PAYLOAD_BYTES
+        })
+    }
+    if input.len() < HEADER_BYTES {
+        return .Err(.InvalidPayloadLength { expected: HEADER_BYTES, actual: input.len() })
+    }
+
+    for offset in 0..4 {
+        if input[offset] != magic_byte(offset) {
+            return .Err(.InvalidMagic { offset })
+        }
+    }
+    if input[4] != VERSION {
+        return .Err(.UnsupportedVersion { version: input[4] })
+    }
+    if input[5] != RESERVED {
+        return .Err(.InvalidReserved { value: input[5] })
+    }
+
+    let declared_count = std.bytes.load_u16_be(input, 6)
+    if declared_count.to_u64() > MAX_ROWS {
+        return .Err(.InvalidRowCount { declared: declared_count, maximum: MAX_ROWS })
+    }
+    let expected_length = HEADER_BYTES + declared_count.to_u64() * ROW_BYTES
+    if input.len() != expected_length {
+        return .Err(.InvalidPayloadLength { expected: expected_length, actual: input.len() })
+    }
+
+    let relation_oid = std.bytes.load_u32_be(input, 8)
+    if relation_oid < 16_384 {
+        return .Err(.InvalidRelationOid { oid: relation_oid })
+    }
+    if expected_relation_oid < 16_384 {
+        return .Err(.InvalidRelationOid { oid: expected_relation_oid })
+    }
+    if relation_oid != expected_relation_oid {
+        return .Err(.RelationOidMismatch { expected: expected_relation_oid, found: relation_oid })
+    }
+
+    let rows: Vec<Row> = []
+    let offset = HEADER_BYTES
+    while offset < expected_length {
+        rows.push(Row {
+            first: std.bytes.load_i32_be(input, offset),
+            second: std.bytes.load_i32_be(input, offset + 4)
+        })
+        offset += ROW_BYTES
+    }
+    .Ok(Heap { relation_oid, rows })
+}
+
+fn column_value(row: Row, column: Column) -> i32 {
+    match column {
+        .First => row.first,
+        .Second => row.second,
+    }
+}
+
+fn assign_column(row: Row, column: Column, value: i32) -> Row {
+    match column {
+        .First => Row { first: value, second: row.second },
+        .Second => Row { first: row.first, second: value },
+    }
+}
+
+fn copy_rows(input: [Row]) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for row in input {
+        rows.push(row)
+    }
+    rows
+}
+
+fn magic_byte(offset: u64) -> u8 {
+    match offset {
+        0 => 'I',
+        1 => '4',
+        2 => 'H',
+        3 => 'P',
+        _ => 0,
+    }
+}
