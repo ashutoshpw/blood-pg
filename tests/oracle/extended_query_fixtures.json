@@ -15,7 +15,7 @@
     "captured_at": "2026-12-30",
     "capture_method": "raw PostgreSQL protocol 3.0 over a private Unix socket; backend frames retained verbatim",
     "capture_environment": "PostgreSQL 18.6 in a disposable local-only cluster via PG_BIN=/tmp/bpg-ref/pg/bin",
-    "capture_scope": "unnamed Parse, zero-parameter text Bind, portal Describe, unlimited Execute, Sync",
+    "capture_scope": "unnamed Parse, zero-parameter Bind with zero result format codes (default text), portal Describe, unlimited Execute, Sync",
     "exclusions": [
       "No BloodPG execution claim",
       "No TCP listener, production endpoint, user data, or real secret",
@@ -45,7 +45,7 @@
       "frontend_message_kinds": ["P", "B", "D", "E", "S"],
       "frontend_raw_frames": [
         "50000000110053454c454354203432000000",
-        "420000000e00000000000000010000",
+        "420000000c0000000000000000",
         "44000000065000",
         "45000000090000000000",
         "5300000004"
@@ -87,7 +87,7 @@
       "frontend_message_kinds": ["P", "B", "D", "E", "S"],
       "frontend_raw_frames": [
         "50000000100053454c454354202d000000",
-        "420000000e00000000000000010000",
+        "420000000c0000000000000000",
         "44000000065000",
         "45000000090000000000",
         "5300000004"
@@ -124,7 +124,7 @@
       "frontend_message_kinds": ["P", "B", "D", "E", "S"],
       "frontend_raw_frames": [
         "50000000110053454c454354203432000000",
-        "420000000e00000000000000010000",
+        "420000000c0000000000000000",
         "44000000065000",
         "45000000090000000000",
         "5300000004"

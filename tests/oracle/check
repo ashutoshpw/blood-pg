@@ -543,8 +543,7 @@ def encode_extended_exchange(sql: str) -> list[bytes]:
         b"\0\0"  # unnamed portal and unnamed statement
         + struct.pack("!H", 0)  # zero parameter format codes
         + struct.pack("!H", 0)  # zero parameters
-        + struct.pack("!H", 1)  # one result format code
-        + struct.pack("!H", 0)  # text result format
+        + struct.pack("!H", 0)  # zero result format codes means default text format
     )
     bind = encode_backend_frame(b"B", bind_payload)
     describe = encode_backend_frame(b"D", b"P\0")
@@ -607,11 +606,7 @@ def assert_extended_capture_matches(expected: dict[str, Any], actual: dict[str, 
         )
 
 
-def read_extended_query_fixtures(path: Path = EXTENDED_FIXTURE_PATH) -> dict[str, Any]:
-    try:
-        fixtures = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        fail(f"cannot read {path}: {error}")
+def validate_extended_query_fixtures(fixtures: Any) -> dict[str, Any]:
     if not isinstance(fixtures, dict) or fixtures.get("oracle_version") != EXPECTED_VERSION:
         fail(f"extended-query fixture oracle_version must be {EXPECTED_VERSION}")
     if fixtures.get("protocol_version") != "3.0":
@@ -633,7 +628,7 @@ def read_extended_query_fixtures(path: Path = EXTENDED_FIXTURE_PATH) -> dict[str
         "capture_method": "raw PostgreSQL protocol 3.0 over a private Unix socket; backend frames retained verbatim",
         "captured_at": "2026-12-30",
         "capture_environment": "PostgreSQL 18.6 in a disposable local-only cluster via PG_BIN=/tmp/bpg-ref/pg/bin",
-        "capture_scope": "unnamed Parse, zero-parameter text Bind, portal Describe, unlimited Execute, Sync",
+        "capture_scope": "unnamed Parse, zero-parameter Bind with zero result format codes (default text), portal Describe, unlimited Execute, Sync",
     }
     if not isinstance(provenance, dict) or any(provenance.get(key) != value for key, value in required_provenance.items()):
         fail("extended-query fixture must record PostgreSQL 18.6 provenance, environment, scope, and license")
@@ -679,6 +674,7 @@ def read_extended_query_fixtures(path: Path = EXTENDED_FIXTURE_PATH) -> dict[str
                 case.get("sql") != "SELECT -"
                 or expected["error"].get("sqlstate") != "42601"
                 or expected["error"].get("message") != "syntax error at end of input"
+                or expected["error"].get("position") != "9"
                 or expected["protocol"]["message_kinds"] != ["E", "Z"]
                 or expected["command"] is not None
                 or expected["descriptor"]
@@ -687,6 +683,7 @@ def read_extended_query_fixtures(path: Path = EXTENDED_FIXTURE_PATH) -> dict[str
                 fail("extended-query Parse error must pin syntax failure and skip queued work until Sync")
         elif (
             case.get("sql") != "SELECT 42"
+            or expected["protocol"]["message_kinds"] != ["1", "2", "T", "D", "C", "Z"]
             or expected["command"] != "SELECT 1"
             or expected["descriptor"] != [
                 {
@@ -712,6 +709,14 @@ def read_extended_query_fixtures(path: Path = EXTENDED_FIXTURE_PATH) -> dict[str
     }:
         fail("extended-query fixture must record one connection and same-connection syntax recovery")
     return fixtures
+
+
+def read_extended_query_fixtures(path: Path = EXTENDED_FIXTURE_PATH) -> dict[str, Any]:
+    try:
+        fixtures = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        fail(f"cannot read {path}: {error}")
+    return validate_extended_query_fixtures(fixtures)
 
 
 def run_live_extended_query_check(connection: socket.socket) -> dict[str, Any]:
@@ -896,7 +901,7 @@ class ExtendedQueryRegressionTests(unittest.TestCase):
         self.assertEqual(self.fixtures["session"]["connection_count"], 1)
         self.assertEqual(len(self.fixtures["cases"]), 3)
 
-    def test_bind_has_zero_parameters_and_explicit_text_results(self) -> None:
+    def test_bind_has_zero_parameters_and_default_text_results(self) -> None:
         for case in self.fixtures["cases"]:
             frames = [bytes.fromhex(value) for value in case["frontend_raw_frames"]]
             self.assertEqual([frame[:1].decode("ascii") for frame in frames], EXTENDED_FRONTEND_KINDS)
@@ -904,18 +909,19 @@ class ExtendedQueryRegressionTests(unittest.TestCase):
             self.assertEqual(bind[:1], b"B")
             self.assertEqual(struct.unpack_from("!I", bind, 1)[0], len(bind) - 1)
             payload = bind[5:]
-            self.assertEqual(payload, b"\0\0\0\0\0\0\0\1\0\0")
+            self.assertEqual(payload, b"\0" * 8)
+            self.assertEqual(struct.unpack_from("!H", payload, 2)[0], 0)
             self.assertEqual(struct.unpack_from("!H", payload, 4)[0], 0)
-            self.assertEqual(struct.unpack_from("!H", payload, 6)[0], 1)
-            self.assertEqual(struct.unpack_from("!H", payload, 8)[0], 0)
+            self.assertEqual(struct.unpack_from("!H", payload, 6)[0], 0)
 
     def test_select_42_exact_text_transcript(self) -> None:
-        expected = self.case("extended-select-42")["expected"]
-        self.assertEqual(expected["command"], "SELECT 1")
-        self.assertEqual(expected["rows"], [["42"]])
-        self.assertEqual(expected["descriptor"][0]["format_code"], 0)
-        self.assertEqual(expected["protocol"]["message_kinds"], ["1", "2", "T", "D", "C", "Z"])
-        self.assertEqual(expected["protocol"]["ready_status"], "I")
+        for identifier in ("extended-select-42", "extended-select-42-recovery"):
+            expected = self.case(identifier)["expected"]
+            self.assertEqual(expected["command"], "SELECT 1")
+            self.assertEqual(expected["rows"], [["42"]])
+            self.assertEqual(expected["descriptor"][0]["format_code"], 0)
+            self.assertEqual(expected["protocol"]["message_kinds"], ["1", "2", "T", "D", "C", "Z"])
+            self.assertEqual(expected["protocol"]["ready_status"], "I")
 
     def test_parse_error_skips_queued_operations_until_sync(self) -> None:
         case = self.case("extended-parse-error-queued-operations")
@@ -924,6 +930,7 @@ class ExtendedQueryRegressionTests(unittest.TestCase):
         self.assertEqual(case["queued_messages_after_parse_error"], ["Bind", "Describe", "Execute"])
         self.assertEqual(expected["error"]["sqlstate"], "42601")
         self.assertEqual(expected["error"]["message"], "syntax error at end of input")
+        self.assertEqual(expected["error"]["position"], "9")
         self.assertEqual(expected["protocol"]["message_kinds"], ["E", "Z"])
         self.assertEqual(expected["protocol"]["ready_status"], "I")
 
@@ -975,6 +982,14 @@ class ExtendedQueryRegressionTests(unittest.TestCase):
         actual["error"]["sqlstate"] = "42602"
         with self.assertRaises(OracleError):
             assert_extended_capture_matches(expected, actual, "error-field-drift")
+
+    def test_validation_rejects_coherent_recovery_parse_complete_removal(self) -> None:
+        altered = json.loads(json.dumps(self.fixtures))
+        recovery = next(case for case in altered["cases"] if case["id"] == "extended-select-42-recovery")
+        recovery["expected"]["raw_backend_frames"].pop(0)
+        recovery["expected"]["protocol"]["message_kinds"].pop(0)
+        with self.assertRaises(OracleError):
+            validate_extended_query_fixtures(altered)
 
 
 def run_offline_regression_tests(fixtures: dict[str, Any]) -> int:
