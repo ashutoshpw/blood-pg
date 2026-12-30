@@ -59,6 +59,7 @@ pub enum TransactionError {
     CatalogCapacity,
     HeapCapacity,
     InvalidStorageState,
+    UnsupportedSystemColumn { relation_index: u64, column_name: str },
     IncompatibleAllocatorLayout {
         relation_index: u64,
         expected_oid: u32,
@@ -147,6 +148,18 @@ pub fn engine_from_committed_snapshot(
                 found_oid: relation.relation_oid,
                 expected_page_id,
                 found_page_id: relation.heap_page_id,
+            })
+        }
+        if is_system_column(relation.first_column) {
+            return .Err(.UnsupportedSystemColumn {
+                relation_index: index,
+                column_name: relation.first_column.clone(),
+            })
+        }
+        if is_system_column(relation.second_column) {
+            return .Err(.UnsupportedSystemColumn {
+                relation_index: index,
+                column_name: relation.second_column.clone(),
             })
         }
         let heap = snapshot.heaps[index]

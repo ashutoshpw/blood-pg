@@ -2,8 +2,8 @@
 
 `bloodpg.session.committed_snapshot(engine)` returns a detached copy of the
 engine's committed catalog and heaps. The heap vector follows catalog descriptor
-order. It reads only `engine.committed`, so staged work in an active transaction
-and retained committed data in a failed transaction are not included.
+order. It reads only `engine.committed`: active and failed transactions still
+export the last committed data, while their staged changes are excluded.
 
 `bloodpg.session.transaction_state.restore_engine(image)` decodes one fixed
 65,536-byte stable data image and returns a fresh idle transaction engine. The
@@ -41,9 +41,12 @@ heap slots.
 Restore rejects the wrong image length, corrupt or wrong-kind catalog and heap
 pages, wrong physical page IDs, invalid catalog and heap payloads, missing
 referenced heaps, nonzero unreferenced page slots, and layouts incompatible
-with the current allocator. It supports the existing bounded int4 catalog and
-heap formats only. It adds no WAL certification, LSN freshness check, file I/O,
-catalog migration, concurrent-session behavior, or broader SQL support.
+with the current allocator. It also rejects the six system column names that
+the session's `CREATE TABLE` path rejects: `ctid`, `xmin`, `cmin`, `xmax`,
+`cmax`, and `tableoid`. The ordinary user column name `oid` remains valid. It
+supports the existing bounded int4 catalog and heap formats only. It adds no
+WAL certification, LSN freshness check, file I/O, catalog migration,
+concurrent-session behavior, or broader SQL support.
 
 ## Tests and checks
 
@@ -51,7 +54,9 @@ The tests build canonical page images from the existing BloodPG codecs. They
 cover all-zero fresh restore; committed snapshots taken during staged updates,
 staged DDL, and a failed transaction; query results after restore; later table
 creation and updates; a second export/restore round trip; a stable image
-obtained from a successful `storage.redo_apply.recover`; and negative cases
+obtained from a successful `storage.redo_apply.recover`; direct and encoded
+restore rejection for all six system columns in both descriptor positions;
+acceptance of `oid`; and negative cases
 for image length, page kind and identity, heap/catalog OID mismatch, missing
 pages, orphan slots, corrupt pages, nonzero page padding, and allocator
 collisions. These codec-built fixtures do not certify WAL or LSN freshness.
@@ -73,8 +78,8 @@ BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 \
 
 Executed on 2026-12-30 on Linux x86-64 with Blood 0.0.26 (`#9278c48e`, store
 `#33f2e756`) and PostgreSQL 18.6 (`180006`). Uncached normal and release
-`blood test` each passed 194/194 session workspace tests. The full command
-passed 194 Blood tests, 44 oracle regressions, 3 extended-query exchanges, 9
+`blood test` each passed 195/195 session workspace tests. The full command
+passed 195 Blood tests, 44 oracle regressions, 3 extended-query exchanges, 9
 libpq simple cases, 3 extended parameter cases, 20 live transaction queries,
 12 live simple fixtures, 13 transaction comparator checks, and 31 benchmark
 contract tests. The private PostgreSQL cluster was stopped and removed. No

@@ -33,10 +33,20 @@ fn select_response(
     rows: [storage.int4_heap.Row],
     status: bloodpg.wire.TransactionStatus,
 ) -> Vec<u8> {
+    select_columns_response("id", "amount", table_oid, rows, status)
+}
+
+fn select_columns_response(
+    first_name: str,
+    second_name: str,
+    table_oid: u32,
+    rows: [storage.int4_heap.Row],
+    status: bloodpg.wire.TransactionStatus,
+) -> Vec<u8> {
     let bytes = std.bytes.Bytes.new()
     let .Ok(description) = bloodpg.wire.encode_int4_pair_row_description(
-        "id",
-        "amount",
+        first_name,
+        second_name,
         table_oid,
         1,
         2,
@@ -169,18 +179,41 @@ fn bytes_from(input: [u8]) -> Vec<u8> {
 }
 
 fn custom_snapshot(relation_oid: u32, heap_page_id: u64) -> bloodpg.session.CommittedSnapshot {
+    custom_snapshot_with_columns(relation_oid, heap_page_id, "k", "v")
+}
+
+fn custom_snapshot_with_columns(
+    relation_oid: u32,
+    heap_page_id: u64,
+    first_column: str,
+    second_column: str,
+) -> bloodpg.session.CommittedSnapshot {
     let .Ok(catalog) = storage.int4_catalog.create(
         storage.int4_catalog.empty(),
         storage.int4_catalog.Relation {
             name: "custom",
-            first_column: "k",
-            second_column: "v",
+            first_column: first_column.clone(),
+            second_column: second_column.clone(),
             relation_oid,
             heap_page_id,
         },
     ) else { assert false }
     let .Ok(heap) = storage.int4_heap.new(relation_oid) else { assert false }
     bloodpg.session.CommittedSnapshot { catalog, heaps: [heap] }
+}
+
+fn assert_system_restore_rejected(name: str, first_column: bool) {
+    let first = if first_column { name } else { "ordinary" }
+    let second = if first_column { "ordinary" } else { name }
+    let direct_snapshot = custom_snapshot_with_columns(16_384, 1, first, second)
+    assert match bloodpg.session.engine_from_committed_snapshot(direct_snapshot) {
+        .Err(.UnsupportedSystemColumn { relation_index: 0, column_name }) => column_name == name
+        .Err(_) | .Ok(_) => false,
+    }
+
+    let image_snapshot = custom_snapshot_with_columns(16_384, 1, first, second)
+    assert restore_error(image_from_snapshot(image_snapshot, 600)) ==
+        .UnsupportedSystemColumn { relation_index: 0, column_name: name.clone() }
 }
 
 fn append_record(mut wal: std.bytes.Bytes, move record: storage.wal_codec.Record) {
@@ -562,4 +595,40 @@ test "heap payload OID must match its catalog descriptor" {
             page_id: 1,
             error: .RelationOidMismatch { expected: 16_384, found: 16_385 },
         }
+}
+
+test "snapshot engine rejects all system columns in both positions and keeps oid valid" {
+    for name in ["ctid", "xmin", "cmin", "xmax", "cmax", "tableoid"] {
+        assert_system_restore_rejected(name, true)
+        assert_system_restore_rejected(name, false)
+    }
+
+    let direct_snapshot = custom_snapshot_with_columns(16_384, 1, "oid", "value")
+    let direct_engine = match bloodpg.session.engine_from_committed_snapshot(direct_snapshot) {
+        .Ok(engine) => engine,
+        .Err(_) => {
+            assert false
+            bloodpg.session.new_transaction_engine()
+        },
+    }
+    assert match bloodpg.session.transaction_status(direct_engine) {
+        .Idle => true
+        _ => false,
+    }
+
+    let image_snapshot = custom_snapshot_with_columns(16_384, 1, "oid", "value")
+    let restored = restore(image_from_snapshot(image_snapshot, 700))
+    let _restored = must_reply(
+        bloodpg.session.execute_transaction_query(
+            move restored,
+            "SELECT oid, value FROM custom",
+        ),
+        select_columns_response(
+            "oid",
+            "value",
+            16_384,
+            [],
+            .Idle,
+        ),
+    )
 }
