@@ -1,0 +1,556 @@
+namespace storage
+
+@derive(Copy, Eq)
+pub enum StorageError {
+    Fenced,
+    NoPages,
+    InvalidPage,
+    InvalidTransaction,
+    UnknownTransaction,
+    AlreadyFinished,
+    PageBusy,
+    AlreadyAcknowledged,
+    CommitNotDurable,
+    WalNotDurable,
+    NoDirtyPage,
+    InvalidPrefix,
+    FlushFailed,
+    CorruptWal,
+    CorruptPage
+}
+
+@derive(Copy, Eq)
+pub enum PageFlushMode {
+    Persist,
+    FailBeforePersist,
+    FailAfterPersist,
+    TearPage
+}
+
+@derive(Copy, Eq)
+enum WalKind {
+    Write { page: u64, value: i64 },
+    Commit,
+    Abort
+}
+
+@derive(Copy, Eq)
+struct WalRecord {
+    lsn: u64,
+    tx: u64,
+    kind: WalKind
+}
+
+@derive(Copy, Eq)
+struct Page {
+    id: u64,
+    value: i64,
+    lsn: u64,
+    dirty: bool,
+    owner_tx: u64
+}
+
+@derive(Copy, Eq)
+struct PageImage {
+    id: u64,
+    value: i64,
+    lsn: u64,
+    valid: bool
+}
+
+// A deterministic device model. `wal` and `pages` are process-visible state;
+// `stable_wal` and `stable_pages` are the modeled post-crash state. `acked` is
+// an external client ledger retained by the test harness across restarts.
+pub struct Model {
+    wal: Vec<WalRecord>,
+    stable_wal: Vec<WalRecord>,
+    pages: Vec<Page>,
+    stable_pages: Vec<PageImage>,
+    acked: Vec<u64>,
+    fenced: bool
+}
+
+pub fn Model.new(page_count: u64) -> Result<Model, StorageError> {
+    if page_count == 0 {
+        return .Err(.NoPages)
+    }
+
+    let pages: Vec<Page> = []
+    let stable_pages: Vec<PageImage> = []
+    for id in 0..page_count {
+        pages.push(Page { id, value: 0, lsn: 0, dirty: false, owner_tx: 0 })
+        stable_pages.push(PageImage { id, value: 0, lsn: 0, valid: true })
+    }
+
+    .Ok(Model {
+        wal: [],
+        stable_wal: [],
+        pages,
+        stable_pages,
+        acked: [],
+        fenced: false
+    })
+}
+
+pub fn Model.append_write(mut m: Model, tx: u64, page_id: u64, value: i64) -> Result<u64, StorageError> {
+    if m.fenced { return .Err(.Fenced) }
+    if tx == 0 { return .Err(.InvalidTransaction) }
+    if page_id >= m.pages.len() { return .Err(.InvalidPage) }
+    if tx_finished(m.wal, tx) { return .Err(.AlreadyFinished) }
+
+    let page = m.pages[page_id]
+    if page.dirty && page.owner_tx != tx { return .Err(.PageBusy) }
+
+    let lsn = m.wal.len() + 1
+    m.wal.push(WalRecord { lsn, tx, kind: .Write { page: page_id, value } })
+    m.pages[page_id] = Page { id: page_id, value, lsn, dirty: true, owner_tx: tx }
+    .Ok(lsn)
+}
+
+pub fn Model.append_commit(mut m: Model, tx: u64) -> Result<u64, StorageError> {
+    if m.fenced { return .Err(.Fenced) }
+    if tx == 0 { return .Err(.InvalidTransaction) }
+    if !has_write(m.wal, tx) { return .Err(.UnknownTransaction) }
+    if tx_finished(m.wal, tx) { return .Err(.AlreadyFinished) }
+
+    let lsn = m.wal.len() + 1
+    m.wal.push(WalRecord { lsn, tx, kind: .Commit })
+    .Ok(lsn)
+}
+
+pub fn Model.append_abort(mut m: Model, tx: u64) -> Result<u64, StorageError> {
+    if m.fenced { return .Err(.Fenced) }
+    if tx == 0 { return .Err(.InvalidTransaction) }
+    if !has_write(m.wal, tx) { return .Err(.UnknownTransaction) }
+    if tx_finished(m.wal, tx) { return .Err(.AlreadyFinished) }
+
+    let lsn = m.wal.len() + 1
+    m.wal.push(WalRecord { lsn, tx, kind: .Abort })
+    for i in 0..m.pages.len() {
+        if m.pages[i].dirty && m.pages[i].owner_tx == tx {
+            let image = m.stable_pages[i]
+            m.pages[i] = Page { id: image.id, value: image.value, lsn: image.lsn, dirty: false, owner_tx: 0 }
+        }
+    }
+    .Ok(lsn)
+}
+
+// A successful WAL flush makes the whole current volatile prefix stable.
+pub fn Model.flush_wal(mut m: Model) -> Result<(), StorageError> {
+    if m.fenced { return .Err(.Fenced) }
+    m.stable_wal = m.wal.clone()
+    .Ok(())
+}
+
+// Inject a failed sync whose reported stable result is an exact record prefix.
+// The prefix cannot retract bytes that were already stable. Any failure fences
+// this process until crash_reopen, even when the complete commit became stable.
+pub fn Model.fail_wal_flush(mut m: Model, durable_records: u64) -> Result<(), StorageError> {
+    if m.fenced { return .Err(.Fenced) }
+    if durable_records < m.stable_wal.len() || durable_records > m.wal.len() {
+        return .Err(.InvalidPrefix)
+    }
+    m.stable_wal = m.wal.slice(0, durable_records)
+    m.fenced = true
+    .Err(.FlushFailed)
+}
+
+// Acknowledgment is allowed only after a stable commit record is observable.
+pub fn Model.acknowledge(mut m: Model, tx: u64) -> Result<(), StorageError> {
+    if m.fenced { return .Err(.Fenced) }
+    if tx == 0 { return .Err(.InvalidTransaction) }
+    if m.acked.contains(tx) { return .Err(.AlreadyAcknowledged) }
+    if !has_write(m.stable_wal, tx) || !has_commit(m.stable_wal, tx) {
+        return .Err(.CommitNotDurable)
+    }
+    m.acked.push(tx)
+    .Ok(())
+}
+
+// Data pages require both the page's WAL record and its transaction commit to
+// be stable. A failed page flush fences writes; it may leave the prior image,
+// the complete new image, or a torn image on the modeled device.
+pub fn Model.flush_page(mut m: Model, page_id: u64, mode: PageFlushMode) -> Result<(), StorageError> {
+    if m.fenced { return .Err(.Fenced) }
+    if page_id >= m.pages.len() { return .Err(.InvalidPage) }
+    let page = m.pages[page_id]
+    if !page.dirty { return .Err(.NoDirtyPage) }
+    if page.lsn > m.stable_wal.len() || !has_commit_after(m.stable_wal, page.owner_tx, page.lsn) {
+        return .Err(.WalNotDurable)
+    }
+
+    let record = m.stable_wal[page.lsn - 1]
+    match record.kind {
+        .Write { page: wal_page, value: wal_value } => {
+            if record.tx != page.owner_tx || wal_page != page_id || wal_value != page.value {
+                return .Err(.CorruptWal)
+            }
+        },
+        _ => return .Err(.CorruptWal)
+    }
+
+    match mode {
+        .Persist => {
+            m.stable_pages[page_id] = PageImage { id: page_id, value: page.value, lsn: page.lsn, valid: true }
+            m.pages[page_id].dirty = false
+            m.pages[page_id].owner_tx = 0
+            .Ok(())
+        },
+        .FailBeforePersist => {
+            m.fenced = true
+            .Err(.FlushFailed)
+        },
+        .FailAfterPersist => {
+            m.stable_pages[page_id] = PageImage { id: page_id, value: page.value, lsn: page.lsn, valid: true }
+            m.fenced = true
+            .Err(.FlushFailed)
+        },
+        .TearPage => {
+            m.stable_pages[page_id] = PageImage { id: page_id, value: page.value, lsn: page.lsn, valid: false }
+            m.fenced = true
+            .Err(.FlushFailed)
+        }
+    }
+}
+
+// Rebuild volatile state from the modeled stable state and redo committed WAL.
+// Repeating this operation before another page flush replays the same records.
+pub fn Model.crash_reopen(mut m: Model) -> Result<(), StorageError> {
+    m.wal = m.stable_wal.clone()
+    if !valid_wal(m.wal) {
+        m.fenced = true
+        return .Err(.CorruptWal)
+    }
+
+    m.pages = []
+    for image in m.stable_pages {
+        if !image.valid { m.fenced = true; return .Err(.CorruptPage) }
+        m.pages.push(Page { id: image.id, value: image.value, lsn: image.lsn, dirty: false, owner_tx: 0 })
+    }
+
+    let recovery_wal = m.wal.clone()
+    for record in recovery_wal {
+        match record.kind {
+            .Write { page: page_id, value } => {
+                if page_id >= m.pages.len() { m.fenced = true; return .Err(.CorruptWal) }
+                if has_commit_after(m.wal, record.tx, record.lsn) && record.lsn > m.pages[page_id].lsn {
+                    m.pages[page_id] = Page {
+                        id: page_id,
+                        value,
+                        lsn: record.lsn,
+                        dirty: true,
+                        owner_tx: record.tx
+                    }
+                }
+            },
+            .Commit => {},
+            .Abort => {}
+        }
+    }
+    m.fenced = false
+    .Ok(())
+}
+
+pub fn Model.page_value(m: Model, page_id: u64) -> Option<i64> {
+    if page_id >= m.pages.len() { return .None }
+    .Some(m.pages[page_id].value)
+}
+
+pub fn Model.stable_page_value(m: Model, page_id: u64) -> Option<i64> {
+    if page_id >= m.stable_pages.len() { return .None }
+    if !m.stable_pages[page_id].valid { return .None }
+    .Some(m.stable_pages[page_id].value)
+}
+
+pub fn Model.page_lsn(m: Model, page_id: u64) -> Option<u64> {
+    if page_id >= m.pages.len() { return .None }
+    .Some(m.pages[page_id].lsn)
+}
+
+pub fn Model.stable_page_lsn(m: Model, page_id: u64) -> Option<u64> {
+    if page_id >= m.stable_pages.len() { return .None }
+    if !m.stable_pages[page_id].valid { return .None }
+    .Some(m.stable_pages[page_id].lsn)
+}
+
+pub fn Model.stable_wal_len(m: Model) -> u64 { m.stable_wal.len() }
+pub fn Model.volatile_wal_len(m: Model) -> u64 { m.wal.len() }
+pub fn Model.is_acknowledged(m: Model, tx: u64) -> bool { m.acked.contains(tx) }
+pub fn Model.is_fenced(m: Model) -> bool { m.fenced }
+
+// This checker is part of the executable model, not an external durability
+// assertion. It verifies prefix, page-LSN, commit, and acknowledgment ordering.
+pub fn Model.invariants_hold(m: Model) -> bool {
+    if !valid_wal(m.wal) || !valid_wal(m.stable_wal) { return false }
+    if m.stable_wal.len() > m.wal.len() { return false }
+    for i in 0..m.stable_wal.len() {
+        if m.stable_wal[i] != m.wal[i] { return false }
+    }
+
+    for i in 0..m.stable_pages.len() {
+        let image = m.stable_pages[i]
+        if image.id != i || !image.valid { return false }
+        if image.lsn > m.stable_wal.len() { return false }
+        if image.lsn > 0 {
+            let record = m.stable_wal[image.lsn - 1]
+            match record.kind {
+                .Write { page, value } => {
+                    if page != image.id || value != image.value || !has_commit_after(m.stable_wal, record.tx, record.lsn) {
+                        return false
+                    }
+                },
+                _ => return false
+            }
+        }
+    }
+
+    for i in 0..m.pages.len() {
+        let page = m.pages[i]
+        if page.id != i || page.lsn > m.wal.len() { return false }
+        if page.dirty {
+            if page.owner_tx == 0 || page.lsn == 0 { return false }
+            let record = m.wal[page.lsn - 1]
+            match record.kind {
+                .Write { page: wal_page, value: wal_value } => {
+                    if record.tx != page.owner_tx || wal_page != page.id || wal_value != page.value { return false }
+                },
+                _ => return false
+            }
+        } else {
+            let image = m.stable_pages[i]
+            if !image.valid || page.owner_tx != 0 || page.value != image.value || page.lsn != image.lsn { return false }
+        }
+    }
+
+    for tx in m.acked {
+        if !has_write(m.stable_wal, tx) || !has_commit(m.stable_wal, tx) { return false }
+        for record in m.stable_wal {
+            if record.tx == tx {
+                match record.kind {
+                    .Write { page, .. } => {
+                        if page >= m.pages.len() || m.pages[page].lsn < record.lsn { return false }
+                    },
+                    .Commit => {},
+                    .Abort => return false
+                }
+            }
+        }
+    }
+    true
+}
+
+fn has_write(records: [WalRecord], tx: u64) -> bool {
+    for record in records {
+        if record.tx == tx && record.kind is .Write { return true }
+    }
+    false
+}
+
+fn has_commit(records: [WalRecord], tx: u64) -> bool {
+    for record in records {
+        if record.tx == tx && record.kind is .Commit { return true }
+    }
+    false
+}
+
+fn has_commit_after(records: [WalRecord], tx: u64, lsn: u64) -> bool {
+    for record in records {
+        if record.tx == tx && record.lsn > lsn && record.kind is .Commit { return true }
+    }
+    false
+}
+
+fn tx_finished(records: [WalRecord], tx: u64) -> bool {
+    for record in records {
+        if record.tx == tx && (record.kind is .Commit | .Abort) { return true }
+    }
+    false
+}
+
+fn valid_wal(records: [WalRecord]) -> bool {
+    for i in 0..records.len() {
+        let current = records[i]
+        if current.lsn != i + 1 || current.tx == 0 { return false }
+        let has_prior_write = false
+        for j in 0..i {
+            let prior = records[j]
+            if prior.tx == current.tx {
+                if prior.kind is .Commit | .Abort { return false }
+                if prior.kind is .Write { has_prior_write = true }
+            }
+        }
+        match current.kind {
+            .Write { .. } => {},
+            .Commit | .Abort => if !has_prior_write { return false }
+        }
+    }
+    true
+}
+
+fn check_trace_action(move m: Model, action: u64) -> Model {
+    match action {
+        0 => { let _ = m.append_write(1, 0, 10) },
+        1 => { let _ = m.append_commit(1) },
+        2 => { let _ = m.flush_wal() },
+        3 => { let _ = m.acknowledge(1) },
+        4 => { let _ = m.flush_page(0, .Persist) },
+        5 => { let _ = m.append_write(2, 1, 20) },
+        6 => { let _ = m.append_commit(2) },
+        7 => { let _ = m.acknowledge(2) },
+        8 => { let _ = m.flush_page(1, .Persist) },
+        9 => { let _ = m.crash_reopen() },
+        _ => {}
+    }
+    assert m.invariants_hold()
+    m
+}
+
+test "bounded WAL and pager traces preserve invariants" {
+    // Enumerate all traces of lengths zero through five over ten actions.
+    // The total is 111111 traces, including invalid action orderings.
+    for depth in 0..=5 {
+        let count = 1u64
+        for _ in 0..depth { count = count * 10 }
+        for encoded in 0..count {
+            let .Ok(m) = Model.new(2) else { assert false }
+            let rest = encoded
+            for _ in 0..depth {
+                let action = rest % 10
+                rest = rest / 10
+                m = check_trace_action(m, action)
+            }
+        }
+    }
+}
+
+test "acknowledgments and page writes wait for stable commit WAL" {
+    let .Ok(m) = Model.new(1) else { assert false }
+    assert m.append_write(1, 0, 77).is_ok()
+    assert m.append_commit(1).is_ok()
+    assert m.acknowledge(1).is_err()
+    assert m.flush_page(0, .Persist).is_err()
+    assert m.stable_page_lsn(0) == .Some(0)
+    assert m.flush_wal().is_ok()
+    assert m.acknowledge(1).is_ok()
+    assert m.is_acknowledged(1)
+    assert m.flush_page(0, .Persist).is_ok()
+    assert m.stable_page_value(0) == .Some(77)
+    assert m.invariants_hold()
+}
+
+test "failed WAL sync explores every new stable prefix and fences" {
+    for durable in 2..=4 {
+        let .Ok(m) = Model.new(1) else { assert false }
+        assert m.append_write(1, 0, 10).is_ok()
+        assert m.append_commit(1).is_ok()
+        assert m.flush_wal().is_ok()
+        assert m.acknowledge(1).is_ok()
+        assert m.flush_page(0, .Persist).is_ok()
+        assert m.append_write(2, 0, 20).is_ok()
+        assert m.append_commit(2).is_ok()
+
+        assert m.fail_wal_flush(durable).is_err()
+        assert m.is_fenced()
+        assert m.acknowledge(2).is_err()
+        assert m.append_write(3, 0, 30).is_err()
+        assert m.crash_reopen().is_ok()
+        assert m.invariants_hold()
+        assert m.is_acknowledged(1)
+        if durable == 4 {
+            assert m.page_value(0) == .Some(20)
+        } else {
+            assert m.page_value(0) == .Some(10)
+        }
+        assert m.crash_reopen().is_ok()
+        assert m.invariants_hold()
+        if durable == 4 { assert m.page_value(0) == .Some(20) }
+        else { assert m.page_value(0) == .Some(10) }
+    }
+}
+
+test "invalid WAL failure prefixes do not change stable state" {
+    let .Ok(m) = Model.new(1) else { assert false }
+    assert m.append_write(1, 0, 1).is_ok()
+    assert m.append_commit(1).is_ok()
+    assert m.flush_wal().is_ok()
+    assert m.fail_wal_flush(1).is_err()
+    assert !m.is_fenced()
+    assert m.stable_wal_len() == 2
+    assert m.invariants_hold()
+}
+
+test "page flush failures redo or fail closed" {
+    let .Ok(before) = Model.new(1) else { assert false }
+    assert before.append_write(1, 0, 41).is_ok()
+    assert before.append_commit(1).is_ok()
+    assert before.flush_wal().is_ok()
+    assert before.acknowledge(1).is_ok()
+    assert before.flush_page(0, .FailBeforePersist).is_err()
+    assert before.stable_page_value(0) == .Some(0)
+    assert before.crash_reopen().is_ok()
+    assert before.page_value(0) == .Some(41)
+    assert before.is_acknowledged(1)
+    assert before.invariants_hold()
+
+    let .Ok(after) = Model.new(1) else { assert false }
+    assert after.append_write(1, 0, 42).is_ok()
+    assert after.append_commit(1).is_ok()
+    assert after.flush_wal().is_ok()
+    assert after.acknowledge(1).is_ok()
+    assert after.flush_page(0, .FailAfterPersist).is_err()
+    assert after.crash_reopen().is_ok()
+    assert after.page_value(0) == .Some(42)
+    assert after.is_acknowledged(1)
+    assert after.invariants_hold()
+
+    let .Ok(torn) = Model.new(1) else { assert false }
+    assert torn.append_write(1, 0, 43).is_ok()
+    assert torn.append_commit(1).is_ok()
+    assert torn.flush_wal().is_ok()
+    assert torn.acknowledge(1).is_ok()
+    assert torn.flush_page(0, .TearPage).is_err()
+    assert torn.crash_reopen().is_err()
+    assert torn.is_fenced()
+}
+
+test "abort is absent and multi-page redo is repeatable" {
+    let .Ok(aborted) = Model.new(2) else { assert false }
+    assert aborted.append_write(1, 0, 91).is_ok()
+    assert aborted.append_abort(1).is_ok()
+    assert aborted.flush_wal().is_ok()
+    assert aborted.crash_reopen().is_ok()
+    assert aborted.page_value(0) == .Some(0)
+    assert !aborted.is_acknowledged(1)
+    assert aborted.invariants_hold()
+
+    let .Ok(committed) = Model.new(2) else { assert false }
+    assert committed.append_write(2, 0, 11).is_ok()
+    assert committed.append_write(2, 1, 22).is_ok()
+    assert committed.append_commit(2).is_ok()
+    assert committed.flush_wal().is_ok()
+    assert committed.acknowledge(2).is_ok()
+    assert committed.flush_page(0, .Persist).is_ok()
+    assert committed.crash_reopen().is_ok()
+    assert committed.page_value(0) == .Some(11)
+    assert committed.page_value(1) == .Some(22)
+    assert committed.is_acknowledged(2)
+    assert committed.invariants_hold()
+    assert committed.crash_reopen().is_ok()
+    assert committed.page_value(0) == .Some(11)
+    assert committed.page_value(1) == .Some(22)
+    assert committed.invariants_hold()
+}
+
+test "transaction and page preconditions reject unsupported operations" {
+    assert Model.new(0).is_err()
+    let .Ok(m) = Model.new(1) else { assert false }
+    assert m.append_write(0, 0, 1).is_err()
+    assert m.append_write(1, 2, 1).is_err()
+    assert m.append_commit(1).is_err()
+    assert m.flush_page(0, .Persist).is_err()
+    assert m.append_write(1, 0, 1).is_ok()
+    assert m.append_write(2, 0, 2).is_err()
+    assert m.append_abort(1).is_ok()
+    assert m.append_commit(1).is_err()
+    assert m.invariants_hold()
+}
