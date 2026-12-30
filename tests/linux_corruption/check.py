@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 import os
 from pathlib import Path
 import shutil
@@ -17,9 +19,18 @@ import tempfile
 PROCESS_LEDGER_DIR = Path(__file__).resolve().parents[1] / "process_ledger"
 if str(PROCESS_LEDGER_DIR) not in sys.path:
     sys.path.insert(0, str(PROCESS_LEDGER_DIR))
+LINUX_HISTORY_CHECK_PATH = Path(__file__).resolve().parents[1] / "linux_history" / "check.py"
 
 import check_linux as process_check  # noqa: E402
 import ledger as process_ledger  # noqa: E402
+
+_history_loader = SourceFileLoader("bloodpg_linux_history_check", str(LINUX_HISTORY_CHECK_PATH))
+_history_spec = spec_from_loader(_history_loader.name, _history_loader)
+if _history_spec is None:
+    raise RuntimeError(f"cannot load local SQL row checker at {LINUX_HISTORY_CHECK_PATH}")
+linux_history_check = module_from_spec(_history_spec)
+sys.modules[_history_loader.name] = linux_history_check
+_history_loader.exec_module(linux_history_check)
 
 
 CONTROL_BYTES = 65_536
@@ -34,7 +45,7 @@ MAX_WAL_BYTES = 1_048_576
 PROCESS_TIMEOUT_SECONDS = 10
 FRESH_QUERIES = process_check.QUERY_PREFIX + ("COMMIT",)
 CHANGING_QUERY = "INSERT INTO items (id, amount) VALUES (10, 100)"
-FAILURE_DIAGNOSTIC = b"blood failure: storage.redo_apply.Error"
+FAILURE_DIAGNOSTIC = b"blood failure: storage.redo_apply.Error\n"
 
 
 class CheckError(RuntimeError):
@@ -152,6 +163,22 @@ def operation_responses(raw: bytes) -> tuple[process_ledger.OperationResponse, .
     )
 
 
+def require_failure_envelope(
+    result: subprocess.CompletedProcess[bytes],
+    context: str,
+) -> None:
+    """Require the complete normal failure envelope, including its newline."""
+    if result.returncode != 1:
+        fail(f"{context}: expected normal failure status 1, got {result.returncode}")
+    if result.stdout != b"":
+        fail(f"{context}: corrupt reopen emitted SQL stdout: {result.stdout[:256]!r}")
+    if result.stderr != FAILURE_DIAGNOSTIC:
+        fail(
+            f"{context}: expected complete diagnostic bytes {FAILURE_DIAGNOSTIC!r}, "
+            f"got {result.stderr!r}"
+        )
+
+
 def evaluate_successful_ledger(
     operations: tuple[process_ledger.OperationResponse, ...],
     observations: list[process_ledger.RecoveryObservation],
@@ -241,19 +268,19 @@ def build_valid_unpublished_suffix(
     ):
         fail(f"valid suffix source did not acknowledge one idle INSERT: {parsed!r}")
 
-    source_after = snapshot_root(source)
+    source_after_publish = snapshot_root(source)
     base_count, base_end = extract_boundary(
         fixture.files[CONTROL_FILE_NAME],
         len(fixture.files[WAL_FILE_NAME]),
         "successful COMMIT fixture",
     )
     source_count, source_end = extract_boundary(
-        source_after.files[CONTROL_FILE_NAME],
-        len(source_after.files[WAL_FILE_NAME]),
+        source_after_publish.files[CONTROL_FILE_NAME],
+        len(source_after_publish.files[WAL_FILE_NAME]),
         "published suffix source",
     )
     base_wal = fixture.files[WAL_FILE_NAME]
-    source_wal = source_after.files[WAL_FILE_NAME]
+    source_wal = source_after_publish.files[WAL_FILE_NAME]
     if source_count != base_count + 1:
         fail(
             f"valid suffix source added {source_count - base_count} published slots, expected one"
@@ -265,6 +292,41 @@ def build_valid_unpublished_suffix(
     suffix = source_wal[base_end:source_end]
     if not suffix:
         fail("valid suffix source produced an empty transaction extension")
+
+    recovery_raw = process_check.run_child(
+        executable,
+        "reopen",
+        source,
+        process_check.RECOVERY_QUERIES,
+    )
+    recovery_replies = process_check.split_at_ready(
+        recovery_raw,
+        len(process_check.RECOVERY_QUERIES),
+        "published suffix source SQL verification",
+    )
+    try:
+        linux_history_check.expect_select(
+            recovery_replies[0],
+            {7: 80, 10: 100},
+            "I",
+            "published suffix source items",
+        )
+        created_state = process_ledger._classify_created(recovery_replies[1])
+    except (linux_history_check.CheckError, process_ledger.LedgerMismatch) as error:
+        fail(f"published suffix source failed its separate SQL reopen: {error}")
+    if created_state is not process_ledger.RecoveryState.PUBLISHED:
+        fail("published suffix source changed the created table from its committed state")
+
+    source_after_verification = snapshot_root(source)
+    if (
+        source_after_verification.files[CONTROL_FILE_NAME]
+        != source_after_publish.files[CONTROL_FILE_NAME]
+        or source_after_verification.files[WAL_FILE_NAME] != source_after_publish.files[WAL_FILE_NAME]
+    ):
+        fail("separate SQL verification changed the published suffix source control or WAL")
+    for name in (CONTROL_FILE_NAME, WAL_FILE_NAME):
+        if source_after_verification.file_stats[name] != source_after_publish.file_stats[name]:
+            fail(f"separate SQL verification changed the {name} file identity")
     return suffix
 
 
@@ -438,15 +500,7 @@ def run_corruption_case(
     except OSError as error:
         fail(f"{label}: could not start failed reopen: {error}")
 
-    if result.returncode != 1:
-        fail(f"{label}: expected normal failure status 1, got {result.returncode}")
-    if result.stdout != b"":
-        fail(f"{label}: corrupt reopen emitted SQL stdout: {result.stdout[:256]!r}")
-    if result.stderr.strip() != FAILURE_DIAGNOSTIC:
-        fail(
-            f"{label}: expected available diagnostic {FAILURE_DIAGNOSTIC!r}, "
-            f"got {result.stderr.strip()!r}"
-        )
+    require_failure_envelope(result, label)
 
     after = snapshot_root(root)
     if after != before:

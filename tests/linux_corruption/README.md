@@ -20,7 +20,10 @@ send both response pairs to `tests/process_ledger/ledger.py`. One starts with
 only known dirty derived data. The other also has a complete valid later
 transaction appended after the certified boundary without its control slot.
 That suffix comes from a separate successful BloodPG `INSERT` process and is
-copied as raw bytes from its newly published WAL extension. The ledger must
+copied as raw bytes from its newly published WAL extension. Before using those
+bytes, a second successful SQL reopen of the source requires `items` to contain
+both `(7,80)` and `(10,100)`, `created` to remain `(9,90)`, and control/WAL
+bytes and identities to remain unchanged. The positive target ledger must
 still observe exactly the earlier acknowledged COMMIT, and the two repair
 images must agree.
 
@@ -45,6 +48,8 @@ trap 'rm -rf "$corruption_tmpdir"' EXIT
 )
 PYTHONDONTWRITEBYTECODE=1 python3 tests/linux_corruption/check.py \
   "$corruption_tmpdir/linux-probe"
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s tests/linux_corruption -v
 ```
 
 The requested uncached shared check remains:
@@ -69,8 +74,10 @@ comes from exactly one later successful publication.
 For all nested control/WAL validation failures, the unmodified entry currently
 prints only `blood failure: storage.redo_apply.Error`; the error type does not
 derive a more detailed display representation. The check pins that complete
-available diagnostic plus status 1 and empty stdout. It does not claim to
-observe a specific inner `ControlError` variant from stderr.
+available diagnostic including its terminating newline, plus status 1 and empty
+stdout. The unit negative controls show that appended stderr bytes and a
+signalled exit are rejected. It does not claim to observe a specific inner
+`ControlError` variant from stderr.
 
 ADR 0002 says a published marker reverting to zero is indistinguishable from an
 interrupted publication in this model. The marker cases therefore use an
@@ -100,6 +107,11 @@ Blood 0.0.26 (`#9278c48e`, store `#33f2e756`).
 - The uncached build of `int4_probe.linux.main` succeeded. The focused
   `python3 tests/linux_corruption/check.py ABSOLUTE_BINARY` run passed both
   two-observation positive controls and all five rejected corruption cases.
+  The suffix source's separate SQL reopen returned both `(7,80)` and `(10,100)`
+  from `items`, retained `(9,90)` in `created`, and left control/WAL unchanged.
+- `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s
+  tests/linux_corruption -v` passed three failure-envelope tests, including
+  rejection of extra stderr bytes and a signal exit.
 - `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check` passed
   222/222 Blood tests, 44 process-ledger tests, 13 transaction comparator
   tests, the existing Linux file, publication and repair checks, Linux history
