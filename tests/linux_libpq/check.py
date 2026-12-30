@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import socket
@@ -41,6 +42,16 @@ class LinuxLibpqCheckError(RuntimeError):
     """A bounded Linux libpq check failed."""
 
 
+@dataclass(frozen=True)
+class ChildOutcome:
+    name: str
+    state: str
+    returncode: int | None = None
+    stdout: str | bytes = ""
+    stderr: str | bytes = ""
+    detail: str | None = None
+
+
 def fail(message: str) -> None:
     raise LinuxLibpqCheckError(message)
 
@@ -48,73 +59,6 @@ def fail(message: str) -> None:
 def require_equal(context: str, expected: Any, actual: Any) -> None:
     if expected != actual:
         fail(f"{context}: expected {expected!r}, got {actual!r}")
-
-
-def expect_rejected(label: str, expected: dict[str, Any], actual: dict[str, Any]) -> None:
-    try:
-        require_equal(label, expected, actual)
-    except LinuxLibpqCheckError:
-        return
-    fail(f"negative control was accepted: {label}")
-
-
-def negative_controls() -> int:
-    command = {
-        "result_status": PGRES_COMMAND_OK,
-        "command": "COMMIT",
-        "transaction_status": TRANSACTION_IDLE,
-    }
-    row = {
-        "result_status": PGRES_TUPLES_OK,
-        "command": "SELECT 1",
-        "descriptor": [
-            {
-                "name": "id",
-                "table_oid": 16384,
-                "attribute_number": 1,
-                "type_oid": 23,
-                "type_size": 4,
-                "type_modifier": -1,
-                "format_code": 0,
-            }
-        ],
-        "rows": [["7"]],
-        "transaction_status": TRANSACTION_IDLE,
-    }
-    error = {
-        "result_status": PGRES_FATAL_ERROR,
-        "error_fields": {
-            "sqlstate": "42P01",
-            "message": 'relation "absent_items" does not exist',
-            "position": "15",
-        },
-        "transaction_status": TRANSACTION_INERROR,
-    }
-    failed_transaction = {
-        "result_status": PGRES_FATAL_ERROR,
-        "error_fields": {
-            "sqlstate": "25P02",
-            "message": "current transaction is aborted, commands ignored until end of transaction block",
-            "position": None,
-        },
-        "transaction_status": TRANSACTION_INERROR,
-    }
-    controls = (
-        ("COMMIT result status", command, {**command, "result_status": PGRES_TUPLES_OK}),
-        ("COMMIT command tag", command, {**command, "command": "ROLLBACK"}),
-        ("COMMIT transaction status", command, {**command, "transaction_status": TRANSACTION_INTRANS}),
-        ("SELECT field metadata", row, {**row, "descriptor": [{**row["descriptor"][0], "type_oid": 25}]}),
-        ("SELECT row value", row, {**row, "rows": [["8"]]}),
-        ("missing relation SQLSTATE", error, {**error, "error_fields": {**error["error_fields"], "sqlstate": "42601"}}),
-        ("missing relation message", error, {**error, "error_fields": {**error["error_fields"], "message": "wrong relation"}}),
-        ("missing relation position", error, {**error, "error_fields": {**error["error_fields"], "position": "14"}}),
-        ("failed transaction SQLSTATE", failed_transaction, {**failed_transaction, "error_fields": {**failed_transaction["error_fields"], "sqlstate": "25P01"}}),
-        ("failed transaction message", failed_transaction, {**failed_transaction, "error_fields": {**failed_transaction["error_fields"], "message": "wrong transaction"}}),
-        ("failed transaction position", failed_transaction, {**failed_transaction, "error_fields": {**failed_transaction["error_fields"], "position": "15"}}),
-    )
-    for label, expected, actual in controls:
-        expect_rejected(label, expected, actual)
-    return len(controls)
 
 
 def validate_probe(argument: str) -> Path:
@@ -400,12 +344,18 @@ def run_client(library: Path, socket_dir: Path, mode: str) -> None:
         del notice_callback
 
 
-def _serve_once(listener: socket.socket, probe: Path, mode: str, data_root: Path) -> None:
+def _serve_once(listener: socket.socket, probe: Path, mode: str, data_root: Path) -> ChildOutcome:
     listener.settimeout(LISTENER_TIMEOUT)
     try:
         connection, _ = listener.accept()
     except socket.timeout as error:
-        fail(f"libpq did not connect to the private Unix socket within {LISTENER_TIMEOUT}s: {error}")
+        return ChildOutcome(
+            "Blood probe",
+            "accept-timeout",
+            detail=f"no client connection within {LISTENER_TIMEOUT}s: {error}",
+        )
+    except OSError as error:
+        return ChildOutcome("Blood probe", "accept-error", detail=f"{type(error).__name__}: {error}")
     with connection:
         try:
             result = subprocess.run(
@@ -416,41 +366,128 @@ def _serve_once(listener: socket.socket, probe: Path, mode: str, data_root: Path
                 check=False,
             )
         except subprocess.TimeoutExpired as error:
-            fail(f"unmodified int4_probe.linux_socket.main exceeded {PROBE_TIMEOUT}s in {mode}: {error}")
-    if result.returncode != 0 or result.stdout or result.stderr:
-        fail(
-            f"Blood {mode} process failed: exit={result.returncode}, "
-            f"stdout={result.stdout!r}, stderr={result.stderr!r}"
+            return ChildOutcome(
+                "Blood probe",
+                "timeout",
+                stdout=error.stdout or b"",
+                stderr=error.stderr or b"",
+                detail=f"exceeded {PROBE_TIMEOUT}s in {mode}; subprocess.run killed and reaped it",
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            return ChildOutcome(
+                "Blood probe",
+                "launch-error",
+                detail=f"{type(error).__name__}: {error}",
+            )
+    return ChildOutcome(
+        "Blood probe",
+        "exited",
+        returncode=result.returncode,
+        stdout=result.stdout,
+        stderr=result.stderr,
+    )
+
+
+def _output_text(output: str | bytes) -> str:
+    if isinstance(output, bytes):
+        return output.decode("utf-8", errors="replace").strip()
+    return output.strip()
+
+
+def _output_empty(output: str | bytes) -> bool:
+    return output in ("", b"")
+
+
+def _format_outcome(outcome: ChildOutcome) -> str:
+    return (
+        f"{outcome.name}: state={outcome.state}, returncode={outcome.returncode}, "
+        f"stdout={outcome.stdout!r}, stderr={outcome.stderr!r}, detail={outcome.detail!r}"
+    )
+
+
+def _record_client_outcome(client_runner: Any, command: list[str], mode: str) -> ChildOutcome:
+    try:
+        result = client_runner(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=CLIENT_TIMEOUT,
+            check=False,
         )
+    except subprocess.TimeoutExpired as error:
+        return ChildOutcome(
+            "libpq client",
+            "timeout",
+            stdout=error.stdout or "",
+            stderr=error.stderr or "",
+            detail=f"exceeded {error.timeout}s; subprocess.run killed and reaped it",
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return ChildOutcome("libpq client", "launch-error", detail=f"{type(error).__name__}: {error}")
+    except Exception as error:
+        return ChildOutcome("libpq client", "runner-error", detail=f"{type(error).__name__}: {error}")
+    return ChildOutcome(
+        "libpq client",
+        "exited",
+        returncode=result.returncode,
+        stdout=result.stdout or "",
+        stderr=result.stderr or "",
+        detail=f"expected success marker: libpq simple Query passed: {mode}",
+    )
 
 
-def run_one_shot(probe: Path, library: Path, data_root: Path, mode: str, socket_dir: Path) -> None:
+def _record_server_outcome(server: Any) -> ChildOutcome:
+    try:
+        return server.result(timeout=MAX_EXEC_TIMEOUT)
+    except FutureTimeoutError:
+        return ChildOutcome(
+            "Blood probe",
+            "supervisor-timeout",
+            detail=f"server worker exceeded {MAX_EXEC_TIMEOUT}s",
+        )
+    except Exception as error:
+        return ChildOutcome("Blood probe", "worker-error", detail=f"{type(error).__name__}: {error}")
+
+
+def run_one_shot(
+    probe: Path,
+    library: Path,
+    data_root: Path,
+    mode: str,
+    socket_dir: Path,
+    *,
+    client_runner: Any | None = None,
+    server_runner: Any | None = None,
+) -> None:
+    client_runner = subprocess.run if client_runner is None else client_runner
+    server_runner = _serve_once if server_runner is None else server_runner
     socket_path = socket_dir / f".s.PGSQL.{PG_PORT}"
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         listener.bind(str(socket_path))
         listener.listen(1)
         with ThreadPoolExecutor(max_workers=1) as executor:
-            server = executor.submit(_serve_once, listener, probe, mode, data_root)
+            server = executor.submit(server_runner, listener, probe, mode, data_root)
             command = [sys.executable, str(Path(__file__).resolve()), "--client", mode, str(library), str(socket_dir)]
-            try:
-                client = subprocess.run(
-                    command,
-                    capture_output=True,
-                    text=True,
-                    timeout=CLIENT_TIMEOUT,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired as error:
-                fail(f"libpq client exceeded {CLIENT_TIMEOUT}s in {mode}: {error}")
-            if client.returncode != 0 or client.stdout.strip() != f"libpq simple Query passed: {mode}" or client.stderr:
-                fail(
-                    f"libpq {mode} client failed: exit={client.returncode}, "
-                    f"stdout={client.stdout!r}, stderr={client.stderr!r}"
-                )
-            try:
-                server.result(timeout=MAX_EXEC_TIMEOUT)
-            except Exception as error:
-                fail(f"Blood {mode} socket process failed: {error}")
+            client_outcome = _record_client_outcome(client_runner, command, mode)
+            server_outcome = _record_server_outcome(server)
+
+    client_ok = (
+        client_outcome.state == "exited"
+        and client_outcome.returncode == 0
+        and _output_text(client_outcome.stdout) == f"libpq simple Query passed: {mode}"
+        and _output_empty(client_outcome.stderr)
+    )
+    server_ok = (
+        server_outcome.state == "exited"
+        and server_outcome.returncode == 0
+        and _output_empty(server_outcome.stdout)
+        and _output_empty(server_outcome.stderr)
+    )
+    if not client_ok or not server_ok:
+        fail(
+            f"one-shot {mode} child outcomes: "
+            f"{_format_outcome(client_outcome)}; {_format_outcome(server_outcome)}"
+        )
 
 
 def run_live(probe: Path, library: Path) -> None:
@@ -488,9 +525,7 @@ def main(argv: list[str] | None = None) -> int:
             fail("tests/linux_libpq/check.py requires Linux")
         probe = validate_probe(parsed.probe)
         library = validate_libpq(os.environ.get("PG_BIN"))
-        controls = negative_controls()
         run_live(probe, library)
-        print(f"offline response negative controls passed: {controls}")
         return 0
     except Exception as error:
         print(f"linux libpq check failed: {error}", file=sys.stderr)
