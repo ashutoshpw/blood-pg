@@ -157,6 +157,16 @@ def blood_driver_check(probe: Path, client: Path) -> None:
     print("Blood client to Blood passed: synthetic startup, SELECT 42, idle, Terminate and EOF")
 
 
+def peer_expected(expected: dict) -> dict:
+    """Exclude only PostgreSQL scanner implementation fields on the Blood leg."""
+    if not expected["error"]:
+        return expected
+    error = expected["error"].copy()
+    for field in ("file", "line", "routine"):
+        del error[field]
+    return {**expected, "error": error}
+
+
 def driver_check(probe: Path, fixtures: dict, pg_bin: Path) -> None:
     libdir = subprocess.check_output([pg_bin / "pg_config", "--libdir"], text=True).strip()
     library = pq.pinned_library_path(pg_bin.parent, Path(libdir))
@@ -192,18 +202,21 @@ def driver_check(probe: Path, fixtures: dict, pg_bin: Path) -> None:
                     actual, status = pq._capture_result(api, result, notices)
                 finally:
                     api.PQclear(result)
-                expected = case["expected"].copy()
-                if expected["error"]:
-                    expected["error"] = {k: v for k, v in expected["error"].items()
-                                         if k not in ("file", "line", "routine")}
+                expected = peer_expected(case["expected"])
                 if status != (pq.PGRES_FATAL_ERROR if expected["error"] else pq.PGRES_TUPLES_OK):
                     raise AssertionError(f"{key}: wrong result status {status}")
                 pq.require_idle_transaction(api.PQtransactionStatus(connection), key)
                 actual["ready_status"] = "I"
                 pq.assert_driver_result_matches(expected, actual, key)
+
+            extended = json.loads((ORACLE / "extended_query_fixtures.json").read_text(encoding="utf-8"))
+            params = [{**case, "expected": peer_expected(case["expected"])} for case in extended["cases"]]
+            report = pq.replay_params_cases(api, connection, params, notices, [])
+            if report["cases"] != 3:
+                raise AssertionError(f"expected three extended queries, got {report!r}")
         finally:
             api.PQfinish(connection)
-    print("libpq 18.6 to Blood passed: protocol 3.0, nine simple queries, one private socket")
+    print("libpq 18.6 to Blood passed: protocol 3.0, nine simple queries, three PQexecParams cases, one private socket")
 
 
 if __name__ == "__main__":

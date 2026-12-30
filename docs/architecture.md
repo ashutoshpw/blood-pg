@@ -44,3 +44,10 @@ same inherited descriptor used for simple queries. A single connection owns its 
 buffer, startup stage, extended state and cumulative byte budget. The transport consumes
 only the length returned by the active decoder. Sync clears the bounded session state.
 This test policy does not preserve PostgreSQL unnamed statement lifetime across Sync.
+
+The private libpq comparison uses the [same replay helper](../tests/oracle/libpq_live.py)
+on separate connections to PostgreSQL and Blood. Each connection carries nine simple
+queries followed by three extended queries. The driver requests one explicit text
+format in Bind. Raw tests separately verify frame order with default text. Neither
+path passes parameter values. The controller owns the connection and notice receiver
+through the final result and closes it with `PQfinish`.
