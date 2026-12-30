@@ -9,6 +9,7 @@ import sys
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock, call, patch
 
 
 EXPECTED_LIBPQ_VERSION = 180006
@@ -20,6 +21,7 @@ TRANSACTION_IDLE = 0
 PGRES_COMMAND_OK = 1
 PGRES_TUPLES_OK = 2
 PGRES_FATAL_ERROR = 7
+TEXT_RESULT_FORMAT = 0
 NOTICE_SQL = b"DO $bloodpg_notice$ BEGIN RAISE NOTICE 'bloodpg oracle notice'; END; $bloodpg_notice$;"
 EXPECTED_NOTICE_FIELDS = {
     "severity": "NOTICE",
@@ -138,6 +140,17 @@ def _bind(api: ctypes.CDLL) -> Any:
     api.PQerrorMessage.restype = c_char_p
     api.PQexec.argtypes = [pointer, c_char_p]
     api.PQexec.restype = pointer
+    api.PQexecParams.argtypes = [
+        pointer,
+        c_char_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(c_char_p),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.c_int,
+    ]
+    api.PQexecParams.restype = pointer
     api.PQclear.argtypes = [pointer]
     api.PQclear.restype = None
     api.PQresultStatus.argtypes = [pointer]
@@ -239,6 +252,71 @@ def assert_driver_result_matches(expected: dict[str, Any], actual: dict[str, Any
         )
 
 
+def replay_params_cases(
+    api: Any,
+    connection: int,
+    cases: list[dict[str, Any]],
+    notices: list[dict[str, str]],
+    callback_errors: list[str],
+) -> dict[str, Any]:
+    """Replay fixture-shaped cases on an already-open libpq connection.
+
+    Each case uses PQexecParams with zero parameters and an explicit text
+    result format. The caller owns the connection and notice receiver.
+    """
+    for case in cases:
+        case_id = case["id"]
+        notices.clear()
+        callback_errors.clear()
+        result = api.PQexecParams(
+            connection,
+            case["sql"].encode("utf-8"),
+            0,
+            None,
+            None,
+            None,
+            None,
+            TEXT_RESULT_FORMAT,
+        )
+        if not result:
+            message = api.PQerrorMessage(connection)
+            text = message.decode("utf-8", errors="replace") if message else "no libpq error message"
+            fail(f"PQexecParams returned no result for fixture {case_id}: {text.strip()}")
+        try:
+            capture, result_status = _capture_result(api, result, notices)
+        finally:
+            api.PQclear(result)
+
+        expected = case["expected"]
+        expected_result_status = PGRES_FATAL_ERROR if case["kind"] == "negative" else PGRES_TUPLES_OK
+        if result_status != expected_result_status:
+            fail(
+                f"libpq PQexecParams result status mismatch for fixture {case_id}: "
+                f"expected {expected_result_status}, got {result_status}"
+            )
+        if callback_errors:
+            fail(f"libpq notice callback failed for fixture {case_id}: {callback_errors!r}")
+
+        require_idle_transaction(int(api.PQtransactionStatus(connection)), f"PQexecParams fixture {case_id}")
+        capture["ready_status"] = "I"
+        driver_expected = {
+            "command": expected["command"],
+            "descriptor": expected["descriptor"],
+            "rows": expected["rows"],
+            "error": expected["error"],
+            "notices": [],
+            "protocol": expected["protocol"],
+        }
+        assert_driver_result_matches(driver_expected, capture, case_id)
+
+    return {
+        "cases": len(cases),
+        "connection_count": 1,
+        "idle_after_each_case": True,
+        "explicit_result_format": "text",
+    }
+
+
 def _connect_params(socket_dir: Path, port: int, user: str, passfile: Path) -> list[tuple[str, str]]:
     return [
         ("service", ""),
@@ -312,6 +390,7 @@ def run_live_driver_check(
     port: int,
     user: str,
     passfile: Path,
+    extended_cases: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     try:
         api = _bind(ctypes.CDLL(str(library_path)))
@@ -385,11 +464,20 @@ def run_live_driver_check(
             capture["ready_status"] = "I"
             assert_driver_result_matches(case["expected"], capture, case_id)
 
+        extended_report = replay_params_cases(
+            api,
+            connection,
+            extended_cases or [],
+            state["notices"],
+            state["callback_errors"],
+        )
+
         return {
             "libpq_version": libpq_version,
             "server_version": EXPECTED_SERVER_VERSION,
             "protocol": "3.0",
             "cases": len(case_ids),
+            "extended_cases": extended_report["cases"],
             "connection_count": 1,
             "idle_after_each_case": True,
             "notice_probe": True,
@@ -401,6 +489,7 @@ def run_live_driver_check(
 
 class LibpqRegressionTests(unittest.TestCase):
     fixtures: dict[str, Any] = {}
+    extended_fixtures: dict[str, Any] = {}
 
     def case(self, identifier: str) -> dict[str, Any]:
         return next(case for case in self.fixtures["cases"] if case["id"] == identifier)
@@ -499,3 +588,46 @@ class LibpqRegressionTests(unittest.TestCase):
         }
         with self.assertRaises(LibpqCheckError):
             assert_driver_result_matches(expected, actual, "successful-query-after-eof-error")
+
+    def test_params_replay_uses_open_connection_zero_parameters_and_text_results(self) -> None:
+        cases = self.extended_fixtures["cases"]
+        api = Mock()
+        api.PQexecParams.side_effect = [1, 2, 3]
+        api.PQtransactionStatus.return_value = TRANSACTION_IDLE
+        connection = 0x18600
+
+        def capture(_api: Any, result: int, notices: list[dict[str, str]]) -> tuple[dict[str, Any], int]:
+            expected = cases[result - 1]["expected"]
+            return (
+                {
+                    "command": expected["command"],
+                    "descriptor": expected["descriptor"],
+                    "rows": expected["rows"],
+                    "error": expected["error"],
+                    "notices": list(notices),
+                },
+                PGRES_FATAL_ERROR if cases[result - 1]["kind"] == "negative" else PGRES_TUPLES_OK,
+            )
+
+        notices = [{"severity": "NOTICE", "message": "previous simple query"}]
+        callback_errors: list[str] = []
+        with patch("libpq_live._capture_result", side_effect=capture):
+            report = replay_params_cases(api, connection, cases, notices, callback_errors)
+
+        self.assertEqual(report, {
+            "cases": 3,
+            "connection_count": 1,
+            "idle_after_each_case": True,
+            "explicit_result_format": "text",
+        })
+        self.assertEqual(
+            api.PQexecParams.call_args_list,
+            [
+                call(connection, case["sql"].encode("utf-8"), 0, None, None, None, None, TEXT_RESULT_FORMAT)
+                for case in cases
+            ],
+        )
+        self.assertEqual(api.PQtransactionStatus.call_args_list, [call(connection)] * 3)
+        self.assertEqual(api.PQclear.call_args_list, [call(1), call(2), call(3)])
+        self.assertEqual(notices, [])
+        self.assertEqual(callback_errors, [])
