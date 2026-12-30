@@ -27,8 +27,11 @@ Idle COMMIT and ROLLBACK and attempts to define system columns return typed
 rejections. PostgreSQL warnings and errors for those cases remain unsupported.
 The stdio probe now wraps the executor in a [simulated publication
 session](../src/session/publication.md). Its recovery tests check SQL results
-after simulated failures. Filesystem persistence, concurrent sessions and
-a transaction listener remain unverified.
+after simulated failures. Separate [Linux process tests](plan.md#m3-linux-process-interruptions)
+cover one synthetic cross-table transaction on BloodPG files. They use the
+local response ledger and do not increase the PostgreSQL differential counts.
+Power-loss persistence, concurrent sessions and a transaction listener remain
+unverified.
 
 ## Planned server checks
 

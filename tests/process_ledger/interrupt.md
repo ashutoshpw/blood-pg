@@ -80,11 +80,9 @@ pass.
 
 The standard-library tests use a small controlled Python executable. It
 exercises the parent supervisor, response splitting, lock check, failure
-artifacts, and independent ledger without relying on the unfinished BloodPG
-instrumented binary. The local controlled executable is not storage evidence.
-Until an instrumented BloodPG binary is supplied and run with the invocation
-above, these checks make no claim about the engine's hook placement, file
-ordering, Linux process recovery, filesystem behavior, or durability. A
+artifacts, and independent ledger. Only the separate run with the
+[staged Blood binary](../linux_interrupt/README.md) and clean recovery
+driver exercises the engine across process kills. A
 `SIGKILL` leaves the kernel and page cache running and does not model power
 loss.
 
@@ -98,9 +96,9 @@ BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 \
 ```
 
 That run passed 222 Blood checks, Linux lock/file/publication/repair probes,
-PostgreSQL 18.6 reference checks, and 31 benchmark contract checks. The
-production-style interruption invocation above was not run because the
-instrumented BloodPG binary is a separate dependency.
+PostgreSQL 18.6 reference checks, and 31 benchmark contract checks. That run used the controlled executable only for interruption tests.
+The shared Linux gate now runs the [real process schedules](../../docs/testing.md#linux-process-interruptions)
+as well.
 
 ## Provenance
 

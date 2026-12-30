@@ -294,3 +294,28 @@ control stayed unchanged across reads. These finite processes buffer replies
 until clean close. M3 remains open for interruption during publication,
 response delivery and recovery, including repeated repair interruption and
 reconciliation of acknowledged commits. Power loss requires separate evidence.
+
+### M3 Linux process interruptions
+
+On 2026-12-30 at `e88115b0fe94f3b42b454c19c80f053b7cec6325`, the
+[Linux interruption run](testing.md#linux-process-interruptions) passed
+18/18 schedules with no skips on Linux 5.15.0-198-generic x86-64, ext4
+(`rw,relatime`), Python 3.14.5 and Blood 0.0.26. The parent confirmed
+kernel stops and lock contention before 22 direct-child kills. Two clean
+reopens per schedule agreed on both tables and the repaired data bytes.
+
+| Interruption | Schedules | Observed final transaction |
+|---|---:|---|
+| Before the marker write, including earlier WAL and body boundaries | 9 | Unpublished |
+| After marker write or before marker sync | 2 | Published on this host. Either complete state is allowed |
+| After marker sync or before reply | 2 | Published despite the lost reply |
+| After the complete COMMIT reply | 1 | Published |
+| Two successive repair kills after an acknowledged COMMIT | 4 | Published |
+
+No acknowledged final COMMIT was lost in these five acknowledged schedules.
+The child streams replies in a staged test build. The kernel and page cache
+survive. This result cannot predict a power cut or device failure.
+
+M3 remains open. Next exercise partial transfers, error fencing and longer
+acknowledged histories across repeated interruptions. Keep power-loss
+testing separate and retain failure artifacts for each failing schedule.

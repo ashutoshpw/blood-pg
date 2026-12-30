@@ -95,8 +95,9 @@ BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 \
 It passed all 222 Blood checks, the Linux lock/file/publication/repair
 preflights, the PostgreSQL 18.6 oracle checks, 13 transaction tests, 30
 process-ledger tests, the Blood and libpq client checks, and 31 benchmark
-contract tests. The shared gate does not build this instrumented entry; its
-18-stop process smoke remains a separate command above.
+contract tests. That run predated shared integration. On Linux, `scripts/check`
+now runs the focused controls and smoke check, then invokes the
+[separate recovery supervisor](../process_ledger/interrupt.md).
 
 This checks event placement around successful host syscall phases and verifies
 incremental reply visibility before killing the child. It does not inject

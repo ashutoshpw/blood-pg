@@ -96,9 +96,9 @@ present in this checkout, so no project license is asserted here.
 
 ## Shared simulated restart gate
 
-The shared `scripts/check` runs 15 synthetic ledger controls and 15 Linux
-controller controls. The ledger rejects both tables agreeing on the wrong
-state for a known outcome. The script also builds
+The shared `scripts/check` runs 15 synthetic ledger tests, 15 clean restart
+controller tests and 14 interruption supervisor tests. The ledger rejects
+both tables agreeing on the wrong state for a known outcome. The script also builds
 `int4_probe.restart.main` and runs `check_simulated.py` separately. For each
 of COMMIT and ROLLBACK, one Blood process receives three simple-query streams.
 The first two Terminate frames fence the session and trigger
@@ -110,5 +110,5 @@ accepts one stream only.
 The parent splits actual responses at ReadyForQuery and checks all seven
 operation replies and both SELECT pairs against the ledger. This exercises
 one process with in-memory files. On Linux the shared gate also runs the real-file
-controller with separate processes. Scheduled interruptions remain a
-separate gate.
+controller with separate processes. The [interruption supervisor](interrupt.md)
+then verifies recovery after scheduled process kills in a separate run.
