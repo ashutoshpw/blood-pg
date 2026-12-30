@@ -248,3 +248,24 @@ commands in each linked guide to reproduce them separately.
 The second check limits the number of bytes requested from Linux. It
 cannot establish that the kernel returned fewer bytes than requested.
 Neither check resets the kernel or storage device.
+
+## Linux writer exclusion, longer histories and I/O errors
+
+On Linux, `scripts/check` now includes the following tests. Each linked
+guide has focused reproduction commands.
+
+* [Writer exclusion](../tests/linux_contention/README.md) runs a second
+  unmodified writer while the first is stopped. The harness independently
+  checks kernel lock contention. The probe exposes only the outer I/O error.
+  The same UPDATE must succeed once unlocked and survive two reopens.
+* [History interruptions](../tests/linux_history_interrupt/README.md) check
+  actual response prefixes and recovered rows for a 99-query stream. The
+  selected COMMIT and earlier acknowledgments are recorded separately.
+* [I/O error controls](../tests/linux_io_errors/README.md) exercise trace
+  parsing, child cleanup, snapshots and failure reporting without strace.
+
+The actual syscall substitutions require local Linux strace 5.16 and
+permission to trace newly launched test children. Run separately with
+`BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 python3 tests/linux_io_errors/check.py`.
+Inspect the printed private evidence directory. Keep failed database roots
+quarantined. Never reopen them to try to clear an I/O failure.

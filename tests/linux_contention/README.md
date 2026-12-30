@@ -93,10 +93,8 @@ On 2026-12-30, the requested uncached root command passed with `PG_BIN` unset:
 preflights; 44 offline Oracle regressions; 13 transaction tests; 44
 process-ledger tests; both clean Linux process-ledger cases; all 18 staged
 interruption schedules; 31 benchmark contract tests; the Blood client and
-socket checks. No live PostgreSQL reference was run. The root script does not
-invoke the eight new refusal, failure-artifact, and import-mode controls or
-this owned contention check;
-both are run with the focused command above.
+socket checks. No live PostgreSQL reference was run. The shared Linux gate now runs
+the eight controls and three contention scenarios using its existing probes.
 
 The test demonstrates process exclusion while a second BloodPG process tries
 to reopen one private database. The kernel and page cache remain alive. The
@@ -123,7 +121,3 @@ The shared root gate remains independently reproducible with:
 unset PG_BIN
 BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check
 ```
-
-This workstream owns only `tests/linux_contention/`; integrating the new check
-into shared CI and updating shared milestone evidence remain with the
-integration owner.
