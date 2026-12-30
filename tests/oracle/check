@@ -995,7 +995,9 @@ class ExtendedQueryRegressionTests(unittest.TestCase):
 def run_offline_regression_tests(fixtures: dict[str, Any]) -> int:
     ProtocolRegressionTests.fixtures = fixtures
     LibpqRegressionTests.fixtures = fixtures
-    ExtendedQueryRegressionTests.fixtures = read_extended_query_fixtures()
+    extended_fixtures = read_extended_query_fixtures()
+    LibpqRegressionTests.extended_fixtures = extended_fixtures
+    ExtendedQueryRegressionTests.fixtures = extended_fixtures
     suite = unittest.TestSuite()
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ProtocolRegressionTests))
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(LibpqRegressionTests))
@@ -1158,6 +1160,7 @@ def live_check(fixtures: dict[str, Any], pg_bin: Path) -> None:
                     port,
                     current_user,
                     root / "disabled.pgpass",
+                    read_extended_query_fixtures()["cases"],
                 )
             except LibpqCheckError as error:
                 fail(str(error))
@@ -1181,7 +1184,8 @@ def live_check(fixtures: dict[str, Any], pg_bin: Path) -> None:
         print(
             "oracle libpq checks passed: "
             f"libpq=18.6 ({driver_report['libpq_version']}) protocol={driver_report['protocol']} "
-            f"bounded_cases={driver_report['cases']} connections={driver_report['connection_count']} "
+            f"bounded_cases={driver_report['cases']} extended_params_cases={driver_report['extended_cases']} "
+            f"connections={driver_report['connection_count']} "
             f"idle_after_each_case={driver_report['idle_after_each_case']} "
             f"notice_probe={driver_report['notice_probe']}"
         )
