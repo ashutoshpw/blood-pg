@@ -1,0 +1,164 @@
+{
+  "schema_version": 1,
+  "authority": {
+    "postgresql": "18.6",
+    "pgbench_version_output": "pgbench (PostgreSQL) 18.6",
+    "source": "https://ftp.postgresql.org/pub/source/v18.6/",
+    "comparators": [
+      {"name": "BloodPG", "revision": "record exact source SHA for each trial"},
+      {"name": "PostgreSQL", "revision": "18.6"},
+      {"name": "pgrust", "revision": "df8a9bb44e98dc01f54e383affe3980aaaef0d49", "license": "AGPL-3.0"}
+    ]
+  },
+  "primary": {
+    "host_profile": {
+      "vcpus": 4,
+      "memory_gib": 8,
+      "storage": "local SSD",
+      "server_and_client": "server on the dedicated host; fixed client CPU set or identical external load host"
+    },
+    "engine_order": "one engine at a time; rotate order over at least ten paired trials",
+    "databases": 16,
+    "clients_per_database": 8,
+    "threads_per_database": 2,
+    "total_clients": 128,
+    "scale_per_database": 1,
+    "warmup_seconds": 60,
+    "duration_seconds": 300,
+    "builtin": "tpcb-like",
+    "protocol": "prepared",
+    "random_seed_base": 42,
+    "random_seed_rule": "base + zero-based database index; keep the same per-database seed across paired engines",
+    "log_prefix_rule": "{trial_dir}/{engine}/db-{database_index:02d}/pgbench",
+    "launch_policy": "launch all 16 database clients concurrently after warmup and synchronize their start",
+    "initialize_argv": ["pgbench", "-i", "-s", "1", "{database}"],
+    "run_argv": [
+      "pgbench",
+      "-b",
+      "tpcb-like",
+      "-M",
+      "prepared",
+      "-c",
+      "8",
+      "-j",
+      "2",
+      "-T",
+      "300",
+      "-l",
+      "--random-seed",
+      "{seed}",
+      "--log-prefix",
+      "{log_prefix}",
+      "{database}"
+    ],
+    "required_observations": [
+      "successful transactions per second",
+      "individual transaction latency logs",
+      "pooled p50, p95 and p99 transaction latency",
+      "failures and retries",
+      "process-tree PSS, RSS and private bytes",
+      "cgroup memory.current and memory.peak",
+      "CPU, I/O, WAL, sync and checkpoint stalls",
+      "all samples and paired bootstrap 95 percent intervals"
+    ],
+    "decision_gates": {
+      "pss_ratio_max": 0.5,
+      "tps_ratio_min": 1.3,
+      "p99_ratio_max": 0.7,
+      "same_performance_gate_against_both_comparators": true,
+      "minimum_paired_trials": 10,
+      "paired_bootstrap_confidence_percent": 95,
+      "interval_crossing_gate": "inconclusive",
+      "allowed_acknowledged_durable_losses": 0
+    },
+    "controls": {
+      "fsync": true,
+      "synchronous_commit": true,
+      "torn_page_protection": true,
+      "same_isolation": true,
+      "same_checkpoint_budget": true,
+      "same_memory_budget": true
+    },
+    "outcome_requirements": {
+      "identical_outcomes": true,
+      "unexpected_errors": 0,
+      "timeouts": 0
+    },
+    "required_run_metadata": [
+      "git SHA",
+      "compiler and flags",
+      "linked libraries",
+      "kernel",
+      "CPU topology and governor",
+      "filesystem and mount options",
+      "device cache",
+      "cgroup limits",
+      "connection limits",
+      "engine settings"
+    ]
+  },
+  "synthetic_input": {
+    "seed": 42,
+    "apps_per_database": 16,
+    "attributes_per_app": 20,
+    "entities_per_app": 1000,
+    "triples_per_entity": 10,
+    "transactions_per_app": 1,
+    "rows": {
+      "apps": 16,
+      "transactions": 16,
+      "attrs": 320,
+      "idents": 320,
+      "triples": 160000
+    },
+    "sha256": "24c18007941a450c33f7e4532da770234b29b37d888a93850f46c35174b196f6",
+    "tables": ["apps", "transactions", "attrs", "idents", "triples"],
+    "index_contracts": [
+      {"table": "apps", "columns": ["app_id"], "unique": true},
+      {"table": "transactions", "columns": ["app_id", "tx_id"], "unique": true},
+      {"table": "attrs", "columns": ["app_id", "attr_id"], "unique": true},
+      {"table": "idents", "columns": ["app_id", "ident"], "unique": true},
+      {
+        "table": "triples",
+        "columns": ["app_id", "entity_id", "attr_id", "value_md5"],
+        "unique": true
+      },
+      {"table": "triples", "columns": ["app_id", "entity_id", "attr_id", "deleted"]}
+    ],
+    "deletion_predicate": ["app_id", "entity_id", "attr_id", "value_md5", "deleted"],
+    "value_md5": "lowercase MD5 of canonical compact UTF-8 JSON value; fixture metadata only, not a security use"
+  },
+  "workload_mix": {
+    "ordered_live_triple_pages_percent": 70,
+    "attribute_and_ident_reads_percent": 10,
+    "snapshot_transactions_percent": 15,
+    "intentional_rollbacks_percent": 5,
+    "page_size": 500,
+    "ordering": ["app_id", "entity_id", "attr_id", "value_md5"],
+    "query_mode": "parameterized extended queries",
+    "operations": [
+      "ensure app",
+      "insert transaction returning id",
+      "retract one value",
+      "upsert five values from attribute flags with conflict handling",
+      "verify tenant separation, cardinality, rollback and canonical final rows against an independent ledger"
+    ],
+    "full_app_reload": "measure separately"
+  },
+  "workload_input": {
+    "seed": 42,
+    "events_per_window": 100,
+    "events_by_kind": {
+      "ordered_live_triple_page": 70,
+      "attribute_and_ident_read": 10,
+      "snapshot_transaction": 15,
+      "intentional_rollback": 5
+    },
+    "sha256": "0397082da08230c80b0373af9b03280f2c0b6a662f459e734ba559f53c14365b"
+  },
+  "provenance": {
+    "model": "docs/benchmarks.md synthetic InstantDB workload contract",
+    "implementation": "original Python 3.10+ standard-library generator; no copied code, fixtures or generated translations",
+    "claim": "synthetic contract only; no engine performance results are present"
+  }
+}
