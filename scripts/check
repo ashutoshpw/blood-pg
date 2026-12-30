@@ -25,6 +25,10 @@ python3 -m unittest discover -s tests/transaction
 python3 -m unittest discover -s tests/process_ledger
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+if [[ $(uname -s) == Linux ]]; then
+  "$blood" build int4_probe.linux.main -o "$tmp/linux-probe"
+  python3 tests/process_ledger/check_linux.py "$tmp/linux-probe"
+fi
 "$blood" build int4_probe.transaction.main -o "$tmp/transaction-probe"
 python3 tests/transaction/run_candidate.py "$tmp/transaction-probe"
 "$blood" build int4_probe.restart.main -o "$tmp/restart-probe"

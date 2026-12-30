@@ -54,8 +54,8 @@ was not run against a real process-ledger binary in this slice. The supplied
 PG_BIN=/tmp/bpg-ref/pg/bin scripts/check` command also exited zero. It included
 the same 30 process-ledger tests, the Blood check/test suite, Linux file and
 lock probes, PostgreSQL 18.6 reference checks, transaction checks, and
-benchmark contract tests. The parent owns the real executable check and wiring
-it into shared CI.
+benchmark contract tests. The shared Linux gate now runs the [Blood process probe](../int4/linux.md)
+separately from these synthetic controls. See the [integration evidence](../../docs/plan.md#m3-clean-linux-process-restarts).
 
 This check observes ordinary process exits and subsequent opens on the current
 Linux host. It does not kill a writer at WAL, control, marker, sync, or response

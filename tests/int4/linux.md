@@ -49,15 +49,15 @@ Environment: Linux 5.15.0-198-generic x86-64, Python 3.14.5, Blood 0.0.26
 | Explicit builds of `int4_probe.main`, `int4_probe.transaction.main`, `int4_probe.restart.main`, and `int4_probe.socket.main` | All four existing int4 entries still build. |
 | Inline Python standard-library process harness using the existing transaction frame helper and `tests/process_ledger/ledger.py` | Real-file COMMIT and ROLLBACK each returned seven operation responses. Two separate `reopen` processes per outcome returned four actual SELECT responses; the independent ledger classified COMMIT as published and ROLLBACK as unpublished. |
 | Same private harness, bad root mode, incomplete protocol frame after a valid CREATE, and a corrupt control header on reopen | All rejected with nonzero status and empty stdout; bytes following the incomplete frame produced no later response. |
-| `BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 PG_BIN=/tmp/bpg-ref/pg/bin scripts/check` | Passed 222 Blood tests, 44 oracle checks, 13 transaction comparator checks, 15 simulated process-ledger checks, live PostgreSQL checks, existing Linux preflights, client checks, and 31 benchmark contract checks. This shared script does not invoke the new real-file entry. |
+| `BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 PG_BIN=/tmp/bpg-ref/pg/bin scripts/check` | Passed 222 Blood tests, 44 oracle checks, 13 transaction comparator checks, 15 simulated process-ledger checks, live PostgreSQL checks, existing Linux preflights, client checks, and 31 benchmark contract checks. At that commit the shared script did not invoke the real-file entry. |
 | `BLOOD_NO_VERDICT_CACHE=1 /home/ashutosh/.blood/blood test --release --show-output --slowest 10` | Passed 222/222 release tests. |
 
 The inline process harness was temporary and was not added to the repository.
 No crash hooks or injected publication/repair syscall failures were run. These
 checks establish successful host syscall returns and fail-closed process
 behavior on this Linux host. They do not establish crash or power-loss
-durability. The separate Python controller owner can add the real-file process
-schedule to the shared gate without requiring a controller from this branch.
+durability. The shared Linux gate now runs this entry with the
+[process controller](../process_ledger/linux.md).
 
 ## Provenance
 
