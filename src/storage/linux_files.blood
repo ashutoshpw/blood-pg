@@ -1,0 +1,208 @@
+namespace storage.linux_files
+
+/// Fixed names used by the bounded Linux filesystem experiment.
+pub const DATABASE_DIR_NAME: str = "database"
+pub const LOCK_FILE_NAME: str = "lock"
+pub const CONTROL_FILE_NAME: str = "control"
+pub const WAL_FILE_NAME: str = "wal"
+pub const DATA_FILE_NAME: str = "data"
+pub const DIRECTORY_MODE: u16 = 0o700
+pub const FILE_MODE: u16 = 0o600
+pub const DATA_FILE_BYTES: u64 = storage.redo_apply.DATA_FILE_BYTES
+pub const MAX_WAL_BYTES: u64 = storage.wal_scan.MAX_INPUT_BYTES
+
+@derive(Eq, Show)
+pub enum Error {
+    InvalidDirectoryKind { path: str, found: std.sys.FileKind }
+    InvalidDirectoryMode { path: str, expected: u16, found: u16 }
+    InvalidFileKind { name: str, found: std.sys.FileKind }
+    InvalidFileMode { name: str, expected: u16, found: u16 }
+    InvalidFileLength { name: str, expected: u64, found: u64 }
+    WalTooLarge { actual: u64, maximum: u64 }
+    ReadMadeNoProgress { name: str, offset: u64, remaining: u64 }
+    ReadCountExceededRequest { name: str, requested: u64, returned: u64 }
+    WriteMadeNoProgress { name: str, offset: u64, remaining: u64 }
+    WriteCountExceededRequest { name: str, requested: u64, returned: u64 }
+}
+
+/// Bytes copied from the exact lengths checked during a locked reopen.
+/// No control or WAL interpretation is performed here.
+@derive(Eq)
+pub struct Snapshot {
+    pub control: Vec<u8>
+    pub wal: Vec<u8>
+    pub data: Vec<u8>
+}
+
+fn require_directory(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let stat = std.sys.Fs.lstat(path)?
+    if stat.kind != .Dir {
+        fail .InvalidDirectoryKind { path: path.clone(), found: stat.kind }
+    }
+    let actual_mode = stat.mode & 0o777
+    if actual_mode != DIRECTORY_MODE {
+        fail .InvalidDirectoryMode {
+            path: path.clone(),
+            expected: DIRECTORY_MODE,
+            found: actual_mode,
+        }
+    }
+}
+
+/// Require a private, non-symlink directory with the experiment's exact mode.
+pub fn validate_directory(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    require_directory(path)?
+}
+
+/// Sync a harness-owned directory after creating an entry beneath it.
+pub fn sync_directory(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    require_directory(path)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))?
+}
+
+fn require_regular_file(fd: std.os.Fd, name: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if stat.kind != .File {
+        fail .InvalidFileKind { name: name.clone(), found: stat.kind }
+    }
+    let actual_mode = stat.mode & 0o777
+    if actual_mode != FILE_MODE {
+        fail .InvalidFileMode { name: name.clone(), expected: FILE_MODE, found: actual_mode }
+    }
+}
+
+fn require_exact_length(fd: std.os.Fd, name: str, expected: u64) -> () needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let actual = std.sys.Fs.size(fd)?
+    if actual != expected {
+        fail .InvalidFileLength { name: name.clone(), expected, found: actual }
+    }
+}
+
+/// Check the lock descriptor before trying the caller-owned exclusive lock.
+/// This function does not acquire or release the lock.
+pub fn validate_lock_fd(fd: std.os.Fd) -> () needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    require_regular_file(fd, LOCK_FILE_NAME)?
+    require_exact_length(fd, LOCK_FILE_NAME, 0)?
+}
+
+fn write_all_at(fd: std.os.Fd, name: str, initial_offset: u64, input: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let offset = 0u64
+    while offset < input.len() {
+        let remaining = input.len() - offset
+        let count = std.sys.Fs.write_at(fd, initial_offset + offset, input[offset..])?
+        if count == 0 {
+            fail .WriteMadeNoProgress { name: name.clone(), offset: initial_offset + offset, remaining }
+        }
+        if count > remaining {
+            fail .WriteCountExceededRequest { name: name.clone(), requested: remaining, returned: count }
+        }
+        offset = offset + count
+    }
+}
+
+fn read_exact_at(fd: std.os.Fd, name: str, length: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let bytes = std.bytes.Bytes.with_capacity(length)
+    let offset = 0u64
+    while offset < length {
+        let remaining = length - offset
+        let count = std.sys.Fs.read_at(fd, offset, remaining, mut bytes)?
+        if count == 0 {
+            fail .ReadMadeNoProgress { name: name.clone(), offset, remaining }
+        }
+        if count > remaining {
+            fail .ReadCountExceededRequest { name: name.clone(), requested: remaining, returned: count }
+        }
+        offset = offset + count
+    }
+    bytes.into_vec()
+}
+
+/// Initialize only the exact empty files created by the caller.
+///
+/// The caller must own the fds, have acquired and retain an exclusive
+/// nonblocking lock on `lock_fd`, and defer every close. `database_dir` must
+/// have been created beneath a private caller-owned temp root; the caller
+/// syncs that root immediately after creating the database directory.
+///
+/// This writes the initialized control image, an empty WAL, and a fixed zero
+/// data image. It does not publish WAL, validate control contents, repair data,
+/// or make a durability claim.
+pub fn initialize_fresh_locked(
+    database_dir: str,
+    lock_fd: std.os.Fd,
+    control_fd: std.os.Fd,
+    wal_fd: std.os.Fd,
+    data_fd: std.os.Fd,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    require_directory(database_dir)?
+    validate_lock_fd(lock_fd)?
+    require_regular_file(control_fd, CONTROL_FILE_NAME)?
+    require_regular_file(wal_fd, WAL_FILE_NAME)?
+    require_regular_file(data_fd, DATA_FILE_NAME)?
+    require_exact_length(control_fd, CONTROL_FILE_NAME, 0)?
+    require_exact_length(wal_fd, WAL_FILE_NAME, 0)?
+    require_exact_length(data_fd, DATA_FILE_NAME, 0)?
+
+    let control = storage.wal_control.initialized_bytes()
+    let data = std.bytes.Bytes.zeroed(DATA_FILE_BYTES)
+    write_all_at(control_fd, CONTROL_FILE_NAME, 0, control.view_of())?
+    write_all_at(data_fd, DATA_FILE_NAME, 0, data.view_of())?
+
+    std.sys.Fs.sync(lock_fd, .Stable)?
+    std.sys.Fs.sync(control_fd, .Stable)?
+    std.sys.Fs.sync(wal_fd, .Stable)?
+    std.sys.Fs.sync(data_fd, .Stable)?
+
+    require_exact_length(control_fd, CONTROL_FILE_NAME, storage.wal_control.CONTROL_FILE_BYTES)?
+    require_exact_length(wal_fd, WAL_FILE_NAME, 0)?
+    require_exact_length(data_fd, DATA_FILE_NAME, DATA_FILE_BYTES)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(database_dir))?
+}
+
+/// Reopen caller-owned file descriptors while the caller retains its lock.
+///
+/// The caller must acquire the lock before opening or reading mutable files,
+/// keep it through later validation or repair, and defer checked close of every
+/// descriptor. This function checks kinds, modes, and bounded lengths, syncs
+/// WAL before control, then reads exact file images positionally. It performs
+/// no publication, semantic validation, repair, SQL, or admission decision.
+pub fn read_reopen_locked(
+    lock_fd: std.os.Fd,
+    control_fd: std.os.Fd,
+    wal_fd: std.os.Fd,
+    data_fd: std.os.Fd,
+) -> Snapshot needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    validate_lock_fd(lock_fd)?
+    require_regular_file(control_fd, CONTROL_FILE_NAME)?
+    require_regular_file(wal_fd, WAL_FILE_NAME)?
+    require_regular_file(data_fd, DATA_FILE_NAME)?
+
+    let control_length = std.sys.Fs.size(control_fd)?
+    if control_length != storage.wal_control.CONTROL_FILE_BYTES {
+        fail .InvalidFileLength {
+            name: CONTROL_FILE_NAME,
+            expected: storage.wal_control.CONTROL_FILE_BYTES,
+            found: control_length,
+        }
+    }
+    let wal_length = std.sys.Fs.size(wal_fd)?
+    if wal_length > MAX_WAL_BYTES {
+        fail .WalTooLarge { actual: wal_length, maximum: MAX_WAL_BYTES }
+    }
+    let data_length = std.sys.Fs.size(data_fd)?
+    if data_length != DATA_FILE_BYTES {
+        fail .InvalidFileLength {
+            name: DATA_FILE_NAME,
+            expected: DATA_FILE_BYTES,
+            found: data_length,
+        }
+    }
+
+    std.sys.Fs.sync(wal_fd, .Stable)?
+    std.sys.Fs.sync(control_fd, .Stable)?
+
+    let wal = read_exact_at(wal_fd, WAL_FILE_NAME, wal_length)?
+    let control = read_exact_at(control_fd, CONTROL_FILE_NAME, control_length)?
+    let data = read_exact_at(data_fd, DATA_FILE_NAME, data_length)?
+    Snapshot { control, wal, data }
+}
