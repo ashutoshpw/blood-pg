@@ -117,6 +117,73 @@ class LinuxDeleteCheckTests(unittest.TestCase):
             self.assertIn("wrong row count", artifact["probe"]["validation_error"])
             self.assertEqual(stat.S_IMODE(evidence_path.stat().st_mode), 0o600)
 
+    def test_exact_repair_positive_control_accepts_the_complete_clean_baseline(self) -> None:
+        clean_baseline = bytes(range(256)) * 256
+        check.require_exact_repair_image(clean_baseline, clean_baseline, "positive repair control")
+
+    def test_exact_repair_negative_control_rejects_a_one_byte_difference(self) -> None:
+        clean_baseline = bytes(range(256)) * 256
+        one_byte_drift = clean_baseline[:-1] + bytes((clean_baseline[-1] ^ 1,))
+        with self.assertRaisesRegex(check.CheckError, "byte 65535"):
+            check.require_exact_repair_image(clean_baseline, one_byte_drift, "negative repair control")
+
+    def test_summary_values_are_derived_from_checked_responses(self) -> None:
+        observations = {
+            "delete-all-matching-duplicates": check.validate_expected_reply(
+                check.history.command_response("DELETE 3", "T"),
+                check.ExpectedReply("DELETE 3", "T"),
+                "observed duplicate delete",
+            ),
+            "delete-no-matches": check.validate_expected_reply(
+                check.history.command_response("DELETE 0", "I"),
+                check.ExpectedReply("DELETE 0", "I"),
+                "observed zero-match delete",
+            ),
+            "rollback-restored-select": check.validate_expected_reply(
+                check.history.rows_response(((8, 80),), "I"),
+                check.ExpectedReply("SELECT 1", "I", check.Counter({(8, 80): 1})),
+                "observed rollback state",
+            ),
+            "after-delete-empty-select": check.validate_expected_reply(
+                check.history.rows_response((), "I"),
+                check.ExpectedReply("SELECT 0", "I", check.Counter()),
+                "observed empty state",
+            ),
+            "after-reinsert-select": check.validate_expected_reply(
+                check.history.rows_response(((8, 80),), "I"),
+                check.ExpectedReply("SELECT 1", "I", check.Counter({(8, 80): 1})),
+                "observed reinserted state",
+            ),
+        }
+
+        summary = check.summarize_checked_observations(observations)
+
+        self.assertEqual(summary["duplicate_delete_command"], "DELETE 3")
+        self.assertEqual(summary["duplicate_delete_rows"], 3)
+        self.assertEqual(summary["zero_match_delete_command"], "DELETE 0")
+        self.assertEqual(summary["zero_match_delete_rows"], 0)
+        self.assertEqual(summary["rollback_visible_rows"], 1)
+        self.assertEqual(summary["empty_state_rows"], 0)
+        self.assertEqual(summary["reinserted_rows"], 1)
+
+    def test_live_callback_coverage_requires_all_seed_session_query_and_dirty_runs(self) -> None:
+        scenario = check.build_scenario(check.SEEDS[0])
+        report = {
+            "seed": check.SEEDS[0],
+            "session_names": [session.name for session in scenario],
+            "session_count": len(scenario),
+            "query_count": sum(len(session.statements) for session in scenario),
+            "dirty_reopen_count": sum(session.dirty_data for session in scenario),
+        }
+        callback_reports = [dict(report, seed=seed) for seed in check.SEEDS]
+
+        check._assert_callback_coverage(callback_reports, {"seeds": callback_reports})
+
+        incomplete = [*callback_reports]
+        incomplete[0] = dict(incomplete[0], session_names=incomplete[0]["session_names"][:-1])
+        with self.assertRaisesRegex(check.CheckError, "intended sessions"):
+            check._assert_callback_coverage(incomplete, {"seeds": incomplete})
+
 
 if __name__ == "__main__":
     unittest.main()

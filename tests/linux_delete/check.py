@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import sys
 from types import ModuleType
@@ -53,6 +54,21 @@ class ExpectedReply:
     command: str
     ready_status: str
     rows: Counter[tuple[int, int]] | None = None
+
+
+@dataclass(frozen=True)
+class CheckedObservation:
+    command: str
+    ready_status: str
+    row_count: int | None
+    row_multiset: tuple[tuple[int, int, int], ...]
+
+
+@dataclass(frozen=True)
+class ReopenBaseline:
+    control: bytes
+    wal: bytes
+    data: bytes
 
 
 def fail(message: str) -> None:
@@ -250,7 +266,7 @@ def _counter_from_capture(rows: list[list[str | None]], context: str) -> Counter
     return result
 
 
-def validate_expected_reply(raw: bytes, expected: ExpectedReply, context: str) -> None:
+def validate_expected_reply(raw: bytes, expected: ExpectedReply, context: str) -> CheckedObservation:
     capture, _frames = oracle._capture(raw, context)
     if capture["error"] is not None:
         fail(f"{context}: expected success but got ErrorResponse {capture['error']!r}")
@@ -262,10 +278,64 @@ def validate_expected_reply(raw: bytes, expected: ExpectedReply, context: str) -
     if expected.rows is None:
         if capture["rows"]:
             fail(f"{context}: non-SELECT command returned rows {capture['rows']!r}")
-        return
+        return CheckedObservation(capture["command"], actual_status, None, ())
     actual_rows = _counter_from_capture(capture["rows"], context)
     if actual_rows != expected.rows:
         fail(f"{context}: independent row multiset expected {expected.rows!r}, got {actual_rows!r}")
+    return CheckedObservation(
+        capture["command"],
+        actual_status,
+        sum(actual_rows.values()),
+        tuple((row_id, amount, count) for (row_id, amount), count in sorted(actual_rows.items())),
+    )
+
+
+def require_exact_repair_image(expected: bytes, actual: bytes, context: str) -> None:
+    if expected == actual:
+        return
+    common_length = min(len(expected), len(actual))
+    mismatch_offset = next(
+        (index for index in range(common_length) if expected[index] != actual[index]),
+        common_length,
+    )
+    if mismatch_offset < common_length:
+        detail = (
+            f"byte {mismatch_offset} expected 0x{expected[mismatch_offset]:02x}, "
+            f"got 0x{actual[mismatch_offset]:02x}"
+        )
+    else:
+        detail = f"length expected {len(expected)}, got {len(actual)}"
+    fail(f"{context}: repaired data differs from the clean baseline at {detail}")
+
+
+def _delete_count(observation: CheckedObservation, context: str) -> int:
+    match = re.fullmatch(r"DELETE (\d+)", observation.command)
+    if match is None:
+        fail(f"{context}: checked observation has non-DELETE tag {observation.command!r}")
+    return int(match.group(1))
+
+
+def _select_row_count(observation: CheckedObservation, context: str) -> int:
+    if observation.row_count is None:
+        fail(f"{context}: checked observation is not a SELECT")
+    return observation.row_count
+
+
+def summarize_checked_observations(observations: dict[str, CheckedObservation]) -> dict[str, Any]:
+    duplicate_delete = observations["delete-all-matching-duplicates"]
+    zero_match_delete = observations["delete-no-matches"]
+    rollback_rows = observations["rollback-restored-select"]
+    empty_rows = observations["after-delete-empty-select"]
+    reinserted_rows = observations["after-reinsert-select"]
+    return {
+        "duplicate_delete_command": duplicate_delete.command,
+        "duplicate_delete_rows": _delete_count(duplicate_delete, "duplicate delete summary"),
+        "zero_match_delete_command": zero_match_delete.command,
+        "zero_match_delete_rows": _delete_count(zero_match_delete, "zero-match delete summary"),
+        "rollback_visible_rows": _select_row_count(rollback_rows, "rollback summary"),
+        "empty_state_rows": _select_row_count(empty_rows, "empty-state summary"),
+        "reinserted_rows": _select_row_count(reinserted_rows, "reinsert summary"),
+    }
 
 
 def _mark_comparison_failure(evidence_dir: Path, seed: int, name: str, error: BaseException) -> None:
@@ -294,7 +364,8 @@ def _assert_session(
     probe_responses: tuple[bytes, ...],
     oid_state: dict[str, int | None],
     evidence_dir: Path,
-) -> None:
+) -> dict[str, CheckedObservation]:
+    checked: dict[str, CheckedObservation] = {}
     try:
         oracle._compare_session(
             seed=seed,
@@ -309,14 +380,23 @@ def _assert_session(
         ):
             wanted = expected[statement.label]
             context = f"seed {seed} {session.name} ({statement.label}: {statement.sql})"
-            validate_expected_reply(postgres_raw, wanted, f"{context} PostgreSQL")
-            validate_expected_reply(probe_raw, wanted, f"{context} Linux probe")
+            postgres_observation = validate_expected_reply(
+                postgres_raw, wanted, f"{context} PostgreSQL"
+            )
+            probe_observation = validate_expected_reply(probe_raw, wanted, f"{context} Linux probe")
+            if postgres_observation != probe_observation:
+                fail(
+                    f"{context}: checked PostgreSQL/probe observations differ: "
+                    f"{postgres_observation!r} vs {probe_observation!r}"
+                )
+            checked[statement.label] = probe_observation
     except (oracle.DifferentialMismatch, CheckError) as error:
         _mark_comparison_failure(evidence_dir, seed, session.name, error)
         fail(
             f"seed {seed} {session.name}: {error}; complete raw session evidence preserved at "
             f"{evidence_dir / f'seed-{seed}-{session.name}.json'}"
         )
+    return checked
 
 
 def _check_reopen_files(
@@ -325,22 +405,30 @@ def _check_reopen_files(
     session: Session,
     before: Any | None,
     dirty_image: bytes | None,
-) -> None:
+    baseline: ReopenBaseline | None,
+) -> ReopenBaseline | None:
     if not session.read_only_reopen:
-        return
+        return None
     after = process_ledger_linux.read_layout(root)
     if before is None:
         fail(f"{session.name}: missing pre-reopen filesystem snapshot")
     if before.control != after.control or before.wal != after.wal:
         fail(f"{session.name}: read-only reopen changed committed control or WAL bytes")
     if session.dirty_data:
+        if baseline is None:
+            fail(f"{session.name}: no clean data image is available for this certified WAL state")
+        if before.control != baseline.control or before.wal != baseline.wal:
+            fail(f"{session.name}: dirty repair does not share the clean reopen's control/WAL state")
         if dirty_image is None or before.data != dirty_image:
             fail(f"{session.name}: known dirty data was not installed before reopen")
-        if after.data == dirty_image:
-            fail(f"{session.name}: dirty derived data was not repaired on reopen")
+        if dirty_image == baseline.data:
+            fail(f"{session.name}: dirty data image matches the clean repaired data baseline")
+        require_exact_repair_image(baseline.data, after.data, session.name)
+        return baseline
     # A clean reopen may replay newly committed WAL into the derived data file.
     # The clean boundary means this controller did not overwrite that file;
     # the SQL response above is the authority for the recovered state.
+    return ReopenBaseline(control=after.control, wal=after.wal, data=after.data)
 
 
 def _replay_seed(
@@ -363,9 +451,10 @@ def _replay_seed(
     sessions = build_scenario(seed)
     ledger = ExpectedLedger()
     oid_state: dict[str, int | None] = {"PostgreSQL": None, "Linux probe": None}
-    query_count = 0
+    checked_observations: dict[str, CheckedObservation] = {}
     session_names: list[str] = []
     dirty_reopens = 0
+    reopen_baseline: ReopenBaseline | None = None
 
     for session in sessions:
         expected = ledger.play(session)
@@ -396,7 +485,7 @@ def _replay_seed(
             statements=session.statements,
             postgres_responses=postgres_responses,
         )
-        _assert_session(
+        observations = _assert_session(
             seed=seed,
             session=session,
             statements=session.statements,
@@ -406,30 +495,44 @@ def _replay_seed(
             oid_state=oid_state,
             evidence_dir=evidence_dir,
         )
+        checked_observations.update(observations)
         try:
-            _check_reopen_files(root=root, session=session, before=before, dirty_image=dirty_image)
+            reopen_baseline = _check_reopen_files(
+                root=root,
+                session=session,
+                before=before,
+                dirty_image=dirty_image,
+                baseline=reopen_baseline,
+            )
         except CheckError as error:
             _mark_comparison_failure(evidence_dir, seed, session.name, error)
             fail(
                 f"seed {seed} {session.name}: {error}; complete raw session evidence preserved at "
                 f"{evidence_dir / f'seed-{seed}-{session.name}.json'}"
             )
-        query_count += len(queries)
         session_names.append(session.name)
 
+    expected_session_names = [session.name for session in sessions]
+    expected_observation_labels = [
+        statement.label for session in sessions for statement in session.statements
+    ]
+    if session_names != expected_session_names:
+        fail(f"seed {seed}: observed session order differs from scenario: {session_names!r}")
+    if list(checked_observations) != expected_observation_labels:
+        fail(
+            f"seed {seed}: checked observation labels differ from scenario: "
+            f"{list(checked_observations)!r}"
+        )
+    summary = summarize_checked_observations(checked_observations)
     return {
         "seed": seed,
         "database": database,
         "probe_root": str(root),
         "session_count": len(session_names),
         "session_names": session_names,
-        "query_count": query_count,
+        "query_count": len(checked_observations),
         "dirty_reopen_count": dirty_reopens,
-        "duplicate_delete_command": "DELETE 3",
-        "zero_match_delete_command": "DELETE 0",
-        "rollback_visible_rows": 1,
-        "empty_state_rows": 0,
-        "reinserted_rows": 1,
+        **summary,
         "relation_oid_postgres": oid_state["PostgreSQL"],
         "relation_oid_linux_probe": oid_state["Linux probe"],
     }
@@ -437,10 +540,52 @@ def _replay_seed(
 
 def run_live(executable: Path, pg_bin: Path, evidence_dir: Path) -> dict[str, Any]:
     controls = oracle.run_negative_controls()
+    callback_reports: list[dict[str, Any]] = []
+
+    def replay_and_record(
+        candidate: Path,
+        socket_path: Path,
+        user: str,
+        private_root: Path,
+        evidence: Path,
+        seed: int,
+    ) -> dict[str, Any]:
+        report = _replay_seed(candidate, socket_path, user, private_root, evidence, seed)
+        callback_reports.append(report)
+        return report
+
     # Keep PostgreSQL 18.6 cluster setup, startup, socket policy, and teardown in
     # the merged oracle controller. Replace only its fixed history callback.
-    with patch.object(oracle, "_replay_seed", _replay_seed):
-        return oracle.run_live(executable, pg_bin, evidence_dir, controls)
+    with patch.object(oracle, "_replay_seed", replay_and_record):
+        live_report = oracle.run_live(executable, pg_bin, evidence_dir, controls)
+    _assert_callback_coverage(callback_reports, live_report)
+    return live_report
+
+
+def _assert_callback_coverage(
+    callback_reports: list[dict[str, Any]], live_report: dict[str, Any]
+) -> None:
+    scenario = build_scenario(SEEDS[0])
+    expected_names = [session.name for session in scenario]
+    expected_queries = sum(len(session.statements) for session in scenario)
+    expected_dirty_reopens = sum(session.dirty_data for session in scenario)
+    observed_seeds = [report.get("seed") for report in callback_reports]
+    if observed_seeds != list(SEEDS):
+        fail(f"live replay callback seeds differ from {SEEDS!r}: {observed_seeds!r}")
+    if live_report.get("seeds") != callback_reports:
+        fail("live controller report does not contain every recorded replay callback result")
+    for report in callback_reports:
+        if report.get("session_names") != expected_names:
+            fail(
+                f"seed {report.get('seed')}: live replay callback did not run the intended sessions: "
+                f"{report.get('session_names')!r}"
+            )
+        if report.get("session_count") != len(expected_names):
+            fail(f"seed {report.get('seed')}: callback session count is incomplete")
+        if report.get("query_count") != expected_queries:
+            fail(f"seed {report.get('seed')}: callback query count is incomplete")
+        if report.get("dirty_reopen_count") != expected_dirty_reopens:
+            fail(f"seed {report.get('seed')}: callback dirty-reopen count is incomplete")
 
 
 def _git_head() -> str:

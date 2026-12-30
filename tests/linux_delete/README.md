@@ -58,10 +58,17 @@ multisets with multiplicity; all non-DataRow frames stay ordered and exact.
 Each read-only phase has both a clean reopen and a separate reopen after the
 controller overwrites the derived data file with a known nonzero image. A clean
 reopen receives no controller-side data mutation and may replay newly committed
-WAL into the derived file. Dirty reopens must repair the known data image while
-leaving control and WAL unchanged. Reads after
+WAL into the derived file. Its complete after-image becomes the repair baseline
+for the next dirty reopen with unchanged control and WAL. That reopen must
+restore every byte exactly, so even a one-byte difference fails. Reads after
 duplicate deletion, rollback, deletion to empty and reinsertion check that old
 rows do not return through either a clean or repaired reopen.
+
+Offline controls accept an exact 65,536-byte repair image and reject a copy
+whose final byte differs. Summary tags and row counts come from observations
+that already passed both the PostgreSQL comparison and independent expected
+state checks. The live runner also verifies its callback completed all expected
+seeds, sessions, queries and dirty reopens.
 
 ## Provenance and limits
 
@@ -82,11 +89,15 @@ On 2026-12-30, the focused run used Blood 0.0.26, PostgreSQL 18.6 and Python
 3.14.5 on Linux 5.15.0-198-generic x86_64. The unmodified probe SHA-256 was
 `78f10a07d523805e6ed7660b3a25ed8a3ebceff505f935a6252d438bc0f5b024`. Seeds
 3, 13 and 29 each passed 14 sessions and 31 replies, including four dirty-data
-repair reopens. All 42 session transcripts and 93 query replies matched. The
-observed PostgreSQL/probe relation OIDs were 16385/16384, 16389/16384 and
-16393/16384. Both accepted normalization controls and all eight drift controls
-passed. The private evidence bundle is
-`tests/linux_delete/evidence/run-7l7dr2y1`; it is ignored by Git and stores
+repair reopens. All 42 session transcripts and 93 query replies matched. Each
+dirty repair reproduced the exact full data image captured after the clean
+reopen for the same unchanged control/WAL prefix. The checked summary values
+were `DELETE 3`, three deleted duplicate rows, `DELETE 0`, zero matching rows,
+one rollback-restored row, zero rows after delete-to-empty, and one row after
+reinsertion. The observed PostgreSQL/probe relation OIDs were 16385/16384,
+16389/16384 and 16393/16384. Both accepted normalization controls and all eight
+drift controls passed. The private evidence bundle is
+`tests/linux_delete/evidence/run-m12_87t9`; it is ignored by Git and stores
 private raw reply artifacts.
 
 The focused command built `int4_probe.linux.main` from `tests/int4` and then
@@ -96,7 +107,7 @@ ran:
 PG_BIN=/tmp/bpg-ref/pg/bin python3 tests/linux_delete/check.py /tmp/bpg-linux-delete.q1CU9H/probe
 ```
 
-All six owner-slice offline regressions passed with:
+All 10 owner-slice offline regressions passed with:
 
 ```sh
 python3 -m unittest discover -s tests/linux_delete -v
