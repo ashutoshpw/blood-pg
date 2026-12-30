@@ -49,7 +49,9 @@ Run `scripts/check` with the same Blood and optional `PG_BIN` settings as above.
 [test controller](../tests/int4/socket_check.py) creates Unix socket pairs for offline tests.
 It sends the nine captured queries after direct startup and after one SSL refusal. It also
 checks an exactly 4,096-byte stream, repeated SSL requests, a wrong user, premature EOF and
-a declared length exceeding the input budget. Separate writes can coalesce. The pure startup
+an eight-byte startup header declaring 4,097 bytes. Only the premature EOF case half-closes
+the client before reading. The oversized header must trigger rejection while the client can
+still write. Separate writes can coalesce. The pure startup
 tests independently check partial input at each split.
 
 With `PG_BIN` set, the controller also opens a one-client Unix listener inside a new private

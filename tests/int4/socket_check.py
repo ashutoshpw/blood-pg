@@ -29,7 +29,7 @@ END = frame(b"X", b"")
 READY = frame(b"Z", b"I")
 
 
-def exchange(probe: Path, chunks: list[bytes], failure: bytes = b"") -> bytes:
+def exchange(probe: Path, chunks: list[bytes], failure: bytes = b"", *, send_eof: bool = False) -> bytes:
     client, server = socket.socketpair()
     with client, server, subprocess.Popen([probe], stdin=server, stderr=subprocess.PIPE) as child:
         server.close()
@@ -39,7 +39,8 @@ def exchange(probe: Path, chunks: list[bytes], failure: bytes = b"") -> bytes:
                 client.sendall(chunk)
                 if index == 0 and chunk == SSL and client.recv(1) != b"N":
                     raise AssertionError("expected SSL refusal")
-            client.shutdown(socket.SHUT_WR)
+            if send_eof:
+                client.shutdown(socket.SHUT_WR)
             output = bytearray()
             while data := client.recv(4096):
                 output.extend(data)
@@ -76,8 +77,9 @@ def raw_check(probe: Path, fixtures: dict) -> None:
         raise AssertionError("4096-byte stream failed")
     exchange(probe, [SSL, SSL], b"bloodpg.session.TestStartupError")
     exchange(probe, [startup(b"wrong")], b"bloodpg.session.TestStartupError")
-    exchange(probe, [startup()[:6]], b"int4_probe.socket.TransportError")
-    exchange(probe, [struct.pack("!I", 4097)], b"int4_probe.socket.TransportError")
+    exchange(probe, [startup()[:6]], b"int4_probe.socket.TransportError", send_eof=True)
+    # Supply the full startup header and require rejection before client EOF.
+    exchange(probe, [struct.pack("!II", 4097, 196608)], b"int4_probe.socket.TransportError")
     print("socket replay passed: direct and SSL refusal, nine queries each, four rejected streams")
 
 
