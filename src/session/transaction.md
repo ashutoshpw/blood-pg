@@ -101,5 +101,7 @@ offline parser/comparator. The transaction state machine and test adapter are or
 code. The PostgreSQL source release is covered by the PostgreSQL License. No PostgreSQL or
 pgrust implementation code, fixtures, tests, or generated translations were copied into this
 change. No network service, production endpoint, user data, real secret, paid service, TLS, or
-crypto path is involved. The next dependency is integration review and green PR checks before
-the parent connects this in-memory candidate to any durable M3 path.
+crypto path is involved.
+The [shared check](../../scripts/check) builds this executor and runs the
+[transaction comparison](../../tests/transaction/README.md#candidate-execution).
+Connecting committed changes to WAL publication and recovery remains open.
