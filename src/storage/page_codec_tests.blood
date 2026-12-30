@@ -1,0 +1,261 @@
+namespace storage.page_codec_tests
+
+fn bytes_from(input: [u8]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(input.len())
+    bytes.push_bytes(input)
+    bytes.into_vec()
+}
+
+fn bytes_equal(left: [u8], right: [u8]) -> bool {
+    std.bytes.cmp(left, right) == std.Ordering.Equal
+}
+
+fn replace_u8(input: [u8], at: u64, value: u8) -> Vec<u8> {
+    let output = std.bytes.Bytes.with_capacity(input.len())
+    output.push_bytes(input[..at])
+    output.push_byte(value)
+    output.push_bytes(input[at + 1..])
+    output.into_vec()
+}
+
+fn replace_u16_be(input: [u8], at: u64, value: u16) -> Vec<u8> {
+    let output = std.bytes.Bytes.with_capacity(input.len())
+    output.push_bytes(input[..at])
+    output.push_u16_be(value)
+    output.push_bytes(input[at + 2..])
+    output.into_vec()
+}
+
+fn replace_u64_be(input: [u8], at: u64, value: u64) -> Vec<u8> {
+    let output = std.bytes.Bytes.with_capacity(input.len())
+    output.push_bytes(input[..at])
+    output.push_u64_be(value)
+    output.push_bytes(input[at + 8..])
+    output.into_vec()
+}
+
+fn with_checksum(input: [u8]) -> Vec<u8> {
+    let output = std.bytes.Bytes.with_capacity(input.len())
+    output.push_bytes(input[..storage.page_codec.CHECKSUM_OFFSET])
+    let checksum = storage.wal_codec.crc32c(output.view_of())
+    output.push_u32_be(checksum)
+    output.into_vec()
+}
+
+fn rechecksum(input: [u8], at: u64, value: u8) -> Vec<u8> {
+    with_checksum(replace_u8(input, at, value))
+}
+
+fn payload_bytes(input: [u8]) -> Vec<u8> {
+    bytes_from(input)
+}
+
+test "page image encoding matches the fixed header, zero padding, and checksum golden bytes" {
+    let page = storage.page_codec.Page {
+        kind: .Heap,
+        page_id: 0x0102_0304_0506_0708u64,
+        page_lsn: 0x1112_1314_1516_1718u64,
+        payload: payload_bytes(b"\xaa\xbb"),
+    }
+    let .Ok(encoded) = storage.page_codec.encode(page) else { assert false }
+    let expected_header: [u8; 28] = b"\x42\x50\x47\x50\x01\x02\x00\x1c\x01\x02\x03\x04\x05\x06\x07\x08\x11\x12\x13\x14\x15\x16\x17\x18\x00\x02\x00\x00"
+    let expected_payload: [u8; 2] = b"\xaa\xbb"
+    let expected_checksum: [u8; 4] = b"\x78\x95\x63\xfc"
+
+    assert encoded.len() == storage.wal_codec.PAGE_IMAGE_BYTES
+    assert bytes_equal(encoded[..28], expected_header)
+    assert bytes_equal(encoded[28..30], expected_payload)
+    for offset in 30..storage.page_codec.CHECKSUM_OFFSET {
+        assert encoded[offset] == 0
+    }
+    assert bytes_equal(encoded[storage.page_codec.CHECKSUM_OFFSET..], expected_checksum)
+}
+
+test "catalog and heap pages round trip at empty and maximum payload bounds" {
+    let empty = storage.page_codec.Page {
+        kind: .Catalog,
+        page_id: 0,
+        page_lsn: 1,
+        payload: [],
+    }
+    let .Ok(empty_bytes) = storage.page_codec.encode(empty.clone()) else { assert false }
+    assert storage.page_codec.decode(empty_bytes, 0) == .Ok(empty)
+
+    let maximum = storage.page_codec.Page {
+        kind: .Heap,
+        page_id: u64.MAX,
+        page_lsn: u64.MAX,
+        payload: Vec.filled<u8>(storage.page_codec.MAX_PAYLOAD_BYTES, 0xa5),
+    }
+    let .Ok(maximum_bytes) = storage.page_codec.encode(maximum.clone()) else { assert false }
+    assert maximum_bytes.len() == storage.page_codec.PAGE_BYTES
+    assert storage.page_codec.decode(maximum_bytes, u64.MAX) == .Ok(maximum)
+}
+
+test "rejects zero page LSN and payloads beyond the bounded capacity" {
+    let zero_lsn = storage.page_codec.Page {
+        kind: .Catalog,
+        page_id: 1,
+        page_lsn: 0,
+        payload: [],
+    }
+    let oversized = storage.page_codec.Page {
+        kind: .Heap,
+        page_id: 1,
+        page_lsn: 2,
+        payload: Vec.filled<u8>(storage.page_codec.MAX_PAYLOAD_BYTES + 1, 0),
+    }
+    assert match storage.page_codec.encode(zero_lsn) {
+        .Err(.ZeroPageLsn) => true
+        _ => false,
+    }
+    assert match storage.page_codec.encode(oversized) {
+        .Err(.PayloadTooLarge { length }) => length == storage.page_codec.MAX_PAYLOAD_BYTES + 1
+        _ => false,
+    }
+}
+
+test "decode requires exactly one complete 4096-byte image" {
+    let page = storage.page_codec.Page {
+        kind: .Heap,
+        page_id: 5,
+        page_lsn: 6,
+        payload: [],
+    }
+    let .Ok(encoded) = storage.page_codec.encode(page) else { assert false }
+    assert match storage.page_codec.decode(encoded[..0], 5) {
+        .Err(.InvalidPageLength { actual: 0 }) => true
+        _ => false,
+    }
+    assert match storage.page_codec.decode(encoded[..4_095], 5) {
+        .Err(.InvalidPageLength { actual: 4_095 }) => true
+        _ => false,
+    }
+    let oversized = Vec.filled<u8>(4_097, 0)
+    assert match storage.page_codec.decode(oversized, 5) {
+        .Err(.InvalidPageLength { actual: 4_097 }) => true
+        _ => false,
+    }
+}
+
+test "rejects malformed structure after checksum is recomputed" {
+    let page = storage.page_codec.Page {
+        kind: .Heap,
+        page_id: 9,
+        page_lsn: 10,
+        payload: payload_bytes(b"\x10\x20"),
+    }
+    let .Ok(encoded) = storage.page_codec.encode(page) else { assert false }
+    let bad_magic = rechecksum(encoded, 0, 'X')
+    let bad_version = rechecksum(encoded, 4, 2)
+    let bad_kind = rechecksum(encoded, 5, 3)
+    let bad_header = with_checksum(replace_u16_be(encoded, 6, 27))
+    let zero_lsn = with_checksum(replace_u64_be(encoded, 16, 0))
+    let too_large_payload = with_checksum(replace_u16_be(encoded, 24, 4_065))
+    let bad_reserved = with_checksum(replace_u16_be(encoded, 26, 1))
+    let bad_padding = rechecksum(encoded, 30, 1)
+
+    assert match storage.page_codec.decode(bad_magic, 9) {
+        .Err(.InvalidMagic { offset: 0 }) => true
+        _ => false,
+    }
+    assert match storage.page_codec.decode(bad_version, 9) {
+        .Err(.UnsupportedVersion { version: 2 }) => true
+        _ => false,
+    }
+    assert match storage.page_codec.decode(bad_kind, 9) {
+        .Err(.UnsupportedKind { kind: 3 }) => true
+        _ => false,
+    }
+    assert match storage.page_codec.decode(bad_header, 9) {
+        .Err(.InvalidHeaderLength { declared: 27 }) => true
+        _ => false,
+    }
+    assert match storage.page_codec.decode(zero_lsn, 9) {
+        .Err(.ZeroPageLsn) => true
+        _ => false,
+    }
+    assert match storage.page_codec.decode(too_large_payload, 9) {
+        .Err(.InvalidPayloadLength { declared: 4_065 }) => true
+        _ => false,
+    }
+    assert match storage.page_codec.decode(bad_reserved, 9) {
+        .Err(.InvalidReserved { value: 1 }) => true
+        _ => false,
+    }
+    assert match storage.page_codec.decode(bad_padding, 9) {
+        .Err(.NonzeroPadding { offset: 30, found: 1 }) => true
+        _ => false,
+    }
+}
+
+test "rejects wrong page identity and detects checksum corruption" {
+    let page = storage.page_codec.Page {
+        kind: .Catalog,
+        page_id: 0,
+        page_lsn: 11,
+        payload: payload_bytes(b"\x01\x02\x03"),
+    }
+    let .Ok(encoded) = storage.page_codec.encode(page) else { assert false }
+    assert match storage.page_codec.decode(encoded, 1) {
+        .Err(.PageIdMismatch { expected: 1, found: 0 }) => true
+        _ => false,
+    }
+    let corrupted = replace_u8(encoded, 28, 4)
+    assert match storage.page_codec.decode(corrupted, 0) {
+        .Err(.ChecksumMismatch { .. }) => true
+        _ => false,
+    }
+}
+
+test "page identity supports zero and full unsigned range" {
+    let zero = storage.page_codec.Page {
+        kind: .Catalog,
+        page_id: 0,
+        page_lsn: 1,
+        payload: [],
+    }
+    let maximum = storage.page_codec.Page {
+        kind: .Heap,
+        page_id: u64.MAX,
+        page_lsn: u64.MAX,
+        payload: [],
+    }
+    let .Ok(zero_bytes) = storage.page_codec.encode(zero.clone()) else { assert false }
+    let .Ok(maximum_bytes) = storage.page_codec.encode(maximum.clone()) else { assert false }
+    assert storage.page_codec.decode(zero_bytes, 0) == .Ok(zero)
+    assert storage.page_codec.decode(maximum_bytes, u64.MAX) == .Ok(maximum)
+}
+
+test "WAL image round trip verifies exact embedded page LSN" {
+    let page = storage.page_codec.Page {
+        kind: .Heap,
+        page_id: 42,
+        page_lsn: 73,
+        payload: payload_bytes(b"\x7f\x80\xff"),
+    }
+    let .Ok(image) = storage.page_codec.encode(page.clone()) else { assert false }
+    let record = storage.wal_codec.Record {
+        lsn: page.page_lsn,
+        transaction_id: 8,
+        kind: .PageImage { page_id: page.page_id, image },
+    }
+    let .Ok(wal_bytes) = storage.wal_codec.encode(record) else { assert false }
+    let .Ok(.Record { consumed, record: decoded_record }) = storage.wal_codec.decode_one(wal_bytes) else { assert false }
+    assert consumed == wal_bytes.len()
+    assert match decoded_record.kind {
+        .PageImage { page_id, image } => storage.page_codec.decode_wal_image(image, page_id, decoded_record.lsn) == .Ok(page)
+        _ => false,
+    }
+
+    let .Ok(mismatched_image) = storage.page_codec.encode(storage.page_codec.Page {
+        kind: .Heap,
+        page_id: 42,
+        page_lsn: 73,
+        payload: payload_bytes(b"\x7f\x80\xff"),
+    }) else { assert false }
+    assert match storage.page_codec.decode_wal_image(mismatched_image, 42, 74) {
+        .Err(.PageLsnMismatch { expected: 74, found: 73 }) => true
+        _ => false,
+    }
+}

@@ -1,0 +1,184 @@
+namespace storage.page_codec
+
+/// A v1 page image uses the WAL codec's exact page-image byte count.
+pub const PAGE_BYTES: u64 = storage.wal_codec.PAGE_IMAGE_BYTES
+/// The fixed page header does not include payload, padding, or checksum bytes.
+pub const HEADER_BYTES: u64 = 28
+/// The checksum occupies the final four bytes of every page image.
+pub const CHECKSUM_BYTES: u64 = 4
+/// The checksum covers the header, payload, and canonical zero padding.
+pub const CHECKSUM_OFFSET: u64 = PAGE_BYTES - CHECKSUM_BYTES
+/// The largest opaque payload that fits before the final checksum.
+pub const MAX_PAYLOAD_BYTES: u64 = CHECKSUM_OFFSET - HEADER_BYTES
+
+const VERSION: u8 = 1
+const CATALOG_KIND: u8 = 1
+const HEAP_KIND: u8 = 2
+
+@derive(Copy, Eq)
+pub enum PageKind {
+    Catalog,
+    Heap
+}
+
+@derive(Eq)
+pub struct Page {
+    pub kind: PageKind,
+    pub page_id: u64,
+    pub page_lsn: u64,
+    pub payload: Vec<u8>
+}
+
+@derive(Eq)
+pub enum EncodeError {
+    ZeroPageLsn,
+    PayloadTooLarge { length: u64 }
+}
+
+@derive(Eq)
+pub enum DecodeError {
+    InvalidPageLength { actual: u64 },
+    InvalidMagic { offset: u64 },
+    UnsupportedVersion { version: u8 },
+    UnsupportedKind { kind: u8 },
+    InvalidHeaderLength { declared: u16 },
+    ZeroPageLsn,
+    InvalidPayloadLength { declared: u16 },
+    InvalidReserved { value: u16 },
+    PageIdMismatch { expected: u64, found: u64 },
+    PageLsnMismatch { expected: u64, found: u64 },
+    NonzeroPadding { offset: u64, found: u8 },
+    ChecksumMismatch { computed: u32, stored: u32 }
+}
+
+/// Encode one private v1 page image. The page LSN must be nonzero and the
+/// opaque payload must fit in the fixed-size image.
+pub fn encode(page: Page) -> Result<Vec<u8>, EncodeError> {
+    if page.page_lsn == 0 { return .Err(.ZeroPageLsn) }
+    if page.payload.len() > MAX_PAYLOAD_BYTES {
+        return .Err(.PayloadTooLarge { length: page.payload.len() })
+    }
+
+    let bytes = std.bytes.Bytes.with_capacity(PAGE_BYTES)
+    bytes.push_byte('B')
+    bytes.push_byte('P')
+    bytes.push_byte('G')
+    bytes.push_byte('P')
+    bytes.push_byte(VERSION)
+    bytes.push_byte(kind_byte(page.kind))
+    bytes.push_u16_be(HEADER_BYTES.to_u16())
+    bytes.push_u64_be(page.page_id)
+    bytes.push_u64_be(page.page_lsn)
+    bytes.push_u16_be(page.payload.len().to_u16())
+    bytes.push_u16_be(0)
+    bytes.push_bytes(page.payload)
+    while bytes.len() < CHECKSUM_OFFSET { bytes.push_byte(0) }
+
+    let checksum = storage.wal_codec.crc32c(bytes.view_of())
+    bytes.push_u32_be(checksum)
+    .Ok(bytes.into_vec())
+}
+
+/// Decode an exact-size image and require its global page ID to match the
+/// caller's expected ID.
+pub fn decode(input: [u8], expected_page_id: u64) -> Result<Page, DecodeError> {
+    if input.len() != PAGE_BYTES {
+        return .Err(.InvalidPageLength { actual: input.len() })
+    }
+
+    for offset in 0..4 {
+        if input[offset] != magic_byte(offset) {
+            return .Err(.InvalidMagic { offset })
+        }
+    }
+    if input[4] != VERSION {
+        return .Err(.UnsupportedVersion { version: input[4] })
+    }
+
+    let kind = match input[5] {
+        CATALOG_KIND => PageKind.Catalog,
+        HEAP_KIND => PageKind.Heap,
+        value => return .Err(.UnsupportedKind { kind: value }),
+    }
+    let declared_header_length = std.bytes.load_u16_be(input, 6)
+    if declared_header_length != HEADER_BYTES.to_u16() {
+        return .Err(.InvalidHeaderLength { declared: declared_header_length })
+    }
+
+    let page_id = std.bytes.load_u64_be(input, 8)
+    let page_lsn = std.bytes.load_u64_be(input, 16)
+    if page_lsn == 0 { return .Err(.ZeroPageLsn) }
+
+    let payload_length = std.bytes.load_u16_be(input, 24)
+    if payload_length.to_u64() > MAX_PAYLOAD_BYTES {
+        return .Err(.InvalidPayloadLength { declared: payload_length })
+    }
+    let reserved = std.bytes.load_u16_be(input, 26)
+    if reserved != 0 { return .Err(.InvalidReserved { value: reserved }) }
+    if page_id != expected_page_id {
+        return .Err(.PageIdMismatch { expected: expected_page_id, found: page_id })
+    }
+
+    let payload_end = HEADER_BYTES + payload_length.to_u64()
+    let offset = payload_end
+    while offset < CHECKSUM_OFFSET {
+        if input[offset] != 0 {
+            return .Err(.NonzeroPadding { offset, found: input[offset] })
+        }
+        offset += 1
+    }
+
+    let computed_checksum = storage.wal_codec.crc32c(input[..CHECKSUM_OFFSET])
+    let stored_checksum = std.bytes.load_u32_be(input, CHECKSUM_OFFSET)
+    if computed_checksum != stored_checksum {
+        return .Err(.ChecksumMismatch { computed: computed_checksum, stored: stored_checksum })
+    }
+
+    .Ok(Page {
+        kind,
+        page_id,
+        page_lsn,
+        payload: copy_range(input, HEADER_BYTES, payload_end),
+    })
+}
+
+/// Decode a WAL page image and require the embedded page LSN to equal the
+/// enclosing WAL record LSN exactly.
+pub fn decode_wal_image(
+    input: [u8],
+    expected_page_id: u64,
+    wal_lsn: u64,
+) -> Result<Page, DecodeError> {
+    let page = decode(input, expected_page_id)?
+    if page.page_lsn != wal_lsn {
+        return .Err(.PageLsnMismatch { expected: wal_lsn, found: page.page_lsn })
+    }
+    .Ok(page)
+}
+
+fn kind_byte(kind: PageKind) -> u8 {
+    match kind {
+        .Catalog => CATALOG_KIND,
+        .Heap => HEAP_KIND,
+    }
+}
+
+fn magic_byte(offset: u64) -> u8 {
+    match offset {
+        0 => 'B',
+        1 => 'P',
+        2 => 'G',
+        3 => 'P',
+        _ => 0,
+    }
+}
+
+fn copy_range(input: [u8], start: u64, end: u64) -> Vec<u8> {
+    let result: Vec<u8> = []
+    let offset = start
+    while offset < end {
+        result.push(input[offset])
+        offset += 1
+    }
+    result
+}
