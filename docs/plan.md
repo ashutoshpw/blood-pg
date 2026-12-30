@@ -54,4 +54,8 @@ The [session step](../src/session/session.blood) now connects these components. 
 
 On 2026-12-30, #12 added single-process replay, #13 added startup encoders, #14 verified libpq against PostgreSQL including a separate live notice, and #15 added synthetic startup policy. Merged main at `23921ba` passed 53 Blood tests, 22 oracle regressions, 12 live fixtures, the nine-query reference driver replay, the finite Blood replay and 31 benchmark tests.
 
-The [private socket check](testing.md#m2-private-socket-check) connects the Blood startup and session steps. Reference and candidate use the same nine queries. The Blood client, extended protocol and a standalone transport remain separate gates.
+The [private socket check](testing.md#m2-private-socket-check) connects the Blood startup and session steps. Reference and candidate use the same nine queries. The test harness supplies the listener.
+
+On 2026-12-30, #16 added the Blood reference client, #19 captured PostgreSQL extended transcripts, #18 decoded the bounded extended frames, #20 added the synthetic client mode and #17 connected the Blood session to an inherited socket. At `0098b4a`, uncached `scripts/check` with PostgreSQL 18.6 passed 66 Blood tests, 34 oracle regressions, 12 live simple fixtures, 3 live extended exchanges, both nine-query libpq runs and 31 benchmark checks. The separate `tests/blood_client/check` passed 11 peer cases and the PostgreSQL smoke. Hosted checks passed without PostgreSQL.
+
+The shared driver gate now runs the Blood client directly against the synthetic peer and includes its offline regressions. With `PG_BIN`, it also runs the reference client smoke. Next, compare Blood extended responses and error recovery through Sync against all three captures. M2 remains open.

@@ -21,7 +21,7 @@ export PG_BIN="$root/pg/bin"
 scripts/check
 ```
 
-Local M0 smoke used make -j6, initdb -E UTF8 --locale=C -A trust in a private temporary directory, listen_addresses empty, a private socket directory and UTC. A psql -X query returned 180006, fsync on, synchronous_commit on and integer 1. Server stopped cleanly. This proves only oracle availability. Never use ambient PG service settings or an existing cluster. Trust is test-only inside the private directory. No insecure network listener. CI initially checks only the scaffold and offline package tests.
+Local M0 smoke used make -j6, initdb -E UTF8 --locale=C -A trust in a private temporary directory, listen_addresses empty, a private socket directory and UTC. A psql -X query returned 180006, fsync on, synchronous_commit on and integer 1. Server stopped cleanly. This proves only oracle availability. Never use ambient PG service settings or an existing cluster. Trust is test-only inside the private directory. No insecure network listener. CI runs the offline path, including private Unix socket tests. Live PostgreSQL checks require the separate reference build.
 
 ## Differential gates
 
@@ -54,14 +54,21 @@ the client before reading. The oversized header must trigger rejection while the
 still write. Separate writes can coalesce. The pure startup
 tests independently check partial input at each split.
 
-With `PG_BIN` set, the controller also opens a one-client Unix listener inside a new private
-temporary directory. The pinned libpq 18.6 client connects with protocol 3.0, a synthetic user,
-the fixture settings and SSL disabled. Python passes the accepted socket as fd 0 to a single
+For each driver exchange the controller opens a one-client Unix listener inside a new private
+temporary directory. Python passes the accepted socket as fd 0 to a single
 [Blood process](../tests/int4/socket.blood) with a ten-second timeout. Blood performs startup,
 decoding, SQL parsing and response writes. The package's FFI declaration allows the compiler's
 `std.os.Libc` descriptor operations. No custom C code or external server is used for this leg.
 
-The client checks startup version and idle status, then typed results, command tags, unexpected
+The [Blood client](../tests/blood_client/README.md) runs with `--synthetic-peer` even without
+PostgreSQL. It requires UTF8, no BackendKeyData, one text int4 result for `SELECT 42`, idle
+status and EOF after Terminate. Both processes must succeed. The shared gate also runs 11
+local peer cases covering both modes. With `PG_BIN`, the default client runs separately against
+a fresh PostgreSQL 18.6 cluster and requires BackendKeyData there.
+
+With `PG_BIN` set, pinned libpq 18.6 also connects to the Blood process with protocol 3.0, a
+synthetic user, the fixture settings and SSL disabled. It checks startup version and idle
+status, then typed results, command tags, unexpected
 notices, error fields and idle status across the nine queries on the same connection. The same
 F/L/R exclusions apply. The private adapter reports the target server version to exercise the
 client. It omits BackendKeyData and provides no cancellation or actual authentication. Never

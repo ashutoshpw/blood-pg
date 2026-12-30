@@ -4,7 +4,7 @@ At M1, only the protocol 3.0 startup decoder (12/12 package tests) and signed in
 
 M2 adds L1 [post-startup replay](testing.md#m2-post-startup-replay) for 9/9 signed int4 and incomplete-sign cases with two source-location exclusions (one per error). No server gate has passed.
 
-The [private socket check](testing.md#m2-private-socket-check) adds a synthetic startup and nine simple queries over one inherited connection. Record raw replay and live libpq runs separately. The harness owns the listener. Production startup, general SQL errors, standalone service behavior and extended queries remain unverified.
+The [private socket check](testing.md#m2-private-socket-check) adds a synthetic startup and nine simple queries over one inherited connection. Record raw replay and live libpq runs separately. The harness owns the listener. The Blood client checks one SELECT 42 in each mode. Its PostgreSQL mode requires BackendKeyData and its synthetic mode rejects it. The libpq comparison covers nine queries with the documented source-field exclusions. Production startup, general SQL errors, standalone service behavior and extended queries remain unverified.
 
 ## Planned server checks
 
