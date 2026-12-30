@@ -1,0 +1,380 @@
+namespace storage.redo_plan
+
+/// Highest heap page ID in the bounded int4 storage subset.
+pub const MAX_HEAP_PAGE_ID: u64 = storage.int4_catalog.MAX_RELATIONS
+
+@derive(Eq)
+pub struct PlannedImage {
+    /// Global page ID to replace in the derived data file.
+    pub page_id: u64
+    /// WAL image LSN already checked against the embedded page LSN.
+    pub image_lsn: u64
+    /// Complete 4,096-byte image, retained from the committed WAL scan.
+    pub image: Vec<u8>
+}
+
+/// Latest complete catalog and heap set, sorted by page ID.
+@derive(Eq)
+pub struct Plan {
+    pub images: Vec<PlannedImage>
+}
+
+@derive(Eq)
+pub enum Error {
+    TransactionOrder { previous: u64, found: u64 }
+    DuplicatePageInTransaction { transaction_id: u64, page_id: u64 }
+    PageIdOutOfRange { transaction_id: u64, page_id: u64 }
+    InvalidPageImage {
+        transaction_id: u64,
+        page_id: u64,
+        image_lsn: u64,
+        error: storage.page_codec.DecodeError,
+    }
+    WrongPageKind {
+        transaction_id: u64,
+        page_id: u64,
+        expected: storage.page_codec.PageKind,
+        found: storage.page_codec.PageKind,
+    }
+    InvalidCatalogPayload {
+        transaction_id: u64,
+        image_lsn: u64,
+        error: storage.int4_catalog.DecodeError,
+    }
+    InvalidHeapPayload {
+        transaction_id: u64,
+        page_id: u64,
+        image_lsn: u64,
+        error: storage.int4_heap.Error,
+    }
+    MissingCatalogImage { transaction_id: u64 }
+    CatalogRewrite { transaction_id: u64, relation_index: u64 }
+    MissingHeap { transaction_id: u64, relation_oid: u32, page_id: u64 }
+    OrphanHeap { transaction_id: u64, page_id: u64, relation_oid: u32 }
+    HeapRelationOidMismatch {
+        transaction_id: u64,
+        page_id: u64,
+        expected: u32,
+        found: u32,
+    }
+}
+
+@derive(Eq)
+enum ValidatedData {
+    Catalog { catalog: storage.int4_catalog.Catalog }
+    Heap { relation_oid: u32 }
+}
+
+@derive(Eq)
+struct ValidatedImage {
+    image: PlannedImage
+    data: ValidatedData
+}
+
+struct State {
+    catalog: storage.int4_catalog.Catalog
+    has_catalog: bool
+    images: Vec<ValidatedImage>
+}
+
+/// Build a deterministic whole-file repair plan from an already successful
+/// scanner result. The caller owns boundary certification and scanner policy.
+///
+/// Every returned image has passed the outer page codec and the matching inner
+/// int4 codec. All committed images are validated, including images replaced
+/// by a later committed transaction.
+pub fn build(scan: storage.wal_scan.ScanResult) -> Result<Plan, Error> {
+    let state = State {
+        catalog: storage.int4_catalog.empty(),
+        has_catalog: false,
+        images: [],
+    }
+    let staged: Vec<ValidatedImage> = []
+    let active_transaction: Option<u64> = .None
+    let previous_transaction_id = 0u64
+
+    for committed in scan.committed_images {
+        match active_transaction {
+            .None => {
+                if committed.transaction_id <= previous_transaction_id {
+                    return .Err(.TransactionOrder {
+                        previous: previous_transaction_id,
+                        found: committed.transaction_id,
+                    })
+                }
+                active_transaction = .Some(committed.transaction_id)
+                previous_transaction_id = committed.transaction_id
+            },
+            .Some(active_id) => {
+                if committed.transaction_id != active_id {
+                    state = apply_transaction(move state, staged, active_id)?
+                    if committed.transaction_id <= previous_transaction_id {
+                        return .Err(.TransactionOrder {
+                            previous: previous_transaction_id,
+                            found: committed.transaction_id,
+                        })
+                    }
+                    previous_transaction_id = committed.transaction_id
+                    active_transaction = .Some(committed.transaction_id)
+                    staged = []
+                }
+            }
+        }
+
+        let validated = validate_image(move committed.clone())?
+        for earlier in staged {
+            if earlier.image.page_id == validated.image.page_id {
+                let .Some(transaction_id) = active_transaction else { assert false }
+                return .Err(.DuplicatePageInTransaction {
+                    transaction_id,
+                    page_id: validated.image.page_id,
+                })
+            }
+        }
+        staged.push(validated)
+    }
+
+    match active_transaction {
+        .Some(transaction_id) => state = apply_transaction(move state, staged, transaction_id)?,
+        .None => (),
+    }
+
+    .Ok(Plan { images: sorted_plan_images(state.images) })
+}
+
+fn validate_image(move committed: storage.wal_scan.CommittedImage) -> Result<ValidatedImage, Error> {
+    if committed.page_id > MAX_HEAP_PAGE_ID {
+        return .Err(.PageIdOutOfRange {
+            transaction_id: committed.transaction_id,
+            page_id: committed.page_id,
+        })
+    }
+
+    let page = match storage.page_codec.decode_wal_image(
+        committed.image,
+        committed.page_id,
+        committed.image_lsn,
+    ) {
+        .Ok(page) => page,
+        .Err(error) => return .Err(.InvalidPageImage {
+            transaction_id: committed.transaction_id,
+            page_id: committed.page_id,
+            image_lsn: committed.image_lsn,
+            error,
+        }),
+    }
+
+    let expected_kind = if committed.page_id == storage.int4_catalog.GLOBAL_PAGE_ID {
+        storage.page_codec.PageKind.Catalog
+    } else {
+        storage.page_codec.PageKind.Heap
+    }
+    if page.kind != expected_kind {
+        return .Err(.WrongPageKind {
+            transaction_id: committed.transaction_id,
+            page_id: committed.page_id,
+            expected: expected_kind,
+            found: page.kind,
+        })
+    }
+
+    let data = match page.kind {
+        .Catalog => {
+            let catalog = match storage.int4_catalog.decode(page.payload) {
+                .Ok(catalog) => catalog,
+                .Err(error) => return .Err(.InvalidCatalogPayload {
+                    transaction_id: committed.transaction_id,
+                    image_lsn: committed.image_lsn,
+                    error,
+                }),
+            }
+            ValidatedData.Catalog { catalog }
+        },
+        .Heap => {
+            let expected_relation_oid = if page.payload.len() >= storage.int4_heap.HEADER_BYTES {
+                std.bytes.load_u32_be(page.payload, 8)
+            } else {
+                storage.int4_catalog.MIN_RELATION_OID
+            }
+            let heap = match storage.int4_heap.decode(page.payload, expected_relation_oid) {
+                .Ok(heap) => heap,
+                .Err(error) => return .Err(.InvalidHeapPayload {
+                    transaction_id: committed.transaction_id,
+                    page_id: committed.page_id,
+                    image_lsn: committed.image_lsn,
+                    error,
+                }),
+            }
+            ValidatedData.Heap { relation_oid: storage.int4_heap.relation_oid(heap) }
+        },
+    }
+
+    .Ok(ValidatedImage {
+        image: PlannedImage {
+            page_id: committed.page_id,
+            image_lsn: committed.image_lsn,
+            image: committed.image,
+        },
+        data,
+    })
+}
+
+fn apply_transaction(
+    move state: State,
+    staged: [ValidatedImage],
+    transaction_id: u64,
+) -> Result<State, Error> {
+    let catalog = state.catalog.clone()
+    let has_catalog = state.has_catalog
+    let candidate_images = copy_validated_images(state.images)
+
+    for image in staged {
+        match image.data {
+            .Catalog { catalog: next_catalog } => {
+                if has_catalog {
+                    validate_catalog_extension(catalog, next_catalog, transaction_id)?
+                }
+                catalog = next_catalog.clone()
+                has_catalog = true
+            },
+            .Heap { .. } => (),
+        }
+        upsert(mut candidate_images, image.clone())
+    }
+
+    if has_catalog && find_image(candidate_images, storage.int4_catalog.GLOBAL_PAGE_ID).is_none() {
+        return .Err(.MissingCatalogImage { transaction_id })
+    }
+
+    for image in candidate_images {
+        if image.image.page_id == storage.int4_catalog.GLOBAL_PAGE_ID { continue }
+        let .Heap { relation_oid } = image.data else { assert false }
+        let relation = find_relation_by_heap_page(catalog, image.image.page_id)
+        match relation {
+            .None => return .Err(.OrphanHeap {
+                transaction_id,
+                page_id: image.image.page_id,
+                relation_oid,
+            }),
+            .Some(descriptor) => {
+                if descriptor.relation_oid != relation_oid {
+                    return .Err(.HeapRelationOidMismatch {
+                        transaction_id,
+                        page_id: image.image.page_id,
+                        expected: descriptor.relation_oid,
+                        found: relation_oid,
+                    })
+                }
+            },
+        }
+    }
+
+    let relation_index = 0
+    while relation_index < storage.int4_catalog.len(catalog) {
+        let .Some(relation) = storage.int4_catalog.relation_at(catalog, relation_index) else {
+            assert false
+        }
+        let heap_image = find_image(candidate_images, relation.heap_page_id)
+        let has_matching_heap = match heap_image {
+            .Some(image) => match image.data {
+                .Heap { relation_oid } => relation_oid == relation.relation_oid,
+                .Catalog { .. } => false,
+            },
+            .None => false,
+        }
+        if !has_matching_heap {
+            return .Err(.MissingHeap {
+                transaction_id,
+                relation_oid: relation.relation_oid,
+                page_id: relation.heap_page_id,
+            })
+        }
+        relation_index += 1
+    }
+
+    .Ok(State { catalog, has_catalog, images: candidate_images })
+}
+
+fn validate_catalog_extension(
+    previous: storage.int4_catalog.Catalog,
+    next: storage.int4_catalog.Catalog,
+    transaction_id: u64,
+) -> Result<(), Error> {
+    let previous_count = storage.int4_catalog.len(previous)
+    if storage.int4_catalog.len(next) < previous_count {
+        return .Err(.CatalogRewrite {
+            transaction_id,
+            relation_index: storage.int4_catalog.len(next),
+        })
+    }
+
+    let index = 0
+    while index < previous_count {
+        let .Some(previous_relation) = storage.int4_catalog.relation_at(previous, index) else {
+            assert false
+        }
+        let .Some(next_relation) = storage.int4_catalog.relation_at(next, index) else {
+            assert false
+        }
+        if previous_relation != next_relation {
+            return .Err(.CatalogRewrite { transaction_id, relation_index: index })
+        }
+        index += 1
+    }
+    .Ok(())
+}
+
+fn find_relation_by_heap_page(
+    catalog: storage.int4_catalog.Catalog,
+    page_id: u64,
+) -> Option<storage.int4_catalog.Relation> {
+    let index = 0
+    while index < storage.int4_catalog.len(catalog) {
+        let .Some(relation) = storage.int4_catalog.relation_at(catalog, index) else {
+            assert false
+        }
+        if relation.heap_page_id == page_id { return .Some(relation) }
+        index += 1
+    }
+    .None
+}
+
+fn find_image(images: [ValidatedImage], page_id: u64) -> Option<ValidatedImage> {
+    for image in images {
+        if image.image.page_id == page_id { return .Some(image.clone()) }
+    }
+    .None
+}
+
+fn upsert(mut images: Vec<ValidatedImage>, image: ValidatedImage) {
+    let index = 0
+    while index < images.len() {
+        if images[index].image.page_id == image.image.page_id {
+            images[index] = image.clone()
+            return
+        }
+        index += 1
+    }
+    images.push(image.clone())
+}
+
+fn copy_validated_images(input: [ValidatedImage]) -> Vec<ValidatedImage> {
+    let result: Vec<ValidatedImage> = []
+    for image in input { result.push(image.clone()) }
+    result
+}
+
+fn sorted_plan_images(input: [ValidatedImage]) -> Vec<PlannedImage> {
+    let result: Vec<PlannedImage> = []
+    let page_id = 0u64
+    while page_id <= MAX_HEAP_PAGE_ID {
+        for image in input {
+            if image.image.page_id == page_id {
+                result.push(image.image.clone())
+                break
+            }
+        }
+        page_id += 1
+    }
+    result
+}

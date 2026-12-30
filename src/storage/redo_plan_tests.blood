@@ -1,0 +1,309 @@
+namespace storage.redo_plan_tests
+
+fn relation(name: str, oid: u32, page_id: u64) -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: name.clone(),
+        first_column: "id",
+        second_column: "value",
+        relation_oid: oid,
+        heap_page_id: page_id,
+    }
+}
+
+fn catalog_with(relations: [storage.int4_catalog.Relation]) -> storage.int4_catalog.Catalog {
+    let catalog = storage.int4_catalog.empty()
+    for descriptor in relations {
+        let .Ok(next) = storage.int4_catalog.create(catalog, descriptor) else { assert false }
+        catalog = next
+    }
+    catalog
+}
+
+fn raw_bytes(input: [u8]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(input.len())
+    bytes.push_bytes(input)
+    bytes.into_vec()
+}
+
+fn page_image(
+    kind: storage.page_codec.PageKind,
+    page_id: u64,
+    page_lsn: u64,
+    move payload: Vec<u8>,
+) -> Vec<u8> {
+    let .Ok(image) = storage.page_codec.encode(storage.page_codec.Page {
+        kind,
+        page_id,
+        page_lsn,
+        payload,
+    }) else { assert false }
+    image
+}
+
+fn catalog_image(catalog: storage.int4_catalog.Catalog, page_lsn: u64) -> Vec<u8> {
+    let .Ok(image) = storage.int4_catalog.encode_page(catalog, page_lsn) else { assert false }
+    image
+}
+
+fn catalog_image_with_id(
+    catalog: storage.int4_catalog.Catalog,
+    page_id: u64,
+    page_lsn: u64,
+) -> Vec<u8> {
+    page_image(.Catalog, page_id, page_lsn, storage.int4_catalog.encode(catalog))
+}
+
+fn heap_image(page_id: u64, page_lsn: u64, oid: u32, value: i32) -> Vec<u8> {
+    let .Ok(empty) = storage.int4_heap.new(oid) else { assert false }
+    let .Ok(heap) = storage.int4_heap.insert(empty, storage.int4_heap.Row {
+        first: value,
+        second: -value,
+    }) else { assert false }
+    page_image(.Heap, page_id, page_lsn, storage.int4_heap.encode(heap))
+}
+
+fn page_record(lsn: u64, transaction_id: u64, page_id: u64, move image: Vec<u8>) -> storage.wal_codec.Record {
+    storage.wal_codec.Record {
+        lsn,
+        transaction_id,
+        kind: .PageImage { page_id, image },
+    }
+}
+
+fn terminal(lsn: u64, transaction_id: u64, abort: bool) -> storage.wal_codec.Record {
+    storage.wal_codec.Record {
+        lsn,
+        transaction_id,
+        kind: if abort { .Abort } else { .Commit },
+    }
+}
+
+fn scan_records(records: [storage.wal_codec.Record]) -> storage.wal_scan.ScanResult {
+    let bytes = std.bytes.Bytes.new()
+    for record in records {
+        let .Ok(encoded) = storage.wal_codec.encode(record.clone()) else { assert false }
+        bytes.push_bytes(encoded)
+    }
+    let wal = bytes.into_vec()
+    let .Ok(result) = storage.wal_scan.scan(wal.clone(), wal.len()) else { assert false }
+    result
+}
+
+fn replace_byte(input: [u8], at: u64, value: u8) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(input.len())
+    bytes.push_bytes(input[..at])
+    bytes.push_byte(value)
+    bytes.push_bytes(input[at + 1..])
+    bytes.into_vec()
+}
+
+test "empty and aborted scans produce an empty plan without inspecting aborted images" {
+    let .Ok(empty_plan) = storage.redo_plan.build(scan_records([])) else { assert false }
+    assert empty_plan.images.is_empty()
+
+    let invalid_aborted_image = Vec.filled<u8>(storage.wal_codec.PAGE_IMAGE_BYTES, 0)
+    let .Ok(aborted_plan) = storage.redo_plan.build(scan_records([
+        page_record(1, 2, 0, invalid_aborted_image),
+        terminal(2, 2, true),
+    ])) else { assert false }
+    assert aborted_plan.images.is_empty()
+}
+
+test "multi-transaction plan accepts either image order and heap-only updates" {
+    let first_relation = relation("alpha", 16_384, 1)
+    let first_catalog = catalog_with([first_relation])
+    let .Ok(second_catalog) = storage.int4_catalog.create(
+        first_catalog,
+        relation("beta", 16_385, 2),
+    ) else { assert false }
+
+    let first_heap = heap_image(1, 1, 16_384, 10)
+    let first_catalog_image = catalog_image(first_catalog, 2)
+    let second_catalog_image = catalog_image(second_catalog, 4)
+    let second_heap = heap_image(2, 5, 16_385, 20)
+    let updated_first_heap = heap_image(1, 7, 16_384, 11)
+    let records = [
+        page_record(1, 1, 1, first_heap.clone()),
+        page_record(2, 1, 0, first_catalog_image.clone()),
+        terminal(3, 1, false),
+        page_record(4, 4, 0, second_catalog_image.clone()),
+        page_record(5, 4, 2, second_heap.clone()),
+        terminal(6, 4, false),
+        page_record(7, 9, 1, updated_first_heap.clone()),
+        terminal(8, 9, false),
+    ]
+
+    let .Ok(first_plan) = storage.redo_plan.build(scan_records(records.clone())) else { assert false }
+    let .Ok(repeated_plan) = storage.redo_plan.build(scan_records(records)) else { assert false }
+    assert first_plan == repeated_plan
+    assert first_plan.images.len() == 3
+    assert first_plan.images[0].page_id == 0
+    assert first_plan.images[0].image_lsn == 4
+    assert std.bytes.eq(first_plan.images[0].image, second_catalog_image)
+    assert first_plan.images[1].page_id == 1
+    assert first_plan.images[1].image_lsn == 7
+    assert std.bytes.eq(first_plan.images[1].image, updated_first_heap)
+    assert first_plan.images[2].page_id == 2
+    assert first_plan.images[2].image_lsn == 5
+    assert std.bytes.eq(first_plan.images[2].image, second_heap)
+}
+
+test "outer checksum, page LSN, page kind, and page ID bounds are checked" {
+    let catalog = storage.int4_catalog.empty()
+    let good_catalog = catalog_image(catalog, 1)
+    let checksum_value = good_catalog[storage.page_codec.CHECKSUM_OFFSET]
+    let bad_checksum_value = if checksum_value == 0 { 1 } else { 0 }
+    let bad_checksum = replace_byte(good_catalog, storage.page_codec.CHECKSUM_OFFSET, bad_checksum_value)
+    assert match storage.redo_plan.build(scan_records([
+        page_record(1, 1, 0, bad_checksum),
+        terminal(2, 1, false),
+    ])) {
+        .Err(.InvalidPageImage {
+            page_id: 0,
+            error: .ChecksumMismatch { .. },
+            ..
+        }) => true
+        _ => false,
+    }
+
+    let valid_heap_payload = storage.int4_heap.encode({
+        let .Ok(heap) = storage.int4_heap.new(16_384) else { assert false }
+        heap
+    })
+    let wrong_kind = page_image(.Heap, 0, 1, valid_heap_payload)
+    assert match storage.redo_plan.build(scan_records([
+        page_record(1, 1, 0, wrong_kind),
+        terminal(2, 1, false),
+    ])) {
+        .Err(.WrongPageKind { expected: .Catalog, found: .Heap, .. }) => true
+        _ => false,
+    }
+
+    let embedded_id_mismatch = catalog_image_with_id(catalog, 1, 1)
+    assert match storage.redo_plan.build(scan_records([
+        page_record(1, 1, 0, embedded_id_mismatch),
+        terminal(2, 1, false),
+    ])) {
+        .Err(.InvalidPageImage {
+            error: .PageIdMismatch { expected: 0, found: 1 },
+            ..
+        }) => true
+        _ => false,
+    }
+
+    let wrong_page_lsn = catalog_image(catalog, 2)
+    assert match storage.redo_plan.build(scan_records([
+        page_record(1, 1, 0, wrong_page_lsn),
+        terminal(2, 1, false),
+    ])) {
+        .Err(.InvalidPageImage {
+            error: .PageLsnMismatch { expected: 1, found: 2 },
+            ..
+        }) => true
+        _ => false,
+    }
+
+    let outside_page_range = heap_image(16, 1, 16_384, 1)
+    assert match storage.redo_plan.build(scan_records([
+        page_record(1, 1, 16, outside_page_range),
+        terminal(2, 1, false),
+    ])) {
+        .Err(.PageIdOutOfRange { page_id: 16, .. }) => true
+        _ => false,
+    }
+}
+
+test "valid outer checksums do not hide malformed catalog or heap payloads" {
+    let malformed_catalog = page_image(.Catalog, 0, 1, raw_bytes(b"\x02\x00"))
+    assert match storage.redo_plan.build(scan_records([
+        page_record(1, 1, 0, malformed_catalog),
+        terminal(2, 1, false),
+    ])) {
+        .Err(.InvalidCatalogPayload {
+            error: .UnsupportedVersion { version: 2 },
+            ..
+        }) => true
+        _ => false,
+    }
+
+    let catalog = catalog_with([relation("alpha", 16_384, 1)])
+    let malformed_heap = page_image(.Heap, 1, 2, raw_bytes(b"bad"))
+    assert match storage.redo_plan.build(scan_records([
+        page_record(1, 2, 0, catalog_image(catalog, 1)),
+        page_record(2, 2, 1, malformed_heap),
+        terminal(3, 2, false),
+    ])) {
+        .Err(.InvalidHeapPayload {
+            page_id: 1,
+            error: .InvalidPayloadLength { expected: 12, actual: 3 },
+            ..
+        }) => true
+        _ => false,
+    }
+}
+
+test "an invalid committed image remains an error after a later replacement" {
+    let malformed_catalog = page_image(.Catalog, 0, 1, raw_bytes(b"\x02\x00"))
+    let replacement = catalog_image(storage.int4_catalog.empty(), 3)
+    assert match storage.redo_plan.build(scan_records([
+        page_record(1, 1, 0, malformed_catalog),
+        terminal(2, 1, false),
+        page_record(3, 7, 0, replacement),
+        terminal(4, 7, false),
+    ])) {
+        .Err(.InvalidCatalogPayload { transaction_id: 1, .. }) => true
+        _ => false,
+    }
+}
+
+test "each catalog relation needs a heap and every retained heap needs a catalog owner" {
+    let one_relation = catalog_with([relation("alpha", 16_384, 1)])
+    assert match storage.redo_plan.build(scan_records([
+        page_record(1, 1, 0, catalog_image(one_relation, 1)),
+        terminal(2, 1, false),
+    ])) {
+        .Err(.MissingHeap { transaction_id: 1, relation_oid: 16_384, page_id: 1 }) => true
+        _ => false,
+    }
+
+    let empty_catalog = storage.int4_catalog.empty()
+    assert match storage.redo_plan.build(scan_records([
+        page_record(1, 1, 0, catalog_image(empty_catalog, 1)),
+        page_record(2, 1, 1, heap_image(1, 2, 16_384, 5)),
+        terminal(3, 1, false),
+    ])) {
+        .Err(.OrphanHeap { transaction_id: 1, page_id: 1, relation_oid: 16_384 }) => true
+        _ => false,
+    }
+}
+
+test "heap identity must match its catalog descriptor and existing descriptors cannot change" {
+    let first_catalog = catalog_with([relation("alpha", 16_384, 1)])
+    assert match storage.redo_plan.build(scan_records([
+        page_record(1, 1, 0, catalog_image(first_catalog, 1)),
+        page_record(2, 1, 1, heap_image(1, 2, 16_385, 5)),
+        terminal(3, 1, false),
+    ])) {
+        .Err(.HeapRelationOidMismatch {
+            transaction_id: 1,
+            page_id: 1,
+            expected: 16_384,
+            found: 16_385,
+        }) => true
+        _ => false,
+    }
+
+    let initial_catalog = catalog_with([relation("alpha", 16_384, 1)])
+    let reassigned_catalog = catalog_with([relation("alpha", 16_385, 1)])
+    assert match storage.redo_plan.build(scan_records([
+        page_record(1, 1, 0, catalog_image(initial_catalog, 1)),
+        page_record(2, 1, 1, heap_image(1, 2, 16_384, 5)),
+        terminal(3, 1, false),
+        page_record(4, 4, 0, catalog_image(reassigned_catalog, 4)),
+        page_record(5, 4, 1, heap_image(1, 5, 16_385, 6)),
+        terminal(6, 4, false),
+    ])) {
+        .Err(.CatalogRewrite { transaction_id: 4, relation_index: 0 }) => true
+        _ => false,
+    }
+}
