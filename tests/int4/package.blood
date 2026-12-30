@@ -1,9 +1,10 @@
 Package {
     name: "int4_probe"
     entry: "int4_probe.main"
-    caps: [.Stdio]
+    caps: [.Env, .Fs, .Stdio]
     ffi: Ffi {}
     deps: [
         Dep { name: "bloodpg.session", source: .Path { path: "../../src/session" } }
+        Dep { name: "storage", source: .Path { path: "../../src/storage" }, caps: [.Fs] }
     ]
 }
