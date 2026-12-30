@@ -1,0 +1,747 @@
+namespace bloodpg.session
+
+struct HeapSlot {
+    page_id: u64,
+    heap: storage.int4_heap.Heap,
+}
+
+struct Database {
+    catalog: storage.int4_catalog.Catalog,
+    heaps: Vec<HeapSlot>,
+}
+
+enum TransactionState {
+    Idle,
+    Active { database: Database },
+    Failed,
+}
+
+/// One private in-memory database and one simple-query transaction context.
+/// The committed value is replaced only by successful autocommit statements or COMMIT.
+pub struct TransactionEngine {
+    committed: Database,
+    state: TransactionState,
+}
+
+@derive(Copy, Eq)
+enum ColumnPosition {
+    First,
+    Second,
+}
+
+struct StatementExecution {
+    database: Database,
+    response: Vec<u8>,
+}
+
+enum StatementError {
+    MissingRelation { name: str, position: u64 },
+    Unsupported { position: u64 },
+    CatalogFull,
+    HeapFull,
+    InvalidStorageState,
+}
+
+/// Explicit engine failures are kept typed. No unsupported statement is encoded as success.
+pub enum TransactionError {
+    UnsupportedSql { position: u64 },
+    UnsupportedOperation { position: u64 },
+    CatalogCapacity,
+    HeapCapacity,
+    InvalidStorageState,
+    Protocol { error: bloodpg.wire.FrontendDecodeError },
+    Encoding { error: bloodpg.wire.EncodeError },
+}
+
+/// Result of executing one decoded simple-query SQL string.
+pub enum QueryResult {
+    Reply { bytes: Vec<u8>, engine: TransactionEngine },
+    Rejected { error: TransactionError, engine: TransactionEngine },
+}
+
+/// Result of consuming at most one PostgreSQL frontend frame.
+pub enum TransactionStep {
+    NeedMore { minimum: u64, engine: TransactionEngine },
+    Reply { consumed: u64, bytes: Vec<u8>, engine: TransactionEngine },
+    Terminate { consumed: u64, engine: TransactionEngine },
+    Rejected { consumed: Option<u64>, error: TransactionError, engine: TransactionEngine },
+}
+
+struct RelationColumn {
+    name: str,
+    position: u64,
+}
+
+/// Start with an empty private catalog and no committed rows.
+pub fn new_transaction_engine() -> TransactionEngine {
+    TransactionEngine {
+        committed: Database {
+            catalog: storage.int4_catalog.empty(),
+            heaps: Vec.new<HeapSlot>(),
+        },
+        state: .Idle,
+    }
+}
+
+/// Current PostgreSQL simple-query ReadyForQuery state.
+pub fn transaction_status(engine: TransactionEngine) -> bloodpg.wire.TransactionStatus {
+    match engine.state {
+        .Idle => .Idle,
+        .Active { .. } => .InTransaction,
+        .Failed => .Failed,
+    }
+}
+
+/// Parse and execute one statement using the merged SQL AST and in-memory int4 storage.
+///
+/// A successful reply includes its ReadyForQuery frame. A missing relation produces the
+/// supported 42P01 response. Unsupported syntax or operations return `Rejected` and cannot
+/// produce a success frame.
+pub fn execute_transaction_query(move engine: TransactionEngine, query: str) -> QueryResult {
+    let parsed = sql.parse_statement(query)
+    if engine.state is .Failed {
+        return match parsed {
+            .Ok(sql.Statement.Rollback) | .Ok(sql.Statement.Commit) => rollback(move engine),
+            _ => failed_transaction_response(move engine),
+        }
+    }
+
+    let statement = match parsed {
+        .Ok(statement) => statement,
+        .Err(error) => return parse_rejection(move engine, error),
+    }
+
+    match statement {
+        .Begin => begin(move engine),
+        .Commit => commit(move engine),
+        .Rollback => rollback(move engine),
+        .CreateTable(_) | .Insert(_) | .SelectFrom(_) | .SelectInt4(_) | .Update(_) | .Delete(_) => {
+            execute_data_query(move engine, statement)
+        },
+    }
+}
+
+/// Decode and consume one frontend frame, preserving any staged transaction state.
+pub fn step_transaction(move engine: TransactionEngine, input: [u8]) -> TransactionStep {
+    match bloodpg.wire.decode_frontend(input) {
+        .NeedMore { minimum } => .NeedMore { minimum, engine },
+        .Error { error } => .Rejected {
+            consumed: .None,
+            error: .Protocol { error },
+            engine,
+        },
+        .Message { consumed, message } => match message {
+            .Terminate => .Terminate { consumed, engine },
+            .Query { query } => {
+                let query = try {
+                    std.bytes.to_str(query)?
+                } catch {
+                    std.Malformed { .. } => return .Rejected {
+                        consumed: .Some(consumed),
+                        error: .UnsupportedSql { position: 1 },
+                        engine,
+                    }
+                }
+                match execute_transaction_query(move engine, query) {
+                    .Reply { bytes, engine } => .Reply { consumed, bytes, engine },
+                    .Rejected { error, engine } => .Rejected {
+                        consumed: .Some(consumed),
+                        error,
+                        engine,
+                    },
+                }
+            },
+        },
+    }
+}
+
+fn begin(move engine: TransactionEngine) -> QueryResult {
+    let TransactionEngine { committed, state } = engine
+    match state {
+        .Idle => {
+            let response = bloodpg.wire.encode_command_complete(.Begin)
+            reply(
+                TransactionEngine { committed, state: .Active { database: committed.clone() } },
+                response,
+            )
+        },
+        .Active { .. } => reject_active(
+            committed,
+            TransactionError.UnsupportedOperation { position: 1 },
+        ),
+        .Failed => failed_transaction_response(TransactionEngine { committed, state: .Failed }),
+    }
+}
+
+fn commit(move engine: TransactionEngine) -> QueryResult {
+    let TransactionEngine { committed, state } = engine
+    match state {
+        .Idle => reply(
+            TransactionEngine { committed, state: .Idle },
+            bloodpg.wire.encode_command_complete(.Commit),
+        ),
+        .Active { database } => reply(
+            TransactionEngine { committed: database, state: .Idle },
+            bloodpg.wire.encode_command_complete(.Commit),
+        ),
+        .Failed => reply(
+            TransactionEngine { committed, state: .Idle },
+            bloodpg.wire.encode_command_complete(.Rollback),
+        ),
+    }
+}
+
+fn rollback(move engine: TransactionEngine) -> QueryResult {
+    let TransactionEngine { committed, .. } = engine
+    reply(
+        TransactionEngine { committed, state: .Idle },
+        bloodpg.wire.encode_command_complete(.Rollback),
+    )
+}
+
+fn parse_rejection(move engine: TransactionEngine, error: sql.ParseError) -> QueryResult {
+    let TransactionEngine { committed, state } = engine
+    let was_active = match state {
+        .Active { .. } => true,
+        .Idle | .Failed => false,
+    }
+    match error.diagnostic {
+        .Some(diagnostic) if diagnostic.sqlstate == "42601" => {
+            let failed_state = if was_active { TransactionState.Failed } else { TransactionState.Idle }
+            match bloodpg.wire.encode_syntax_error(bloodpg.wire.SyntaxError {
+                message: std.bytes.of_str(diagnostic.message),
+                position: .Some(diagnostic.position.to_u32()),
+            }) {
+                .Ok(bytes) => reply(TransactionEngine { committed, state: failed_state }, bytes),
+                .Err(encoding) => .Rejected {
+                    error: .Encoding { error: encoding },
+                    engine: TransactionEngine { committed, state: failed_state },
+                },
+            }
+        },
+        _ => .Rejected {
+            error: .UnsupportedSql { position: error.position },
+            engine: TransactionEngine {
+                committed,
+                state: if was_active { TransactionState.Failed } else { TransactionState.Idle },
+            },
+        },
+    }
+}
+
+fn execute_data_query(move engine: TransactionEngine, statement: sql.Statement) -> QueryResult {
+    let TransactionEngine { committed, state } = engine
+    match state {
+        .Idle => match execute_on_database(committed.clone(), statement) {
+            .Ok(execution) => reply(
+                TransactionEngine { committed: execution.database, state: .Idle },
+                execution.response,
+            ),
+            .Err(error) => statement_error(move committed, false, error),
+        },
+        .Active { database } => match execute_on_database(move database, statement) {
+            .Ok(execution) => reply(
+                TransactionEngine {
+                    committed,
+                    state: .Active { database: execution.database },
+                },
+                execution.response,
+            ),
+            .Err(error) => statement_error(move committed, true, error),
+        },
+        .Failed => failed_transaction_response(TransactionEngine { committed, state: .Failed }),
+    }
+}
+
+fn execute_on_database(move database: Database, statement: sql.Statement) -> Result<StatementExecution, StatementError> {
+    match statement {
+        .CreateTable(table) => create_table(move database, table),
+        .Insert(insert) => insert_row(move database, insert),
+        .SelectFrom(select) => select_rows(move database, select),
+        .SelectInt4(select) => select_literal(move database, select),
+        .Update(update) => update_rows(move database, update),
+        .Delete(delete) => delete_rows(move database, delete),
+        .Begin | .Commit | .Rollback => .Err(.Unsupported { position: 1 }),
+    }
+}
+
+fn create_table(move database: Database, table: sql.CreateTable) -> Result<StatementExecution, StatementError> {
+    let index = storage.int4_catalog.len(database.catalog)
+    let relation = storage.int4_catalog.Relation {
+        name: table.relation.name.clone(),
+        first_column: table.first_column.name.clone(),
+        second_column: table.second_column.name.clone(),
+        relation_oid: storage.int4_catalog.MIN_RELATION_OID + index.to_u32(),
+        heap_page_id: index + 1,
+    }
+    let catalog_relation = relation.clone()
+    let catalog = match storage.int4_catalog.create(database.catalog, relation) {
+        .Ok(catalog) => catalog.clone(),
+        .Err(.TooManyRelations { .. }) => return .Err(.CatalogFull),
+        .Err(_) => return .Err(.Unsupported { position: table.relation.position }),
+    }
+    let heap = match storage.int4_heap.new(catalog_relation.relation_oid) {
+        .Ok(heap) => heap,
+        .Err(_) => return .Err(.InvalidStorageState),
+    }
+    let heaps = copy_heaps(database.heaps)
+    heaps.push(HeapSlot { page_id: catalog_relation.heap_page_id, heap })
+    .Ok(StatementExecution {
+        database: Database { catalog, heaps },
+        response: bloodpg.wire.encode_command_complete(.CreateTable),
+    })
+}
+
+fn insert_row(move database: Database, insert: sql.Insert) -> Result<StatementExecution, StatementError> {
+    let relation = require_relation(database.catalog, insert.relation.name, insert.relation.position)?
+    let first_input = require_column(relation, insert.first_column.name, insert.first_column.position)?
+    let second_input = require_column(relation, insert.second_column.name, insert.second_column.position)?
+    if first_input == second_input {
+        return .Err(.Unsupported { position: insert.second_column.position })
+    }
+    let row = match first_input {
+        .First => storage.int4_heap.Row {
+            first: insert.first_value.value,
+            second: insert.second_value.value,
+        },
+        .Second => storage.int4_heap.Row {
+            first: insert.second_value.value,
+            second: insert.first_value.value,
+        },
+    }
+    let heap = require_heap(database.heaps, relation.heap_page_id)?
+    let updated = match storage.int4_heap.insert(heap, row) {
+        .Ok(heap) => heap,
+        .Err(storage.int4_heap.Error.HeapFull { .. }) => return .Err(.HeapFull),
+        .Err(_) => return .Err(.InvalidStorageState),
+    }
+    .Ok(StatementExecution {
+        database: replace_heap(move database, relation.heap_page_id, updated)?,
+        response: bloodpg.wire.encode_command_complete(.Insert { rows: 1 }),
+    })
+}
+
+fn select_literal(move database: Database, selected: sql.SelectInt4) -> Result<StatementExecution, StatementError> {
+    let descriptor = sql.int4_descriptor()
+    let output = std.bytes.Bytes.new()
+    match bloodpg.wire.encode_int4_row_description(std.bytes.of_str(descriptor.name)) {
+        .Ok(frame) => output.push_bytes(frame),
+        .Err(_) => return .Err(.InvalidStorageState),
+    }
+    output.push_bytes(bloodpg.wire.encode_int4_data_row(selected.value))
+    output.push_bytes(bloodpg.wire.encode_command_complete(.Select { rows: 1 }))
+    .Ok(StatementExecution { database, response: output.into_vec() })
+}
+
+fn select_rows(move database: Database, selected: sql.SelectFrom) -> Result<StatementExecution, StatementError> {
+    let relation = require_relation(database.catalog, selected.relation.name, selected.relation.position)?
+    let (first, second) = match selected.projection {
+        .Star => (
+            RelationColumn { name: relation.first_column.clone(), position: 1 },
+            RelationColumn { name: relation.second_column.clone(), position: 2 },
+        ),
+        .TwoColumns { first, second } => (
+            RelationColumn { name: first.name.clone(), position: first.position },
+            RelationColumn { name: second.name.clone(), position: second.position },
+        ),
+    }
+    let first_column = require_column(relation, first.name, first.position)?
+    let second_column = require_column(relation, second.name, second.position)?
+    if first_column == second_column {
+        return .Err(.Unsupported { position: second.position })
+    }
+    let heap = require_heap(database.heaps, relation.heap_page_id)?
+    let rows = storage.int4_heap.read_all(heap)
+    let output = std.bytes.Bytes.new()
+    match bloodpg.wire.encode_int4_pair_row_description(
+        std.bytes.of_str(first.name),
+        std.bytes.of_str(second.name),
+        relation.relation_oid,
+        attribute_number(first_column),
+        attribute_number(second_column),
+    ) {
+        .Ok(frame) => output.push_bytes(frame),
+        .Err(_) => return .Err(.InvalidStorageState),
+    }
+    for row in rows {
+        output.push_bytes(bloodpg.wire.encode_int4_pair_data_row(
+            column_value(row, first_column),
+            column_value(row, second_column),
+        ))
+    }
+    output.push_bytes(bloodpg.wire.encode_command_complete(.Select { rows: rows.len() }))
+    .Ok(StatementExecution { database, response: output.into_vec() })
+}
+
+fn update_rows(move database: Database, update: sql.Update) -> Result<StatementExecution, StatementError> {
+    let relation = require_relation(database.catalog, update.relation.name, update.relation.position)?
+    let assignment = require_column(relation, update.assignment_column.name, update.assignment_column.position)?
+    let predicate = require_column(relation, update.predicate_column.name, update.predicate_column.position)?
+    let heap = require_heap(database.heaps, relation.heap_page_id)?
+    let mutation = storage.int4_heap.update_equal(
+        heap,
+        storage_column(predicate),
+        update.predicate_value.value,
+        storage_column(assignment),
+        update.assignment_value.value,
+    )
+    .Ok(StatementExecution {
+        database: replace_heap(move database, relation.heap_page_id, mutation.heap)?,
+        response: bloodpg.wire.encode_command_complete(.Update { rows: mutation.affected }),
+    })
+}
+
+fn delete_rows(move database: Database, delete: sql.Delete) -> Result<StatementExecution, StatementError> {
+    let relation = require_relation(database.catalog, delete.relation.name, delete.relation.position)?
+    let predicate = require_column(relation, delete.predicate_column.name, delete.predicate_column.position)?
+    let heap = require_heap(database.heaps, relation.heap_page_id)?
+    let mutation = storage.int4_heap.delete_equal(
+        heap,
+        storage_column(predicate),
+        delete.predicate_value.value,
+    )
+    .Ok(StatementExecution {
+        database: replace_heap(move database, relation.heap_page_id, mutation.heap)?,
+        response: bloodpg.wire.encode_command_complete(.Delete { rows: mutation.affected }),
+    })
+}
+
+fn require_relation(
+    catalog: storage.int4_catalog.Catalog,
+    name: str,
+    position: u64,
+) -> Result<storage.int4_catalog.Relation, StatementError> {
+    match storage.int4_catalog.lookup(catalog, name) {
+        .Some(relation) => .Ok(relation),
+        .None => .Err(.MissingRelation { name: name.clone(), position }),
+    }
+}
+
+fn require_column(
+    relation: storage.int4_catalog.Relation,
+    name: str,
+    position: u64,
+) -> Result<ColumnPosition, StatementError> {
+    if name == relation.first_column {
+        .Ok(.First)
+    } else if name == relation.second_column {
+        .Ok(.Second)
+    } else {
+        .Err(.Unsupported { position })
+    }
+}
+
+fn require_heap(heaps: [HeapSlot], page_id: u64) -> Result<storage.int4_heap.Heap, StatementError> {
+    for slot in heaps {
+        if slot.page_id == page_id { return .Ok(slot.heap.clone()) }
+    }
+    .Err(.InvalidStorageState)
+}
+
+fn replace_heap(
+    move database: Database,
+    page_id: u64,
+    replacement: storage.int4_heap.Heap,
+) -> Result<Database, StatementError> {
+    let heaps: Vec<HeapSlot> = []
+    let replaced = false
+    for slot in database.heaps {
+        if slot.page_id == page_id {
+            heaps.push(HeapSlot { page_id, heap: replacement.clone() })
+            replaced = true
+        } else {
+            heaps.push(slot.clone())
+        }
+    }
+    if !replaced { return .Err(.InvalidStorageState) }
+    .Ok(Database { catalog: database.catalog, heaps })
+}
+
+fn copy_heaps(input: [HeapSlot]) -> Vec<HeapSlot> {
+    let heaps: Vec<HeapSlot> = []
+    for slot in input {
+        heaps.push(HeapSlot { page_id: slot.page_id, heap: slot.heap.clone() })
+    }
+    heaps
+}
+
+fn column_value(row: storage.int4_heap.Row, column: ColumnPosition) -> i32 {
+    match column {
+        .First => row.first,
+        .Second => row.second,
+    }
+}
+
+fn storage_column(column: ColumnPosition) -> storage.int4_heap.Column {
+    match column {
+        .First => .First,
+        .Second => .Second,
+    }
+}
+
+fn attribute_number(column: ColumnPosition) -> u16 {
+    match column {
+        .First => 1,
+        .Second => 2,
+    }
+}
+
+fn statement_error(move committed: Database, was_active: bool, move error: StatementError) -> QueryResult {
+    match error {
+        .MissingRelation { name, position } => {
+            let state = if was_active { TransactionState.Failed } else { TransactionState.Idle }
+            match bloodpg.wire.encode_error_response(bloodpg.wire.ErrorResponse.MissingRelation {
+                relation_name: std.bytes.of_str(name),
+                position: position.to_u32(),
+            }) {
+                .Ok(frame) => reply(TransactionEngine { committed, state }, frame),
+                .Err(encoding) => .Rejected {
+                    error: .Encoding { error: encoding },
+                    engine: TransactionEngine { committed, state },
+                },
+            }
+        },
+        .Unsupported { position } => reject_with_status(move committed, was_active, .UnsupportedOperation { position }),
+        .CatalogFull => reject_with_status(move committed, was_active, .CatalogCapacity),
+        .HeapFull => reject_with_status(move committed, was_active, .HeapCapacity),
+        .InvalidStorageState => reject_with_status(move committed, was_active, .InvalidStorageState),
+    }
+}
+
+fn reject_active(move committed: Database, move error: TransactionError) -> QueryResult {
+    .Rejected {
+        error,
+        engine: TransactionEngine { committed, state: .Failed },
+    }
+}
+
+fn reject_with_status(move committed: Database, was_active: bool, move error: TransactionError) -> QueryResult {
+    .Rejected {
+        error,
+        engine: TransactionEngine {
+            committed,
+            state: if was_active { TransactionState.Failed } else { TransactionState.Idle },
+        },
+    }
+}
+
+fn failed_transaction_response(move engine: TransactionEngine) -> QueryResult {
+    let TransactionEngine { committed, .. } = engine
+    match bloodpg.wire.encode_error_response(bloodpg.wire.ErrorResponse.FailedTransaction) {
+        .Ok(frame) => reply(
+            TransactionEngine { committed, state: .Failed },
+            frame,
+        ),
+        .Err(encoding) => .Rejected {
+            error: .Encoding { error: encoding },
+            engine: TransactionEngine { committed, state: .Failed },
+        },
+    }
+}
+
+fn reply(move engine: TransactionEngine, response: Vec<u8>) -> QueryResult {
+    let output = std.bytes.Bytes.new()
+    output.push_bytes(response)
+    output.push_bytes(bloodpg.wire.encode_ready_for_query(transaction_status(engine)))
+    .Reply { bytes: output.into_vec(), engine }
+}
+
+test "transaction engine stages DML, preserves duplicate rows and column order, then rolls back" {
+    let engine = new_transaction_engine()
+    let engine = must_reply(
+            execute_transaction_query(move engine, "CREATE TABLE inventory (sku int4, quantity int4)"),
+        command_response(.CreateTable, .Idle),
+    )
+    let engine = must_reply(
+        execute_transaction_query(move engine, "INSERT INTO inventory (quantity, sku) VALUES (10, 4)"),
+        command_response(.Insert { rows: 1 }, .Idle),
+    )
+    let engine = must_reply(
+        execute_transaction_query(move engine, "INSERT INTO inventory (sku, quantity) VALUES (4, 10)"),
+        command_response(.Insert { rows: 1 }, .Idle),
+    )
+    let engine = must_reply(
+        execute_transaction_query(move engine, "BEGIN"),
+        command_response(.Begin, .InTransaction),
+    )
+    let engine = must_reply(
+        execute_transaction_query(move engine, "UPDATE inventory SET quantity = 12 WHERE sku = 4"),
+        command_response(.Update { rows: 2 }, .InTransaction),
+    )
+    let inside = select_response(
+        "quantity",
+        "sku",
+        2,
+        1,
+        [storage.int4_heap.Row { first: 4, second: 12 }, storage.int4_heap.Row { first: 4, second: 12 }],
+        .InTransaction,
+    )
+    let engine = must_reply(
+        execute_transaction_query(move engine, "SELECT quantity, sku FROM inventory"),
+        inside,
+    )
+    let engine = must_reply(
+        execute_transaction_query(move engine, "ROLLBACK"),
+        command_response(.Rollback, .Idle),
+    )
+    let after_rollback = select_response(
+        "sku",
+        "quantity",
+        1,
+        2,
+        [storage.int4_heap.Row { first: 4, second: 10 }, storage.int4_heap.Row { first: 4, second: 10 }],
+        .Idle,
+    )
+    let _engine = must_reply(
+        execute_transaction_query(move engine, "SELECT sku, quantity FROM inventory"),
+        after_rollback,
+    )
+}
+
+test "transaction engine commits staged DDL and DML and rejects unsupported SQL" {
+    let engine = new_transaction_engine()
+    let engine = must_reply(
+        execute_transaction_query(move engine, "BEGIN"),
+        command_response(.Begin, .InTransaction),
+    )
+    let engine = must_reply(
+        execute_transaction_query(move engine, "CREATE TABLE stock (code int4, count int4)"),
+        command_response(.CreateTable, .InTransaction),
+    )
+    let engine = must_reply(
+        execute_transaction_query(move engine, "INSERT INTO stock (code, count) VALUES (17, -8)"),
+        command_response(.Insert { rows: 1 }, .InTransaction),
+    )
+    let engine = must_reply(
+        execute_transaction_query(move engine, "COMMIT"),
+        command_response(.Commit, .Idle),
+    )
+    let engine = match execute_transaction_query(move engine, "DROP TABLE stock") {
+        .Rejected { error: .UnsupportedSql { position: 1 }, engine } => engine,
+        .Reply { .. } | .Rejected { .. } => assert false,
+    }
+    let _engine = must_reply(
+        execute_transaction_query(move engine, "SELECT count, code FROM stock"),
+        select_response("count", "code", 2, 1, [storage.int4_heap.Row { first: 17, second: -8 }], .Idle),
+    )
+}
+
+test "transaction engine aborts on missing relation and only rollback clears failed state" {
+    let engine = new_transaction_engine()
+    let engine = must_reply(
+        execute_transaction_query(move engine, "CREATE TABLE kept (k int4, val int4)"),
+        command_response(.CreateTable, .Idle),
+    )
+    let engine = must_reply(
+        execute_transaction_query(move engine, "BEGIN"),
+        command_response(.Begin, .InTransaction),
+    )
+    let engine = must_reply(
+        execute_transaction_query(move engine, "CREATE TABLE transient (a int4, b int4)"),
+        command_response(.CreateTable, .InTransaction),
+    )
+    let engine = must_reply(
+        execute_transaction_query(move engine, "SELECT * FROM absent"),
+        missing_relation_response("absent", 15, .Failed),
+    )
+    let engine = must_reply(
+        execute_transaction_query(move engine, "SELECT 99"),
+        failed_transaction_query_response(),
+    )
+    let engine = must_reply(
+        execute_transaction_query(move engine, "ROLLBACK"),
+        command_response(.Rollback, .Idle),
+    )
+    let _engine = must_reply(
+        execute_transaction_query(move engine, "SELECT * FROM transient"),
+        missing_relation_response("transient", 15, .Idle),
+    )
+}
+
+fn must_reply(move result: QueryResult, expected: [u8]) -> TransactionEngine {
+    match result {
+        .Reply { bytes, engine } => {
+            assert bytes == expected
+            engine
+        },
+        .Rejected { .. } => {
+            assert false
+            new_transaction_engine()
+        },
+    }
+}
+
+fn command_response(command: bloodpg.wire.CommandComplete, status: bloodpg.wire.TransactionStatus) -> Vec<u8> {
+    let output = std.bytes.Bytes.new()
+    output.push_bytes(bloodpg.wire.encode_command_complete(command))
+    output.push_bytes(bloodpg.wire.encode_ready_for_query(status))
+    output.into_vec()
+}
+
+fn select_response(
+    first_name: str,
+    second_name: str,
+    first_attribute: u16,
+    second_attribute: u16,
+    rows: [storage.int4_heap.Row],
+    status: bloodpg.wire.TransactionStatus,
+) -> Vec<u8> {
+    let output = std.bytes.Bytes.new()
+    let description = match bloodpg.wire.encode_int4_pair_row_description(
+        std.bytes.of_str(first_name),
+        std.bytes.of_str(second_name),
+        16_384,
+        first_attribute,
+        second_attribute,
+    ) {
+        .Ok(frame) => frame,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    output.push_bytes(description)
+    for row in rows {
+        let first = if first_attribute == 1 { row.first } else { row.second }
+        let second = if second_attribute == 1 { row.first } else { row.second }
+        output.push_bytes(bloodpg.wire.encode_int4_pair_data_row(first, second))
+    }
+    output.push_bytes(bloodpg.wire.encode_command_complete(.Select { rows: rows.len() }))
+    output.push_bytes(bloodpg.wire.encode_ready_for_query(status))
+    output.into_vec()
+}
+
+fn missing_relation_response(
+    name: str,
+    position: u32,
+    status: bloodpg.wire.TransactionStatus,
+) -> Vec<u8> {
+    let output = std.bytes.Bytes.new()
+    let error = match bloodpg.wire.encode_error_response(bloodpg.wire.ErrorResponse.MissingRelation {
+        relation_name: std.bytes.of_str(name),
+        position,
+    }) {
+        .Ok(frame) => frame,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    output.push_bytes(error)
+    output.push_bytes(bloodpg.wire.encode_ready_for_query(status))
+    output.into_vec()
+}
+
+fn failed_transaction_query_response() -> Vec<u8> {
+    let output = std.bytes.Bytes.new()
+    let error = match bloodpg.wire.encode_error_response(bloodpg.wire.ErrorResponse.FailedTransaction) {
+        .Ok(frame) => frame,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    output.push_bytes(error)
+    output.push_bytes(bloodpg.wire.encode_ready_for_query(.Failed))
+    output.into_vec()
+}

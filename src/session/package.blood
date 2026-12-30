@@ -3,6 +3,7 @@ Package {
     caps: []
     deps: [
         Dep { name: "sql", source: .Path { path: "../sql" } }
+        Dep { name: "storage", source: .Path { path: "../storage" } }
         Dep { name: "bloodpg.wire", source: .Path { path: "../wire" } }
     ]
 }
