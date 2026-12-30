@@ -7,8 +7,8 @@ enum ProbeFailure {
     CreateNewUnexpectedError { kind: std.sys.IoKind }
     NoFollowDidNotReject
     NoFollowUnexpectedError { kind: std.sys.IoKind }
-    FirstWriteCount
-    SecondWriteCount
+    TailWriteCount
+    HeadWriteCount
     FullReadCount
     FullReadBytes
     ShortReadCount
@@ -33,13 +33,13 @@ fn write_and_sync(path: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { s
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
     defer std.sys.Fs.close(move fd)?
 
-    let first = std.sys.Fs.write_at(fd, 0, b"\x10\x20\x30")?
-    if first != 3 {
-        fail_probe("first positional write returned a short count", .FirstWriteCount)?
+    let tail = std.sys.Fs.write_at(fd, 3, b"\x40\x50\x60")?
+    if tail != 3 {
+        fail_probe("tail positional write returned a short count", .TailWriteCount)?
     }
-    let second = std.sys.Fs.write_at(fd, 3, b"\x40\x50\x60")?
-    if second != 3 {
-        fail_probe("second positional write returned a short count", .SecondWriteCount)?
+    let head = std.sys.Fs.write_at(fd, 0, b"\x10\x20\x30")?
+    if head != 3 {
+        fail_probe("head positional write returned a short count", .HeadWriteCount)?
     }
     std.sys.Fs.sync(fd, .Stable)?
 }

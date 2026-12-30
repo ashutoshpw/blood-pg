@@ -58,7 +58,7 @@ def run_tool(
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
-            preexec_fn=(lambda: os.umask(umask)) if umask is not None else None,
+            umask=umask if umask is not None else -1,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         fail(f"could not complete {command[0]}: {error}")
@@ -127,6 +127,7 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="blood-os-io-") as temporary:
         root = Path(temporary).resolve(strict=True)
+        require_mode(root, 0o700, "directory")
         environment = clean_environment(root)
         version = run_tool(
             [str(blood), "--version"],
@@ -157,7 +158,7 @@ def main() -> None:
             cwd=root,
             environment=environment,
             timeout=20,
-            umask=0o077,
+            umask=0o000,
         )
         if result.stdout.strip() != SUCCESS or result.stderr.strip():
             fail(
