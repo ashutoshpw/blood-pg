@@ -1,0 +1,258 @@
+namespace storage.wal_scan_tests
+
+fn image_bytes(value: u8) -> Vec<u8> {
+    let image: Vec<u8> = []
+    for _ in 0..storage.wal_codec.PAGE_IMAGE_BYTES { image.push(value) }
+    image
+}
+
+fn page(lsn: u64, transaction_id: u64, page_id: u64, value: u8) -> storage.wal_codec.Record {
+    storage.wal_codec.Record {
+        lsn,
+        transaction_id,
+        kind: .PageImage { page_id, image: image_bytes(value) },
+    }
+}
+
+fn terminal(lsn: u64, transaction_id: u64, abort: bool) -> storage.wal_codec.Record {
+    storage.wal_codec.Record {
+        lsn,
+        transaction_id,
+        kind: if abort { .Abort } else { .Commit },
+    }
+}
+
+fn stream(records: [storage.wal_codec.Record]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    for record in records {
+        let .Ok(encoded) = storage.wal_codec.encode(record.clone()) else { assert false }
+        bytes.push_bytes(encoded)
+    }
+    bytes.into_vec()
+}
+
+fn join(left: [u8], right: [u8]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(left.len() + right.len())
+    bytes.push_bytes(left)
+    bytes.push_bytes(right)
+    bytes.into_vec()
+}
+
+fn replace_byte(input: [u8], at: u64, value: u8) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(input.len())
+    bytes.push_bytes(input[..at])
+    bytes.push_byte(value)
+    bytes.push_bytes(input[at + 1..])
+    bytes.into_vec()
+}
+
+test "empty certified prefix is valid and reports only suffix length" {
+    let empty = storage.wal_scan.scan([], 0)
+    assert match empty {
+        .Ok(result) => result.committed_images.is_empty() &&
+            result.last_terminal_lsn.is_none() &&
+            result.max_transaction_id == 0 &&
+            result.trailing_byte_count == 0
+        _ => false,
+    }
+
+    let with_suffix = storage.wal_scan.scan(b"unscanned", 0)
+    assert match with_suffix {
+        .Ok(result) => result.committed_images.is_empty() &&
+            result.last_terminal_lsn.is_none() &&
+            result.max_transaction_id == 0 &&
+            result.trailing_byte_count == 9
+        _ => false,
+    }
+}
+
+test "validates the exact required end and ignores invalid suffix bytes" {
+    let prefix = stream([page(1, 3, 10, 0x31), terminal(2, 3, false)])
+    let input = join(prefix, b"\x00broken suffix")
+    let .Ok(scanned) = storage.wal_scan.scan(input, prefix.len()) else { assert false }
+    let .Ok(only_prefix) = storage.wal_scan.scan(prefix, prefix.len()) else { assert false }
+
+    assert scanned.committed_images == only_prefix.committed_images
+    assert scanned.last_terminal_lsn == only_prefix.last_terminal_lsn
+    assert scanned.max_transaction_id == only_prefix.max_transaction_id
+    assert scanned.trailing_byte_count == 14
+}
+
+test "rejects missing required bytes and input above one mebibyte" {
+    assert match storage.wal_scan.scan(b"abc", 4) {
+        .Err(.RequiredEndBeyondInput { required_end: 4, input_length: 3 }) => true
+        _ => false,
+    }
+    assert match storage.wal_scan.scan([], std.u64.MAX) {
+        .Err(.RequiredEndBeyondInput { required_end, input_length: 0 }) =>
+            required_end == std.u64.MAX
+        _ => false,
+    }
+
+    let oversized: Vec<u8> = []
+    for _ in 0..(storage.wal_scan.MAX_INPUT_BYTES + 1) { oversized.push(0) }
+    assert match storage.wal_scan.scan(oversized, 0) {
+        .Err(.InputTooLarge { actual, maximum }) =>
+            actual == storage.wal_scan.MAX_INPUT_BYTES + 1 &&
+            maximum == storage.wal_scan.MAX_INPUT_BYTES
+        _ => false,
+    }
+}
+
+test "every byte boundary is either empty, complete, partial, or unterminated" {
+    let wal = stream([page(1, 1, 9, 0x51), terminal(2, 1, false)])
+    let page_end = storage.wal_codec.PAGE_IMAGE_RECORD_BYTES.to_u64()
+    for required_end in 0..=wal.len() {
+        let scanned = storage.wal_scan.scan(wal.clone(), required_end)
+        if required_end == 0 || required_end == wal.len() {
+            assert scanned.is_ok()
+        } else if required_end == page_end {
+            assert match scanned {
+                .Err(.UnterminatedTransaction { transaction_id: 1 }) => true
+                _ => false,
+            }
+        } else {
+            assert match scanned {
+                .Err(.PartialRecord { .. }) => true
+                _ => false,
+            }
+        }
+    }
+}
+
+test "commits preserve WAL order while abort images are omitted" {
+    let wal = stream([
+        page(1, 4, 7, 0x11),
+        page(2, 4, 8, 0x12),
+        terminal(3, 4, false),
+        page(4, 8, 7, 0x21),
+        terminal(5, 8, true),
+        page(6, 20, 7, 0x31),
+        terminal(7, 20, false),
+        page(8, 30, 9, 0x41),
+        terminal(9, 30, true),
+    ])
+    let .Ok(result) = storage.wal_scan.scan(wal.clone(), wal.len()) else { assert false }
+    assert result.committed_images.len() == 3
+    assert result.committed_images[0].transaction_id == 4
+    assert result.committed_images[0].page_id == 7
+    assert result.committed_images[0].image_lsn == 1
+    assert result.committed_images[0].image[0] == 0x11
+    assert result.committed_images[1].transaction_id == 4
+    assert result.committed_images[1].page_id == 8
+    assert result.committed_images[1].image_lsn == 2
+    assert result.committed_images[2].transaction_id == 20
+    assert result.committed_images[2].page_id == 7
+    assert result.committed_images[2].image_lsn == 6
+    assert result.committed_images[2].image[0] == 0x31
+    assert result.last_terminal_lsn == .Some(9)
+    assert result.max_transaction_id == 30
+}
+
+test "rejects valid CRC records with gaps and invalid transaction sequences" {
+    let lsn_gap = stream([page(1, 1, 2, 0x20), terminal(3, 1, false)])
+    assert match storage.wal_scan.scan(lsn_gap.clone(), lsn_gap.len()) {
+        .Err(.LsnGap { expected: 2, found: 3, .. }) => true
+        _ => false,
+    }
+
+    let wrong_terminal = stream([page(1, 5, 2, 0x20), terminal(2, 6, false)])
+    assert match storage.wal_scan.scan(wrong_terminal.clone(), wrong_terminal.len()) {
+        .Err(.WrongTransaction { expected: 5, found: 6, .. }) => true
+        _ => false,
+    }
+
+    let interleaved = stream([page(1, 5, 2, 0x20), page(2, 6, 3, 0x30)])
+    assert match storage.wal_scan.scan(interleaved.clone(), interleaved.len()) {
+        .Err(.WrongTransaction { expected: 5, found: 6, .. }) => true
+        _ => false,
+    }
+
+    let duplicate = stream([
+        page(1, 5, 2, 0x20), page(2, 5, 2, 0x30), terminal(3, 5, false),
+    ])
+    assert match storage.wal_scan.scan(duplicate, duplicate.len()) {
+        .Err(.DuplicatePage { transaction_id: 5, page_id: 2, .. }) => true
+        _ => false,
+    }
+
+    let stray = stream([terminal(1, 2, false)])
+    assert match storage.wal_scan.scan(stray, stray.len()) {
+        .Err(.StrayTerminal { transaction_id: 2, .. }) => true
+        _ => false,
+    }
+
+    let reused_id = stream([
+        page(1, 2, 2, 0x20), terminal(2, 2, false),
+        page(3, 2, 3, 0x30), terminal(4, 2, false),
+    ])
+    assert match storage.wal_scan.scan(reused_id, reused_id.len()) {
+        .Err(.TransactionIdNotIncreasing { previous: 2, found: 2, .. }) => true
+        _ => false,
+    }
+
+    let decreasing_id = stream([
+        page(1, 5, 2, 0x20), terminal(2, 5, false),
+        page(3, 4, 3, 0x30), terminal(4, 4, false),
+    ])
+    assert match storage.wal_scan.scan(decreasing_id.clone(), decreasing_id.len()) {
+        .Err(.TransactionIdNotIncreasing { previous: 5, found: 4, .. }) => true
+        _ => false,
+    }
+}
+
+test "rejects a partial record, unterminated transaction, and corrupted checksum" {
+    let complete_page = stream([page(1, 2, 8, 0x44)])
+    assert match storage.wal_scan.scan(complete_page.clone(), complete_page.len()) {
+        .Err(.UnterminatedTransaction { transaction_id: 2 }) => true
+        _ => false,
+    }
+
+    let partial = stream([page(1, 2, 8, 0x44), terminal(2, 2, false)])
+    assert match storage.wal_scan.scan(partial[..64], 64) {
+        .Err(.PartialRecord { offset: 0, .. }) => true
+        _ => false,
+    }
+
+    let valid = stream([page(1, 2, 8, 0x44), terminal(2, 2, false)])
+    let corrupted = replace_byte(valid, 36, 0x45)
+    assert match storage.wal_scan.scan(corrupted, 4_168) {
+        .Err(.RecordDecode { error: .ChecksumMismatch { .. }, .. }) => true
+        _ => false,
+    }
+}
+
+test "rejects noncontiguous high LSN and maximum transaction ID reuse" {
+    let high_lsn = stream([page(std.u64.MAX, 1, 2, 0x20), terminal(std.u64.MAX, 1, false)])
+    assert match storage.wal_scan.scan(high_lsn.clone(), high_lsn.len()) {
+        .Err(.LsnGap { expected: 1, found, .. }) => found == std.u64.MAX
+        _ => false,
+    }
+
+    let max_transaction = stream([page(1, std.u64.MAX, 2, 0x20), terminal(2, std.u64.MAX, false)])
+    assert storage.wal_scan.scan(max_transaction.clone(), max_transaction.len()).is_ok()
+
+    let reused_max = stream([
+        page(1, std.u64.MAX, 2, 0x20), terminal(2, std.u64.MAX, false),
+        page(3, std.u64.MAX, 3, 0x30), terminal(4, std.u64.MAX, true),
+    ])
+    assert match storage.wal_scan.scan(reused_max.clone(), reused_max.len()) {
+        .Err(.TransactionIdNotIncreasing { previous, found, .. }) =>
+            previous == std.u64.MAX && found == std.u64.MAX
+        _ => false,
+    }
+}
+
+test "repeated scans return the same committed result" {
+    let wal = stream([
+        page(1, 3, 6, 0x61), terminal(2, 3, false),
+        page(3, 9, 6, 0x62), terminal(4, 9, false),
+    ])
+    let .Ok(first) = storage.wal_scan.scan(wal.clone(), wal.len()) else { assert false }
+    let .Ok(second) = storage.wal_scan.scan(wal.clone(), wal.len()) else { assert false }
+    assert first == second
+    assert first.committed_images.len() == 2
+    assert first.committed_images[0].page_id == first.committed_images[1].page_id
+    assert first.max_transaction_id == 9
+    assert first.last_terminal_lsn == .Some(4)
+}
