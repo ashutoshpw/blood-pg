@@ -5,6 +5,8 @@ Status: the default synced dirty-repair, explicit commit-stop,
 bounded guest-to-guest SQL restarts with Blood 0.0.26 built for
 `BLOOD_CPU=generic`, QEMU 6.2 TCG, Ubuntu's 5.15.0-198 guest kernel, and private
 64 MiB ext4 images. The interrupt schedules used the hash-pinned staged probe.
+The paired COMMIT runs listed below were rerun after the byte-exact stop-marker
+correction documented below.
 The earlier default-build failure remains recorded below; these results do
 not identify its cause.
 
@@ -185,6 +187,30 @@ published native reference
 `0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`.
 The initial measurement is recorded evidence only; these runs make no repair
 or host-cache survival claim.
+
+## Stop-marker regression correction
+
+Review of PR #102 found that the first guest implementation compared captured
+stderr through shell command substitution. BusyBox `sh` discards NUL bytes in
+that substitution, so a same-length stop marker whose final newline had been
+replaced with NUL still compared equal; the byte-count check did not catch it.
+The first full-system `after_marker_sync` pass therefore did not prove the
+marker bytes were exact.
+
+The repair and COMMIT interruption paths now share `confirm_stopped_probe`
+for the bounded `/proc` PID state checks and `verify_stop_marker` for the
+marker. That verifier creates the expected bytes with BusyBox `printf`, checks
+the exact size, and uses BusyBox `cmp -s` for the byte comparison. The paths
+retain their distinct stdout requirements: zero bytes during interrupted
+repair, and a bounded captured prefix that the controller parses as exactly
+six operation responses during COMMIT. All recovery schedules that measure
+before and after each of two reopens now share one shell case branch.
+
+The focused regression writes the expected marker with its final newline,
+confirms BusyBox `cmp` accepts it, replaces only that byte with NUL, confirms
+the legacy command-substitution comparison still returns success, and requires
+`cmp` to return mismatch. Both full-system COMMIT events and `scripts/check`
+were rerun after this correction.
 
 ## Clean native references
 
@@ -638,7 +664,7 @@ license is asserted here because this checkout has no project `LICENSE`,
   `0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`.
 - The controller rejected a controlled stable-but-wrong repair digest and
   retained its private disk, stage, ledger, serial, and stderr evidence.
-- Twenty-one focused `tests/guest_restart/test_controller.py` tests passed,
+- Twenty-two focused `tests/guest_restart/test_controller.py` tests passed,
   including invalid or incomplete COMMIT, wrong recovery images, dirty and
   intermediate image controls, malformed or output-bearing stop reports,
   exact pre-marker and post-sync stop controls, six-response negative controls,
@@ -647,7 +673,7 @@ license is asserted here because this checkout has no project `LICENSE`,
   the task branch. Blood passed 222/222, the process-ledger suite passed 44/44,
   offline oracle checks passed 12 fixtures, 3 extended exchanges, 20
   transaction queries and 44 protocol regressions, and benchmark contracts
-  passed 31/31. The guest-restart suite passed 21/21. Linux interruption
+  passed 31/31. The guest-restart suite passed 22/22. Linux interruption
   smoke passed all 18 staged stops. `PG_BIN` was unset, so live PostgreSQL
   checks did not run.
 

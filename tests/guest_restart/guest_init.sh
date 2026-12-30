@@ -55,6 +55,37 @@ run_probe() {
     [ "$status" -eq 0 ] || fail "probe-$name-exit-$status"
 }
 
+confirm_stopped_probe() {
+    probe_pid=$1
+    probe_label=$2
+    attempt=0
+    state=
+    while [ "$attempt" -lt 30 ]; do
+        [ -r "/proc/$probe_pid/status" ] || fail "$probe_label-probe-exited-before-stop"
+        state=$(/bin/busybox awk '/^State:/ { print $2; exit }' "/proc/$probe_pid/status") || fail "$probe_label-probe-state"
+        [ "$state" = T ] && break
+        /bin/busybox sleep 1 || fail "$probe_label-probe-wait"
+        attempt=$((attempt + 1))
+    done
+    [ "$state" = T ] || fail "$probe_label-probe-did-not-stop"
+    /bin/busybox kill -0 "$probe_pid" || fail "$probe_label-probe-not-live"
+
+    state=$(/bin/busybox awk '/^State:/ { print $2; exit }' "/proc/$probe_pid/status") || fail "$probe_label-probe-final-state"
+    [ "$state" = T ] || fail "$probe_label-probe-resumed"
+}
+
+verify_stop_marker() {
+    marker_label=$1
+    expected_stop=$2
+    marker_file=$3
+    expected_file=/tmp/expected-stop-marker
+    /bin/busybox printf '%s\n' "$expected_stop" > "$expected_file" || fail "$marker_label-expected-stop-marker-write"
+    expected_bytes=$(/bin/busybox wc -c < "$expected_file" | /bin/busybox tr -d '[:space:]') || fail "$marker_label-expected-stop-marker-size"
+    stderr_bytes=$(/bin/busybox wc -c < "$marker_file" | /bin/busybox tr -d '[:space:]') || fail "$marker_label-stop-marker-size"
+    [ "$stderr_bytes" = "$expected_bytes" ] || fail "$marker_label-stop-marker-size"
+    /bin/busybox cmp -s "$marker_file" "$expected_file" || fail "$marker_label-stop-marker-mismatch"
+}
+
 run_repair_interrupt() {
     name=$1
     printf 'BPG:INTERRUPT-BEGIN:%s\n' "$name"
@@ -64,26 +95,10 @@ run_repair_interrupt() {
     /probe reopen /mnt/db/runtime after_repair_write \
         < /tmp/probe-input > /tmp/probe-output 2> /tmp/probe-stderr &
     probe_pid=$!
-    attempt=0
-    state=
-    while [ "$attempt" -lt 30 ]; do
-        [ -r "/proc/$probe_pid/status" ] || fail interrupt-probe-exited-before-stop
-        state=$(/bin/busybox awk '/^State:/ { print $2; exit }' "/proc/$probe_pid/status") || fail interrupt-probe-state
-        [ "$state" = T ] && break
-        /bin/busybox sleep 1 || fail interrupt-probe-wait
-        attempt=$((attempt + 1))
-    done
-    [ "$state" = T ] || fail interrupt-probe-did-not-stop
-    /bin/busybox kill -0 "$probe_pid" || fail interrupt-probe-not-live
-
-    state=$(/bin/busybox awk '/^State:/ { print $2; exit }' "/proc/$probe_pid/status") || fail interrupt-probe-final-state
-    [ "$state" = T ] || fail interrupt-probe-resumed
+    confirm_stopped_probe "$probe_pid" interrupt
     stdout_bytes=$(/bin/busybox wc -c < /tmp/probe-output | /bin/busybox tr -d '[:space:]') || fail interrupt-stdout-size
     [ "$stdout_bytes" = 0 ] || fail interrupt-probe-emitted-sql
-    stderr_bytes=$(/bin/busybox wc -c < /tmp/probe-stderr | /bin/busybox tr -d '[:space:]') || fail interrupt-stderr-size
-    [ "$stderr_bytes" = 24 ] || fail interrupt-stop-marker-size
-    stop_text=$(/bin/busybox cat /tmp/probe-stderr) || fail interrupt-stop-marker-read
-    [ "$stop_text" = 'STOP after_repair_write' ] || fail interrupt-stop-marker-mismatch
+    verify_stop_marker interrupt 'STOP after_repair_write' /tmp/probe-stderr
     printf 'BPG:INTERRUPT-STOPPED:after_repair_write:pid=%s:state=%s:stdout=%s:stderr=%s\n' \
         "$probe_pid" "$state" "$stdout_bytes" "$stderr_bytes"
 }
@@ -101,26 +116,11 @@ run_commit_interrupt() {
     /probe fresh /mnt/db/runtime "$event" \
         < /tmp/probe-input > /tmp/probe-output 2> /tmp/probe-stderr &
     probe_pid=$!
-    attempt=0
-    state=
-    while [ "$attempt" -lt 30 ]; do
-        [ -r "/proc/$probe_pid/status" ] || fail commit-probe-exited-before-stop
-        state=$(/bin/busybox awk '/^State:/ { print $2; exit }' "/proc/$probe_pid/status") || fail commit-probe-state
-        [ "$state" = T ] && break
-        /bin/busybox sleep 1 || fail commit-probe-wait
-        attempt=$((attempt + 1))
-    done
-    [ "$state" = T ] || fail commit-probe-did-not-stop
-    /bin/busybox kill -0 "$probe_pid" || fail commit-probe-not-live
-
-    state=$(/bin/busybox awk '/^State:/ { print $2; exit }' "/proc/$probe_pid/status") || fail commit-probe-final-state
-    [ "$state" = T ] || fail commit-probe-resumed
+    confirm_stopped_probe "$probe_pid" commit
     stdout_bytes=$(/bin/busybox wc -c < /tmp/probe-output | /bin/busybox tr -d '[:space:]') || fail commit-stdout-size
     [ "$stdout_bytes" -le 393216 ] || fail commit-output-exceeds-six-response-bound
-    stderr_bytes=$(/bin/busybox wc -c < /tmp/probe-stderr | /bin/busybox tr -d '[:space:]') || fail commit-stderr-size
     expected_stop="STOP $event"
-    stop_text=$(/bin/busybox cat /tmp/probe-stderr) || fail commit-stop-marker-read
-    [ "$stop_text" = "$expected_stop" ] || fail commit-stop-marker-mismatch
+    verify_stop_marker commit "$expected_stop" /tmp/probe-stderr
     /bin/busybox cat /tmp/probe-output || fail commit-prefix-copy
     printf 'BPG:COMMIT-STOPPED:%s:pid=%s:state=%s:stdout=%s:stderr=%s\n' \
         "$event" "$probe_pid" "$state" "$stdout_bytes" "$stderr_bytes"
@@ -154,7 +154,7 @@ case "$stage:$schedule" in
         /bin/busybox mkdir -m 0700 /mnt/db/runtime || fail make-root
         run_commit_interrupt "$event"
         ;;
-    verify:synced-dirty-repair|verify:recovery-write-interrupt)
+    verify:synced-dirty-repair|verify:recovery-write-interrupt|verify:commit-interrupt)
         [ -d /mnt/db/runtime/database ] || fail missing-recovery-root
         measure_data before
         run_probe reopen1 reopen
@@ -165,15 +165,6 @@ case "$stage:$schedule" in
         ;;
     verify:commit-stop)
         [ -d /mnt/db/runtime/database ] || fail missing-recovery-root
-        run_probe reopen1 reopen
-        measure_data after1
-        run_probe reopen2 reopen
-        measure_data after2
-        printf 'BPG:PHASE-COMPLETE:verify\n'
-        ;;
-    verify:commit-interrupt)
-        [ -d /mnt/db/runtime/database ] || fail missing-recovery-root
-        measure_data before
         run_probe reopen1 reopen
         measure_data after1
         run_probe reopen2 reopen

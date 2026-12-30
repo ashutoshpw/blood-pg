@@ -3,7 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import struct
+import subprocess
 import tempfile
 import unittest
 
@@ -44,6 +46,65 @@ def commit_stop_line(event: str, prefix: bytes | None = None) -> bytes:
 
 
 class GuestRestartControllerTests(unittest.TestCase):
+    def test_busybox_cmp_rejects_nul_instead_of_stop_marker_newline(self) -> None:
+        busybox = shutil.which("busybox")
+        if busybox is None:
+            self.skipTest("BusyBox is unavailable for the guest marker regression")
+        expected_stop = "STOP after_marker_sync"
+        with tempfile.TemporaryDirectory() as temporary:
+            expected_file = Path(temporary) / "expected-stop"
+            marker_file = Path(temporary) / "probe-stderr"
+            generated = subprocess.run(
+                [
+                    busybox,
+                    "sh",
+                    "-c",
+                    'printf "%s\\n" "$1" > "$2"',
+                    "marker",
+                    expected_stop,
+                    str(expected_file),
+                ],
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+            self.assertEqual(generated.returncode, 0, generated.stderr)
+            expected_bytes = f"{expected_stop}\n".encode("ascii")
+            self.assertEqual(expected_file.read_bytes(), expected_bytes)
+
+            marker_file.write_bytes(expected_bytes)
+            exact = subprocess.run(
+                [busybox, "cmp", "-s", str(marker_file), str(expected_file)],
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+            self.assertEqual(exact.returncode, 0, exact.stderr)
+
+            marker_file.write_bytes(expected_bytes[:-1] + b"\0")
+            legacy = subprocess.run(
+                [
+                    busybox,
+                    "sh",
+                    "-c",
+                    'observed=$("$0" cat "$1"); [ "$observed" = "$2" ]',
+                    busybox,
+                    str(marker_file),
+                    expected_stop,
+                ],
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+            self.assertEqual(legacy.returncode, 0, legacy.stderr)
+            rejected = subprocess.run(
+                [busybox, "cmp", "-s", str(marker_file), str(expected_file)],
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+            self.assertEqual(rejected.returncode, 1, rejected.stderr)
+
     def test_commit_interrupt_accepts_exact_pre_marker_and_post_sync_stops(self) -> None:
         for event in guest_restart.COMMIT_INTERRUPT_EVENTS:
             with self.subTest(event=event):
@@ -479,16 +540,25 @@ class GuestRestartControllerTests(unittest.TestCase):
             commit_interrupted_verify.index("run_probe reopen1"),
             commit_interrupted_verify.index("run_probe reopen2"),
         )
-        self.assertNotIn("sync", commit_interrupted_verify)
+        self.assertNotIn("/bin/busybox sync", commit_interrupted_verify)
         commit_function = init.split("run_commit_interrupt() {", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn("/proc/$probe_pid/status", commit_function)
-        self.assertIn('[ "$state" = T ]', commit_function)
+        self.assertIn('confirm_stopped_probe "$probe_pid" commit', commit_function)
         self.assertIn("/tmp/probe-output", commit_function)
         self.assertIn("/tmp/probe-stderr", commit_function)
         self.assertLess(
-            commit_function.rindex('[ "$state" = T ]'),
+            commit_function.index("verify_stop_marker commit"),
             commit_function.index("cat /tmp/probe-output"),
         )
+        repair_function = init.split("run_repair_interrupt() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn('confirm_stopped_probe "$probe_pid" interrupt', repair_function)
+        self.assertIn("verify_stop_marker interrupt", repair_function)
+        stopped_helper = init.split("confirm_stopped_probe() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn('/proc/$probe_pid/status', stopped_helper)
+        self.assertIn('[ "$state" = T ]', stopped_helper)
+        marker_helper = init.split("verify_stop_marker() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("/bin/busybox printf '%s\\n'", marker_helper)
+        self.assertIn('/bin/busybox cmp -s "$marker_file" "$expected_file"', marker_helper)
+        self.assertNotIn("stop_text=$(", marker_helper)
         run_probe = init.split("run_probe() {", 1)[1].split("\n}\n", 1)[0]
         self.assertIn('if [ "$keep_input" = no ]; then', run_probe)
         self.assertIn("rm -f /tmp/probe-input", run_probe)
@@ -510,8 +580,7 @@ class GuestRestartControllerTests(unittest.TestCase):
         self.assertNotIn("sync", interrupt_stage)
         interrupt_function = init.split("run_repair_interrupt() {", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("/probe reopen /mnt/db/runtime after_repair_write", interrupt_function)
-        self.assertIn("/proc/$probe_pid/status", interrupt_function)
-        self.assertIn('[ "$state" = T ]', interrupt_function)
+        self.assertIn('confirm_stopped_probe "$probe_pid" interrupt', interrupt_function)
         self.assertIn("/tmp/probe-output", interrupt_function)
         self.assertIn("[ \"$stdout_bytes\" = 0 ]", interrupt_function)
         self.assertIn("/tmp/probe-stderr", interrupt_function)
@@ -524,6 +593,7 @@ class GuestRestartControllerTests(unittest.TestCase):
         interrupted_verify = branch("verify:recovery-write-interrupt")
         default_verify = branch("verify:synced-dirty-repair")
         self.assertEqual(default_verify, interrupted_verify)
+        self.assertEqual(default_verify, commit_interrupted_verify)
         self.assertLess(default_verify.index("measure_data before"), default_verify.index("run_probe reopen1"))
         self.assertLess(default_verify.index("run_probe reopen1"), default_verify.index("measure_data after1"))
         self.assertLess(default_verify.index("run_probe reopen2"), default_verify.index("measure_data after2"))
