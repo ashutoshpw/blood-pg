@@ -16,9 +16,9 @@
   },
   "cases": [
     {
-      "id": "typed-row-description-and-null",
+      "id": "typed-row-description-empty-text-and-null",
       "kind": "positive",
-      "sql": "SELECT 180006::int4 AS answer, 'blood'::text AS label, NULL::text AS absent",
+      "sql": "SELECT 180006::int4 AS answer, 'blood'::text AS label, ''::text AS empty_text, NULL::text AS absent",
       "expected": {
         "command": "SELECT 1",
         "descriptor": [
@@ -41,6 +41,15 @@
             "format_code": 0
           },
           {
+            "name": "empty_text",
+            "table_oid": 0,
+            "attribute_number": 0,
+            "type_oid": 25,
+            "type_size": -1,
+            "type_modifier": -1,
+            "format_code": 0
+          },
+          {
             "name": "absent",
             "table_oid": 0,
             "attribute_number": 0,
@@ -50,9 +59,13 @@
             "format_code": 0
           }
         ],
-        "rows": [["180006", "blood", null]],
+        "rows": [["180006", "blood", "", null]],
         "error": null,
-        "notices": []
+        "notices": [],
+        "protocol": {
+          "message_kinds": ["T", "D", "C", "Z"],
+          "ready_status": "I"
+        }
       }
     },
     {
@@ -72,7 +85,11 @@
           "line": "870",
           "routine": "int4div"
         },
-        "notices": []
+        "notices": [],
+        "protocol": {
+          "message_kinds": ["E", "Z"],
+          "ready_status": "I"
+        }
       }
     },
     {
@@ -93,7 +110,11 @@
           "line": "3854",
           "routine": "errorMissingColumn"
         },
-        "notices": []
+        "notices": [],
+        "protocol": {
+          "message_kinds": ["E", "Z"],
+          "ready_status": "I"
+        }
       }
     }
   ]
