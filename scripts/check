@@ -17,6 +17,8 @@ tests/oracle/check
 python3 -m unittest discover -s tests/transaction
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+"$blood" build int4_probe.transaction.main -o "$tmp/transaction-probe"
+python3 tests/transaction/run_candidate.py "$tmp/transaction-probe"
 "$blood" build int4_probe.main -o "$tmp/int4-probe"
 python3 tests/int4/check.py "$tmp/int4-probe"
 "$blood" build int4_probe.socket.main -o "$tmp/socket-probe"

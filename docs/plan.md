@@ -161,3 +161,22 @@ the planner, exercise interrupted writes and repeated repairs against the
 independent ledger, and supply actual BloodPG responses for the 20-query
 trace. The synthetic comparator tests establish no transaction execution or
 durability guarantee.
+
+### M3 integration at 1f9ecd4
+
+- [#43](https://github.com/ashutoshpw/blood-pg/pull/43) validates published WAL
+  boundaries. [#44](https://github.com/ashutoshpw/blood-pg/pull/44) applies the
+  checked plan to a simulated 65,536-byte file. Tests reopen the file after
+  interrupted repairs and compare stable bytes and decoded rows. The tests
+  construct control slots directly and do not establish writer ordering.
+- [#45](https://github.com/ashutoshpw/blood-pg/pull/45) adds the
+  [in-memory executor](compatibility.md#m3-in-memory-transaction-replay).
+  At `1f9ecd42fac183a64ede9a15c1aa37a98c6f860c`, a separate candidate run
+  matched all 20 responses. The live gate passed 175 Blood tests, 44 oracle
+  checks, the PostgreSQL 18.6 trace, client checks, 13 synthetic comparator
+  tests and 31 benchmark contract checks. The shared gate now builds and
+  runs the candidate in both offline and live modes.
+
+M3 remains open. Next verify actual publication and interrupted repair together
+against an independent acknowledgment ledger, then connect staged SQL changes
+to that path. Real filesystem crash tests remain separate.

@@ -13,6 +13,22 @@ reference. Both clients used protocol 3.0. The Blood client covered one simple
 Standalone server checks remain pending. No general prepared statement lifetime,
 parameter values, binary results or explicit transaction behavior is covered.
 
+## M3 in-memory transaction replay
+
+At `1f9ecd4`, the [Blood stdio executor](../src/session/transaction.md) produced
+20/20 matching simple Query responses with zero skips against the PostgreSQL
+18.6 capture. This is L1 evidence for one session with two-int4 tables, DDL and
+DML, commit, rollback, missing relations and failed-block recovery. The
+[comparator](../tests/transaction/README.md) maps one consistent table OID in
+five named queries and removes only PostgreSQL source fields F, L and R from
+expected errors. All other frame bytes must match.
+
+Idle COMMIT and ROLLBACK and attempts to define system columns return typed
+rejections. PostgreSQL warnings and errors for those cases remain unsupported.
+The executor runs in memory without WAL, concurrent sessions or a listener.
+The separate simulated recovery checks provide no persistence guarantee for
+these queries.
+
 ## Planned server checks
 
 The table below records the M1 starting point. For M2 the test harness supplies a private
