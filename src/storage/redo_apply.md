@@ -1,15 +1,20 @@
 # Bounded derived-data recovery
 
-`storage.redo_apply.recover` repairs one fixed in-memory data file from the
-reopened stable control and WAL byte images. It validates the full published
-prefix with `storage.wal_control.validate`, then builds the entire checked
-repair plan with `storage.redo_plan.build`, before it writes any data byte.
-Control or WAL validation errors and invalid required page/catalog/heap images
-leave the data file unchanged.
+`storage.redo_apply.prepare` validates the full published prefix with
+`storage.wal_control.validate`, then builds the entire checked repair plan with
+`storage.redo_plan.build` and constructs a complete canonical data image.
+`storage.redo_apply.recover` uses this same preparation before it checks the
+destination or writes any data byte. Control or WAL validation errors and
+invalid required page/catalog/heap images leave the data file unchanged.
 
 ## Local API
 
 ```blood
+storage.redo_apply.prepare(
+    control: [u8],
+    wal: [u8],
+) -> Result<storage.redo_apply.PreparedRepair, storage.redo_apply.Error>
+
 storage.redo_apply.recover(
     control: [u8],
     wal: [u8],
@@ -19,13 +24,20 @@ storage.redo_apply.recover(
 ) -> Result<storage.redo_apply.Recovery, storage.redo_apply.Error>
 ```
 
+`PreparedRepair` contains a 65,536-byte image, the certified WAL end, the
+published slot count and the number of occupied pages repaired. The image is
+available as an immutable slice through `PreparedRepair.data_image()`. Only
+`prepare` can construct the type; callers cannot supply or replace image bytes.
+It performs no file operation and returns no completion receipt. `recover`
+returns `Recovery` only after all image bytes are written and `File.sync`
+succeeds.
+
 The caller supplies control and WAL bytes read from the stable contents after
 reopening those files. The derived data file must have exactly 65,536 bytes of
 capacity, volatile content and stable content. Recovery never reads or trusts
-those existing contents. It builds 16 page positions at `page_id * 4,096`,
-copies the latest committed image into each occupied position, and leaves each
-unoccupied position as canonical zero bytes. It writes the full 65,536-byte
-result and returns success only after `File.sync` succeeds.
+those existing contents. Preparation builds 16 page positions at
+`page_id * 4,096`, copies the latest committed image into each occupied
+position, and leaves each unoccupied position as canonical zero bytes.
 
 The result reports the certified WAL end, published slot count and number of
 occupied pages repaired. The control validator excludes an unpublished suffix
@@ -52,9 +64,12 @@ Recovery performs no control publication, acknowledgment, SQL, or ledger work.
 the merged BloodPG codecs. It publishes three control slots through
 `wal_control.prepare_next`: catalog plus heap commit, heap update commit, and
 heap update abort. It appends a fourth complete commit without publishing it.
-Recovery is compared against all 65,536 expected data bytes after reopen,
-including zeroed empty page positions; the repaired catalog and heap are also
-decoded and the resulting row checked.
+Preparation is compared byte-for-byte with both the fixture's full expected
+image and the applied, reopened recovery image. The test checks the heap page
+LSN to exclude the aborted and unpublished tail images and checks every unused
+page byte is zero. It also checks malformed control/WAL prefixes and invalid
+required page images fail preparation. Applied recovery decodes the resulting
+catalog and heap and checks the recovered row.
 
 The tests cover short writes, zero progress, EIO, ENOSPC, partial failed-sync
 persistence, complete persistence reported as failed, repeated crash/reopen
@@ -73,11 +88,12 @@ BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 PG_BIN=/tmp/bpg-ref/pg/bin s
 
 Executed on 2026-12-30 with Blood 0.0.26 (`#9278c48e`, store
 `#33f2e756`) and PostgreSQL 18.6 (`180006`). Uncached `blood check` passed;
-normal and release suites each passed 168/168 tests. The full `scripts/check`
-passed 168 Blood tests, 44 oracle regressions, 12 live PostgreSQL fixtures,
-20 transaction queries, 3 extended exchanges, both Blood client checks, 11
-client peer regressions and 31 benchmark contract checks. The disposable
-PostgreSQL cluster was stopped and removed. No performance trial ran.
+normal and release suites each passed 219/219 tests. The full `scripts/check`
+passed 219 Blood tests, the Linux lock preflight, 44 oracle regressions, 13
+transaction tests, 12 live PostgreSQL fixtures, 20 transaction response
+streams, 3 extended exchanges, 11 client peer regressions and 31 benchmark
+contract checks. The disposable PostgreSQL cluster was stopped and removed.
+No performance trial ran.
 
 ## Assumptions, limits, and provenance
 

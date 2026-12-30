@@ -30,10 +30,50 @@ pub enum Error {
 }
 
 @derive(Eq)
+pub struct PreparedRepair {
+    /// Canonical full 65,536-byte image built only from the validated prefix.
+    data_image: Vec<u8>
+    pub certified_end: u64
+    pub published_slot_count: u64
+    pub repaired_page_count: u64
+}
+
+/// Read the immutable bytes built by `prepare` without exposing a constructor
+/// or mutable image input to future recovery callers.
+pub fn PreparedRepair.data_image(repair: PreparedRepair) -> [u8] {
+    repair.data_image.view_of()
+}
+
+@derive(Eq)
 pub struct Recovery {
     pub certified_end: u64
     pub published_slot_count: u64
     pub repaired_page_count: u64
+}
+
+/// Validate the published control/WAL prefix and every committed redo image,
+/// then construct the complete fixed-size derived data image. This is pure:
+/// it performs no file I/O and returns no completion receipt.
+pub fn prepare(control: [u8], wal: [u8]) -> Result<PreparedRepair, Error> {
+    let validation = match storage.wal_control.validate(control, wal) {
+        .Ok(result) => result,
+        .Err(error) => return .Err(.ControlValidation { error }),
+    }
+    let certified_end = validation.certified_end
+    let published_slot_count = validation.published_slot_count
+    let plan = match storage.redo_plan.build(validation.scan) {
+        .Ok(result) => result,
+        .Err(error) => return .Err(.RedoPlanning { error }),
+    }
+
+    let repaired_page_count = plan.images.len()
+    let data_image = build_target(plan.images.view_of())
+    .Ok(PreparedRepair {
+        data_image,
+        certified_end,
+        published_slot_count,
+        repaired_page_count,
+    })
 }
 
 /// Rebuild the entire fixed data file from reopened, stable control and WAL
@@ -51,16 +91,13 @@ pub fn recover(
     write_modes: [storage.fault_file.WriteMode],
     sync_mode: SyncMode,
 ) -> Result<Recovery, Error> {
-    let validation = match storage.wal_control.validate(control, wal) {
+    let prepared = match prepare(control, wal) {
         .Ok(result) => result,
-        .Err(error) => return .Err(.ControlValidation { error }),
+        .Err(error) => return .Err(error),
     }
-    let certified_end = validation.certified_end
-    let published_slot_count = validation.published_slot_count
-    let plan = match storage.redo_plan.build(validation.scan) {
-        .Ok(result) => result,
-        .Err(error) => return .Err(.RedoPlanning { error }),
-    }
+    let certified_end = prepared.certified_end
+    let published_slot_count = prepared.published_slot_count
+    let repaired_page_count = prepared.repaired_page_count
 
     if data.is_fenced() { return .Err(.DataFileFenced) }
     if data.capacity() != DATA_FILE_BYTES ||
@@ -80,8 +117,7 @@ pub fn recover(
     }
     validate_sync_mode(sync_mode)?
 
-    let target = build_target(plan.images.view_of())
-    let repaired_page_count = plan.images.len()
+    let target = prepared.data_image
     let offset = 0u64
     let write_index = 0u64
     while offset < DATA_FILE_BYTES {
