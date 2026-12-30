@@ -187,8 +187,15 @@ to that path. Real filesystem crash tests remain separate.
 candidate comparison to CI. [#47](https://github.com/ashutoshpw/blood-pg/pull/47)
 added the single-writer simulator. At `f7b65f3f6afa63615a6d5053190ca3b52cdb6f35`,
 the live gate passed with 187 Blood tests and all 20 candidate responses.
-The [combined schedule](testing.md#publication-and-applied-recovery) now
-checks stable rows against an external test ledger after interrupted repairs.
+
+### M3 interrupted recovery at 1a2c2bd
+
+At `1a2c2bd33363dbf6b4ab423af9a99a0925476eee` in
+[#48](https://github.com/ashutoshpw/blood-pg/pull/48), the uncached release
+suite and offline and live checks each passed 188/188 Blood tests. One new
+test exercised all 18 [publication and repair schedules](testing.md#publication-and-applied-recovery).
+It compared stable rows with an independent acknowledgment ledger after
+repeated interruptions in the byte simulator.
 
 M3 remains open. Next stage SQL changes for publication, withhold success
 until the commit is eligible, and restore the session from repaired pages.
