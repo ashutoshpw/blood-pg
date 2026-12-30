@@ -1,0 +1,149 @@
+namespace storage.linux_repair
+
+/// A checked stage in real Linux data-file repair.
+@derive(Copy, Eq)
+pub enum Phase {
+    PlatformCheck
+    DestinationStat
+    DestinationKind
+    DestinationLength
+    ImageWrite
+    StableSync
+    Readback
+    Compare
+}
+
+/// An OS repair failure. `offset` is the first byte relevant to an I/O phase;
+/// it is zero for whole-file checks and the sync barrier.
+pub enum Error {
+    UnsupportedPlatform { phase: Phase }
+    Io { phase: Phase, offset: u64, errno: std.os.Errno }
+    InvalidDestinationKind { phase: Phase, actual: std.sys.FileKind }
+    InvalidDestinationLength { phase: Phase, expected: u64, actual: u64 }
+    WriteMadeNoProgress { phase: Phase, offset: u64 }
+    InvalidIoCount { phase: Phase, offset: u64, requested: u64, actual: u64 }
+    ReadbackUnexpectedEof { phase: Phase, offset: u64, expected: u64, actual: u64 }
+    ReadbackMismatch { phase: Phase, offset: u64, expected: u8, actual: u8 }
+    UnexpectedSyncStatus { phase: Phase, status: i32 }
+}
+
+/// A repair that was synced and compared byte-for-byte with a full readback.
+/// The returned bytes are suitable for the caller's later session restore.
+@derive(Eq)
+pub struct VerifiedRepair {
+    pub recovery: storage.redo_apply.Recovery
+    priv readback: Vec<u8>
+}
+
+/// Return the exact data bytes read after the stable sync and comparison.
+pub fn VerifiedRepair.readback(repair: VerifiedRepair) -> [u8] {
+    repair.readback.view_of()
+}
+
+/// Write a sealed, validated redo image to a borrowed Linux regular-file
+/// descriptor. The caller retains ownership of `data_fd` and of the lock.
+///
+/// This function checks the destination before the first write, writes the
+/// complete canonical image at explicit offsets, requests Linux `fsync(2)`,
+/// then reads back all bytes and compares them with the prepared image. Any
+/// error returns immediately; the caller must quarantine the recovery attempt
+/// and close the descriptor with its normal checked close path.
+pub fn apply(
+    data_fd: std.os.BorrowedFd,
+    prepared: storage.redo_apply.PreparedRepair,
+) -> Result<VerifiedRepair, Error> needs { std.os.Libc } {
+    if !std.os.linux() { return .Err(.UnsupportedPlatform { phase: .PlatformCheck }) }
+
+    let stat_result = try { data_fd.fstat()? }
+    let stat = match stat_result {
+        .Ok(value) => value,
+        .Err(errno) => return .Err(.Io { phase: .DestinationStat, offset: 0, errno }),
+    }
+    let metadata = std.sys.stat_meta(stat)
+    if metadata.kind != .File {
+        return .Err(.InvalidDestinationKind { phase: .DestinationKind, actual: metadata.kind })
+    }
+    if metadata.len != storage.redo_apply.DATA_FILE_BYTES {
+        return .Err(.InvalidDestinationLength {
+            phase: .DestinationLength,
+            expected: storage.redo_apply.DATA_FILE_BYTES,
+            actual: metadata.len,
+        })
+    }
+
+    let target = prepared.data_image()
+    let offset = 0u64
+    while offset < storage.redo_apply.DATA_FILE_BYTES {
+        let remaining = storage.redo_apply.DATA_FILE_BYTES - offset
+        let write_result = try { data_fd.pwrite(target[offset..], offset)? }
+        let written = match write_result {
+            .Ok(count) => count,
+            .Err(errno) => return .Err(.Io { phase: .ImageWrite, offset, errno }),
+        }
+        if written == 0 {
+            return .Err(.WriteMadeNoProgress { phase: .ImageWrite, offset })
+        }
+        if written > remaining {
+            return .Err(.InvalidIoCount {
+                phase: .ImageWrite,
+                offset,
+                requested: remaining,
+                actual: written,
+            })
+        }
+        offset += written
+    }
+
+    let sync_result = try { std.os.Libc.fsync(data_fd.raw_fd())? }
+    match sync_result {
+        .Err(errno) => return .Err(.Io { phase: .StableSync, offset: 0, errno }),
+        .Ok(status) => if status != 0 {
+            return .Err(.UnexpectedSyncStatus { phase: .StableSync, status })
+        },
+    }
+
+    let readback = std.bytes.Bytes.with_capacity(storage.redo_apply.DATA_FILE_BYTES)
+    let read_result = try {
+        std.bytes.Bytes.read_at(
+            mut readback,
+            data_fd.raw_fd(),
+            0,
+            storage.redo_apply.DATA_FILE_BYTES,
+        )?
+    }
+    let read = match read_result {
+        .Ok(count) => count,
+        .Err(errno) => return .Err(.Io { phase: .Readback, offset: readback.len(), errno }),
+    }
+    if read != storage.redo_apply.DATA_FILE_BYTES || readback.len() != storage.redo_apply.DATA_FILE_BYTES {
+        return .Err(.ReadbackUnexpectedEof {
+            phase: .Readback,
+            offset: read,
+            expected: storage.redo_apply.DATA_FILE_BYTES,
+            actual: read,
+        })
+    }
+
+    let observed = readback.view_of()
+    let compare_offset = 0u64
+    while compare_offset < storage.redo_apply.DATA_FILE_BYTES {
+        if target[compare_offset] != observed[compare_offset] {
+            return .Err(.ReadbackMismatch {
+                phase: .Compare,
+                offset: compare_offset,
+                expected: target[compare_offset],
+                actual: observed[compare_offset],
+            })
+        }
+        compare_offset += 1
+    }
+
+    .Ok(VerifiedRepair {
+        recovery: storage.redo_apply.Recovery {
+            certified_end: prepared.certified_end(),
+            published_slot_count: prepared.published_slot_count(),
+            repaired_page_count: prepared.repaired_page_count(),
+        },
+        readback: readback.into_vec(),
+    })
+}
