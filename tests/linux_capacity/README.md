@@ -96,8 +96,8 @@ Linux 5.15.0-198-generic x86_64, Python 3.14.5, Blood 0.0.26
   stopped at 1,046,136 / 1,048,576 WAL bytes, verified the deterministic
   typed `storage.int4_delta.Error`, and observed no file-byte or file-identity
   changes on overflow. The oversized-input and unchanged-update controls
-  passed. Total focused runtime was 12.351 seconds. The four update batches
-  took 0.933, 2.491, 3.979, and 4.740 seconds; the largest stdin stream was
+  passed. Total focused runtime was 11.569 seconds. The four update batches
+  took 0.832, 2.268, 3.759, and 4.490 seconds; the largest stdin stream was
   3,077 / 8,192 bytes.
 * `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check`
   passed: 222 Blood tests, 44 oracle regressions, 13 transaction comparator
