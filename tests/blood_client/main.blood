@@ -1,0 +1,462 @@
+namespace blood_client
+
+pub const PROTOCOL_3_0: u32 = 196_608
+pub const MAX_BACKEND_MESSAGE_LENGTH: u32 = 1_024
+pub const POLL_TIMEOUT_MS: i32 = 1_000
+const IO_CHUNK_BYTES: u64 = 256
+const SYNTHETIC_USER: str = "blood_client_smoke"
+const EXPECTED_SERVER_VERSION: str = "18.6"
+
+pub enum FrameDecode {
+    NeedMore { minimum: u64 }
+    InvalidLength { declared: u32 }
+    TrailingBytes { expected: u64, actual: u64 }
+    Message { tag: u8, payload: Vec<u8> }
+}
+
+pub enum SmokeError {
+    Usage { arguments: u64 }
+    InvalidFrameLength { declared: u32 }
+    TruncatedFrame { received: u64, expected: u64 }
+    Timeout
+    EmptyWrite
+    MalformedFrame
+    UnexpectedAuthentication
+    MalformedParameterStatus
+    DuplicateServerVersion
+    ServerVersionMismatch
+    MissingStartupState
+    MalformedBackendKeyData
+    StartupError
+    UnexpectedStartupMessage { tag: u8 }
+    UnexpectedQueryResponse { tag: u8 }
+    UnexpectedTerminateReply
+}
+
+struct BackendFrame {
+    tag: u8
+    payload: Vec<u8>
+}
+
+struct StartupStatus {
+    authentication_ok: bool
+    backend_key_seen: bool
+    server_version_seen: bool
+}
+
+fn read_u32_be(input: [u8], at: u64) -> u32 {
+    (input[at].to_u32() << 24)
+        | (input[at + 1].to_u32() << 16)
+        | (input[at + 2].to_u32() << 8)
+        | input[at + 3].to_u32()
+}
+
+fn bytes_equal(left: [u8], right: [u8]) -> bool {
+    std.bytes.cmp(left, right) == std.Ordering.Equal
+}
+
+fn fail_smoke(message: str, error: SmokeError) -> () needs { std.os.Libc } fails { SmokeError, std.os.Errno } {
+    std.os.eprint(message)?
+    std.os.eprint("\n")?
+    fail error
+}
+
+/// Decode exactly one bounded backend message, including the message tag.
+pub fn decode_frame(input: [u8]) -> FrameDecode {
+    if input.len() < 5 {
+        return .NeedMore { minimum: 5 }
+    }
+
+    let declared = read_u32_be(input, 1)
+    if declared < 4 || declared > MAX_BACKEND_MESSAGE_LENGTH {
+        return .InvalidLength { declared }
+    }
+    let expected = declared.to_u64() + 1
+    if input.len() < expected {
+        return .NeedMore { minimum: expected }
+    }
+    if input.len() > expected {
+        return .TrailingBytes { expected, actual: input.len() }
+    }
+
+    let payload = std.bytes.Bytes.with_capacity(declared.to_u64() - 4)
+    payload.push_bytes(input[5..expected])
+    .Message { tag: input[0], payload: payload.into_vec() }
+}
+
+fn authentication_ok(payload: [u8]) -> bool {
+    payload.len() == 4 && read_u32_be(payload, 0) == 0
+}
+
+fn idle_ready(payload: [u8]) -> bool {
+    payload.len() == 1 && payload[0] == 'I'
+}
+
+fn first_nul(input: [u8], start: u64) -> Option<u64> {
+    let at = start
+    while at < input.len() {
+        if input[at] == 0 {
+            return .Some(at)
+        }
+        at += 1
+    }
+    .None
+}
+
+fn valid_parameter_status(payload: [u8]) -> bool {
+    let .Some(key_end) = first_nul(payload, 0) else { return false }
+    let .Some(value_end) = first_nul(payload, key_end + 1) else { return false }
+    value_end + 1 == payload.len()
+        && std.bytes.is_valid_utf8(payload[0..key_end])
+        && std.bytes.is_valid_utf8(payload[key_end + 1..value_end])
+}
+
+fn record_parameter_status(payload: [u8], mut status: StartupStatus) -> StartupStatus needs { std.os.Libc } fails { SmokeError, std.os.Errno } {
+    if !valid_parameter_status(payload) {
+        fail_smoke("malformed or non-UTF-8 ParameterStatus", .MalformedParameterStatus)?
+    }
+    let .Some(key_end) = first_nul(payload, 0) else {
+        std.os.eprint("ParameterStatus has no key terminator\n")?
+        fail .MalformedParameterStatus
+    }
+    if key_end == 0 {
+        fail_smoke("ParameterStatus key is empty", .MalformedParameterStatus)?
+    }
+    let .Some(value_end) = first_nul(payload, key_end + 1) else {
+        std.os.eprint("ParameterStatus has no value terminator\n")?
+        fail .MalformedParameterStatus
+    }
+    let key = payload[0..key_end]
+    let value = payload[key_end + 1..value_end]
+
+    if bytes_equal(key, b"server_version") {
+        if status.server_version_seen {
+            fail_smoke("duplicate server_version ParameterStatus", .DuplicateServerVersion)?
+        }
+        if !bytes_equal(value, std.bytes.of_str(EXPECTED_SERVER_VERSION)) {
+            fail_smoke("server reported an unexpected PostgreSQL version", .ServerVersionMismatch)?
+        }
+        status.server_version_seen = true
+    }
+    status
+}
+
+fn expected_row_description() -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(29)
+    payload.push_u16_be(1)
+    payload.push_str("?column?")
+    payload.push_byte(0)
+    payload.push_u32_be(0)
+    payload.push_u16_be(0)
+    payload.push_u32_be(23)
+    payload.push_u16_be(4)
+    payload.push_u32_be(4_294_967_295)
+    payload.push_u16_be(0)
+    payload.into_vec()
+}
+
+fn expected_data_row() -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(8)
+    payload.push_u16_be(1)
+    payload.push_u32_be(2)
+    payload.push_str("42")
+    payload.into_vec()
+}
+
+fn expected_command_complete() -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(9)
+    payload.push_str("SELECT 1")
+    payload.push_byte(0)
+    payload.into_vec()
+}
+
+fn expect_frame(raw_fd: i32, expected_tag: u8, expected_payload: [u8]) -> () needs { std.os.Libc } fails { SmokeError, std.os.Errno } {
+    let frame = receive_frame(raw_fd)?
+    if frame.tag != expected_tag || !bytes_equal(frame.payload, expected_payload) {
+        fail_smoke(
+            "query response tag or payload differs from the expected SELECT 42 bytes",
+            .UnexpectedQueryResponse { tag: frame.tag },
+        )?
+    }
+}
+
+fn wait_ready(raw_fd: i32, events: i16) -> () needs { std.os.Libc } fails { SmokeError, std.os.Errno } {
+    let batch = std.os.poll_batch(raw_fd, events)
+    let ready = std.os.Libc.poll(
+        mut batch,
+        std.ffi.CNfds.from_u64(1),
+        POLL_TIMEOUT_MS,
+    )?
+    if ready == 0 {
+        fail_smoke("socket readiness timed out after one second", .Timeout)?
+    }
+}
+
+fn read_exact(raw_fd: i32, mut output: [u8]) -> () needs { std.os.Libc } fails { SmokeError, std.os.Errno } {
+    let offset = 0u64
+    while offset < output.len() {
+        wait_ready(raw_fd, std.os.POLLIN)?
+        let count = std.os.Libc.read(raw_fd, mut output[offset..])?
+        if count == 0 {
+            fail_smoke(
+                "peer closed before the requested frame bytes arrived",
+                .TruncatedFrame { received: offset, expected: output.len() },
+            )?
+        }
+        offset += count.to_u64()
+    }
+}
+
+fn write_exact(raw_fd: i32, input: [u8]) -> () needs { std.os.Libc } fails { SmokeError, std.os.Errno } {
+    let offset = 0u64
+    while offset < input.len() {
+        wait_ready(raw_fd, std.os.POLLOUT)?
+        let count = std.os.Libc.write(raw_fd, input[offset..])?
+        if count == 0 {
+            fail_smoke("socket write made no progress", .EmptyWrite)?
+        }
+        offset += count.to_u64()
+    }
+}
+
+fn receive_frame(raw_fd: i32) -> BackendFrame needs { std.os.Libc } fails { SmokeError, std.os.Errno } {
+    let header: [u8; 5] = [0; 5]
+    read_exact(raw_fd, mut header)?
+    let declared = read_u32_be(header, 1)
+    if declared < 4 || declared > MAX_BACKEND_MESSAGE_LENGTH {
+        fail_smoke("backend frame length is outside 4..=1024", .InvalidFrameLength { declared })?
+    }
+
+    let frame = std.bytes.Bytes.with_capacity(declared.to_u64() + 1)
+    frame.push_bytes(header)
+    let remaining = declared.to_u64() - 4
+    let received = 0u64
+    while received < remaining {
+        let amount = if remaining - received > IO_CHUNK_BYTES {
+            IO_CHUNK_BYTES
+        } else {
+            remaining - received
+        }
+        let chunk: [u8; 256] = [0; 256]
+        read_exact(raw_fd, mut chunk[0..amount])?
+        frame.push_bytes(chunk[0..amount])
+        received += amount
+    }
+
+    match decode_frame(frame.view_of()) {
+        .Message { tag, payload } => BackendFrame { tag, payload },
+        _ => {
+            std.os.eprint("complete backend bytes did not decode as one frame\n")?
+            fail .MalformedFrame
+        },
+    }
+}
+
+fn startup(raw_fd: i32) -> () needs { std.os.Libc } fails { SmokeError, std.os.Errno } {
+    let parameters = std.bytes.Bytes.with_capacity(128)
+    parameters.push_str("user")
+    parameters.push_byte(0)
+    parameters.push_str(SYNTHETIC_USER)
+    parameters.push_byte(0)
+    parameters.push_str("database")
+    parameters.push_byte(0)
+    parameters.push_str("postgres")
+    parameters.push_byte(0)
+    parameters.push_str("client_encoding")
+    parameters.push_byte(0)
+    parameters.push_str("UTF8")
+    parameters.push_byte(0)
+    parameters.push_str("application_name")
+    parameters.push_byte(0)
+    parameters.push_str("bloodpg-client-smoke")
+    parameters.push_byte(0)
+    parameters.push_byte(0)
+
+    let packet = std.bytes.Bytes.with_capacity(parameters.len() + 8)
+    packet.push_u32_be(0)
+    packet.push_u32_be(PROTOCOL_3_0)
+    packet.push_bytes(parameters.view_of())
+    packet.put_u32_be(0, packet.len().to_u32())
+    write_exact(raw_fd, packet.view_of())?
+
+    let status = StartupStatus {
+        authentication_ok: false,
+        backend_key_seen: false,
+        server_version_seen: false,
+    }
+    let status = status
+    loop {
+        let frame = receive_frame(raw_fd)?
+        match frame.tag {
+            'R' => {
+                if status.authentication_ok || !authentication_ok(frame.payload) {
+                    fail_smoke("expected exactly one AuthenticationOk response", .UnexpectedAuthentication)?
+                }
+                status.authentication_ok = true
+            },
+            'S' => {
+                if !status.authentication_ok || status.backend_key_seen {
+                    fail_smoke(
+                        "ParameterStatus arrived out of startup order",
+                        .UnexpectedStartupMessage { tag: frame.tag },
+                    )?
+                }
+                status = record_parameter_status(frame.payload, mut status)?
+            },
+            'K' => {
+                if !status.authentication_ok || status.backend_key_seen || frame.payload.len() != 8 {
+                    fail_smoke(
+                        "BackendKeyData was duplicated, malformed, or out of order",
+                        .MalformedBackendKeyData,
+                    )?
+                }
+                // BackendKeyData is intentionally discarded and never written or logged.
+                status.backend_key_seen = true
+            },
+            'Z' => {
+                if !status.authentication_ok
+                    || !status.backend_key_seen
+                    || !status.server_version_seen
+                    || !idle_ready(frame.payload)
+                {
+                    fail_smoke(
+                        "startup did not finish authenticated, version-checked, and idle",
+                        .MissingStartupState,
+                    )?
+                }
+                return
+            },
+            'E' => fail_smoke("PostgreSQL returned ErrorResponse during startup", .StartupError)?,
+            _ => fail_smoke(
+                "unexpected backend message during startup",
+                .UnexpectedStartupMessage { tag: frame.tag },
+            )?,
+        }
+    }
+}
+
+fn query_42(raw_fd: i32) -> () needs { std.os.Libc } fails { SmokeError, std.os.Errno } {
+    let query = "SELECT 42"
+    let message = std.bytes.Bytes.with_capacity(query.len() + 6)
+    message.push_byte('Q')
+    message.push_u32_be((query.len() + 5).to_u32())
+    message.push_str(query)
+    message.push_byte(0)
+    write_exact(raw_fd, message.view_of())?
+
+    let row_description = expected_row_description()
+    expect_frame(raw_fd, 'T', row_description)?
+    let data_row = expected_data_row()
+    expect_frame(raw_fd, 'D', data_row)?
+    let command_complete = expected_command_complete()
+    expect_frame(raw_fd, 'C', command_complete)?
+    expect_frame(raw_fd, 'Z', b"I")?
+}
+
+fn terminate(raw_fd: i32) -> () needs { std.os.Libc } fails { SmokeError, std.os.Errno } {
+    write_exact(raw_fd, b"X\x00\x00\x00\x04")?
+    wait_ready(raw_fd, std.os.POLLIN)?
+    let trailing: [u8; 1] = [0; 1]
+    let count = std.os.Libc.read(raw_fd, mut trailing)?
+    if count != 0 {
+        fail_smoke(
+            "backend sent data after Terminate instead of closing the socket",
+            .UnexpectedTerminateReply,
+        )?
+    }
+}
+
+fn run_smoke(socket_path: str) -> () needs { std.os.Libc } fails { SmokeError, std.os.Errno } {
+    let connected = std.os.unix_connect(socket_path)?
+    let raw_fd = std.os.into_raw(connected)
+    startup(raw_fd)?
+    query_42(raw_fd)?
+    terminate(raw_fd)?
+    std.os.close(std.os.from_raw(raw_fd))?
+}
+
+pub fn main() fails { SmokeError, std.os.Errno, std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc } {
+        let arguments = std.os.args()
+        if arguments.len() != 1 {
+            fail_smoke(
+                "usage: blood-client-smoke <private-postgresql-unix-socket>",
+                .Usage { arguments: arguments.len() },
+            )?
+        }
+        run_smoke(arguments[0])?
+        std.sys.Stdio.write_out("Blood protocol 3.0 client smoke passed: PG 18.6, SELECT 42, idle, Terminate\n")?
+    }
+}
+
+test "decodes a bounded backend frame and rejects invalid lengths" {
+    assert match decode_frame(b"Z\x00\x00\x00\x05I") {
+        .Message { tag, payload } => tag == 'Z' && bytes_equal(payload, b"I")
+        _ => false,
+    }
+    assert match decode_frame(b"D\x00\x00\x00\x03") {
+        .InvalidLength { declared } => declared == 3
+        _ => false,
+    }
+    assert match decode_frame(b"D\x00\x00\x04\x01") {
+        .InvalidLength { declared } => declared == MAX_BACKEND_MESSAGE_LENGTH + 1
+        _ => false,
+    }
+}
+
+test "detects truncated and trailing backend frame bytes" {
+    assert match decode_frame(b"Z\x00\x00\x00") {
+        .NeedMore { minimum } => minimum == 5
+        _ => false,
+    }
+    assert match decode_frame(b"Z\x00\x00\x00\x05") {
+        .NeedMore { minimum } => minimum == 6
+        _ => false,
+    }
+    assert match decode_frame(b"Z\x00\x00\x00\x05I\x00") {
+        .TrailingBytes { expected, actual } => expected == 6 && actual == 7
+        _ => false,
+    }
+}
+
+test "accepts only AuthenticationOk and idle ReadyForQuery" {
+    assert authentication_ok(b"\x00\x00\x00\x00")
+    assert !authentication_ok(b"\x00\x00\x00\x03")
+    assert !authentication_ok(b"\x00\x00\x00")
+    assert idle_ready(b"I")
+    assert !idle_ready(b"T")
+    assert !idle_ready(b"I\x00")
+}
+
+test "validates UTF-8 ParameterStatus pairs and rejects malformed layouts" {
+    assert valid_parameter_status(b"server_version\x0018.6\x00")
+    assert valid_parameter_status(b"client_encoding\x00UTF8\x00")
+    assert !valid_parameter_status(b"server_version")
+    assert !valid_parameter_status(b"server_version\x00")
+    assert !valid_parameter_status(b"server_version\x0018.6\x00trailing\x00")
+    assert !valid_parameter_status(b"\xff\x00value\x00")
+}
+
+test "matches the int4 descriptor, value and SELECT command tag exactly" {
+    let descriptor = expected_row_description()
+    assert descriptor.len() == 29
+    assert bytes_equal(descriptor[0..11], b"\x00\x01?column?\x00")
+    assert bytes_equal(descriptor[11..15], b"\x00\x00\x00\x00")
+    assert bytes_equal(descriptor[15..17], b"\x00\x00")
+    assert bytes_equal(descriptor[17..21], b"\x00\x00\x00\x17")
+    assert bytes_equal(descriptor[21..23], b"\x00\x04")
+    assert bytes_equal(descriptor[23..27], b"\xff\xff\xff\xff")
+    assert bytes_equal(descriptor[27..29], b"\x00\x00")
+
+    let row = expected_data_row()
+    assert bytes_equal(row, b"\x00\x01\x00\x00\x00\x02\x34\x32")
+    let wrong_value = std.bytes.Bytes.with_capacity(8)
+    wrong_value.push_u16_be(1)
+    wrong_value.push_u32_be(2)
+    wrong_value.push_str("43")
+    assert !bytes_equal(row, wrong_value.view_of())
+
+    let command = expected_command_complete()
+    assert bytes_equal(command, b"SELECT 1\x00")
+    assert !bytes_equal(command, b"SELECT 2\x00")
+}

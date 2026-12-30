@@ -1,0 +1,6 @@
+Package {
+    name: "blood_client_smoke"
+    entry: "blood_client.main"
+    caps: [.Stdio, .Env]
+    ffi: Ffi {}
+}
