@@ -471,3 +471,18 @@ last byte on either recovery read.
 
 M3 remains open for controlled restart evidence. The relay tests use
 clean server exits and a running kernel.
+
+### M3 Linux server send failure
+
+[#96](https://github.com/ashutoshpw/blood-pg/pull/96) at `160cf83` merged
+as `71f4b8c`. The [local trace](testing.md#linux-commit-send-failure)
+showed the server's COMMIT send returning `EPIPE` after publication.
+Only the baseline acknowledgment reached the client in that case.
+Across the clean and failed sends, six SQL reopens returned 99 and four
+dirty images matched their clean references after repair.
+
+Five altered observations stopped before the post-COMMIT snapshot and
+reopen. They covered signal termination, unexpected diagnostics, a failed
+sync followed by success, reordered barriers and a failed close.
+The shared suite runs the offline controls. Controlled restart and
+power-loss evidence remain open.

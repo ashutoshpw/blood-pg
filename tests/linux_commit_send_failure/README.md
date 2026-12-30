@@ -140,5 +140,6 @@ credential or secret. The Blood compiler remains the repository-pinned local
 tool. Distribution licensing remains the project-owner decision in
 [`docs/adr/0001-foundations.md`](../../docs/adr/0001-foundations.md).
 
-The parent integration owner can add this local gate to shared CI after review;
-this PR changes only `tests/linux_commit_send_failure/`.
+The shared Linux `scripts/check` suite runs the offline unit tests. Run
+the live controller separately using the commands above on a host that
+permits tracing private child processes.

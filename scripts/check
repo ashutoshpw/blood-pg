@@ -35,6 +35,7 @@ if [[ $(uname -s) == Linux ]]; then
   python3 -m unittest discover -s tests/linux_socket_interrupt
   python3 -m unittest discover -s tests/linux_disconnect
   python3 -m unittest discover -s tests/linux_reply_loss
+  python3 -m unittest discover -s tests/linux_commit_send_failure
   "$blood" build int4_probe.linux_socket.main -o "$tmp/linux-socket-probe"
   python3 tests/int4/linux_socket_check.py "$tmp/linux-socket-probe"
   python3 tests/linux_socket_interrupt/check.py "$tmp/linux-socket-probe"

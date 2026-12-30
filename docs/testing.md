@@ -350,3 +350,21 @@ then overwrites the derived image once. Two more SQL processes must each
 read 99 and reproduce every byte of the clean image with unchanged control
 and WAL. The relay deliberately withholds bytes after the server sends
 them successfully. Server write errors and power loss require separate tests.
+
+## Linux COMMIT send failure
+
+On Linux, `scripts/check` runs the [offline trace and ledger tests](../tests/linux_commit_send_failure/README.md).
+Follow that guide to run the live controller separately with local
+`strace` and permission to trace newly launched children.
+
+The client shuts down its read side before sending COMMIT. The client
+ledger records only the earlier acknowledgment. The server trace must
+show successful WAL, control and control syncs in order before the COMMIT
+send returns `EPIPE`. A failed database syscall, signal or unexpected exit
+diagnostic stops the check before recovery. Keep failed storage roots
+quarantined.
+
+For both the clean and failed sends, a separate SQL reopen must read 99.
+The controller then dirties the data file before each of two more reopens.
+Each must return 99 and reproduce the full clean image with unchanged
+control and WAL. The kernel stays running throughout.
