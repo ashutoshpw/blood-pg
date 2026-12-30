@@ -1,0 +1,411 @@
+namespace linux_repair_probe
+
+const DATA_BYTES: u64 = storage.redo_apply.DATA_FILE_BYTES
+const PAGE_BYTES: u64 = storage.page_codec.PAGE_BYTES
+const PARTIAL_BYTES: u64 = 3071
+
+@derive(Copy, Eq)
+enum ProbeFailure {
+    WrongArguments
+    UnsupportedPlatform
+    BadSetupHistory
+    BadPublishedHistory
+    BadFirstRepair
+    BadRepeatedRepair
+    BadInvalidLength
+    BadInvalidKind
+    BadWriteError
+    BadUnchangedDestination
+    BadFileIdentity
+    BadReadback
+    BadRecoveredRow
+    BadZeroPadding
+}
+
+fn require(condition: bool, failure: ProbeFailure) needs { std.sys.Stdio } fails { ProbeFailure } {
+    if !condition {
+        std.sys.Stdio.eprintln("Blood Linux repair probe assertion failed")
+        fail failure
+    }
+}
+
+fn relation() -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: "widgets",
+        first_column: "id",
+        second_column: "value",
+        relation_oid: 16_384,
+        heap_page_id: 1,
+    }
+}
+
+fn catalog_image(page_lsn: u64) -> Vec<u8> fails { ProbeFailure } {
+    let catalog = match storage.int4_catalog.create(storage.int4_catalog.empty(), relation()) {
+        .Ok(value) => value,
+        .Err(_) => fail .BadSetupHistory,
+    }
+    match storage.int4_catalog.encode_page(catalog, page_lsn) {
+        .Ok(image) => image,
+        .Err(_) => fail .BadSetupHistory,
+    }
+}
+
+fn heap_image(page_lsn: u64, value: i32) -> Vec<u8> fails { ProbeFailure } {
+    let heap = match storage.int4_heap.new(16_384) {
+        .Ok(created) => created,
+        .Err(_) => fail .BadSetupHistory,
+    }
+    let heap = match storage.int4_heap.insert(
+        heap,
+        storage.int4_heap.Row { first: value, second: value + 1 },
+    ) {
+        .Ok(updated) => updated,
+        .Err(_) => fail .BadSetupHistory,
+    }
+    match storage.page_codec.encode(storage.page_codec.Page {
+        kind: .Heap,
+        page_id: 1,
+        page_lsn,
+        payload: storage.int4_heap.encode(heap),
+    }) {
+        .Ok(image) => image,
+        .Err(_) => fail .BadSetupHistory,
+    }
+}
+
+fn push_record(
+    mut bytes: std.bytes.Bytes,
+    lsn: u64,
+    transaction_id: u64,
+    kind: storage.wal_codec.RecordKind,
+) fails { ProbeFailure } {
+    let encoded = match storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn,
+        transaction_id,
+        kind: kind.clone(),
+    }) {
+        .Ok(value) => value,
+        .Err(_) => fail .BadSetupHistory,
+    }
+    bytes.push_bytes(encoded)
+}
+
+fn create_transaction() -> Vec<u8> fails { ProbeFailure } {
+    let bytes = std.bytes.Bytes.new()
+    push_record(mut bytes, 1, 1, .PageImage { page_id: 1, image: heap_image(1, 10)? })?
+    push_record(mut bytes, 2, 1, .PageImage { page_id: 0, image: catalog_image(2)? })?
+    push_record(mut bytes, 3, 1, .Commit)?
+    bytes.into_vec()
+}
+
+fn heap_transaction(transaction_id: u64, image_lsn: u64, value: i32, abort: bool) -> Vec<u8> fails { ProbeFailure } {
+    let bytes = std.bytes.Bytes.new()
+    push_record(mut bytes, image_lsn, transaction_id, .PageImage {
+        page_id: 1,
+        image: heap_image(image_lsn, value)?,
+    })?
+    push_record(
+        mut bytes,
+        image_lsn + 1,
+        transaction_id,
+        if abort { storage.wal_codec.RecordKind.Abort } else { storage.wal_codec.RecordKind.Commit },
+    )?
+    bytes.into_vec()
+}
+
+fn history_with_aborted_and_stale_tail() -> (Vec<u8>, Vec<u8>) fails { ProbeFailure } {
+    let simulator = match storage.wal_publish.Simulator.new() {
+        .Ok(value) => value,
+        .Err(_) => fail .BadSetupHistory,
+    }
+    match simulator.publish(create_transaction()?, storage.wal_publish.FaultHooks.clean()) {
+        .Ok(.CommitEligible { transaction_id: 1, terminal_lsn: 3, .. }) => (),
+        _ => fail .BadSetupHistory,
+    }
+    match simulator.publish(
+        heap_transaction(2, 4, 20, true)?,
+        storage.wal_publish.FaultHooks.clean(),
+    ) {
+        .Ok(.Aborted { transaction_id: 2, terminal_lsn: 5, .. }) => (),
+        _ => fail .BadSetupHistory,
+    }
+    match simulator.publish(
+        heap_transaction(3, 6, 30, false)?,
+        storage.wal_publish.FaultHooks.clean(),
+    ) {
+        .Ok(.CommitEligible { transaction_id: 3, terminal_lsn: 7, .. }) => (),
+        _ => fail .BadSetupHistory,
+    }
+    let snapshot = match simulator.stable_snapshot() {
+        .Ok(value) => value,
+        .Err(_) => fail .BadSetupHistory,
+    }
+    let stale = heap_transaction(4, 8, 99, false)?
+    let wal = std.bytes.Bytes.with_capacity(snapshot.wal.len() + stale.len())
+    wal.push_bytes(snapshot.wal)
+    wal.push_bytes(stale)
+    (snapshot.control, wal.into_vec())
+}
+
+fn write_all(fd: std.os.BorrowedFd, at: u64, bytes: [u8]) -> () needs { std.os.Libc, std.sys.Stdio } fails { std.os.Errno, ProbeFailure } {
+    let written = 0u64
+    while written < bytes.len() {
+        let count = fd.pwrite(bytes[written..], at + written)?
+        if count == 0 {
+            std.sys.Stdio.eprintln("private test-file write made no progress")
+            fail .BadSetupHistory
+        }
+        if count > bytes.len() - written {
+            std.sys.Stdio.eprintln("private test-file write returned an invalid count")
+            fail .BadSetupHistory
+        }
+        written += count
+    }
+}
+
+fn create_file(path: str, bytes: [u8]) -> () needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno, ProbeFailure } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close(move fd)?
+    write_all(std.os.Fd.borrow(fd), 0, bytes)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+fn open_write(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteNoFollow, 0)?
+}
+
+fn same_file(left: std.os.Fd, right: std.os.Fd) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let left_meta = std.sys.stat_meta(std.os.Fd.borrow(left).fstat()?)
+    let right_meta = std.sys.stat_meta(std.os.Fd.borrow(right).fstat()?)
+    left_meta.dev == right_meta.dev && left_meta.inode == right_meta.inode
+}
+
+fn require_separate(left: std.os.Fd, right: std.os.Fd) -> () needs { std.os.Libc, std.sys.Stdio } fails { std.os.Errno, ProbeFailure } {
+    require(!same_file(left, right)?, .BadFileIdentity)?
+}
+
+fn copied(bytes: [u8]) -> Vec<u8> {
+    let result = std.bytes.Bytes.with_capacity(bytes.len())
+    result.push_bytes(bytes)
+    result.into_vec()
+}
+
+fn prepare(control: [u8], wal: [u8]) -> storage.redo_apply.PreparedRepair fails { ProbeFailure } {
+    match storage.redo_apply.prepare(control, wal) {
+        .Ok(value) => value,
+        .Err(_) => fail .BadPublishedHistory,
+    }
+}
+
+fn verify_history(repair: storage.redo_apply.PreparedRepair, wal_length: u64) -> () needs { std.sys.Stdio } fails { ProbeFailure } {
+    require(repair.published_slot_count() == 3, .BadPublishedHistory)?
+    require(repair.certified_end() < wal_length, .BadPublishedHistory)?
+    require(repair.repaired_page_count() == 2, .BadPublishedHistory)?
+
+    let image = repair.data_image()
+    let page = match storage.page_codec.decode(image[PAGE_BYTES..PAGE_BYTES * 2], 1) {
+        .Ok(value) => value,
+        .Err(_) => fail .BadPublishedHistory,
+    }
+    require(page.page_lsn == 6, .BadPublishedHistory)?
+    let heap = match storage.int4_heap.decode(page.payload, 16_384) {
+        .Ok(value) => value,
+        .Err(_) => fail .BadRecoveredRow,
+    }
+    let rows = storage.int4_heap.read_all(heap)
+    require(rows.len() == 1 && rows[0].first == 30 && rows[0].second == 31, .BadRecoveredRow)?
+    for page_id in 2..16 {
+        for byte in image[page_id * PAGE_BYTES..(page_id + 1) * PAGE_BYTES] {
+            require(byte == 0, .BadZeroPadding)?
+        }
+    }
+}
+
+fn verify_disk(path: str, expected: [u8]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ProbeFailure } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadNonBlockNoFollow, 0)?
+    defer std.sys.Fs.close(move fd)?
+    let actual = std.sys.Fs.read_exact_at(fd, 0, DATA_BYTES)?
+    require(std.bytes.eq(actual, expected), .BadReadback)?
+}
+
+fn seed_partial(path: str, image: [u8]) -> () needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno, ProbeFailure } {
+    let fd = open_write(path)?
+    defer std.sys.Fs.close(move fd)?
+    write_all(std.os.Fd.borrow(fd), 0, image[0..PARTIAL_BYTES])?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+fn apply_and_check_identities(
+    data_path: str,
+    lock_fd: std.os.Fd,
+    wal_fd: std.os.Fd,
+    control_fd: std.os.Fd,
+    prepared: storage.redo_apply.PreparedRepair,
+    failure: ProbeFailure,
+) -> storage.linux_repair.VerifiedRepair needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno, ProbeFailure } {
+    let data_fd = open_write(data_path)?
+    defer std.sys.Fs.close(move data_fd)?
+    require_separate(lock_fd, wal_fd)?
+    require_separate(lock_fd, control_fd)?
+    require_separate(lock_fd, data_fd)?
+    require_separate(wal_fd, control_fd)?
+    require_separate(wal_fd, data_fd)?
+    require_separate(control_fd, data_fd)?
+    match storage.linux_repair.apply(data_fd.borrow(), prepared) {
+        .Ok(value) => value,
+        .Err(_) => fail failure,
+    }
+}
+
+fn check_short_destination(
+    path: str,
+    initial: [u8],
+    prepared: storage.redo_apply.PreparedRepair,
+) -> () needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ProbeFailure } {
+    let fd = open_write(path)?
+    defer std.sys.Fs.close(move fd)?
+    match storage.linux_repair.apply(fd.borrow(), prepared) {
+        .Err(.InvalidDestinationLength { expected: expected_len, actual, phase: .DestinationLength }) => {
+            require(expected_len == DATA_BYTES && actual == initial.len(), .BadInvalidLength)?
+        },
+        _ => require(false, .BadInvalidLength)?,
+    }
+    let after = std.sys.Fs.read_exact_at(fd, 0, initial.len())?
+    require(std.bytes.eq(after, initial), .BadUnchangedDestination)?
+}
+
+fn check_directory_destination(
+    path: str,
+    prepared: storage.redo_apply.PreparedRepair,
+) -> () needs { std.os.Libc, std.sys.Stdio } fails { std.os.Errno, ProbeFailure } {
+    let fd = std.os.DirFd.open_dir(path)?
+    defer std.os.DirFd.close(move fd)?
+    match storage.linux_repair.apply(fd.borrow_dir().as_fd(), prepared) {
+        .Err(.InvalidDestinationKind { actual: .Dir, phase: .DestinationKind }) => (),
+        _ => require(false, .BadInvalidKind)?,
+    }
+}
+
+fn check_read_only_write_error(
+    path: str,
+    initial: [u8],
+    prepared: storage.redo_apply.PreparedRepair,
+) -> () needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ProbeFailure } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadNonBlockNoFollow, 0)?
+    defer std.sys.Fs.close(move fd)?
+    match storage.linux_repair.apply(fd.borrow(), prepared) {
+        .Err(.Io { phase: .ImageWrite, offset: 0, errno }) => {
+            require(errno.code == std.os.EBADF, .BadWriteError)?
+        },
+        _ => require(false, .BadWriteError)?,
+    }
+    let unchanged = std.sys.Fs.read_exact_at(fd, 0, DATA_BYTES)?
+    require(std.bytes.eq(unchanged, initial), .BadUnchangedDestination)?
+}
+
+fn run(root: str) -> () needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno, ProbeFailure } {
+    require(std.os.linux(), .UnsupportedPlatform)?
+    let experiment = std.path.join(root, "experiment")
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+    std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(experiment), 0o700)?
+
+    let lock_path = std.path.join(experiment, "lock.bin")
+    let wal_path = std.path.join(experiment, "wal.bin")
+    let control_path = std.path.join(experiment, "control.bin")
+    let data_path = std.path.join(experiment, "data.bin")
+    let short_path = std.path.join(experiment, "short.bin")
+    let read_only_path = std.path.join(experiment, "read-only.bin")
+    let expected_path = std.path.join(experiment, "expected.bin")
+
+    let (control_image, wal_image) = history_with_aborted_and_stale_tail()?
+    let original_data = Vec.filled<u8>(DATA_BYTES, 0x7b)
+    let short_bytes = Vec.filled<u8>(17, 0x6d)
+    let read_only_bytes = Vec.filled<u8>(DATA_BYTES, 0x39)
+
+    create_file(lock_path, [])?
+    create_file(wal_path, wal_image)?
+    create_file(control_path, control_image)?
+    create_file(data_path, original_data)?
+    create_file(short_path, short_bytes)?
+    create_file(read_only_path, read_only_bytes)?
+    std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(std.path.join(experiment, "directory")), 0o700)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(experiment))?
+
+    let lock_fd = open_write(lock_path)?
+    defer std.sys.Fs.close(move lock_fd)?
+    std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)?
+
+    let wal_fd = open_write(wal_path)?
+    defer std.sys.Fs.close(move wal_fd)?
+    let control_fd = open_write(control_path)?
+    defer std.sys.Fs.close(move control_fd)?
+    // Re-establish restart barriers in WAL-then-control order.
+    std.sys.Fs.sync(wal_fd, .Stable)?
+    std.sys.Fs.sync(control_fd, .Stable)?
+    let wal = std.sys.Fs.read_exact_at(wal_fd, 0, wal_image.len())?
+    let control = std.sys.Fs.read_exact_at(control_fd, 0, storage.wal_control.CONTROL_FILE_BYTES)?
+    let prepared = prepare(control, wal)?
+    verify_history(prepared, wal_image.len())?
+    let expected = copied(prepared.data_image())
+    create_file(expected_path, expected)?
+
+    // Leave a synchronized partial image to model a previous repair stopped
+    // after a prefix. The next open must reconstruct the whole file.
+    seed_partial(data_path, prepared.data_image())?
+
+    let first = apply_and_check_identities(
+        data_path,
+        lock_fd,
+        wal_fd,
+        control_fd,
+        prepared,
+        .BadFirstRepair,
+    )?
+    require(first.recovery.published_slot_count == 3, .BadFirstRepair)?
+    require(first.recovery.certified_end < wal_image.len(), .BadFirstRepair)?
+    require(std.bytes.eq(first.readback(), expected), .BadReadback)?
+    verify_disk(data_path, expected)?
+
+    // Reopen inputs, redo the restart barriers, prepare from their bytes, and
+    // run the same repair again to prove idempotent recovery.
+    let wal_fd_again = open_write(wal_path)?
+    defer std.sys.Fs.close(move wal_fd_again)?
+    let control_fd_again = open_write(control_path)?
+    defer std.sys.Fs.close(move control_fd_again)?
+    // Repeat both barriers before rereading and preparing from these bytes.
+    std.sys.Fs.sync(wal_fd_again, .Stable)?
+    std.sys.Fs.sync(control_fd_again, .Stable)?
+    let wal_again = std.sys.Fs.read_exact_at(wal_fd_again, 0, wal_image.len())?
+    let control_again = std.sys.Fs.read_exact_at(control_fd_again, 0, storage.wal_control.CONTROL_FILE_BYTES)?
+    let prepared_again = prepare(control_again, wal_again)?
+    verify_history(prepared_again, wal_image.len())?
+    let repeated = apply_and_check_identities(
+        data_path,
+        lock_fd,
+        wal_fd_again,
+        control_fd_again,
+        prepared_again,
+        .BadRepeatedRepair,
+    )?
+    require(std.bytes.eq(repeated.readback(), expected), .BadRepeatedRepair)?
+    verify_disk(data_path, expected)?
+
+    // An undersized regular destination must fail before changing any bytes.
+    check_short_destination(short_path, short_bytes, prepared_again)?
+
+    // A directory descriptor is not a regular data file.
+    let directory_path = std.path.join(experiment, "directory")
+    check_directory_destination(directory_path, prepared_again)?
+
+    // pwrite on an O_RDONLY descriptor is a real Linux EBADF write failure.
+    check_read_only_write_error(read_only_path, read_only_bytes, prepared_again)?
+}
+
+pub fn main() needs { std.os.Libc } fails { std.sys.IoError, std.os.Errno, ProbeFailure } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { fail .WrongArguments }
+        run(args[0])?
+        std.sys.Stdio.write_out("Blood Linux repair runtime checks passed\n")?
+    }
+}
