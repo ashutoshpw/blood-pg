@@ -119,3 +119,22 @@ and file together under the [bounded crash schedule](testing.md#paired-wal-crash
 M3 remains open. Next design a recoverable durable boundary independent of the test
 ledger and exercise crashes during actual redo. The SQL parser and wire encoders
 can proceed separately against the merged reference trace.
+
+### M3 integration through 2026-12-30 at 0666df1
+
+[#33](https://github.com/ashutoshpw/blood-pg/pull/33) added pure response
+encoders and [#34](https://github.com/ashutoshpw/blood-pg/pull/34) added private
+page images. [#32](https://github.com/ashutoshpw/blood-pg/pull/32) exercised
+paired WAL faults including an independently verified intact terminal after a
+torn image. [#36](https://github.com/ashutoshpw/blood-pg/pull/36) validated
+caller-bounded WAL prefixes. [#35](https://github.com/ashutoshpw/blood-pg/pull/35)
+added the bounded SQL AST. At `0666df17c305da68ead3fd67a5a743667ba66210`,
+the uncached live command above passed 130 Blood tests, 44 oracle regressions,
+the M2 client checks, the PostgreSQL 20-query trace and 31 benchmark checks.
+The parser and encoders have no transactional executor yet.
+
+[ADR 0002](adr/0002-simulated-publication.md) proposes the next simulated
+commit boundary. Control validation and redo planning can proceed independently
+from the merged scanner and page codec. The integration owner connects them to
+the fault file and external acknowledgment ledger. Catalog and heap payloads
+remain separate until their formats have passed review. M3 remains open.
