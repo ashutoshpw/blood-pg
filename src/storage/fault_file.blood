@@ -169,6 +169,7 @@ pub fn File.invariants_hold(f: File) -> bool {
 }
 
 fn copy_range_to_stable(mut f: File, offset: u64, end: u64) {
+    if offset == end { return }
     while f.stable.len() < end { f.stable.push(0) }
     for at in offset..end { f.stable[at] = f.volatile[at] }
 }

@@ -22,11 +22,13 @@ system I/O and does not depend on the WAL model in `lib.blood`.
 - `File.sync` copies the whole volatile file to stable state on success.
 - `File.persist_range(offset, length)` copies only that volatile range to
   stable state without a successful sync. Call ranges in any order to model
-  unsynced writeback.
+  unsynced writeback. Range endpoints must also fit in the current volatile
+  file; an empty range at EOF is valid and never extends stable EOF.
 - `File.fail_sync(ranges)` first validates every range, persists exactly those
   ranges in the listed order, fences the file, and returns `Eio`. An empty
   list models no persistence; ranges covering the whole file model complete
-  persistence despite the error.
+  persistence despite the error. It returns `Eio` and fences even if every
+  supplied range is empty.
 - `File.power_loss_reopen` discards volatile state, restores the stable bytes,
   and clears the fence. It can be called repeatedly.
 
@@ -56,11 +58,12 @@ available capacity prefix; a later write at EOF returns `Enospc`.
 `fault_file_tests.blood` covers 7,381 schedules of up to four actions,
 all 16 byte-by-byte persistence subsets of a four-byte overwrite, unsynced
 ranges applied out of order, zero-filled sparse extension, error injection,
-numeric boundaries, writer fencing, and repeated power loss/reopen.
+empty-range no-op behavior, numeric boundaries, writer fencing, and repeated
+power loss/reopen.
 
 On 2026-12-30, Blood 0.0.26 `check src/storage` passed, and the focused normal
-and release package runs each passed 17/17 storage tests. The full command
-below passed with 80/80 Blood tests, 35 oracle checks, 12 live simple fixtures,
+and release package runs each passed 19/19 storage tests. The full command
+below passed with 82/82 Blood tests, 35 oracle checks, 12 live simple fixtures,
 3 extended exchanges, both nine-query client runs, 11 client peer cases, and
 31 benchmark contract checks. These are local results from this worktree.
 

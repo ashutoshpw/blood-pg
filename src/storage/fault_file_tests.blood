@@ -5,6 +5,7 @@ fn expect_bytes(actual: [u8], expected: [u8]) {
 }
 
 fn expect_file_bytes(f: File, expected: [u8]) {
+    assert f.volatile_len() == expected.len()
     let .Ok(actual) = f.read_at(0, expected.len()) else { assert false }
     expect_bytes(actual, expected)
 }
@@ -92,6 +93,49 @@ test "unsynced ranges can persist out of order and preserve other durable bytes"
     assert f.power_loss_reopen().is_ok()
     expect_file_bytes(f, b"aXYdUV")
     assert f.invariants_hold()
+}
+
+test "zero length range persistence does not extend stable EOF" {
+    let .Ok(f) = File.new(MIN_CAPACITY) else { assert false }
+    assert f.append(b"AB", .Complete) == .Ok(2)
+    assert f.sync().is_ok()
+    assert f.append(b"CD", .Complete) == .Ok(2)
+    assert f.volatile_len() == 4
+
+    assert f.persist_range(4, 0).is_ok()
+    assert f.stable_len() == 2
+    assert f.power_loss_reopen().is_ok()
+    assert f.stable_len() == 2
+    expect_file_bytes(f, b"AB")
+}
+
+test "failed sync empty ranges preserve EOF and mixed ranges persist only data" {
+    let .Ok(empty_only) = File.new(MIN_CAPACITY) else { assert false }
+    assert empty_only.append(b"AB", .Complete) == .Ok(2)
+    assert empty_only.sync().is_ok()
+    assert empty_only.append(b"CD", .Complete) == .Ok(2)
+    let empty_range = [ByteRange { offset: 4, length: 0 }]
+    let .Err(.Eio) = empty_only.fail_sync(empty_range) else { assert false }
+    assert empty_only.is_fenced()
+    assert empty_only.stable_len() == 2
+    assert empty_only.power_loss_reopen().is_ok()
+    assert empty_only.stable_len() == 2
+    expect_file_bytes(empty_only, b"AB")
+
+    let .Ok(mixed) = File.new(MIN_CAPACITY) else { assert false }
+    assert mixed.append(b"AB", .Complete) == .Ok(2)
+    assert mixed.sync().is_ok()
+    assert mixed.append(b"CD", .Complete) == .Ok(2)
+    let mixed_ranges = [
+        ByteRange { offset: 4, length: 0 },
+        ByteRange { offset: 2, length: 1 }
+    ]
+    let .Err(.Eio) = mixed.fail_sync(mixed_ranges) else { assert false }
+    assert mixed.is_fenced()
+    assert mixed.stable_len() == 3
+    assert mixed.power_loss_reopen().is_ok()
+    assert mixed.stable_len() == 3
+    expect_file_bytes(mixed, b"ABC")
 }
 
 test "persisted extension defines zero holes and discards other volatile bytes" {
