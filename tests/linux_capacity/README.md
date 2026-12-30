@@ -2,7 +2,7 @@
 
 This standalone check builds the repository's unmodified `int4_probe.linux.main`
 and drives its real Linux files with committed SQL. It uses a private database
-root and bounded simple-query batches. Run from any directory on Linux:
+root and bounded simple-query batches. Run from the repository root on Linux:
 
 ```sh
 BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 tests/linux_capacity/check
@@ -58,7 +58,7 @@ files byte-for-byte unchanged.
 
 ## Negative controls and artifacts
 
-Two controls run before and during the workload:
+The controller runs these checks alongside the workload:
 
 * An 8,193-byte stdin stream must exit 1 with exact `std.sys.IoError`
   diagnostic and empty stdout before fresh database setup.
@@ -95,8 +95,8 @@ returns. They do not inject OS errors, kill a process during publication,
 reboot, simulate power loss, or establish device durability. The overflow
 comparison checks file bytes and identities; the required repair on each
 `reopen` rewrites and syncs the full derived data file before SQL admission.
-This check is not wired into the shared gate in this worktree; the integration
-owner can add it after review.
+On Linux, `scripts/check` passes its existing unmodified Linux probe to
+this controller. The standalone command builds its own copy.
 
 ## Local results
 
@@ -118,7 +118,3 @@ Linux 5.15.0-198-generic x86_64, Python 3.14.5, Blood 0.0.26
   publication, repair, clean restart, history, interruption and partial-write
   checks, and offline client checks. `PG_BIN` was unset, so live PostgreSQL
   oracle/client checks were not run.
-
-The focused check remains a standalone command in this branch. Adding it to
-the shared `scripts/check` gate is the integration owner's follow-up after
-review.
