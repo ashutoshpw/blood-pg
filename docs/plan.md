@@ -501,3 +501,24 @@ and retained the disk and logs.
 M3 remains open. Next test a guest stop without the extra sync. The
 default CPU build's stat failure under emulation remains unexplained.
 Host cache loss and power loss remain untested.
+
+### M3 guest stop after COMMIT
+
+On 2026-12-30 [#99](https://github.com/ashutoshpw/blood-pg/pull/99) at
+`2d78c9f` merged as `367c253`. On Linux with Blood 0.0.26, the release and
+normal suites each passed 222 tests. The PostgreSQL 18.6 check passed
+119 history replies and 93 DELETE queries. All 13 offline guest tests,
+both opt-in [restart schedules](testing.md#linux-guest-stop-after-commit)
+and [main CI](https://github.com/ashutoshpw/blood-pg/actions/runs/52854396286)
+passed.
+
+Without an extra guest sync, both reopens returned `items=(7,80)` and
+`created=(9,90)`. Both data images matched the clean reference. In a
+private control, setting byte 65,535 to 1 after the second reopen left
+both SQL observations intact. The second image check rejected the change
+at `committed-image-validation` and preserved the ledger and disk.
+
+QEMU 6.2 TCG lacks AVX2 required by the default build. Keep the pinned
+generic build for guest runs. The earlier incorrect stat offsets remain
+unexplained. M3 stays open. Next interrupt a guest during recovery and
+check both the SQL results and applied file contents after restart.
