@@ -75,3 +75,15 @@ client. It omits BackendKeyData and provides no cancellation or actual authentic
 expose the probe as a service. Its input budget covers the whole connection. Terminate closes
 the socket without processing further data. The separate finite stdin check rejects trailing
 data. Unsupported inputs can close the socket without a PostgreSQL error response.
+
+### Extended socket replay
+
+The [raw controller](../tests/int4/README.md) runs the three PostgreSQL 18.6 captures with
+default text results on the Blood peer even offline. With `PG_BIN`, the oracle also checks
+the original captures against a fresh reference cluster. Compare ParseComplete, BindComplete,
+portal description, row, tag and idle status on success. A syntax error skips the queued
+Bind, Describe and Execute through Sync. The next Parse must succeed. Only the PostgreSQL
+source fields described above are excluded on the Blood leg. The controller checks both
+orders of simple and extended cycles and rejects Bind without Parse and Query before Sync.
+These two rejections are local policy. Sync drops the unnamed statement here, whereas
+PostgreSQL permits reuse until replacement or a simple Query.

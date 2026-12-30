@@ -1,6 +1,6 @@
 # Milestones and evidence
 
-M1 integration snapshot on 2026-12-30. Each gate requires a dated commit, commands, environment, counts, failures and artifacts. A green library suite cannot advance a server gate.
+Integration snapshot on 2026-12-30. Each gate requires a dated commit, commands, environment, counts, failures and artifacts. A green library suite cannot advance a server gate.
 
 | Gate | State | Exit evidence |
 |---|---|---|
@@ -58,4 +58,8 @@ The [private socket check](testing.md#m2-private-socket-check) connects the Bloo
 
 On 2026-12-30, #16 added the Blood reference client, #19 captured PostgreSQL extended transcripts, #18 decoded the bounded extended frames, #20 added the synthetic client mode and #17 connected the Blood session to an inherited socket. At `0098b4a`, uncached `scripts/check` with PostgreSQL 18.6 passed 66 Blood tests, 34 oracle regressions, 12 live simple fixtures, 3 live extended exchanges, both nine-query libpq runs and 31 benchmark checks. The separate `tests/blood_client/check` passed 11 peer cases and the PostgreSQL smoke. Hosted checks passed without PostgreSQL.
 
-The shared driver gate now runs the Blood client directly against the synthetic peer and includes its offline regressions. With `PG_BIN`, it also runs the reference client smoke. Next, compare Blood extended responses and error recovery through Sync against all three captures. M2 remains open.
+The shared driver gate now runs the Blood client directly against the synthetic peer and includes its offline regressions. With `PG_BIN`, it also runs the reference client smoke.
+
+On 2026-12-30, [#22](https://github.com/ashutoshpw/blood-pg/pull/22) added the extended session at `41ed0d4`, [#21](https://github.com/ashutoshpw/blood-pg/pull/21) integrated the paired Blood clients at `529c8d2`, [#24](https://github.com/ashutoshpw/blood-pg/pull/24) accepted one explicit text result format at `e71b3b7` and [#23](https://github.com/ashutoshpw/blood-pg/pull/23) integrated raw extended replay at `8cda58cec08c7e86604311573a6a763c5fe0e24a`.
+
+At that last commit, the uncached command above with Blood 0.0.26 and PostgreSQL 18.6 passed 72/72 Blood tests, 34 oracle tests, 12 live simple fixtures, 3 live extended exchanges, both nine-query libpq sessions, both Blood client smokes, 11 client peer cases and 31 benchmark contract checks. The private Blood peer matched all three raw extended exchanges and switched between protocols in both directions. [Hosted offline checks](https://github.com/ashutoshpw/blood-pg/actions/runs/52706155977) passed. M2 remains open for repeatable live libpq extended replay on both peers. No filesystem durability or performance trial ran.
