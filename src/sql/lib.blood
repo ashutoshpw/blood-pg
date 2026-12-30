@@ -94,7 +94,7 @@ fn matches_select(query: str) -> bool {
 pub fn parse_int4_select(query: str) -> Result<SelectInt4, ParseError> {
     let at = skip_space(query, 0)
     if at == query.len() {
-        return .Err(reject(query, RejectKind.Syntax, at))
+        return .Err(reject(query, RejectKind.Unsupported, at))
     }
     if !matches_select(query[at..query.len()]) {
         return .Err(reject(query, RejectKind.Unsupported, at))
@@ -102,12 +102,12 @@ pub fn parse_int4_select(query: str) -> Result<SelectInt4, ParseError> {
     at = at + 6
     at = skip_space(query, at)
     if at == query.len() {
-        return .Err(reject(query, RejectKind.Syntax, at))
+        return .Err(reject(query, RejectKind.Unsupported, at))
     }
 
     let expression_start = at
     if query.byte(at) == 59 {
-        return .Err(reject(query, RejectKind.Syntax, at))
+        return .Err(reject(query, RejectKind.Unsupported, at))
     }
     let negative = false
     let first = query.byte(at)
@@ -115,6 +115,9 @@ pub fn parse_int4_select(query: str) -> Result<SelectInt4, ParseError> {
         negative = first == 45
         at = skip_space(query, at + 1)
         if at == query.len() {
+            return .Err(reject(query, RejectKind.Syntax, at))
+        }
+        if query.byte(at) == 59 {
             return .Err(reject(query, RejectKind.Syntax, at))
         }
     }
@@ -228,10 +231,22 @@ test "other expressions and statement tails are rejected with positions" {
     expect_unsupported("SELECT é", 8)
 }
 
-test "missing query and expression are syntax errors" {
-    expect_syntax("", 1)
-    expect_syntax("  ", 3)
-    expect_syntax("SELECT", 7)
+test "empty and zero-column statements are outside the int4 subset" {
+    expect_unsupported("", 1)
+    expect_unsupported("  ", 3)
+    expect_unsupported(" \t ", 4)
+    expect_unsupported("SELECT", 7)
+    expect_unsupported("SELECT   ", 10)
+    expect_unsupported("SELECT;", 7)
+    expect_unsupported("SELECT ;", 8)
+}
+
+test "incomplete unary signs are syntax errors at the unexpected token" {
     expect_syntax("SELECT +", 9)
-    expect_syntax("SELECT;", 7)
+    expect_syntax("SELECT -", 9)
+    expect_syntax("SELECT +   ", 12)
+    expect_syntax("SELECT +;", 9)
+    expect_syntax("SELECT -;", 9)
+    expect_syntax("SELECT + ;", 10)
+    expect_syntax("SELECT -  ;", 11)
 }
