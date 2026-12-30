@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import pwd
@@ -58,6 +59,76 @@ EXTENDED_CASE_IDS = [
     "extended-select-42-recovery",
 ]
 EXTENDED_FRONTEND_KINDS = ["P", "B", "D", "E", "S"]
+TRANSACTION_FIXTURE_PATH = Path(__file__).with_name("transaction_query_fixtures.json")
+TRANSACTION_SESSION_ID = "simple-query-dml-transaction-and-ddl-error-recovery"
+TRANSACTION_QUERY_SPECS = [
+    ("tx-create-table", "CREATE TABLE t (id int4, v int4)", "positive", "CREATE TABLE", "I", []),
+    ("tx-begin-dml", "BEGIN", "positive", "BEGIN", "T", []),
+    ("tx-insert", "INSERT INTO t (id, v) VALUES (1, 10)", "positive", "INSERT 0 1", "T", []),
+    ("tx-select-after-insert", "SELECT id, v FROM t", "positive", "SELECT 1", "T", [["1", "10"]]),
+    ("tx-update", "UPDATE t SET v = 11 WHERE id = 1", "positive", "UPDATE 1", "T", []),
+    ("tx-select-after-update", "SELECT id, v FROM t", "positive", "SELECT 1", "T", [["1", "11"]]),
+    ("tx-commit-dml", "COMMIT", "positive", "COMMIT", "I", []),
+    ("tx-select-committed", "SELECT id, v FROM t", "positive", "SELECT 1", "I", [["1", "11"]]),
+    ("tx-begin-delete-rollback", "BEGIN", "positive", "BEGIN", "T", []),
+    ("tx-delete", "DELETE FROM t WHERE id = 1", "positive", "DELETE 1", "T", []),
+    ("tx-select-after-delete", "SELECT id, v FROM t", "positive", "SELECT 0", "T", []),
+    ("tx-rollback-delete", "ROLLBACK", "positive", "ROLLBACK", "I", []),
+    ("tx-select-after-rollback", "SELECT id, v FROM t", "positive", "SELECT 1", "I", [["1", "11"]]),
+    ("tx-begin-ddl-rollback", "BEGIN", "positive", "BEGIN", "T", []),
+    (
+        "tx-create-rollback-table",
+        "CREATE TABLE rolled_back (id int4, v int4)",
+        "positive",
+        "CREATE TABLE",
+        "T",
+        [],
+    ),
+    ("tx-missing-relation-error", "SELECT * FROM missing_relation", "negative", None, "E", []),
+    ("tx-failed-transaction-error", "SELECT 1", "negative", None, "E", []),
+    ("tx-rollback-failed-transaction", "ROLLBACK", "positive", "ROLLBACK", "I", []),
+    ("tx-ddl-rollback-check", "SELECT * FROM rolled_back", "negative", None, "I", []),
+    ("tx-recovery-after-rollback", "SELECT 1", "positive", "SELECT 1", "I", [["1"]]),
+]
+TRANSACTION_CASE_IDS = [spec[0] for spec in TRANSACTION_QUERY_SPECS]
+TRANSACTION_TABLE_SELECT_CASE_IDS = [
+    "tx-select-after-insert",
+    "tx-select-after-update",
+    "tx-select-committed",
+    "tx-select-after-delete",
+    "tx-select-after-rollback",
+]
+TRANSACTION_ERROR_EXPECTATIONS = {
+    "tx-missing-relation-error": {
+        "severity": "ERROR",
+        "severity_nonlocalized": "ERROR",
+        "sqlstate": "42P01",
+        "message": 'relation "missing_relation" does not exist',
+        "position": "15",
+        "file": "parse_relation.c",
+        "line": "1498",
+        "routine": "parserOpenTable",
+    },
+    "tx-failed-transaction-error": {
+        "severity": "ERROR",
+        "severity_nonlocalized": "ERROR",
+        "sqlstate": "25P02",
+        "message": "current transaction is aborted, commands ignored until end of transaction block",
+        "file": "postgres.c",
+        "line": "1136",
+        "routine": "exec_simple_query",
+    },
+    "tx-ddl-rollback-check": {
+        "severity": "ERROR",
+        "severity_nonlocalized": "ERROR",
+        "sqlstate": "42P01",
+        "message": 'relation "rolled_back" does not exist',
+        "position": "15",
+        "file": "parse_relation.c",
+        "line": "1498",
+        "routine": "parserOpenTable",
+    },
+}
 
 
 class OracleError(Exception):
@@ -719,6 +790,296 @@ def read_extended_query_fixtures(path: Path = EXTENDED_FIXTURE_PATH) -> dict[str
     return validate_extended_query_fixtures(fixtures)
 
 
+def transaction_table_descriptor(fixture_oid: int) -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "id",
+            "table_oid": fixture_oid,
+            "attribute_number": 1,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0,
+        },
+        {
+            "name": "v",
+            "table_oid": fixture_oid,
+            "attribute_number": 2,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0,
+        },
+    ]
+
+
+def transaction_literal_descriptor() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "?column?",
+            "table_oid": 0,
+            "attribute_number": 0,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0,
+        }
+    ]
+
+
+def validate_transaction_query_fixtures(fixtures: Any) -> dict[str, Any]:
+    if not isinstance(fixtures, dict) or set(fixtures) != {
+        "oracle_version",
+        "protocol_version",
+        "environment",
+        "provenance",
+        "session",
+        "relation_oid_mapping",
+        "cases",
+    }:
+        fail("transaction fixtures must declare version, environment, provenance, session, OID mapping, and cases")
+    if fixtures["oracle_version"] != EXPECTED_VERSION or fixtures["protocol_version"] != "3.0":
+        fail("transaction fixtures must target PostgreSQL 18.6 protocol 3.0")
+    expected_environment = {
+        "encoding": "UTF8",
+        "locale": "C",
+        "timezone": "UTC",
+        "client_message_locale": "C",
+    }
+    if fixtures["environment"] != expected_environment:
+        fail(f"transaction fixture environment must be {expected_environment!r}")
+
+    provenance = fixtures["provenance"]
+    required_provenance = {
+        "source": "PostgreSQL source release 18.6",
+        "source_url": "https://ftp.postgresql.org/pub/source/v18.6/postgresql-18.6.tar.bz2",
+        "license": "PostgreSQL License",
+        "capture_client": "tests/oracle/check; Python standard library only",
+        "capture_method": "raw PostgreSQL protocol 3.0 over a private Unix socket; backend frames retained verbatim",
+        "captured_at": "2026-12-30",
+        "capture_environment": "PostgreSQL 18.6 in a disposable local-only cluster via PG_BIN=/tmp/bpg-ref/pg/bin",
+        "capture_scope": "one physical connection; each fixture case is one simple Query with one statement; deterministic int4 DML, commit, rollback, and transactional DDL error recovery",
+    }
+    if not isinstance(provenance, dict) or any(provenance.get(key) != value for key, value in required_provenance.items()):
+        fail("transaction fixture must record PostgreSQL 18.6 provenance, environment, scope, and license")
+    if not isinstance(provenance.get("exclusions"), list) or not provenance["exclusions"]:
+        fail("transaction fixture must record its limits")
+
+    mapping = fixtures["relation_oid_mapping"]
+    if not isinstance(mapping, dict) or set(mapping) != {"relation_name", "fixture_oid", "case_ids", "field_indexes"}:
+        fail("transaction fixture must describe its exact relation OID mapping")
+    if (
+        mapping["relation_name"] != "t"
+        or type(mapping["fixture_oid"]) is not int
+        or not 1 <= mapping["fixture_oid"] <= 0xFFFFFFFF
+        or mapping["case_ids"] != TRANSACTION_TABLE_SELECT_CASE_IDS
+        or mapping["field_indexes"] != [0, 1]
+    ):
+        fail("transaction fixture OID mapping must pin only the two t fields in every listed SELECT case")
+
+    expected_session = {
+        "id": TRANSACTION_SESSION_ID,
+        "case_ids": TRANSACTION_CASE_IDS,
+        "connection_count": 1,
+        "queries_per_case": 1,
+        "statements_per_query": 1,
+    }
+    if fixtures["session"] != expected_session:
+        fail("transaction fixture must pin all ordered one-Query, one-statement cases on one connection")
+
+    cases = fixtures["cases"]
+    if (
+        not isinstance(cases, list)
+        or any(not isinstance(case, dict) for case in cases)
+        or [case.get("id") for case in cases] != TRANSACTION_CASE_IDS
+    ):
+        fail("transaction fixture must contain every required case in exact session order")
+
+    by_id: dict[str, dict[str, Any]] = {}
+    for case, (identifier, sql, kind, command, status, rows) in zip(cases, TRANSACTION_QUERY_SPECS, strict=True):
+        if set(case) != {"id", "kind", "sql", "expected"}:
+            fail(f"transaction fixture {identifier}: case must contain only id, kind, sql, and expected")
+        if case["sql"] != sql or ";" in case["sql"]:
+            fail(f"transaction fixture {identifier}: SQL must be the fixed single-statement Query text")
+        if case["kind"] != kind:
+            fail(f"transaction fixture {identifier}: wrong positive/error classification")
+        expected = case["expected"]
+        if not isinstance(expected, dict) or set(expected) != {
+            "command",
+            "descriptor",
+            "rows",
+            "error",
+            "notices",
+            "protocol",
+            "raw_backend_frames",
+        }:
+            fail(f"transaction fixture {identifier}: expected must capture parsed results and raw frames")
+
+        if identifier in TRANSACTION_TABLE_SELECT_CASE_IDS:
+            descriptor = transaction_table_descriptor(mapping["fixture_oid"])
+        elif identifier == "tx-recovery-after-rollback":
+            descriptor = transaction_literal_descriptor()
+        else:
+            descriptor = []
+        error = TRANSACTION_ERROR_EXPECTATIONS.get(identifier)
+        message_kinds = (
+            ["E", "Z"]
+            if error is not None
+            else (["T", "D", "C", "Z"] if descriptor and rows else (["T", "C", "Z"] if descriptor else ["C", "Z"]))
+        )
+        required_capture = {
+            "command": command,
+            "descriptor": descriptor,
+            "rows": rows,
+            "error": error,
+            "notices": [],
+            "protocol": {"message_kinds": message_kinds, "ready_status": status},
+        }
+        if any(expected.get(key) != value for key, value in required_capture.items()):
+            fail(f"transaction fixture {identifier}: tag, typed row, structured error, or transaction status drift")
+        if not isinstance(expected["raw_backend_frames"], list) or not expected["raw_backend_frames"]:
+            fail(f"transaction fixture {identifier}: raw backend frames are required")
+        actual = parse_simple_query_response(decode_backend_frames(expected["raw_backend_frames"]))
+        mismatch = differences(expected, actual)
+        if mismatch:
+            fail(f"transaction fixture {identifier}: stored raw frames differ from parsed response: {'; '.join(mismatch)}")
+        by_id[identifier] = case
+
+    if by_id["tx-commit-dml"]["expected"]["protocol"]["ready_status"] != "I":
+        fail("transaction fixture COMMIT must return idle status")
+    for identifier in ("tx-missing-relation-error", "tx-failed-transaction-error"):
+        if by_id[identifier]["expected"]["protocol"]["ready_status"] != "E":
+            fail(f"transaction fixture {identifier} must leave the transaction failed")
+    if by_id["tx-rollback-failed-transaction"]["expected"]["protocol"]["ready_status"] != "I":
+        fail("transaction fixture ROLLBACK must clear the failed transaction")
+    return fixtures
+
+
+def read_transaction_query_fixtures(path: Path = TRANSACTION_FIXTURE_PATH) -> dict[str, Any]:
+    try:
+        fixtures = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        fail(f"cannot read {path}: {error}")
+    return validate_transaction_query_fixtures(fixtures)
+
+
+def rewrite_row_description_table_oids(
+    frame_hex: str,
+    field_indexes: list[int],
+    source_oid: int,
+    replacement_oid: int,
+) -> str:
+    if not isinstance(frame_hex, str) or not re.fullmatch(r"(?:[0-9a-f]{2})+", frame_hex):
+        fail("RowDescription frame must be lowercase, even-length hexadecimal")
+    frame = bytearray.fromhex(frame_hex)
+    if len(frame) < 7 or frame[0:1] != b"T" or struct.unpack_from("!I", frame, 1)[0] != len(frame) - 1:
+        fail("relation OID mapping requires one complete RowDescription backend frame")
+    payload = frame[5:]
+    field_count = struct.unpack_from("!H", payload)[0]
+    if any(type(index) is not int or index < 0 or index >= field_count for index in field_indexes):
+        fail("relation OID mapping field indexes are outside the RowDescription")
+    offset = 2
+    rewritten: set[int] = set()
+    for index in range(field_count):
+        _, offset = cstring(payload, offset)
+        if offset + 18 > len(payload):
+            fail("truncated RowDescription field while applying relation OID mapping")
+        if index in field_indexes:
+            actual_oid = struct.unpack_from("!I", payload, offset)[0]
+            if actual_oid != source_oid:
+                fail(f"relation OID mapping expected {source_oid}, got {actual_oid} at field {index}")
+            struct.pack_into("!I", payload, offset, replacement_oid)
+            rewritten.add(index)
+        offset += 18
+    if offset != len(payload) or rewritten != set(field_indexes):
+        fail("relation OID mapping did not cover exactly its declared RowDescription fields")
+    frame[5:] = payload
+    return frame.hex()
+
+
+def assert_transaction_capture_matches(
+    expected: dict[str, Any],
+    actual: dict[str, Any],
+    case_id: str,
+    oid_mapping: dict[str, Any],
+) -> None:
+    normalized_actual = copy.deepcopy(actual)
+    if case_id in oid_mapping["case_ids"]:
+        expected_descriptor = expected["descriptor"]
+        actual_descriptor = normalized_actual["descriptor"]
+        field_indexes = oid_mapping["field_indexes"]
+        if len(expected_descriptor) != len(actual_descriptor):
+            fail(f"transaction case {case_id}: mapped relation descriptor field count differs")
+        if not field_indexes:
+            fail(f"transaction case {case_id}: mapped relation has no explicit field indexes")
+        actual_oid = oid_mapping["actual_oid"]
+        if actual_oid is None:
+            actual_oid = actual_descriptor[field_indexes[0]]["table_oid"]
+            if type(actual_oid) is not int or not 1 <= actual_oid <= 0xFFFFFFFF:
+                fail(f"transaction case {case_id}: mapped relation OID must be nonzero")
+            oid_mapping["actual_oid"] = actual_oid
+        for field_index in field_indexes:
+            if expected_descriptor[field_index]["table_oid"] != oid_mapping["fixture_oid"]:
+                fail(f"transaction case {case_id}: fixture field is outside the declared relation OID mapping")
+            if actual_descriptor[field_index]["table_oid"] != actual_oid:
+                fail(f"transaction case {case_id}: relation OID changed across mapped fields or queries")
+            actual_descriptor[field_index]["table_oid"] = oid_mapping["fixture_oid"]
+
+        normalized_frames = []
+        description_count = 0
+        for frame_hex in normalized_actual["raw_backend_frames"]:
+            if bytes.fromhex(frame_hex)[:1] == b"T":
+                description_count += 1
+                normalized_frames.append(
+                    rewrite_row_description_table_oids(
+                        frame_hex,
+                        field_indexes,
+                        actual_oid,
+                        oid_mapping["fixture_oid"],
+                    )
+                )
+            else:
+                normalized_frames.append(frame_hex)
+        if description_count != 1:
+            fail(f"transaction case {case_id}: expected exactly one mapped RowDescription frame")
+        normalized_actual["raw_backend_frames"] = normalized_frames
+
+    mismatch = differences(expected, normalized_actual)
+    if mismatch:
+        rendered = json.dumps(actual, ensure_ascii=False, indent=2, sort_keys=True)
+        fail(
+            f"transaction fixture {case_id} differs from PostgreSQL {EXPECTED_VERSION}:\n"
+            + "\n".join(mismatch)
+            + "\nactual protocol capture (unmodified):\n"
+            + rendered
+        )
+
+
+def run_live_transaction_query_check(connection: "PgConnection", fixtures: dict[str, Any]) -> dict[str, Any]:
+    mapping = fixtures["relation_oid_mapping"]
+    oid_state = {
+        "fixture_oid": mapping["fixture_oid"],
+        "case_ids": mapping["case_ids"],
+        "field_indexes": mapping["field_indexes"],
+        "actual_oid": None,
+    }
+    cases_by_id = {case["id"]: case for case in fixtures["cases"]}
+    for identifier in fixtures["session"]["case_ids"]:
+        case = cases_by_id[identifier]
+        actual = connection.query(case["sql"])
+        assert_transaction_capture_matches(case["expected"], actual, identifier, oid_state)
+    if oid_state["actual_oid"] is None:
+        fail("transaction trace did not observe a live table relation OID")
+    return {
+        "cases": len(fixtures["cases"]),
+        "connection_count": fixtures["session"]["connection_count"],
+        "query_count": len(fixtures["session"]["case_ids"]),
+        "relation_oid_fixture": mapping["fixture_oid"],
+        "relation_oid_live": oid_state["actual_oid"],
+        "failed_transaction_recovery": True,
+    }
+
+
 def run_live_extended_query_check(connection: socket.socket) -> dict[str, Any]:
     fixtures = read_extended_query_fixtures()
     for identifier in fixtures["session"]["case_ids"]:
@@ -992,16 +1353,154 @@ class ExtendedQueryRegressionTests(unittest.TestCase):
             validate_extended_query_fixtures(altered)
 
 
+class TransactionQueryRegressionTests(unittest.TestCase):
+    fixtures: dict[str, Any] = {}
+
+    def case(self, identifier: str) -> dict[str, Any]:
+        return next(case for case in self.fixtures["cases"] if case["id"] == identifier)
+
+    def oid_state(self) -> dict[str, Any]:
+        mapping = self.fixtures["relation_oid_mapping"]
+        return {
+            "fixture_oid": mapping["fixture_oid"],
+            "case_ids": mapping["case_ids"],
+            "field_indexes": mapping["field_indexes"],
+            "actual_oid": None,
+        }
+
+    def test_session_requires_every_one_query_case_in_order(self) -> None:
+        session = self.fixtures["session"]
+        self.assertEqual(session["id"], TRANSACTION_SESSION_ID)
+        self.assertEqual(session["case_ids"], TRANSACTION_CASE_IDS)
+        self.assertEqual(session["connection_count"], 1)
+        self.assertEqual(session["queries_per_case"], 1)
+        self.assertEqual(session["statements_per_query"], 1)
+        self.assertEqual(len(self.fixtures["cases"]), len(TRANSACTION_QUERY_SPECS))
+        for case in self.fixtures["cases"]:
+            self.assertNotIn(";", case["sql"])
+
+    def test_trace_pins_tags_typed_rows_structured_errors_and_ready_states(self) -> None:
+        for identifier, sql, kind, command, status, rows in TRANSACTION_QUERY_SPECS:
+            case = self.case(identifier)
+            expected = case["expected"]
+            self.assertEqual(case["sql"], sql)
+            self.assertEqual(case["kind"], kind)
+            self.assertEqual(expected["command"], command)
+            self.assertEqual(expected["protocol"]["ready_status"], status)
+            self.assertEqual(expected["rows"], rows)
+            self.assertEqual(expected["notices"], [])
+            if identifier in TRANSACTION_ERROR_EXPECTATIONS:
+                self.assertEqual(expected["error"], TRANSACTION_ERROR_EXPECTATIONS[identifier])
+            else:
+                self.assertIsNone(expected["error"])
+        for identifier in TRANSACTION_TABLE_SELECT_CASE_IDS:
+            descriptor = self.case(identifier)["expected"]["descriptor"]
+            self.assertEqual(descriptor, transaction_table_descriptor(self.fixtures["relation_oid_mapping"]["fixture_oid"]))
+        self.assertEqual(self.case("tx-recovery-after-rollback")["expected"]["descriptor"], transaction_literal_descriptor())
+
+    def test_checked_in_raw_frames_reparse_without_drift(self) -> None:
+        for case in self.fixtures["cases"]:
+            expected = case["expected"]
+            actual = parse_simple_query_response(decode_backend_frames(expected["raw_backend_frames"]))
+            self.assertEqual(differences(expected, actual), [], case["id"])
+
+    def test_explicit_relation_oid_mapping_rewrites_only_mapped_fields(self) -> None:
+        expected = self.case("tx-select-after-insert")["expected"]
+        actual = copy.deepcopy(expected)
+        runtime_oid = 49152
+        for descriptor in actual["descriptor"]:
+            descriptor["table_oid"] = runtime_oid
+        frame_index = next(
+            index for index, frame in enumerate(actual["raw_backend_frames"]) if bytes.fromhex(frame)[:1] == b"T"
+        )
+        actual["raw_backend_frames"][frame_index] = rewrite_row_description_table_oids(
+            actual["raw_backend_frames"][frame_index],
+            [0, 1],
+            self.fixtures["relation_oid_mapping"]["fixture_oid"],
+            runtime_oid,
+        )
+        original = copy.deepcopy(actual)
+        state = self.oid_state()
+        assert_transaction_capture_matches(expected, actual, "tx-select-after-insert", state)
+        self.assertEqual(state["actual_oid"], runtime_oid)
+        self.assertEqual(actual, original)
+
+    def test_relation_oid_mapping_rejects_inconsistent_field_oid(self) -> None:
+        expected = self.case("tx-select-after-insert")["expected"]
+        actual = copy.deepcopy(expected)
+        actual["descriptor"][1]["table_oid"] += 1
+        with self.assertRaises(OracleError):
+            assert_transaction_capture_matches(expected, actual, "tx-select-after-insert", self.oid_state())
+
+    def test_relation_oid_mapping_does_not_ignore_type_metadata(self) -> None:
+        expected = self.case("tx-select-after-insert")["expected"]
+        actual = copy.deepcopy(expected)
+        runtime_oid = 49152
+        for descriptor in actual["descriptor"]:
+            descriptor["table_oid"] = runtime_oid
+        frame_index = next(
+            index for index, frame in enumerate(actual["raw_backend_frames"]) if bytes.fromhex(frame)[:1] == b"T"
+        )
+        actual["raw_backend_frames"][frame_index] = rewrite_row_description_table_oids(
+            actual["raw_backend_frames"][frame_index],
+            [0, 1],
+            self.fixtures["relation_oid_mapping"]["fixture_oid"],
+            runtime_oid,
+        )
+        actual["descriptor"][1]["type_oid"] = 25
+        with self.assertRaises(OracleError):
+            assert_transaction_capture_matches(expected, actual, "tx-select-after-insert", self.oid_state())
+
+    def test_comparator_rejects_missing_frame_and_message_order_drift(self) -> None:
+        expected = self.case("tx-missing-relation-error")["expected"]
+        missing = copy.deepcopy(expected)
+        missing["raw_backend_frames"].pop()
+        with self.assertRaises(OracleError):
+            assert_transaction_capture_matches(expected, missing, "tx-missing-relation-error", self.oid_state())
+
+        expected = self.case("tx-select-after-insert")["expected"]
+        reordered = copy.deepcopy(expected)
+        reordered["protocol"]["message_kinds"] = ["D", "T", "C", "Z"]
+        with self.assertRaises(OracleError):
+            assert_transaction_capture_matches(expected, reordered, "tx-select-after-insert", self.oid_state())
+
+    def test_comparator_rejects_structured_error_and_failed_status_drift(self) -> None:
+        expected = self.case("tx-failed-transaction-error")["expected"]
+        changed_error = copy.deepcopy(expected)
+        changed_error["error"]["sqlstate"] = "25P03"
+        with self.assertRaises(OracleError):
+            assert_transaction_capture_matches(expected, changed_error, "tx-failed-transaction-error", self.oid_state())
+
+        changed_status = copy.deepcopy(expected)
+        changed_status["protocol"]["ready_status"] = "T"
+        with self.assertRaises(OracleError):
+            assert_transaction_capture_matches(expected, changed_status, "tx-failed-transaction-error", self.oid_state())
+
+    def test_validation_rejects_omitted_case_and_omitted_oid_mapping_case(self) -> None:
+        omitted_case = copy.deepcopy(self.fixtures)
+        omitted_case["cases"].pop()
+        with self.assertRaises(OracleError):
+            validate_transaction_query_fixtures(omitted_case)
+
+        omitted_mapping = copy.deepcopy(self.fixtures)
+        omitted_mapping["relation_oid_mapping"]["case_ids"].pop()
+        with self.assertRaises(OracleError):
+            validate_transaction_query_fixtures(omitted_mapping)
+
+
 def run_offline_regression_tests(fixtures: dict[str, Any]) -> int:
     ProtocolRegressionTests.fixtures = fixtures
     LibpqRegressionTests.fixtures = fixtures
     extended_fixtures = read_extended_query_fixtures()
+    transaction_fixtures = read_transaction_query_fixtures()
     LibpqRegressionTests.extended_fixtures = extended_fixtures
     ExtendedQueryRegressionTests.fixtures = extended_fixtures
+    TransactionQueryRegressionTests.fixtures = transaction_fixtures
     suite = unittest.TestSuite()
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ProtocolRegressionTests))
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(LibpqRegressionTests))
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ExtendedQueryRegressionTests))
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TransactionQueryRegressionTests))
     result = unittest.TextTestRunner(stream=sys.stderr, verbosity=0).run(suite)
     if not result.wasSuccessful():
         fail(f"offline protocol regression tests failed: {len(result.failures)} failures, {len(result.errors)} errors")
@@ -1118,6 +1617,7 @@ def live_check(fixtures: dict[str, Any], pg_bin: Path) -> None:
         started = False
         driver_report: dict[str, Any] | None = None
         extended_report: dict[str, Any] | None = None
+        transaction_report: dict[str, Any] | None = None
         try:
             run_tool(
                 [str(tool_paths["pg_ctl"]), "--pgdata", str(data), "--log", str(log_path), "--options", options, "--wait", "start"],
@@ -1146,6 +1646,10 @@ def live_check(fixtures: dict[str, Any], pg_bin: Path) -> None:
                             + rendered
                         )
                 extended_report = run_live_extended_query_check(connection.connection)
+                transaction_report = run_live_transaction_query_check(
+                    connection,
+                    read_transaction_query_fixtures(),
+                )
             finally:
                 connection.close()
 
@@ -1171,7 +1675,7 @@ def live_check(fixtures: dict[str, Any], pg_bin: Path) -> None:
                     environment,
                     timeout=60,
                 )
-        if driver_report is None or extended_report is None:
+        if driver_report is None or extended_report is None or transaction_report is None:
             fail("raw protocol or libpq checks did not run against the private PostgreSQL cluster")
         print(
             "oracle extended-query checks passed: "
@@ -1189,6 +1693,13 @@ def live_check(fixtures: dict[str, Any], pg_bin: Path) -> None:
             f"idle_after_each_case={driver_report['idle_after_each_case']} "
             f"notice_probe={driver_report['notice_probe']}"
         )
+        print(
+            "oracle transaction-query checks passed: "
+            f"queries={transaction_report['query_count']} connections={transaction_report['connection_count']} "
+            f"fixture_relation_oid={transaction_report['relation_oid_fixture']} "
+            f"live_relation_oid={transaction_report['relation_oid_live']} "
+            f"failed_transaction_recovery={transaction_report['failed_transaction_recovery']}"
+        )
 
 
 def main() -> int:
@@ -1202,7 +1713,7 @@ def main() -> int:
         regression_count = check_self_tests(fixtures)
         if args.offline:
             print(
-                f"oracle offline checks passed: fixtures={len(fixtures['cases'])} extended_exchanges=3 "
+                f"oracle offline checks passed: fixtures={len(fixtures['cases'])} extended_exchanges=3 transaction_queries={len(TRANSACTION_CASE_IDS)} "
                 f"protocol_regressions={regression_count} "
                 "version_mismatch=rejected descriptor_mismatch=rejected raw_frame_mismatch=rejected"
             )
@@ -1215,10 +1726,13 @@ def main() -> int:
             if not pg_bin.is_dir():
                 fail(f"PG_BIN is not a directory: {pg_bin}")
             live_check(fixtures, pg_bin)
-            print(f"oracle live checks passed: PostgreSQL {EXPECTED_VERSION}, fixtures={len(fixtures['cases'])}, private_cluster=stopped_and_removed")
+            print(
+                f"oracle live checks passed: PostgreSQL {EXPECTED_VERSION}, fixtures={len(fixtures['cases'])} "
+                f"transaction_queries={len(TRANSACTION_CASE_IDS)}, private_cluster=stopped_and_removed"
+            )
         else:
             print(
-                f"oracle offline checks passed: fixtures={len(fixtures['cases'])} extended_exchanges=3 "
+                f"oracle offline checks passed: fixtures={len(fixtures['cases'])} extended_exchanges=3 transaction_queries={len(TRANSACTION_CASE_IDS)} "
                 f"protocol_regressions={regression_count} "
                 "version_mismatch=rejected descriptor_mismatch=rejected raw_frame_mismatch=rejected (set PG_BIN for live checks)"
             )

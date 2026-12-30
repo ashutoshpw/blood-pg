@@ -1,0 +1,709 @@
+{
+  "oracle_version": "18.6",
+  "protocol_version": "3.0",
+  "environment": {
+    "encoding": "UTF8",
+    "locale": "C",
+    "timezone": "UTC",
+    "client_message_locale": "C"
+  },
+  "provenance": {
+    "source": "PostgreSQL source release 18.6",
+    "source_url": "https://ftp.postgresql.org/pub/source/v18.6/postgresql-18.6.tar.bz2",
+    "license": "PostgreSQL License",
+    "capture_client": "tests/oracle/check; Python standard library only",
+    "capture_method": "raw PostgreSQL protocol 3.0 over a private Unix socket; backend frames retained verbatim",
+    "captured_at": "2026-12-30",
+    "capture_environment": "PostgreSQL 18.6 in a disposable local-only cluster via PG_BIN=/tmp/bpg-ref/pg/bin",
+    "capture_scope": "one physical connection; each fixture case is one simple Query with one statement; deterministic int4 DML, commit, rollback, and transactional DDL error recovery",
+    "exclusions": [
+      "No BloodPG execution claim",
+      "No production endpoint, user data, real secret, deployment, paid service, or network listener",
+      "No concurrent sessions, savepoints, isolation-level matrix, or crash durability claim",
+      "No multi-statement Query, extended protocol, bound parameters, binary result format, or non-int4 DML claim",
+      "No PostgreSQL or pgrust implementation code, fixtures, or generated translations copied"
+    ]
+  },
+  "session": {
+    "id": "simple-query-dml-transaction-and-ddl-error-recovery",
+    "case_ids": [
+      "tx-create-table",
+      "tx-begin-dml",
+      "tx-insert",
+      "tx-select-after-insert",
+      "tx-update",
+      "tx-select-after-update",
+      "tx-commit-dml",
+      "tx-select-committed",
+      "tx-begin-delete-rollback",
+      "tx-delete",
+      "tx-select-after-delete",
+      "tx-rollback-delete",
+      "tx-select-after-rollback",
+      "tx-begin-ddl-rollback",
+      "tx-create-rollback-table",
+      "tx-missing-relation-error",
+      "tx-failed-transaction-error",
+      "tx-rollback-failed-transaction",
+      "tx-ddl-rollback-check",
+      "tx-recovery-after-rollback"
+    ],
+    "connection_count": 1,
+    "queries_per_case": 1,
+    "statements_per_query": 1
+  },
+  "relation_oid_mapping": {
+    "relation_name": "t",
+    "fixture_oid": 16384,
+    "case_ids": [
+      "tx-select-after-insert",
+      "tx-select-after-update",
+      "tx-select-committed",
+      "tx-select-after-delete",
+      "tx-select-after-rollback"
+    ],
+    "field_indexes": [
+      0,
+      1
+    ]
+  },
+  "cases": [
+    {
+      "id": "tx-create-table",
+      "kind": "positive",
+      "sql": "CREATE TABLE t (id int4, v int4)",
+      "expected": {
+        "command": "CREATE TABLE",
+        "descriptor": [],
+        "rows": [],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "4300000011435245415445205441424c4500",
+          "5a0000000549"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "C",
+            "Z"
+          ],
+          "ready_status": "I"
+        }
+      }
+    },
+    {
+      "id": "tx-begin-dml",
+      "kind": "positive",
+      "sql": "BEGIN",
+      "expected": {
+        "command": "BEGIN",
+        "descriptor": [],
+        "rows": [],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "430000000a424547494e00",
+          "5a0000000554"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "C",
+            "Z"
+          ],
+          "ready_status": "T"
+        }
+      }
+    },
+    {
+      "id": "tx-insert",
+      "kind": "positive",
+      "sql": "INSERT INTO t (id, v) VALUES (1, 10)",
+      "expected": {
+        "command": "INSERT 0 1",
+        "descriptor": [],
+        "rows": [],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "430000000f494e534552542030203100",
+          "5a0000000554"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "C",
+            "Z"
+          ],
+          "ready_status": "T"
+        }
+      }
+    },
+    {
+      "id": "tx-select-after-insert",
+      "kind": "positive",
+      "sql": "SELECT id, v FROM t",
+      "expected": {
+        "command": "SELECT 1",
+        "descriptor": [
+          {
+            "name": "id",
+            "table_oid": 16384,
+            "attribute_number": 1,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0
+          },
+          {
+            "name": "v",
+            "table_oid": 16384,
+            "attribute_number": 2,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0
+          }
+        ],
+        "rows": [
+          [
+            "1",
+            "10"
+          ]
+        ],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "540000002f0002696400000040000001000000170004ffffffff00007600000040000002000000170004ffffffff0000",
+          "440000001100020000000131000000023130",
+          "430000000d53454c454354203100",
+          "5a0000000554"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "T",
+            "D",
+            "C",
+            "Z"
+          ],
+          "ready_status": "T"
+        }
+      }
+    },
+    {
+      "id": "tx-update",
+      "kind": "positive",
+      "sql": "UPDATE t SET v = 11 WHERE id = 1",
+      "expected": {
+        "command": "UPDATE 1",
+        "descriptor": [],
+        "rows": [],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "430000000d555044415445203100",
+          "5a0000000554"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "C",
+            "Z"
+          ],
+          "ready_status": "T"
+        }
+      }
+    },
+    {
+      "id": "tx-select-after-update",
+      "kind": "positive",
+      "sql": "SELECT id, v FROM t",
+      "expected": {
+        "command": "SELECT 1",
+        "descriptor": [
+          {
+            "name": "id",
+            "table_oid": 16384,
+            "attribute_number": 1,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0
+          },
+          {
+            "name": "v",
+            "table_oid": 16384,
+            "attribute_number": 2,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0
+          }
+        ],
+        "rows": [
+          [
+            "1",
+            "11"
+          ]
+        ],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "540000002f0002696400000040000001000000170004ffffffff00007600000040000002000000170004ffffffff0000",
+          "440000001100020000000131000000023131",
+          "430000000d53454c454354203100",
+          "5a0000000554"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "T",
+            "D",
+            "C",
+            "Z"
+          ],
+          "ready_status": "T"
+        }
+      }
+    },
+    {
+      "id": "tx-commit-dml",
+      "kind": "positive",
+      "sql": "COMMIT",
+      "expected": {
+        "command": "COMMIT",
+        "descriptor": [],
+        "rows": [],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "430000000b434f4d4d495400",
+          "5a0000000549"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "C",
+            "Z"
+          ],
+          "ready_status": "I"
+        }
+      }
+    },
+    {
+      "id": "tx-select-committed",
+      "kind": "positive",
+      "sql": "SELECT id, v FROM t",
+      "expected": {
+        "command": "SELECT 1",
+        "descriptor": [
+          {
+            "name": "id",
+            "table_oid": 16384,
+            "attribute_number": 1,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0
+          },
+          {
+            "name": "v",
+            "table_oid": 16384,
+            "attribute_number": 2,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0
+          }
+        ],
+        "rows": [
+          [
+            "1",
+            "11"
+          ]
+        ],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "540000002f0002696400000040000001000000170004ffffffff00007600000040000002000000170004ffffffff0000",
+          "440000001100020000000131000000023131",
+          "430000000d53454c454354203100",
+          "5a0000000549"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "T",
+            "D",
+            "C",
+            "Z"
+          ],
+          "ready_status": "I"
+        }
+      }
+    },
+    {
+      "id": "tx-begin-delete-rollback",
+      "kind": "positive",
+      "sql": "BEGIN",
+      "expected": {
+        "command": "BEGIN",
+        "descriptor": [],
+        "rows": [],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "430000000a424547494e00",
+          "5a0000000554"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "C",
+            "Z"
+          ],
+          "ready_status": "T"
+        }
+      }
+    },
+    {
+      "id": "tx-delete",
+      "kind": "positive",
+      "sql": "DELETE FROM t WHERE id = 1",
+      "expected": {
+        "command": "DELETE 1",
+        "descriptor": [],
+        "rows": [],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "430000000d44454c455445203100",
+          "5a0000000554"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "C",
+            "Z"
+          ],
+          "ready_status": "T"
+        }
+      }
+    },
+    {
+      "id": "tx-select-after-delete",
+      "kind": "positive",
+      "sql": "SELECT id, v FROM t",
+      "expected": {
+        "command": "SELECT 0",
+        "descriptor": [
+          {
+            "name": "id",
+            "table_oid": 16384,
+            "attribute_number": 1,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0
+          },
+          {
+            "name": "v",
+            "table_oid": 16384,
+            "attribute_number": 2,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0
+          }
+        ],
+        "rows": [],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "540000002f0002696400000040000001000000170004ffffffff00007600000040000002000000170004ffffffff0000",
+          "430000000d53454c454354203000",
+          "5a0000000554"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "T",
+            "C",
+            "Z"
+          ],
+          "ready_status": "T"
+        }
+      }
+    },
+    {
+      "id": "tx-rollback-delete",
+      "kind": "positive",
+      "sql": "ROLLBACK",
+      "expected": {
+        "command": "ROLLBACK",
+        "descriptor": [],
+        "rows": [],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "430000000d524f4c4c4241434b00",
+          "5a0000000549"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "C",
+            "Z"
+          ],
+          "ready_status": "I"
+        }
+      }
+    },
+    {
+      "id": "tx-select-after-rollback",
+      "kind": "positive",
+      "sql": "SELECT id, v FROM t",
+      "expected": {
+        "command": "SELECT 1",
+        "descriptor": [
+          {
+            "name": "id",
+            "table_oid": 16384,
+            "attribute_number": 1,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0
+          },
+          {
+            "name": "v",
+            "table_oid": 16384,
+            "attribute_number": 2,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0
+          }
+        ],
+        "rows": [
+          [
+            "1",
+            "11"
+          ]
+        ],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "540000002f0002696400000040000001000000170004ffffffff00007600000040000002000000170004ffffffff0000",
+          "440000001100020000000131000000023131",
+          "430000000d53454c454354203100",
+          "5a0000000549"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "T",
+            "D",
+            "C",
+            "Z"
+          ],
+          "ready_status": "I"
+        }
+      }
+    },
+    {
+      "id": "tx-begin-ddl-rollback",
+      "kind": "positive",
+      "sql": "BEGIN",
+      "expected": {
+        "command": "BEGIN",
+        "descriptor": [],
+        "rows": [],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "430000000a424547494e00",
+          "5a0000000554"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "C",
+            "Z"
+          ],
+          "ready_status": "T"
+        }
+      }
+    },
+    {
+      "id": "tx-create-rollback-table",
+      "kind": "positive",
+      "sql": "CREATE TABLE rolled_back (id int4, v int4)",
+      "expected": {
+        "command": "CREATE TABLE",
+        "descriptor": [],
+        "rows": [],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "4300000011435245415445205441424c4500",
+          "5a0000000554"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "C",
+            "Z"
+          ],
+          "ready_status": "T"
+        }
+      }
+    },
+    {
+      "id": "tx-missing-relation-error",
+      "kind": "negative",
+      "sql": "SELECT * FROM missing_relation",
+      "expected": {
+        "command": null,
+        "descriptor": [],
+        "rows": [],
+        "error": {
+          "severity": "ERROR",
+          "severity_nonlocalized": "ERROR",
+          "sqlstate": "42P01",
+          "message": "relation \"missing_relation\" does not exist",
+          "position": "15",
+          "file": "parse_relation.c",
+          "line": "1498",
+          "routine": "parserOpenTable"
+        },
+        "notices": [],
+        "raw_backend_frames": [
+          "4500000073534552524f5200564552524f5200433432503031004d72656c6174696f6e20226d697373696e675f72656c6174696f6e2220646f6573206e6f7420657869737400503135004670617273655f72656c6174696f6e2e63004c3134393800527061727365724f70656e5461626c650000",
+          "5a0000000545"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "E",
+            "Z"
+          ],
+          "ready_status": "E"
+        }
+      }
+    },
+    {
+      "id": "tx-failed-transaction-error",
+      "kind": "negative",
+      "sql": "SELECT 1",
+      "expected": {
+        "command": null,
+        "descriptor": [],
+        "rows": [],
+        "error": {
+          "severity": "ERROR",
+          "severity_nonlocalized": "ERROR",
+          "sqlstate": "25P02",
+          "message": "current transaction is aborted, commands ignored until end of transaction block",
+          "file": "postgres.c",
+          "line": "1136",
+          "routine": "exec_simple_query"
+        },
+        "notices": [],
+        "raw_backend_frames": [
+          "4500000090534552524f5200564552524f5200433235503032004d63757272656e74207472616e73616374696f6e2069732061626f727465642c20636f6d6d616e64732069676e6f72656420756e74696c20656e64206f66207472616e73616374696f6e20626c6f636b0046706f7374677265732e63004c313133360052657865635f73696d706c655f71756572790000",
+          "5a0000000545"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "E",
+            "Z"
+          ],
+          "ready_status": "E"
+        }
+      }
+    },
+    {
+      "id": "tx-rollback-failed-transaction",
+      "kind": "positive",
+      "sql": "ROLLBACK",
+      "expected": {
+        "command": "ROLLBACK",
+        "descriptor": [],
+        "rows": [],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "430000000d524f4c4c4241434b00",
+          "5a0000000549"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "C",
+            "Z"
+          ],
+          "ready_status": "I"
+        }
+      }
+    },
+    {
+      "id": "tx-ddl-rollback-check",
+      "kind": "negative",
+      "sql": "SELECT * FROM rolled_back",
+      "expected": {
+        "command": null,
+        "descriptor": [],
+        "rows": [],
+        "error": {
+          "severity": "ERROR",
+          "severity_nonlocalized": "ERROR",
+          "sqlstate": "42P01",
+          "message": "relation \"rolled_back\" does not exist",
+          "position": "15",
+          "file": "parse_relation.c",
+          "line": "1498",
+          "routine": "parserOpenTable"
+        },
+        "notices": [],
+        "raw_backend_frames": [
+          "450000006e534552524f5200564552524f5200433432503031004d72656c6174696f6e2022726f6c6c65645f6261636b2220646f6573206e6f7420657869737400503135004670617273655f72656c6174696f6e2e63004c3134393800527061727365724f70656e5461626c650000",
+          "5a0000000549"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "E",
+            "Z"
+          ],
+          "ready_status": "I"
+        }
+      }
+    },
+    {
+      "id": "tx-recovery-after-rollback",
+      "kind": "positive",
+      "sql": "SELECT 1",
+      "expected": {
+        "command": "SELECT 1",
+        "descriptor": [
+          {
+            "name": "?column?",
+            "table_oid": 0,
+            "attribute_number": 0,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0
+          }
+        ],
+        "rows": [
+          [
+            "1"
+          ]
+        ],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "540000002100013f636f6c756d6e3f00000000000000000000170004ffffffff0000",
+          "440000000b00010000000131",
+          "430000000d53454c454354203100",
+          "5a0000000549"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "T",
+            "D",
+            "C",
+            "Z"
+          ],
+          "ready_status": "I"
+        }
+      }
+    }
+  ]
+}
