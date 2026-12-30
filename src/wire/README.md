@@ -134,3 +134,9 @@ On 2026-12-30 with Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`), packag
 all 17 package tests passed uncached in both normal and release modes. The repository
 `scripts/check` also passed with `BLOOD="$HOME/.blood/blood"` and
 `PG_BIN=/tmp/bpg-ref/pg/bin`.
+
+During delivery, `origin/main` advanced to `b54cea122d64c75de0ad7f787c8f5ee7c023627d` with the
+benchmark-only merge of PR #5; its diff did not include `src/wire`. The feature branch remains
+based on the requested `7f9376192bd6074bc1335476f9d44349396438db`. An uncached `scripts/check` on a
+temporary no-commit merge of current `origin/main` and this feature also passed, including all 31
+benchmark tests; that merge was aborted afterward.
