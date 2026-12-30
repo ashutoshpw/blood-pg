@@ -14,7 +14,7 @@ class ClientLedgerTests(unittest.TestCase):
         self.command_only = check._backend_frame_bytes(frames[0])
 
     def test_full_command_and_ready_are_acknowledged_from_client_bytes(self) -> None:
-        ledger = check.client_commit_ledger(self.full, eof=False)
+        ledger = check.client_commit_ledger(self.full, eof=True)
         self.assertEqual(ledger.state, check.ClientTerminalState.ACKNOWLEDGED)
         self.assertTrue(ledger.acknowledged)
         self.assertFalse(ledger.ambiguous)
@@ -69,7 +69,44 @@ class RelayObservationTests(unittest.TestCase):
         command = check._backend_frame_bytes(self.frames[0])
         delivered = check.select_delivery(self.raw, check.Delivery.COMMAND_ONLY)
         self.assertEqual(delivered, command)
+        self.assertEqual(self.raw[: len(command)], command)
         self.assertNotEqual(delivered, self.raw)
+
+    def test_exact_delivery_validator_rejects_command_tag_only(self) -> None:
+        with self.assertRaisesRegex(AssertionError, "client bytes differ"):
+            check.require_exact_client_delivery(
+                self.raw,
+                b"C",
+                eof=True,
+                delivery=check.Delivery.COMMAND_ONLY,
+            )
+
+    def test_exact_delivery_validator_rejects_ready_tag_without_body(self) -> None:
+        command = check._backend_frame_bytes(self.frames[0])
+        with self.assertRaisesRegex(AssertionError, "client bytes differ"):
+            check.require_exact_client_delivery(
+                self.raw,
+                command + b"Z",
+                eof=True,
+                delivery=check.Delivery.COMMAND_ONLY,
+            )
+
+    def test_exact_delivery_validator_requires_eof_for_full_control(self) -> None:
+        with self.assertRaisesRegex(AssertionError, "did not observe EOF"):
+            check.require_exact_client_delivery(
+                self.raw,
+                self.raw,
+                eof=False,
+                delivery=check.Delivery.FULL,
+            )
+
+    def test_exact_delivery_validator_accepts_scheduled_zero_delivery_and_eof(self) -> None:
+        check.require_exact_client_delivery(
+            self.raw,
+            b"",
+            eof=True,
+            delivery=check.Delivery.ZERO,
+        )
 
     def test_full_control_delivers_the_exact_complete_reply(self) -> None:
         self.assertEqual(check.select_delivery(self.raw, check.Delivery.FULL), self.raw)
@@ -81,6 +118,17 @@ class RelayObservationTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(AssertionError, "complete backend COMMIT reply"):
             check.select_delivery(wrong, check.Delivery.FULL)
+
+
+class RepairedDataReferenceTests(unittest.TestCase):
+    def test_repeated_last_byte_drift_is_rejected_against_clean_reference(self) -> None:
+        reference = bytes((index % 251) + 1 for index in range(check.DATA_BYTES))
+        changed = bytearray(reference)
+        changed[65_535] ^= 0x01
+        for label in ("first repair", "second repair"):
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(AssertionError, "byte 65535"):
+                    check.require_repaired_data_matches_reference(label, bytes(changed), reference)
 
 
 if __name__ == "__main__":

@@ -129,6 +129,12 @@ def observe_backend_commit(raw: bytes) -> None:
         )
 
 
+def _validated_commit_command_prefix(raw: bytes) -> bytes:
+    observe_backend_commit(raw)
+    command_length = struct.unpack_from("!I", raw, 1)[0]
+    return raw[: 1 + command_length]
+
+
 def select_delivery(raw: bytes, delivery: Delivery) -> bytes:
     """Choose client-visible bytes only after validating the complete backend reply."""
     observe_backend_commit(raw)
@@ -137,8 +143,31 @@ def select_delivery(raw: bytes, delivery: Delivery) -> bytes:
     if delivery is Delivery.ZERO:
         return b""
     if delivery is Delivery.COMMAND_ONLY:
-        return _backend_frame_bytes(socket_helpers.command_response(b"COMMIT", b"I")[0])
+        return _validated_commit_command_prefix(raw)
     raise ValueError(f"unsupported delivery mode {delivery!r}")
+
+
+def require_exact_client_delivery(
+    backend_raw: bytes, client_raw: bytes, *, eof: bool, delivery: Delivery
+) -> None:
+    """Independently verify the client stream against validated backend bytes."""
+    observe_backend_commit(backend_raw)
+    if delivery is Delivery.FULL:
+        expected = backend_raw
+    elif delivery is Delivery.ZERO:
+        expected = b""
+    elif delivery is Delivery.COMMAND_ONLY:
+        command_length = struct.unpack_from("!I", backend_raw, 1)[0]
+        expected = backend_raw[: 1 + command_length]
+    else:
+        raise ValueError(f"unsupported delivery mode {delivery!r}")
+    if client_raw != expected:
+        raise AssertionError(
+            f"{delivery.value}: client bytes differ from relay schedule: "
+            f"expected={expected.hex()} actual={client_raw.hex()}"
+        )
+    if not eof:
+        raise AssertionError(f"{delivery.value}: client did not observe EOF after terminal delivery")
 
 
 def client_commit_ledger(raw: bytes, *, eof: bool) -> ClientLedger:
@@ -159,6 +188,21 @@ def client_commit_ledger(raw: bytes, *, eof: bool) -> ClientLedger:
     if not raw:
         return ClientLedger(ClientTerminalState.PENDING, False, True, eof, raw)
     return ClientLedger(ClientTerminalState.INVALID_EOF, False, True, eof, raw)
+
+
+def require_repaired_data_matches_reference(label: str, actual: bytes, reference: bytes) -> None:
+    """Require every reopened data byte to match an earlier clean SQL reopen."""
+    if len(actual) != len(reference):
+        raise AssertionError(
+            f"{label}: repaired data length {len(actual)} differs from clean reference {len(reference)}"
+        )
+    if actual == reference:
+        return
+    mismatch = next(offset for offset, (left, right) in enumerate(zip(actual, reference)) if left != right)
+    raise AssertionError(
+        f"{label}: repaired data differs from clean reference at byte {mismatch} "
+        f"(actual=0x{actual[mismatch]:02x}, reference=0x{reference[mismatch]:02x})"
+    )
 
 
 def _write_private(path: Path, content: bytes) -> None:
@@ -282,18 +326,22 @@ class Relay:
         self.stdout: bytes | None = None
         self.stderr: bytes | None = None
         self.child_collected = False
+        self.request_count = 0
         self.harness.events.append(
             {"event": "child_started", "label": label, "mode": mode, "pid": self.child.pid}
         )
 
-    def _send_client_packet(self, raw: bytes, label: str) -> None:
-        _record_bytes(self.harness.evidence, f"{self.label}-{label}-client-request", raw)
+    def _send_client_packet(self, raw: bytes, label: str) -> str:
+        self.request_count += 1
+        exchange_label = f"{self.label}-request-{self.request_count:02d}-{label}"
+        _record_bytes(self.harness.evidence, f"{exchange_label}-client-request", raw)
         self.client.sendall(raw)
         forwarded = socket_helpers.read_exact(self.front_relay, len(raw))
         if forwarded != raw:
             raise AssertionError(f"relay changed client request bytes for {label}")
-        _record_bytes(self.harness.evidence, f"{self.label}-{label}-relay-request", forwarded)
+        _record_bytes(self.harness.evidence, f"{exchange_label}-relay-request", forwarded)
         self.backend_relay.sendall(forwarded)
+        return exchange_label
 
     def _read_backend(self, label: str) -> tuple[bytes, list[BackendFrame]]:
         return read_recorded_response(
@@ -307,10 +355,10 @@ class Relay:
 
     def startup(self) -> None:
         packet = socket_helpers.startup()
-        self._send_client_packet(packet, "startup")
-        backend_raw, backend_frames = self._read_backend("startup")
+        exchange_label = self._send_client_packet(packet, "startup")
+        backend_raw, backend_frames = self._read_backend(exchange_label)
         self.front_relay.sendall(backend_raw)
-        client_raw, client_frames = self._read_client("startup")
+        client_raw, client_frames = self._read_client(exchange_label)
         expected = socket_helpers.startup_response()
         socket_helpers.expect_frames(f"{self.label} backend startup", backend_frames, expected)
         socket_helpers.expect_frames(f"{self.label} client startup", client_frames, expected)
@@ -319,11 +367,11 @@ class Relay:
 
     def query(self, sql: str, expected: list[BackendFrame]) -> bytes:
         packet = socket_helpers.frontend_query(sql)
-        self._send_client_packet(packet, f"sql-{sql}")
-        backend_raw, backend_frames = self._read_backend(f"sql-{sql}")
+        exchange_label = self._send_client_packet(packet, f"sql-{sql}")
+        backend_raw, backend_frames = self._read_backend(exchange_label)
         socket_helpers.expect_frames(f"{self.label} backend {sql}", backend_frames, expected)
         self.front_relay.sendall(backend_raw)
-        client_raw, client_frames = self._read_client(f"sql-{sql}")
+        client_raw, client_frames = self._read_client(exchange_label)
         socket_helpers.expect_frames(f"{self.label} client {sql}", client_frames, expected)
         if client_raw != backend_raw:
             raise AssertionError(f"relay changed complete {sql} response bytes")
@@ -332,8 +380,10 @@ class Relay:
         return client_raw
 
     def terminal_commit(self, delivery: Delivery) -> ClientLedger:
-        self._send_client_packet(socket_helpers.frontend_query("COMMIT"), "terminal-commit")
-        backend_raw, backend_frames = self._read_backend("terminal-commit")
+        exchange_label = self._send_client_packet(
+            socket_helpers.frontend_query("COMMIT"), "terminal-commit"
+        )
+        backend_raw, backend_frames = self._read_backend(exchange_label)
         socket_helpers.expect_frames(
             f"{self.label} backend terminal COMMIT",
             backend_frames,
@@ -355,7 +405,7 @@ class Relay:
         if delivered:
             self.front_relay.sendall(delivered)
         if delivery is Delivery.FULL:
-            client_raw, client_frames = self._read_client("terminal-commit")
+            client_raw, client_frames = self._read_client(exchange_label)
             socket_helpers.expect_frames(
                 f"{self.label} client terminal COMMIT",
                 client_frames,
@@ -363,7 +413,15 @@ class Relay:
             )
             if client_raw != delivered:
                 raise AssertionError("full relay delivery differed from client-observed COMMIT bytes")
-            eof = False
+            self._send_client_packet(socket_helpers.TERMINATE, "client-terminate")
+            self.front_relay.shutdown(socket.SHUT_WR)
+            trailing = read_client_to_eof(
+                self.client,
+                self.harness.evidence,
+                f"{self.label}-client-terminal-after-full-eof",
+            )
+            client_raw += trailing
+            eof = True
         else:
             self.front_relay.shutdown(socket.SHUT_WR)
             client_raw = read_client_to_eof(
@@ -373,6 +431,7 @@ class Relay:
             )
             eof = True
 
+        require_exact_client_delivery(backend_raw, client_raw, eof=eof, delivery=delivery)
         ledger = client_commit_ledger(client_raw, eof=eof)
         self.harness.events.append(
             {
@@ -387,9 +446,7 @@ class Relay:
         )
         _record_bytes(self.harness.evidence, f"{self.label}-client-ledger-input", ledger.raw)
 
-        if delivery is Delivery.FULL:
-            self._send_client_packet(socket_helpers.TERMINATE, "client-terminate")
-        else:
+        if delivery is not Delivery.FULL:
             _record_bytes(
                 self.harness.evidence,
                 f"{self.label}-relay-cleanup-terminate-not-client-input",
@@ -617,21 +674,33 @@ def _run_scenario(
     finally:
         relay.close()
 
+    clean_reference = _run_reopen(
+        harness, probe, root, f"reopen-reference-{label}", b"99"
+    )
+    _assert_same_certified_files(f"{label} clean reference reopen", clean_reference, committed_files)
+    _record_bytes(harness.evidence, f"{label}-clean-reference-data", clean_reference.data)
+
     dirty = _write_dirty_data(root)
     _record_bytes(harness.evidence, f"{label}-dirty-derived-data", dirty)
     dirty_files = read_snapshot(root)
     _assert_same_certified_files(f"{label} dirty-data setup", dirty_files, committed_files)
     if dirty_files.data != dirty:
         raise AssertionError("dirty derived data was not installed exactly")
+    if dirty == clean_reference.data:
+        raise AssertionError(f"{label}: dirty input matches the clean data reference")
 
-    first = _run_reopen(harness, probe, root, f"reopen-one-{label}", b"99")
+    first = _run_reopen(harness, probe, root, f"reopen-repair-one-{label}", b"99")
     _assert_same_certified_files(f"{label} first SQL reopen", first, committed_files)
     if first.data == dirty:
         raise AssertionError(f"{label}: first SQL reopen did not repair the dirty data image")
-    second = _run_reopen(harness, probe, root, f"reopen-two-{label}", b"99")
+    require_repaired_data_matches_reference(
+        f"{label} first SQL reopen", first.data, clean_reference.data
+    )
+    second = _run_reopen(harness, probe, root, f"reopen-repair-two-{label}", b"99")
     _assert_same_certified_files(f"{label} second SQL reopen", second, committed_files)
-    if first.data != second.data:
-        raise AssertionError(f"{label}: repaired data bytes changed between separate SQL reopens")
+    require_repaired_data_matches_reference(
+        f"{label} second SQL reopen", second.data, clean_reference.data
+    )
 
     harness.events.append(
         {
@@ -641,8 +710,10 @@ def _run_scenario(
             "target_client_state": ledger.state.value,
             "target_client_acknowledged": ledger.acknowledged,
             "reopened_value": 99,
-            "separate_reopens": 2,
-            "repaired_data_bytes_stable": True,
+            "separate_reopens": 3,
+            "clean_reference_reopen": True,
+            "both_dirty_repairs_match_every_reference_byte": True,
+            "probe_processes": 4,
         }
     )
     return ledger
@@ -663,6 +734,9 @@ def main(probe: Path) -> None:
         for delivery in (Delivery.FULL, Delivery.ZERO, Delivery.COMMAND_ONLY):
             ledger = _run_scenario(harness, probe, workspace, delivery)
             results.append((delivery, ledger.state))
+        process_count = sum(event.get("event") == "child_started" for event in harness.events)
+        if process_count != 12:
+            raise AssertionError(f"expected 12 bounded probe processes, observed {process_count}")
     except BaseException as error:
         for relay in harness.relays:
             relay.close()
@@ -673,10 +747,14 @@ def main(probe: Path) -> None:
     print(
         "Linux deliberate COMMIT reply loss passed: complete relay observation, full-delivery control, "
         "zero-byte and CommandComplete-only EOF, client-only acknowledgment ledger, and two stable "
-        "SQL reopens returning 99 after local data repair"
+        "dirty-data reopens returning 99 against a clean byte reference"
     )
     for delivery, state in results:
-        print(f"  {delivery.value}: client ledger={state.value}; two reopens=99; repaired bytes stable")
+        print(
+            f"  {delivery.value}: client ledger={state.value}; clean reference plus two repair reopens=99; "
+            "all data bytes matched"
+        )
+    print("  probe processes: 3 fresh COMMIT sessions + 9 SQL reopen processes = 12")
 
 
 if __name__ == "__main__":
