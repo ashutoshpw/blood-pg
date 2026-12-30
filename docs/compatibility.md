@@ -1,6 +1,6 @@
 # PostgreSQL 18.6 compatibility ledger
 
-Every row starts at L0 (unsupported). L1 means isolated fixtures pass, L2 means differential server tests pass for a named subset, L3 means upstream suites and named clients pass with published exclusions, L4 adds sustained operations and failure testing for that scope. Record numerator, denominator, skips, versions and known deviations separately per row. No aggregate parity percentage.
+At M1, only the protocol 3.0 startup decoder (12/12 package tests) and signed int4 SELECT parser and descriptor (6/6 shared package tests) have L1 evidence. See [the recorded exclusions](plan.md#m1-integration-evidence). All other capabilities remain L0 (unsupported). L1 means isolated fixtures pass, L2 means differential server tests pass for a named subset, L3 means upstream suites and named clients pass with published exclusions, L4 adds sustained operations and failure testing for that scope. Record numerator, denominator, skips, versions and known deviations separately per row. No aggregate parity percentage.
 
 | Area | First evidence | Later or excluded |
 |---|---|---|
