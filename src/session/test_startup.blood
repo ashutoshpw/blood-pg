@@ -1,0 +1,212 @@
+namespace bloodpg.session
+
+/// PostgreSQL role names use the UTF-8 identifier byte limit in this local test contract.
+pub const MAX_TEST_STARTUP_USER_BYTES: u64 = 63
+
+/// The caller may refuse exactly one SSLRequest before it supplies StartupMessage.
+pub enum TestStartupStage {
+    Initial
+    AfterSslRefusal
+}
+
+pub enum TestStartupStep {
+    NeedMore { minimum: u64 }
+    SslRefused { consumed: u64, bytes: Vec<u8> }
+    StartupComplete { consumed: u64, bytes: Vec<u8> }
+}
+
+pub enum TestStartupParameter {
+    User
+    Database
+    ClientEncoding
+    ApplicationName
+    Options
+}
+
+pub enum TestStartupField {
+    Name
+    Value
+}
+
+pub enum TestStartupError {
+    Protocol { error: bloodpg.wire.DecodeError }
+    PreauthorizationRequired
+    InvalidExpectedUser
+    RepeatedSslRequest
+    PipelinedBytesAfterSslRequest { consumed: u64, received: u64 }
+    InvalidUtf8 { index: u64, field: TestStartupField }
+    DuplicateParameter { index: u64, name: Vec<u8> }
+    UnrecognizedParameter { index: u64, name: Vec<u8> }
+    MissingParameter { parameter: TestStartupParameter }
+    UnsupportedValue { parameter: TestStartupParameter }
+    Encoding { error: bloodpg.wire.EncodeError }
+}
+
+fn copy_startup_bytes(input: [u8]) -> Vec<u8> {
+    let copy = std.bytes.Bytes.with_capacity(input.len())
+    copy.push_bytes(input)
+    copy.into_vec()
+}
+
+fn test_startup_response(application_name: Option<Vec<u8>>) -> Result<Vec<u8>, TestStartupError> {
+    let output = std.bytes.Bytes.new()
+    output.push_bytes(bloodpg.wire.encode_test_authentication_ok())
+    match bloodpg.wire.encode_test_parameter_status(b"server_version", b"18.6") {
+        .Ok(frame) => output.push_bytes(frame),
+        .Err(error) => return .Err(.Encoding { error }),
+    }
+    match bloodpg.wire.encode_test_parameter_status(b"server_encoding", b"UTF8") {
+        .Ok(frame) => output.push_bytes(frame),
+        .Err(error) => return .Err(.Encoding { error }),
+    }
+    match bloodpg.wire.encode_test_parameter_status(b"client_encoding", b"UTF8") {
+        .Ok(frame) => output.push_bytes(frame),
+        .Err(error) => return .Err(.Encoding { error }),
+    }
+    match bloodpg.wire.encode_test_parameter_status(b"DateStyle", b"ISO, MDY") {
+        .Ok(frame) => output.push_bytes(frame),
+        .Err(error) => return .Err(.Encoding { error }),
+    }
+    match bloodpg.wire.encode_test_parameter_status(b"TimeZone", b"UTC") {
+        .Ok(frame) => output.push_bytes(frame),
+        .Err(error) => return .Err(.Encoding { error }),
+    }
+    if application_name is .Some(name) {
+        match bloodpg.wire.encode_test_parameter_status(b"application_name", name) {
+            .Ok(frame) => output.push_bytes(frame),
+            .Err(error) => return .Err(.Encoding { error }),
+        }
+    }
+    output.push_bytes(bloodpg.wire.encode_ready_for_query(.Idle))
+    .Ok(output.into_vec())
+}
+
+fn validate_test_parameters(
+    parameters: [bloodpg.wire.Parameter],
+    expected_user: [u8],
+) -> Result<Option<Vec<u8>>, TestStartupError> {
+    let found_user = false
+    let found_database = false
+    let found_client_encoding = false
+    let found_options = false
+    let application_name: Option<Vec<u8>> = .None
+
+    for index in 0..parameters.len() {
+        let parameter = parameters[index]
+        if !std.bytes.is_valid_utf8(parameter.name) {
+            return .Err(.InvalidUtf8 { index, field: .Name })
+        }
+        if !std.bytes.is_valid_utf8(parameter.value) {
+            return .Err(.InvalidUtf8 { index, field: .Value })
+        }
+
+        for previous in 0..index {
+            if std.bytes.eq(parameter.name, parameters[previous].name) {
+                return .Err(.DuplicateParameter {
+                    index,
+                    name: copy_startup_bytes(parameter.name),
+                })
+            }
+        }
+
+        if std.bytes.eq(parameter.name, b"user") {
+            if !std.bytes.eq(parameter.value, expected_user) {
+                return .Err(.UnsupportedValue { parameter: .User })
+            }
+            found_user = true
+        } else if std.bytes.eq(parameter.name, b"database") {
+            if !std.bytes.eq(parameter.value, b"postgres") {
+                return .Err(.UnsupportedValue { parameter: .Database })
+            }
+            found_database = true
+        } else if std.bytes.eq(parameter.name, b"client_encoding") {
+            if !std.bytes.eq(parameter.value, b"UTF8") {
+                return .Err(.UnsupportedValue { parameter: .ClientEncoding })
+            }
+            found_client_encoding = true
+        } else if std.bytes.eq(parameter.name, b"application_name") {
+            application_name = .Some(copy_startup_bytes(parameter.value))
+        } else if std.bytes.eq(parameter.name, b"options") {
+            if !std.bytes.eq(parameter.value, b"-c TimeZone=UTC -c DateStyle=ISO,MDY") {
+                return .Err(.UnsupportedValue { parameter: .Options })
+            }
+            found_options = true
+        } else {
+            return .Err(.UnrecognizedParameter {
+                index,
+                name: copy_startup_bytes(parameter.name),
+            })
+        }
+    }
+
+    if !found_user {
+        return .Err(.MissingParameter { parameter: .User })
+    }
+    if !found_database {
+        return .Err(.MissingParameter { parameter: .Database })
+    }
+    if !found_client_encoding {
+        return .Err(.MissingParameter { parameter: .ClientEncoding })
+    }
+    if !found_options {
+        return .Err(.MissingParameter { parameter: .Options })
+    }
+    .Ok(application_name)
+}
+
+/// Process one bounded protocol 3.0 startup packet for offline synthetic replay only.
+///
+/// `expected_user` is supplied by the test caller. A complete StartupMessage is accepted only
+/// when `preauthorized_test_mode` is true and all required parameters match this local subset.
+/// The function never authenticates a real client or opens a transport. Callers must retain all
+/// bytes on `NeedMore`, and must pass only the bytes after the consumed SSLRequest to the next
+/// call. An SSLRequest sharing a buffer with plaintext startup bytes is rejected.
+pub fn test_startup_step(
+    input: [u8],
+    expected_user: [u8],
+    preauthorized_test_mode: bool,
+    stage: TestStartupStage,
+) -> Result<TestStartupStep, TestStartupError> {
+    if expected_user.is_empty()
+        || expected_user.len() > MAX_TEST_STARTUP_USER_BYTES
+        || std.bytes.count_byte(expected_user, 0) > 0
+        || !std.bytes.is_valid_utf8(expected_user)
+    {
+        return .Err(.InvalidExpectedUser)
+    }
+
+    match bloodpg.wire.decode(input) {
+        .NeedMore { minimum } => .Ok(.NeedMore { minimum }),
+        .Error { error } => .Err(.Protocol { error }),
+        .Message { consumed, message } => match message {
+            .SslRequest => {
+                if stage is .AfterSslRefusal {
+                    return .Err(.RepeatedSslRequest)
+                }
+                if consumed != input.len() {
+                    return .Err(.PipelinedBytesAfterSslRequest {
+                        consumed,
+                        received: input.len(),
+                    })
+                }
+                .Ok(.SslRefused {
+                    consumed,
+                    bytes: bloodpg.wire.encode_test_ssl_refusal_n(),
+                })
+            },
+            .Startup { parameters } => {
+                let application_name = match validate_test_parameters(parameters, expected_user) {
+                    .Ok(name) => name,
+                    .Err(error) => return .Err(error),
+                }
+                if !preauthorized_test_mode {
+                    return .Err(.PreauthorizationRequired)
+                }
+                match test_startup_response(application_name) {
+                    .Ok(bytes) => .Ok(.StartupComplete { consumed, bytes }),
+                    .Err(error) => .Err(error),
+                }
+            },
+        },
+    }
+}
