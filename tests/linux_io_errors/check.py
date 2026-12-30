@@ -48,6 +48,7 @@ from ledger import (  # noqa: E402
 
 STRACE_VERSION = "strace -- version 5.16"
 BLOOD_VERSION = "blood 0.0.26 (#9278c48e, store vintage #33f2e756)"
+SUPPORTED_ERRNOS = ("EIO", "ENOSPC")
 PROCESS_TIMEOUT_SECONDS = 12
 BUILD_TIMEOUT_SECONDS = 300
 MAX_STDOUT_BYTES = 1_048_576
@@ -711,10 +712,15 @@ def _injected_event(events: Iterable[TraceEvent], context: str) -> TraceEvent:
     injected = [event for event in events if event.injected]
     if len(injected) != 1:
         fail(f"{context}: expected exactly one strace-injected syscall, found {len(injected)}")
-    event = injected[0]
-    if event.errno != "EIO" or not event.result.startswith("-1"):
-        fail(f"{context}: injected syscall did not return EIO: {event.line}")
-    return event
+    return injected[0]
+
+
+def _require_errno(event: TraceEvent, expected_errno: str, context: str) -> None:
+    if event.errno != expected_errno or not event.result.startswith("-1"):
+        raise MisidentifiedInjection(
+            f"{context}: injected syscall errno expected {expected_errno}, "
+            f"got {event.errno!r}: {event.line}"
+        )
 
 
 def _target_differences(event: TraceEvent, target: EventTarget, root: Path) -> list[str]:
@@ -737,7 +743,9 @@ def _require_target(event: TraceEvent, target: EventTarget, root: Path) -> None:
     differences = _target_differences(event, target, root)
     if differences:
         raise MisidentifiedInjection(
-            f"EIO did not hit {target.phase}: " + "; ".join(differences) + f"; trace={event.line}"
+            f"injected error did not hit {target.phase}: "
+            + "; ".join(differences)
+            + f"; trace={event.line}"
         )
 
 
@@ -777,6 +785,7 @@ def _run_traced_child(
     queries: tuple[str, ...],
     case_dir: Path,
     inject: EventTarget | None,
+    inject_errno: str | None = None,
 ) -> ChildRun:
     trace_path = case_dir / "trace.log"
     command: list[str] = [
@@ -792,12 +801,16 @@ def _run_traced_child(
         f"trace={TRACE_SYSCALLS}",
     ]
     if inject is not None:
+        if inject_errno not in SUPPORTED_ERRNOS:
+            fail(f"unsupported strace injection errno {inject_errno!r}")
         command.extend(
             (
                 "-e",
-                f"inject={inject.syscall}:error=EIO:when={inject.ordinal}",
+                f"inject={inject.syscall}:error={inject_errno}:when={inject.ordinal}",
             )
         )
+    elif inject_errno is not None:
+        fail("strace injection errno was provided without an injection target")
     command.extend(("--", str(executable), mode, str(root)))
     environment = _private_environment(case_dir)
     try:
@@ -1018,7 +1031,7 @@ def _assert_no_post_error_mutation(
         elif str(database) in event.args:
             offenders.append(event.line)
     if offenders:
-        fail(f"{context}: database mutation or barrier happened after EIO: {offenders!r}")
+        fail(f"{context}: database mutation or barrier happened after injected error: {offenders!r}")
 
 
 def _expected_error_stderr(mode: str, injection_target: EventTarget) -> bytes:
@@ -1036,12 +1049,12 @@ def _expected_error_stderr(mode: str, injection_target: EventTarget) -> bytes:
 
 def _assert_failed_child(run: ChildRun, case: str, expected_stderr: bytes) -> None:
     if run.returncode != 1:
-        fail(f"{case}: injected EIO child exited {run.returncode}, expected exit 1")
+        fail(f"{case}: injected-error child exited {run.returncode}, expected exit 1")
     if run.stdout:
-        fail(f"{case}: buffered driver emitted stdout after injected EIO: {run.stdout[:256]!r}")
+        fail(f"{case}: buffered driver emitted stdout after injected error: {run.stdout[:256]!r}")
     if run.stderr != expected_stderr:
         fail(
-            f"{case}: injected EIO produced unexpected diagnostic: "
+            f"{case}: injected error produced unexpected diagnostic: "
             f"expected={expected_stderr!r}, got={run.stderr!r}"
         )
 
@@ -1057,7 +1070,9 @@ def _run_failure_case(
     source_images: dict[str, bytes] | None,
     queries: tuple[str, ...],
     expected_names: tuple[str, ...],
-    negative_control: bool,
+    expected_errno: str,
+    inject_errno: str,
+    negative_control: str | None,
 ) -> dict[str, object]:
     _create_case_directory(case_dir)
     root = case_dir / "private-root"
@@ -1085,7 +1100,9 @@ def _run_failure_case(
             "expected_target": _target_descriptor(target),
             "expected_target_fields": _target_dict(target),
             "injection_directive_target": _target_descriptor(inject_target),
-            "injection": f"{inject_target.syscall}:error=EIO:when={inject_target.ordinal}",
+            "expected_errno": expected_errno,
+            "injection_errno": inject_errno,
+            "injection": f"{inject_target.syscall}:error={inject_errno}:when={inject_target.ordinal}",
             "negative_control": negative_control,
             "query_schedule": list(queries),
             "expected_error_stderr": _expected_error_stderr(mode, inject_target).decode("ascii"),
@@ -1099,29 +1116,58 @@ def _run_failure_case(
         queries=queries,
         case_dir=case_dir,
         inject=inject_target,
+        inject_errno=inject_errno,
     )
     _save_responses(case_dir, expected_names, ())
     _write_json(case_dir / "command.json", {"command": list(run.command), "returncode": run.returncode})
     _assert_failed_child(run, case_dir.name, _expected_error_stderr(mode, inject_target))
     events = _parse_trace(run.trace)
     injected = _injected_event(events, case_dir.name)
+    _require_errno(injected, inject_errno, case_dir.name)
     _require_target(injected, inject_target, root)
     differences = _target_differences(injected, target, root)
-    if negative_control:
+    if negative_control == "errno":
+        if expected_errno == inject_errno:
+            fail(f"{case_dir.name}: wrong-errno control uses matching errno {expected_errno}")
+        try:
+            _require_errno(injected, expected_errno, case_dir.name)
+        except MisidentifiedInjection:
+            pass
+        else:
+            fail(f"{case_dir.name}: wrong-errno control unexpectedly accepted {expected_errno}")
+        if differences:
+            raise MisidentifiedInjection(
+                f"{case_dir.name}: wrong-errno control missed {target.phase}: "
+                + "; ".join(differences)
+            )
+    elif negative_control == "phase":
         if not differences:
             fail(f"{case_dir.name}: negative control unexpectedly matched {target.phase}")
+    elif negative_control is not None:
+        fail(f"{case_dir.name}: unsupported negative control {negative_control!r}")
     elif differences:
         raise MisidentifiedInjection(
-            f"{case_dir.name}: EIO missed its intended phase: " + "; ".join(differences)
+            f"{case_dir.name}: {expected_errno} missed its intended phase: "
+            + "; ".join(differences)
         )
+    if negative_control is None and injected.errno != expected_errno:
+        fail(f"{case_dir.name}: expected errno {expected_errno}, got {injected.errno!r}")
     _assert_no_post_error_mutation(events, injected, root, case_dir.name)
     after = _snapshot_root(root)
     _save_snapshot(case_dir, "after", after)
     _write_json(
         case_dir / "result.json",
         {
-            "status": "expected_mismatch_rejected" if negative_control else "expected_eio_verified",
+            "status": (
+                "expected_errno_mismatch_rejected"
+                if negative_control == "errno"
+                else "expected_mismatch_rejected"
+                if negative_control == "phase"
+                else f"expected_{expected_errno.lower()}_verified"
+            ),
             "returncode": run.returncode,
+            "expected_errno": expected_errno,
+            "injection_errno": inject_errno,
             "stdout_bytes": len(run.stdout),
             "stderr_bytes": len(run.stderr),
             "injected_event": _event_dict(injected),
@@ -1136,6 +1182,8 @@ def _run_failure_case(
         "mode": mode,
         "expected_target": _target_descriptor(target),
         "actual_injected_event": injected.line,
+        "expected_errno": expected_errno,
+        "injection_errno": inject_errno,
         "negative_control": negative_control,
         "status": "passed",
         "evidence": str(case_dir),
@@ -1257,9 +1305,11 @@ def _run_baseline(
     return initial_images, publication_targets, recovery_targets, report
 
 
-def run_check(evidence: Path) -> dict[str, object]:
+def run_check(evidence: Path, expected_errno: str = "EIO") -> dict[str, object]:
     if not sys.platform.startswith("linux"):
         fail("tests/linux_io_errors/check.py requires Linux")
+    if expected_errno not in SUPPORTED_ERRNOS:
+        fail(f"unsupported requested errno {expected_errno!r}")
     if QUERY_PREFIX != (
         "CREATE TABLE items (id int4, amount int4)",
         "INSERT INTO items (id, amount) VALUES (7, 70)",
@@ -1280,6 +1330,7 @@ def run_check(evidence: Path) -> dict[str, object]:
             "recovery_queries": list(RECOVERY_QUERIES),
             "source": "tests/process_ledger/check_linux.py",
             "strace_version": STRACE_VERSION,
+            "expected_errno": expected_errno,
         },
     )
     initial_images, publication_targets, recovery_targets, ledger_report = _run_baseline(
@@ -1310,7 +1361,9 @@ def run_check(evidence: Path) -> dict[str, object]:
                 source_images=None,
                 queries=QUERY_PREFIX + ("COMMIT",),
                 expected_names=(*OPERATION_PREFIX, "commit"),
-                negative_control=False,
+                expected_errno=expected_errno,
+                inject_errno=expected_errno,
+                negative_control=None,
             )
         )
 
@@ -1321,6 +1374,10 @@ def run_check(evidence: Path) -> dict[str, object]:
         "repair_data_sync",
         "repair_data_readback",
     )
+    if expected_errno == "ENOSPC":
+        reopen_case_targets = tuple(
+            key for key in reopen_case_targets if key != "repair_data_readback"
+        )
     for key in reopen_case_targets:
         target = recovery_targets[key]
         cases.append(
@@ -1334,7 +1391,9 @@ def run_check(evidence: Path) -> dict[str, object]:
                 source_images=initial_images,
                 queries=RECOVERY_QUERIES,
                 expected_names=RECOVERY_QUERIES,
-                negative_control=False,
+                expected_errno=expected_errno,
+                inject_errno=expected_errno,
+                negative_control=None,
             )
         )
 
@@ -1365,7 +1424,9 @@ def run_check(evidence: Path) -> dict[str, object]:
             source_images=None,
             queries=QUERY_PREFIX + ("COMMIT",),
             expected_names=(*OPERATION_PREFIX, "commit"),
-            negative_control=True,
+            expected_errno=expected_errno,
+            inject_errno=expected_errno,
+            negative_control="phase",
         )
     )
     body_sync = publication_targets["final_body_sync"]
@@ -1383,20 +1444,41 @@ def run_check(evidence: Path) -> dict[str, object]:
             source_images=None,
             queries=QUERY_PREFIX + ("COMMIT",),
             expected_names=(*OPERATION_PREFIX, "commit"),
-            negative_control=True,
+            expected_errno=expected_errno,
+            inject_errno=expected_errno,
+            negative_control="phase",
         )
     )
 
+    if expected_errno == "ENOSPC":
+        cases.append(
+            _run_failure_case(
+                case_dir=evidence / "negative-controls" / "wrong-final-wal-errno",
+                executable=executable,
+                strace=strace,
+                mode="fresh",
+                target=final_wal,
+                inject_target=final_wal,
+                source_images=None,
+                queries=QUERY_PREFIX + ("COMMIT",),
+                expected_names=(*OPERATION_PREFIX, "commit"),
+                expected_errno=expected_errno,
+                inject_errno="EIO",
+                negative_control="errno",
+            )
+        )
+
     summary = {
         "status": "passed",
+        "expected_errno": expected_errno,
         "baseline_ledger": ledger_report,
         "injected_cases": len(publication_case_targets) + len(reopen_case_targets),
-        "negative_controls": 2,
+        "negative_controls": sum(case["negative_control"] is not None for case in cases),
         "case_count": len(cases),
         "cases": cases,
         "evidence_directory": str(evidence),
         "limits": [
-            "strace substitutes the selected child syscall result with EIO; it does not create kernel or device writeback failure",
+            f"strace substitutes the selected child syscall result with {expected_errno}; it does not create kernel or device writeback failure",
             "processes and ordinary file images do not establish crash or power-loss durability",
             "failed roots are not reopened by the Blood probe; the parent only reads file images for evidence",
         ],
@@ -1413,11 +1495,17 @@ def main(argv: list[str] | None = None) -> int:
         "--evidence-dir",
         help="new absolute private directory for preserved traces, replies and file images",
     )
+    parser.add_argument(
+        "--errno",
+        choices=SUPPORTED_ERRNOS,
+        default="EIO",
+        help="errno substituted by strace (default: EIO)",
+    )
     arguments = parser.parse_args(sys.argv[1:] if argv is None else argv)
     evidence: Path | None = None
     try:
         evidence = _create_evidence_root(arguments.evidence_dir)
-        summary = run_check(evidence)
+        summary = run_check(evidence, arguments.errno)
     except CheckError as error:
         description = _record_failure_report(evidence, str(error))
         print(f"Linux I/O error fencing check failed: {description}", file=sys.stderr)

@@ -1,4 +1,4 @@
-"""Parser and negative-control coverage for the Linux EIO runner."""
+"""Parser and negative-control coverage for the Linux I/O error runner."""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ from check import (  # type: ignore[import-not-found]
     _communicate_bounded,
     _injected_event,
     _parse_trace,
+    _require_errno,
     _require_target,
     _record_failure_report,
     _snapshot_root,
@@ -63,6 +64,17 @@ class TraceTargetTests(unittest.TestCase):
         )
 
         _require_target(event, target, root)
+
+    def test_requires_exact_injected_errno(self) -> None:
+        trace = (
+            'pwrite64(7</tmp/private-run/database/wal>, "x", 1, 512) '
+            '= -1 ENOSPC (No space left on device) (INJECTED)\n'
+        )
+        event = _injected_event(_parse_trace(trace), "ENOSPC injection")
+
+        _require_errno(event, "ENOSPC", "ENOSPC injection")
+        with self.assertRaisesRegex(MisidentifiedInjection, "errno expected EIO, got 'ENOSPC'"):
+            _require_errno(event, "EIO", "wrong-errno control")
 
     def test_rejects_misidentified_file_path(self) -> None:
         root = Path("/tmp/private-run")
@@ -136,7 +148,7 @@ class FailedChildTests(unittest.TestCase):
             '= -1 EIO (Input/output error) (INJECTED)\n'
             'fsync(7</tmp/private-run/database/wal>) = 0\n'
         )
-        with self.assertRaisesRegex(CheckError, "mutation or barrier happened after EIO"):
+        with self.assertRaisesRegex(CheckError, "mutation or barrier happened after injected error"):
             _assert_no_post_error_mutation(events, events[0], root, "post-error mutation")
 
     def test_failure_report_write_error_is_combined_with_original_error(self) -> None:
