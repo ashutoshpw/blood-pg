@@ -33,6 +33,8 @@ BATCH_UPDATES = 64
 PROCESS_TIMEOUT_SECONDS = 60
 SUCCESS = "BloodPG Linux WAL capacity check passed"
 FILE_NAMES = ("control", "data", "lock", "wal")
+STDIN_CAP_DIAGNOSTIC = b"blood failure: std.sys.IoError\n"
+CAPACITY_DIAGNOSTIC = b"blood failure: storage.int4_delta.Error\n"
 
 
 class CheckError(RuntimeError):
@@ -199,6 +201,29 @@ def expect_success(result: ChildResult, stdout: bytes, context: str) -> None:
         )
 
 
+def failure_matches(result: ChildResult, diagnostic: bytes) -> bool:
+    return result.returncode == 1 and result.stdout == b"" and result.stderr == diagnostic
+
+
+def expect_failure(result: ChildResult, diagnostic: bytes, context: str) -> None:
+    if not failure_matches(result, diagnostic):
+        fail(
+            f"{context}: expected exit 1, empty stdout, and exact stderr {diagnostic!r}; "
+            f"got status {result.returncode}, stdout={result.stdout[:128]!r}, "
+            f"stderr={result.stderr[:512]!r}"
+        )
+
+
+def check_failure_classifier_controls() -> None:
+    diagnostic = b"blood failure: expected\n"
+    signal_exit = ChildResult(-9, b"", diagnostic, 0.0)
+    wrong_stderr = ChildResult(1, b"", b"blood failure: other\n", 0.0)
+    if failure_matches(signal_exit, diagnostic):
+        fail("failure classifier accepted a SIGKILL-style negative return code")
+    if failure_matches(wrong_stderr, diagnostic):
+        fail("failure classifier accepted an unexpected stderr diagnostic")
+
+
 def require_directory(path: Path, mode: int, context: str) -> os.stat_result:
     try:
         info = path.lstat()
@@ -224,17 +249,34 @@ def read_files(root: Path, context: str) -> FileImage:
 
     contents: dict[str, bytes] = {}
     identities: dict[str, tuple[int, int]] = {}
+    bounds = {
+        "control": (CONTROL_BYTES, CONTROL_BYTES),
+        "data": (DATA_BYTES, DATA_BYTES),
+        "lock": (0, 0),
+        "wal": (0, WAL_CAPACITY),
+    }
     for name in FILE_NAMES:
         path = database / name
         try:
             info = path.lstat()
-            image = path.read_bytes()
         except OSError as error:
-            fail(f"{context}: could not read {path}: {error}")
+            fail(f"{context}: could not stat {path}: {error}")
         if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
             fail(f"{context}: {name} must be a mode-0600 regular file")
         if info.st_uid != os.geteuid() or info.st_nlink != 1:
             fail(f"{context}: {name} has unexpected owner or link count")
+        minimum, maximum = bounds[name]
+        if not minimum <= info.st_size <= maximum:
+            fail(
+                f"{context}: {name} size {info.st_size} is outside "
+                f"the pre-read bound {minimum}..{maximum}"
+            )
+        try:
+            image = path.read_bytes()
+        except OSError as error:
+            fail(f"{context}: could not read bounded {path}: {error}")
+        if len(image) != info.st_size:
+            fail(f"{context}: {name} changed size between stat and read")
         contents[name] = image
         identities[name] = (info.st_dev, info.st_ino)
 
@@ -327,11 +369,7 @@ def check_input_cap(executable: Path, workspace: Path) -> None:
         "stdin-cap-negative-control",
         umask=0,
     )
-    if result.returncode == 0 or result.stdout:
-        fail(
-            "stdin-cap negative control must fail without stdout; "
-            f"status={result.returncode}, stdout={result.stdout[:128]!r}"
-        )
+    expect_failure(result, STDIN_CAP_DIAGNOSTIC, "stdin-cap negative control")
     if tuple(root.iterdir()):
         fail("stdin-cap negative control reached fresh database setup")
 
@@ -452,6 +490,12 @@ def run_capacity(executable: Path, workspace: Path) -> dict[str, object]:
     )
     expect_success(pre_overflow, select_response(acknowledged_amount), "last-fit repair SELECT")
     repaired = read_files(database_root, "last-fit read-only repair")
+    if repaired.contents["control"] != image.contents["control"]:
+        fail("pre-overflow read-only SELECT changed the control file")
+    if repaired.contents["wal"] != image.contents["wal"]:
+        fail("pre-overflow read-only SELECT changed the WAL file")
+    if repaired.identities != image.identities:
+        fail("pre-overflow read-only SELECT replaced or aliased a database file")
     expect_publication_state(
         repaired,
         expected_count=expected_publications,
@@ -484,18 +528,7 @@ def run_capacity(executable: Path, workspace: Path) -> dict[str, object]:
         workspace,
         "first-nonfitting-update",
     )
-    # Blood's top-level failure printer reports the error type, not the enum
-    # variant fields. The source path is int4_delta.build; with the checked
-    # certified end and exact one-page delta, its only capacity rejection is
-    # WalCapacityExceeded. Keep the externally observable module boundary exact.
-    expected_failure = overflow.stderr == b"blood failure: storage.int4_delta.Error\n"
-    if overflow.returncode == 0 or overflow.stdout or not expected_failure:
-        fail(
-            "first non-fitting update must fail in int4_delta.build with its typed capacity error, "
-            "publish no reply, and stop before the following SELECT; "
-            f"status={overflow.returncode}, stdout={overflow.stdout[:128]!r}, "
-            f"stderr={overflow.stderr[:1024]!r}"
-        )
+    expect_failure(overflow, CAPACITY_DIAGNOSTIC, "first non-fitting update")
 
     after_overflow = read_files(database_root, "after deterministic capacity rejection")
     if after_overflow.contents != repaired.contents:
@@ -535,10 +568,12 @@ def run_capacity(executable: Path, workspace: Path) -> dict[str, object]:
         "clean reopen after deterministic capacity rejection",
     )
     after_reopen = read_files(database_root, "clean reopen after capacity rejection")
-    if after_reopen.contents["control"] != repaired.contents["control"]:
-        fail("post-rejection SELECT changed the control file")
-    if after_reopen.contents["wal"] != repaired.contents["wal"]:
-        fail("post-rejection SELECT changed the WAL file")
+    if after_reopen.contents != repaired.contents:
+        changed = [
+            name for name in FILE_NAMES
+            if after_reopen.contents[name] != repaired.contents[name]
+        ]
+        fail(f"post-rejection SELECT changed file bytes: {changed!r}")
     if after_reopen.identities != repaired.identities:
         fail("post-rejection SELECT replaced or aliased a database file")
     expect_publication_state(
@@ -594,6 +629,7 @@ def main() -> None:
 
     started = time.perf_counter()
     try:
+        check_failure_classifier_controls()
         check_input_cap(executable, workspace)
         evidence = run_capacity(executable, workspace)
         evidence["total_elapsed_seconds"] = time.perf_counter() - started
@@ -618,7 +654,7 @@ def main() -> None:
                 f"  {item['label']}: {item['elapsed_seconds']:.3f}s, "
                 f"{item['stdin_bytes']} stdin bytes, {item['queries']} queries"
             )
-        print("controls: oversized stdin rejected; unchanged UPDATE acknowledged without WAL; overflow reply and following SELECT absent")
+        print("controls: exact oversized-input failure; no-op UPDATE adds no WAL; overflow type is exact; signal and wrong-stderr controls rejected")
         shutil.rmtree(workspace)
     except Exception as error:
         summary = {
@@ -627,9 +663,22 @@ def main() -> None:
             "probe": str(executable),
         }
         destination = workspace / "failure.json"
-        destination.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-        destination.chmod(0o600)
-        print(f"failure artifacts retained in private directory: {workspace}", file=sys.stderr)
+        try:
+            destination.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+            destination.chmod(0o600)
+        except Exception as artifact_error:
+            print(
+                f"failure artifacts retained in private directory: {workspace}; "
+                f"original failure: {type(error).__name__}: {error}; "
+                f"failure.json write failed: {type(artifact_error).__name__}: {artifact_error}",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"failure artifacts retained in private directory: {workspace}; "
+                f"original failure: {type(error).__name__}: {error}",
+                file=sys.stderr,
+            )
         raise
 
 
