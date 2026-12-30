@@ -4,9 +4,11 @@ This package contains the pure M1 startup decoder. `decode([u8])` returns `NeedM
 total buffer size required, one typed message with its consumed byte count, or a terminal error.
 The package declares no capabilities, and the caller owns buffering and transport behavior. The
 decoder recognizes PostgreSQL protocol 3.0 startup messages and the exact eight-byte SSLRequest;
-it does not open a socket, perform TLS, or send an SSL refusal byte. Parameter names and values are
-returned as raw bytes so client encoding belongs to a later layer. The final `user` value must be
-present and non-empty, matching the PostgreSQL startup contract.
+it does not open a socket or perform TLS. Separate test-only encoders can construct fixed response
+vectors, including the one-byte SSL refusal response; they do not decide SSL policy or authenticate
+a client. Parameter names and values are returned as raw bytes so client encoding belongs to a
+later layer. The final `user` value must be present and non-empty, matching the PostgreSQL startup
+contract.
 
 The accepted startup body is capped at 10,000 bytes after the four-byte length word, so the largest
 declared packet length is 10,004 bytes. Lengths are validated before the decoder waits for the full
@@ -97,7 +99,33 @@ syntax encoder omits optional PostgreSQL `F`, `L`, and `R` source fields because
 particular backend build. It also does not accept detail or hint fields. The caller must provide
 the SQL diagnostic and character position, select the correct ReadyForQuery state, and order
 ErrorResponse and ReadyForQuery. There is no parser, query loop, transaction state machine, socket,
-authentication, binary format, NULL DataRow, or extended-query support here.
+authentication mechanism, binary format, NULL DataRow, or extended-query support here.
+
+### Test-only startup response vectors
+
+The `encode_test_*` helpers construct deterministic bytes for PostgreSQL protocol 3.0 startup
+response tests. They encode SSL refusal as one `N` byte, AuthenticationOk as an `R` frame with
+authentication code zero, a bounded UTF-8 ParameterStatus `S` frame, and a synthetic fixed-width
+BackendKeyData `K` frame. The tests reuse `encode_ready_for_query(.Idle)` for the final `Z` frame.
+
+ParameterStatus names are non-empty, valid UTF-8, NUL-free, and at most 63 bytes. Values are valid
+UTF-8, NUL-free, and at most 1,024 bytes; an empty value is valid. These are local bounds for the
+offline helper, not claims about all PostgreSQL runtime parameters. BackendKeyData uses the fixed
+synthetic bytes `01020304a1b2c3d4`, with a four-byte PID and four-byte key as used before protocol
+3.2. It is not a process ID or cancellation credential. Constructing the AuthenticationOk vector
+does not authenticate a client. These encoders do not inspect startup requests, own response
+ordering, or establish that a server supports these behaviors.
+
+### Startup response provenance
+
+The bytes were independently written against PostgreSQL 18.6's
+`doc/src/sgml/protocol.sgml` sections “SSLRequest”, “AuthenticationOk”, “ParameterStatus”,
+“BackendKeyData”, and “ReadyForQuery”. Source behavior was checked in
+`src/backend/tcop/backend_startup.c` for the one-byte SSL negotiation response,
+`src/backend/libpq/auth.c` for AuthenticationOk, `src/backend/utils/misc/guc.c` for ParameterStatus,
+and `src/backend/tcop/postgres.c` for BackendKeyData. PostgreSQL is distributed under the
+PostgreSQL License. No PostgreSQL or pgrust code, fixtures, tests, or generated translations were
+copied. The bounded encoders and vectors are original BloodPG code.
 
 ### PostgreSQL 18.6 reference evidence
 
@@ -206,3 +234,23 @@ tests from cache after the uncached package runs above, 6 SQL tests, 9 storage t
 regressions, 3 live fixtures against a temporary private PostgreSQL 18.6 cluster, and 31 benchmark
 tests. The cluster was stopped and removed. The benchmark gate validated deterministic synthetic
 input only; it did not connect to a database or run a performance trial.
+
+### M2 test-only startup vector evidence
+
+Captured on 2026-12-30 with Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`):
+
+- From this directory, `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" check` passed.
+- `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test` passed all 42 tests, and the same command
+  with `--release` passed all 42 tests.
+- From the repository root,
+  `BLOOD_NO_VERDICT_CACHE=1 BLOOD="$HOME/.blood/blood" PG_BIN=/tmp/bpg-ref/pg/bin scripts/check`
+  passed. It ran the 42 wire tests, 12 oracle unit tests, 12 live fixtures against a temporary
+  private PostgreSQL 18.6 cluster, seven exact int4 response comparisons, two syntax-position
+  checks, and 31 benchmark tests. The cluster was stopped and removed.
+
+The new startup vectors pin `N`, AuthenticationOk, a UTF-8 ParameterStatus, fixed synthetic 3.0
+BackendKeyData, and idle ReadyForQuery bytes. The malformed-input tests cover empty, oversized,
+NUL-containing, and invalid UTF-8 ParameterStatus fields. These are offline byte-vector checks;
+they do not exercise a Blood listener, a live startup exchange, authentication, cancellation, or
+SSL negotiation. A reviewed private-socket startup/session adapter and a real libpq exchange are
+the next integration dependency.

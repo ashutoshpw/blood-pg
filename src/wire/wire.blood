@@ -6,6 +6,10 @@ pub const MAX_STARTUP_PAYLOAD_LENGTH: u64 = 10_000
 pub const MAX_STARTUP_PACKET_LENGTH: u32 = 10_004
 /// The post-startup message length includes its four-byte length word and is an explicit local cap.
 pub const MAX_FRONTEND_MESSAGE_LENGTH: u32 = 1_000_000
+/// Test-only ParameterStatus names use a local 63-byte bound.
+pub const MAX_TEST_PARAMETER_STATUS_NAME_BYTES: u64 = 63
+/// Test-only ParameterStatus values use a local 1 KiB bound.
+pub const MAX_TEST_PARAMETER_STATUS_VALUE_BYTES: u64 = 1_024
 pub const QUERY_MESSAGE_TAG: u8 = 'Q'
 pub const TERMINATE_MESSAGE_TAG: u8 = 'X'
 pub const SSL_REQUEST_CODE: u32 = 80_877_103
@@ -98,6 +102,13 @@ pub enum EncodeError {
     SyntaxMessageContainsNul
     InvalidSyntaxMessageUtf8
     ZeroErrorPosition
+    EmptyTestParameterStatusName
+    TestParameterStatusNameTooLong { length: u64 }
+    TestParameterStatusNameContainsNul
+    InvalidTestParameterStatusNameUtf8
+    TestParameterStatusValueTooLong { length: u64 }
+    TestParameterStatusValueContainsNul
+    InvalidTestParameterStatusValueUtf8
 }
 
 fn new_backend_frame(tag: u8, capacity: u64) -> std.bytes.Bytes {
@@ -175,6 +186,71 @@ pub fn encode_ready_for_query(status: TransactionStatus) -> Vec<u8> {
         .InTransaction => 'T',
         .Failed => 'E',
     })
+    finish_backend_frame(mut frame)
+}
+
+/// Encode the one-byte response used to refuse an SSLRequest in offline wire tests.
+///
+/// This constructs the byte `N`; it does not inspect a request or make an SSL policy decision.
+pub fn encode_test_ssl_refusal_n() -> Vec<u8> {
+    let response = std.bytes.Bytes.with_capacity(1)
+    response.push_byte('N')
+    response.into_vec()
+}
+
+/// Encode a fixed AuthenticationOk packet for offline protocol-vector tests only.
+///
+/// This is not an authentication implementation and must not be used to approve a client.
+pub fn encode_test_authentication_ok() -> Vec<u8> {
+    let frame = new_backend_frame('R', 9)
+    frame.push_u32_be(0)
+    finish_backend_frame(mut frame)
+}
+
+/// Encode a bounded UTF-8 ParameterStatus vector for offline protocol tests only.
+///
+/// Names must contain 1 to 63 bytes. Values may be empty and contain at most 1,024 bytes.
+/// Neither field may contain NUL. These local bounds keep the test helper's allocation bounded;
+/// they are not a claim about every PostgreSQL runtime parameter.
+pub fn encode_test_parameter_status(name: [u8], value: [u8]) -> Result<Vec<u8>, EncodeError> {
+    if name.is_empty() {
+        return .Err(.EmptyTestParameterStatusName)
+    }
+    if name.len() > MAX_TEST_PARAMETER_STATUS_NAME_BYTES {
+        return .Err(.TestParameterStatusNameTooLong { length: name.len() })
+    }
+    if std.bytes.count_byte(name, 0) > 0 {
+        return .Err(.TestParameterStatusNameContainsNul)
+    }
+    if !std.bytes.is_valid_utf8(name) {
+        return .Err(.InvalidTestParameterStatusNameUtf8)
+    }
+    if value.len() > MAX_TEST_PARAMETER_STATUS_VALUE_BYTES {
+        return .Err(.TestParameterStatusValueTooLong { length: value.len() })
+    }
+    if std.bytes.count_byte(value, 0) > 0 {
+        return .Err(.TestParameterStatusValueContainsNul)
+    }
+    if !std.bytes.is_valid_utf8(value) {
+        return .Err(.InvalidTestParameterStatusValueUtf8)
+    }
+
+    let frame = new_backend_frame('S', name.len() + value.len() + 7)
+    frame.push_bytes(name)
+    frame.push_byte(0)
+    frame.push_bytes(value)
+    frame.push_byte(0)
+    .Ok(finish_backend_frame(mut frame))
+}
+
+/// Encode fixed-width synthetic protocol 3.0 BackendKeyData for offline tests only.
+///
+/// The PID and secret are stable vector bytes, not a live process identity or cancellation key.
+/// Do not use this packet with a listener or expose it as production cancellation credentials.
+pub fn encode_test_synthetic_backend_key_data() -> Vec<u8> {
+    let frame = new_backend_frame('K', 13)
+    frame.push_u32_be(0x01020304)
+    frame.push_u32_be(0xa1b2c3d4)
     finish_backend_frame(mut frame)
 }
 

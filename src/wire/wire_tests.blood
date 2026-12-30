@@ -618,3 +618,100 @@ test "accepts maximum bounded response inputs and rejects invalid fields" {
         _ => false,
     }
 }
+
+test "encodes exact test-only PostgreSQL 3.0 startup response vectors" {
+    assert bytes_equal(bloodpg.wire.encode_test_ssl_refusal_n(), b"N")
+    assert bytes_equal(
+        bloodpg.wire.encode_test_authentication_ok(),
+        b"\x52\x00\x00\x00\x08\x00\x00\x00\x00",
+    )
+
+    let parameter_status = bloodpg.wire.encode_test_parameter_status(b"server_version", b"18.6")
+    assert match parameter_status {
+        .Ok(actual) => bytes_equal(actual, b"\x53\x00\x00\x00\x18server_version\x0018.6\x00")
+        _ => false,
+    }
+
+    let unicode_status = bloodpg.wire.encode_test_parameter_status(b"application_name", b"\xc3\xa9")
+    assert match unicode_status {
+        .Ok(actual) => bytes_equal(
+            actual,
+            b"\x53\x00\x00\x00\x18application_name\x00\xc3\xa9\x00",
+        )
+        _ => false,
+    }
+
+    assert bytes_equal(
+        bloodpg.wire.encode_test_synthetic_backend_key_data(),
+        b"\x4b\x00\x00\x00\x0c\x01\x02\x03\x04\xa1\xb2\xc3\xd4",
+    )
+    assert bytes_equal(
+        bloodpg.wire.encode_ready_for_query(.Idle),
+        b"\x5a\x00\x00\x00\x05\x49",
+    )
+}
+
+test "bounds test-only ParameterStatus fields and rejects malformed inputs" {
+    let max_name = std.bytes.Bytes.with_capacity(
+        bloodpg.wire.MAX_TEST_PARAMETER_STATUS_NAME_BYTES,
+    )
+    for _ in 0..bloodpg.wire.MAX_TEST_PARAMETER_STATUS_NAME_BYTES {
+        max_name.push_byte('x')
+    }
+    let max_value = std.bytes.Bytes.with_capacity(
+        bloodpg.wire.MAX_TEST_PARAMETER_STATUS_VALUE_BYTES,
+    )
+    for _ in 0..bloodpg.wire.MAX_TEST_PARAMETER_STATUS_VALUE_BYTES {
+        max_value.push_byte('v')
+    }
+    let max_status = bloodpg.wire.encode_test_parameter_status(max_name, max_value)
+    assert match max_status {
+        .Ok(actual) => actual.len() == 1_094 && std.bytes.load_u32_be(actual, 1) == 1_093
+        _ => false,
+    }
+
+    let empty_value = bloodpg.wire.encode_test_parameter_status(b"application_name", b"")
+    assert match empty_value {
+        .Ok(actual) => bytes_equal(actual, b"\x53\x00\x00\x00\x16application_name\x00\x00")
+        _ => false,
+    }
+
+    assert match bloodpg.wire.encode_test_parameter_status(b"", b"x") {
+        .Err(.EmptyTestParameterStatusName) => true
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_test_parameter_status(b"a\x00b", b"x") {
+        .Err(.TestParameterStatusNameContainsNul) => true
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_test_parameter_status(b"\xc3\x28", b"x") {
+        .Err(.InvalidTestParameterStatusNameUtf8) => true
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_test_parameter_status(b"name", b"a\x00b") {
+        .Err(.TestParameterStatusValueContainsNul) => true
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_test_parameter_status(b"name", b"\xc3\x28") {
+        .Err(.InvalidTestParameterStatusValueUtf8) => true
+        _ => false,
+    }
+
+    let long_name = std.bytes.Bytes.with_capacity(64)
+    for _ in 0..64 {
+        long_name.push_byte('x')
+    }
+    assert match bloodpg.wire.encode_test_parameter_status(long_name, b"x") {
+        .Err(.TestParameterStatusNameTooLong { length }) => length == 64
+        _ => false,
+    }
+
+    let long_value = std.bytes.Bytes.with_capacity(1_025)
+    for _ in 0..1_025 {
+        long_value.push_byte('x')
+    }
+    assert match bloodpg.wire.encode_test_parameter_status(b"name", long_value) {
+        .Err(.TestParameterStatusValueTooLong { length }) => length == 1_025
+        _ => false,
+    }
+}
