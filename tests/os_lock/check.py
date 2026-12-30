@@ -106,7 +106,7 @@ def assert_probe(binary: Path, path: Path, expected: bytes, holder_pid: int) -> 
         raise fail_process("unexpected Blood lock probe result", returncode, stdout, stderr)
 
 
-def read_ready_line(child: subprocess.Popen[bytes]) -> bytes:
+def expect_line(child: subprocess.Popen[bytes], expected: bytes) -> None:
     if child.stdout is None:
         raise AssertionError("holder stdout pipe is missing")
     fd = child.stdout.fileno()
@@ -120,17 +120,17 @@ def read_ready_line(child: subprocess.Popen[bytes]) -> bytes:
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not selector.select(remaining):
-                    raise TimeoutError("holder did not report readiness before the deadline")
+                    raise TimeoutError("holder handshake timed out")
                 chunk = os.read(fd, 256)
                 if not chunk:
-                    raise AssertionError("holder closed stdout before reporting readiness")
+                    raise AssertionError("holder closed stdout during handshake")
                 data.extend(chunk)
                 if b"\n" in data:
-                    if bytes(data) != READY_LINE:
-                        raise AssertionError(f"unexpected holder readiness output: {bytes(data)!r}")
-                    return bytes(data)
+                    if bytes(data) != expected:
+                        raise AssertionError(f"expected {expected!r}, received {bytes(data)!r}")
+                    return
                 if len(data) > 256:
-                    raise AssertionError("holder readiness output exceeded 256 bytes")
+                    raise AssertionError("holder handshake output exceeded 256 bytes")
     finally:
         os.set_blocking(fd, was_blocking)
 
@@ -145,7 +145,7 @@ def start_holder(binary: Path, path: Path) -> subprocess.Popen[bytes]:
         bufsize=0,
     )
     try:
-        read_ready_line(child)
+        expect_line(child, READY_LINE)
         if child.poll() is not None:
             raise AssertionError(f"holder exited after readiness with status {child.returncode}")
     except BaseException:
@@ -166,13 +166,18 @@ def stop_owned_child(child: subprocess.Popen[bytes]) -> None:
         child.communicate(timeout=PROCESS_TIMEOUT_SECONDS)
 
 
-def release_normally(child: subprocess.Popen[bytes]) -> None:
+def release_normally(child: subprocess.Popen[bytes], binary: Path, path: Path) -> None:
     if child.stdin is None:
         raise AssertionError("holder stdin pipe is missing")
     written = child.stdin.write(b"R")
     if written != 1:
         raise AssertionError(f"release handshake wrote {written!r} bytes")
     child.stdin.flush()
+    expect_line(child, RELEASE_LINE)
+    # Keep stdin open so process exit cannot release a leaked descriptor.
+    assert_probe(binary, path, ACQUIRED_LINE, child.pid)
+    if child.poll() is not None:
+        raise AssertionError("holder exited before the post-close probe completed")
     child.stdin.close()
     child.stdin = None
     try:
@@ -180,7 +185,7 @@ def release_normally(child: subprocess.Popen[bytes]) -> None:
     except subprocess.TimeoutExpired:
         stop_owned_child(child)
         raise TimeoutError("holder did not close normally before the deadline")
-    if child.returncode != 0 or stdout != RELEASE_LINE or stderr:
+    if child.returncode != 0 or stdout or stderr:
         raise fail_process("normal holder close failed", child.returncode, stdout, stderr)
 
 
@@ -211,10 +216,9 @@ def run_preflight(binary: Path, work_root: Path) -> None:
     holder = start_holder(binary, lock_path)
     try:
         assert_probe(binary, lock_path, CONTENDED_LINE, holder.pid)
-        release_normally(holder)
+        release_normally(holder, binary, lock_path)
     finally:
         stop_owned_child(holder)
-    assert_probe(binary, lock_path, ACQUIRED_LINE, holder.pid)
 
     holder = start_holder(binary, lock_path)
     try:

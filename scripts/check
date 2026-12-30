@@ -13,6 +13,9 @@ done
 # Blood checks all members of workspace.blood together.
 "$blood" check
 "$blood" test
+if [[ $(uname -s) == Linux ]]; then
+  BLOOD="$blood" tests/os_lock/check
+fi
 tests/oracle/check
 python3 -m unittest discover -s tests/transaction
 tmp=$(mktemp -d)

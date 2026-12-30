@@ -29,8 +29,9 @@ fn hold_until_release(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std
     defer std.sys.Fs.close(move fd)?
     std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
     std.sys.Stdio.write_out(b"READY\n")?
-    let release = std.sys.Stdio.read_all_bytes(1)?
-    if release.len() != 1 { fail .BadRelease { byte_count: release.len() } }
+    let release = std.bytes.Bytes.new()
+    let count = std.sys.Stdio.read_in_max(mut release, 1)?
+    if count != 1 { fail .BadRelease { byte_count: count } }
     if release.view_of()[0] != 'R' { fail .BadReleaseToken }
 }
 
@@ -43,6 +44,9 @@ pub fn main() fails { std.sys.IoError, ProbeError } {
         if mode == "hold" {
             hold_until_release(path)?
             std.sys.Stdio.write_out(b"RELEASED\n")?
+            // Wait for controller EOF after it proves another process acquired.
+            let done = std.sys.Stdio.read_all_bytes(1)?
+            if done.len() != 0 { fail .BadReleaseToken }
         } else if mode == "probe" {
             match lock_once(path)? {
                 .Acquired => std.sys.Stdio.write_out(b"ACQUIRED\n")?,

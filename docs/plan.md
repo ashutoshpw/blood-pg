@@ -216,3 +216,24 @@ contract before testing real process crashes.
 On the integration branch, 207 Blood tests passed in normal and release
 builds. All 20 actual clean-path stdio responses matched the reference
 capture. Separate simulated restart tests checked the expected SQL rows.
+
+### M3 simulated SQL histories and Linux locking
+
+At `4eba2b7cb76ac20a48c00755cfb634b62f2b624c`, the live gate passed 217
+Blood tests and 20 actual SQL response comparisons. The [cross-table
+tests](../src/session/publication_atomicity.md) check catalog and heap
+visibility together. The [seven histories](../src/session/publication_history.md)
+check ordered DML acknowledgments separately from recovered rows. An omitted
+transaction 4 acknowledgment failed all seven histories in a temporary
+release build. Forcing transaction 5 to commit failed only seed 3.
+
+The [Linux lock probe](../tests/os_lock/README.md) passed separately on
+Linux 5.15.0-198-generic x86-64 with Blood 0.0.26. The shared Linux gate now
+requires reacquisition while the original process stays alive after close,
+and separately after SIGTERM. Run `BLOOD="$HOME/.blood/blood" scripts/check`
+with PG_BIN set as in [testing](testing.md) for the live reference checks.
+
+M3 remains open. The [filesystem contract](../src/storage/os_contract.md)
+requires positional I/O and sync preflight, then a real single-writer
+adapter and independent process-crash ledger. Power loss requires separate
+evidence.
