@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Build and run the bounded Blood protocol 3.0 client against private PostgreSQL 18.6."""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+EXPECTED_BLOOD = "blood 0.0.26 (#9278c48e, store vintage #33f2e756)"
+EXPECTED_POSTGRES = "18.6"
+SYNTHETIC_USER = "blood_client_smoke"
+PORT = "55432"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+class CheckError(Exception):
+    """An actionable failure in the isolated live smoke harness."""
+
+
+def fail(message: str) -> None:
+    raise CheckError(message)
+
+
+def clean_environment() -> dict[str, str]:
+    environment = os.environ.copy()
+    for key in tuple(environment):
+        if key.startswith("PG"):
+            environment.pop(key, None)
+    environment["LC_ALL"] = "C"
+    environment["LANG"] = "C"
+    environment["TZ"] = "UTC"
+    environment["BLOOD_NO_VERDICT_CACHE"] = "1"
+    return environment
+
+
+def run_tool(command: list[str], environment: dict[str, str], timeout: int = 60) -> str:
+    try:
+        result = subprocess.run(
+            command,
+            cwd=REPO_ROOT,
+            env=environment,
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        fail(f"could not complete {command[0]}: {error}")
+    combined = (result.stdout + result.stderr).strip()
+    if result.returncode != 0:
+        fail(f"command failed ({result.returncode}): {' '.join(command)}\n{combined}")
+    return combined
+
+
+def require_executable(path: Path, label: str) -> None:
+    if not path.is_file() or not os.access(path, os.X_OK):
+        fail(f"required executable is missing or not executable: {label}: {path}")
+
+
+def require_postgres_version(label: str, output: str) -> None:
+    match = re.search(r"\(PostgreSQL\)\s+([0-9]+(?:\.[0-9]+)+)(?:\s|$)", output)
+    actual = match.group(1) if match else None
+    if actual != EXPECTED_POSTGRES:
+        fail(f"{label} version guard rejected {actual or output!r}; required PostgreSQL {EXPECTED_POSTGRES}")
+
+
+def main() -> int:
+    configured_pg_bin = os.environ.get("PG_BIN")
+    if not configured_pg_bin:
+        fail("set PG_BIN to an unmodified PostgreSQL 18.6 bin directory")
+    pg_bin = Path(configured_pg_bin).expanduser().resolve()
+    if not pg_bin.is_dir():
+        fail(f"PG_BIN is not a directory: {pg_bin}")
+
+    configured_blood = os.environ.get("BLOOD", str(Path.home() / ".blood" / "blood"))
+    blood = Path(configured_blood).expanduser().resolve()
+    require_executable(blood, "Blood compiler")
+
+    environment = clean_environment()
+    actual_blood = run_tool([str(blood), "--version"], environment)
+    if actual_blood != EXPECTED_BLOOD:
+        fail(f"Blood compiler pin mismatch: expected {EXPECTED_BLOOD!r}, got {actual_blood!r}")
+
+    tool_paths = {name: pg_bin / name for name in ("postgres", "initdb", "pg_ctl")}
+    for name, path in tool_paths.items():
+        require_executable(path, name)
+        require_postgres_version(name, run_tool([str(path), "--version"], environment))
+
+    with tempfile.TemporaryDirectory(prefix="bloodpg-client-", dir="/tmp") as temporary:
+        root = Path(temporary)
+        root.chmod(0o700)
+        data = root / "data"
+        sockets = root / "socket"
+        sockets.mkdir(mode=0o700)
+        binary = root / "blood-client-smoke"
+
+        run_tool(
+            [str(blood), "build", "blood_client.main", "-o", str(binary)],
+            environment,
+            timeout=180,
+        )
+
+        run_tool(
+            [
+                str(tool_paths["initdb"]),
+                "--pgdata",
+                str(data),
+                "--username",
+                SYNTHETIC_USER,
+                "--auth-local=trust",
+                "--auth-host=reject",
+                "--encoding=UTF8",
+                "--locale=C",
+                "--no-instructions",
+            ],
+            environment,
+            timeout=60,
+        )
+
+        options = " ".join(
+            (
+                "-c listen_addresses=",
+                f"-c unix_socket_directories={sockets}",
+                "-c unix_socket_permissions=0700",
+                f"-c port={PORT}",
+                "-c timezone=UTC",
+                "-c datestyle=ISO,MDY",
+                "-c lc_messages=C",
+                "-c max_connections=5",
+                "-c fsync=on",
+                "-c synchronous_commit=on",
+            )
+        )
+        log_path = root / "postgres.log"
+        started = False
+        try:
+            run_tool(
+                [
+                    str(tool_paths["pg_ctl"]),
+                    "--pgdata",
+                    str(data),
+                    "--log",
+                    str(log_path),
+                    "--options",
+                    options,
+                    "--wait",
+                    "start",
+                ],
+                environment,
+                timeout=60,
+            )
+            started = True
+
+            socket_path = sockets / f".s.PGSQL.{PORT}"
+            try:
+                result = subprocess.run(
+                    [str(binary), str(socket_path)],
+                    cwd=REPO_ROOT,
+                    env=environment,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=30,
+                )
+            except (OSError, subprocess.TimeoutExpired) as error:
+                fail(f"Blood client smoke did not finish within 30 seconds: {error}")
+            output = (result.stdout + result.stderr).strip()
+            if result.returncode != 0:
+                server_log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+                fail(f"Blood client smoke failed ({result.returncode}):\n{output}\nPostgreSQL log:\n{server_log}")
+            if "SELECT 42" not in result.stdout or "Terminate" not in result.stdout:
+                fail(f"Blood client did not report the completed smoke: {output}")
+        finally:
+            if started:
+                run_tool(
+                    [
+                        str(tool_paths["pg_ctl"]),
+                        "--pgdata",
+                        str(data),
+                        "--mode=fast",
+                        "--wait",
+                        "stop",
+                    ],
+                    environment,
+                    timeout=60,
+                )
+
+    print(
+        "blood client live smoke passed: Blood 0.0.26, PostgreSQL 18.6, "
+        "private Unix socket, UTF8, AuthenticationOk, SELECT 42 int4, idle, Terminate, cluster removed"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except CheckError as error:
+        print(f"blood client check failed: {error}", file=sys.stderr)
+        raise SystemExit(1)

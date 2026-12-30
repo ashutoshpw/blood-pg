@@ -1,4 +1,4 @@
 Workspace {
     toolchain: "0.0.26"
-    members: ["src/sql", "src/wire", "src/storage", "src/session", "tests/int4"]
+    members: ["src/sql", "src/wire", "src/storage", "src/session", "tests/int4", "tests/blood_client"]
 }
