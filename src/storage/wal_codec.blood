@@ -103,15 +103,17 @@ pub fn decode_one(input: [u8]) -> Result<DecodeResult, DecodeError> {
         _ => return .Err(.UnsupportedKind { kind }),
     }
     if input.len() < 7 { return .Ok(.NeedMore { minimum: 7 }) }
-    let expected_header_high = (HEADER_BYTES.to_u16() >> 8).to_u8()
-    if input[6] != expected_header_high {
-        return .Err(.InvalidHeaderLengthPrefix {
-            offset: 6,
-            found: input[6],
-            expected: expected_header_high,
-        })
+    if input.len() == 7 {
+        let expected_header_high = (HEADER_BYTES.to_u16() >> 8).to_u8()
+        if input[6] != expected_header_high {
+            return .Err(.InvalidHeaderLengthPrefix {
+                offset: 6,
+                found: input[6],
+                expected: expected_header_high,
+            })
+        }
+        return .Ok(.NeedMore { minimum: 8 })
     }
-    if input.len() < 8 { return .Ok(.NeedMore { minimum: 8 }) }
     let declared_header_length = read_u16_be(input, 6)
     if declared_header_length != HEADER_BYTES.to_u16() {
         return .Err(.InvalidHeaderLength { declared: declared_header_length })

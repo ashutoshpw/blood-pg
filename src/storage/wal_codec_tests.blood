@@ -235,6 +235,14 @@ test "rejects impossible partial fields, zero LSN, and checksum prefixes" {
         .Err(.InvalidHeaderLengthPrefix { offset: 6, found: 1, expected: 0 }) => true
         _ => false,
     }
+    assert match storage.wal_codec.decode_one(bad_header_prefix[..8]) {
+        .Err(.InvalidHeaderLength { declared: 284 }) => true
+        _ => false,
+    }
+    assert match storage.wal_codec.decode_one(bad_header_prefix) {
+        .Err(.InvalidHeaderLength { declared: 284 }) => true
+        _ => false,
+    }
     assert match storage.wal_codec.decode_one(bad_length_prefix[..9]) {
         .Err(.InvalidRecordLengthPrefix { offset: 8, found: 1, expected: 0 }) => true
         _ => false,
