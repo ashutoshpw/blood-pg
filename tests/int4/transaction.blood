@@ -10,18 +10,18 @@ pub fn main() fails {
     std.sys.IoError,
     std.Malformed,
     bloodpg.session.TransactionError,
+    bloodpg.session.publication.Error,
     ReplayError,
 } {
     provide { std.sys.Host } {
         let input = std.sys.Stdio.read_all_bytes(8192)?
         let offset: u64 = 0
-        let engine = bloodpg.session.new_transaction_engine()
+        let session = bloodpg.session.publication.Session.new()?
         loop {
-            match bloodpg.session.step_transaction(engine, input.view_range(offset, input.len())) {
+            match session.step(input.view_range(offset, input.len()))? {
                 .NeedMore { minimum, .. } => fail .Incomplete { offset, minimum },
-                .Reply { consumed, bytes, engine: next } => {
+                .Reply { consumed, bytes } => {
                     std.sys.Stdio.write_out(bytes)?
-                    engine = next
                     offset += consumed
                 },
                 .Terminate { consumed, .. } => {

@@ -84,5 +84,6 @@ check.
 
 Both offline CI and local runs compare against the checked-in capture. Setting
 `PG_BIN` also verifies the capture against a private PostgreSQL 18.6 cluster.
-The [session](../../src/session/transaction.md) runs independently of the
-simulated WAL and recovery tests.
+The [session](../../src/session/publication.md) uses simulated WAL publication
+with clean hooks. Separate Blood tests inject failures and check SQL responses
+after simulated restart.

@@ -200,3 +200,19 @@ repeated interruptions in the byte simulator.
 M3 remains open. Next stage SQL changes for publication, withhold success
 until the commit is eligible, and restore the session from repaired pages.
 Real process and filesystem failure gates remain separate.
+
+### M3 SQL publication and simulated restart
+
+At `b66987d`, [#49](https://github.com/ashutoshpw/blood-pg/pull/49) and
+[#50](https://github.com/ashutoshpw/blood-pg/pull/50) supplied the delta builder
+and committed session restore. The merged live gate passed 204 Blood tests.
+
+The [publication session](../src/session/publication.md) now gates simple Query
+replies on simulated publication and restores SQL state from synchronized
+repair. M3 remains open. Next exercise generated multi-transaction histories
+against an independent ledger and define the OS file and directory sync
+contract before testing real process crashes.
+
+On the integration branch, 207 Blood tests passed in normal and release
+builds. All 20 actual clean-path stdio responses matched the reference
+capture. Separate simulated restart tests checked the expected SQL rows.

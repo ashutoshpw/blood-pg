@@ -1,0 +1,105 @@
+namespace bloodpg.session
+
+fn published_reply(mut s: bloodpg.session.publication.Session, sql_text: str, expected: [u8]) {
+    let frame = query_frame(std.bytes.of_str(sql_text))
+    let .Ok(.Reply { consumed, bytes }) = s.step(frame) else { assert false }
+    assert consumed == frame.len()
+    assert bytes == expected
+}
+
+fn published_base() -> bloodpg.session.publication.Session {
+    let .Ok(s) = bloodpg.session.publication.Session.new() else { assert false }
+    published_reply(mut s, "CREATE TABLE items (id int4, amount int4)", command_response(.CreateTable, .Idle))
+    published_reply(mut s, "INSERT INTO items (id, amount) VALUES (7, 70)", command_response(.Insert { rows: 1 }, .Idle))
+    s
+}
+
+fn check_amount(mut s: bloodpg.session.publication.Session, value: i32) {
+    published_reply(mut s, "SELECT * FROM items", select_response(
+        "id", "amount", 1, 2, [storage.int4_heap.Row { first: 7, second: value }], .Idle,
+    ))
+}
+
+fn stage_update(mut s: bloodpg.session.publication.Session) {
+    published_reply(mut s, "BEGIN", command_response(.Begin, .InTransaction))
+    published_reply(mut s, "UPDATE items SET amount = 80 WHERE id = 7", command_response(.Update { rows: 1 }, .InTransaction))
+}
+
+fn check_closed(mut s: bloodpg.session.publication.Session) {
+    for query in ["SELECT * FROM items", "UPDATE items SET amount = 99 WHERE id = 7"] {
+        let .Err(.Fenced) = s.step(query_frame(std.bytes.of_str(query))) else { assert false }
+    }
+}
+
+test "only changed committed SQL survives restart and consumes publication slots" {
+    let s = published_base()
+    stage_update(mut s)
+    published_reply(mut s, "ROLLBACK", command_response(.Rollback, .Idle))
+    stage_update(mut s)
+    published_reply(mut s, "SELECT * FROM absent", missing_relation_response("absent", 15, .Failed))
+    published_reply(mut s, "COMMIT", command_response(.Rollback, .Idle))
+    published_reply(mut s, "UPDATE items SET amount = 70 WHERE id = 7", command_response(.Update { rows: 1 }, .Idle))
+    stage_update(mut s)
+    let .Ok(before) = s.restart([], .Complete) else { assert false }
+    assert before.published_slot_count == 2
+    check_amount(mut s, 70)
+    stage_update(mut s)
+    published_reply(mut s, "COMMIT", command_response(.Commit, .Idle))
+    for _ in 0..2 {
+        let .Ok(after) = s.restart([], .Complete) else { assert false }
+        assert after.published_slot_count == 3
+        check_amount(mut s, 80)
+    }
+}
+
+test "uncertain COMMIT has no SQL reply and recovery reads the actual published prefix" {
+    for cut in 0..3 {
+        let s = published_base()
+        stage_update(mut s)
+        let hooks = storage.wal_publish.FaultHooks.clean()
+        // CREATE and INSERT occupied slots zero and one.
+        let marker = storage.wal_control.CONTROL_HEADER_BYTES + 3 * storage.wal_control.CONTROL_SLOT_BYTES - 1
+        if cut == 2 {
+            hooks.lose_reply = true
+        } else {
+            let ranges: Vec<storage.fault_file.ByteRange> = []
+            if cut == 1 { ranges.push(storage.fault_file.ByteRange { offset: marker, length: 1 }) }
+            hooks.marker_sync = .Fail { persisted: ranges }
+        }
+        let .Err(.Uncertain { phase, .. }) = s.step_with_hooks(query_frame(b"COMMIT"), move hooks) else { assert false }
+        if cut == 2 { assert phase == .Reply } else { assert phase == .MarkerSync }
+        check_closed(mut s)
+        let .Err(.Repair { error: .WriteFailed { .. } }) = s.restart([.FailEio], .Complete) else { assert false }
+        check_closed(mut s)
+        let .Err(.Repair { error: .SyncFailed { .. } }) = s.restart([], .Fail {
+            persisted: [storage.fault_file.ByteRange { offset: 4096, length: 55 }],
+        }) else { assert false }
+        check_closed(mut s)
+        let .Ok(recovered) = s.restart([], .Complete) else { assert false }
+        if cut == 0 {
+            assert recovered.published_slot_count == 2
+            check_amount(mut s, 70)
+        } else {
+            assert recovered.published_slot_count == 3
+            check_amount(mut s, 80)
+        }
+    }
+}
+
+test "failed autocommit withholds success and a later write can follow repair" {
+    let s = published_base()
+    let hooks = storage.wal_publish.FaultHooks.clean()
+    hooks.wal_sync = .Fail { persisted: [] }
+    let frame = query_frame(b"UPDATE items SET amount = 81 WHERE id = 7")
+    let .Ok(.NeedMore { .. }) = s.step(frame[..5]) else { assert false }
+    let .Err(.Uncertain { phase: .WalSync, .. }) = s.step_with_hooks(frame, move hooks) else { assert false }
+    check_closed(mut s)
+    let .Ok(_) = s.restart([], .Complete) else { assert false }
+    check_amount(mut s, 70)
+    published_reply(mut s, "UPDATE items SET amount = 82 WHERE id = 7", command_response(.Update { rows: 1 }, .Idle))
+    let .Ok(.Terminate { consumed: 5 }) = s.step([88, 0, 0, 0, 4]) else { assert false }
+    check_closed(mut s)
+    let .Ok(final_state) = s.restart([], .Complete) else { assert false }
+    assert final_state.published_slot_count == 3
+    check_amount(mut s, 82)
+}

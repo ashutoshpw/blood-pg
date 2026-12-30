@@ -86,7 +86,7 @@ compared.
 
 ## Limits and dependency
 
-This is a bounded test candidate, not a server. It has no WAL, files, restart recovery,
+The underlying executor runs in memory. It has no operating system files,
 concurrent sessions, isolation levels, locks, savepoints, constraints, indexes, arbitrary SQL,
 extended-query execution, parameter binding, or binary results. It supports the merged parser's
 one statement per Query subset: BEGIN/COMMIT/ROLLBACK, two-int4 CREATE TABLE, one-row INSERT,
@@ -104,4 +104,4 @@ change. No network service, production endpoint, user data, real secret, paid se
 crypto path is involved.
 The [shared check](../../scripts/check) builds this executor and runs the
 [transaction comparison](../../tests/transaction/README.md#candidate-execution).
-Connecting committed changes to WAL publication and recovery remains open.
+The [publication wrapper](publication.md) adds simulated WAL and restart checks.
