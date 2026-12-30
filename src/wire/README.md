@@ -343,9 +343,9 @@ concatenated frames, raw non-UTF-8 query preservation, and acceptance of the exa
 declared cap.
 
 This local one-megabyte cap is intentionally smaller than PostgreSQL's general protocol limits.
-The live libpq replay covers nine simple queries; it does not send this Bind form through libpq.
-The next integration dependency is a reviewed session adapter that owns prepared statements,
-portals, execution, error recovery through Sync, and response ordering.
+The [session adapter](../session/README.md) owns bounded unnamed statement and portal
+state, execution, error recovery through Sync and response ordering. The private socket
+applies a separate 4,096-byte cumulative input limit.
 
 The explicit text result-format compatibility vectors were added from that `PQexecParams` source
 observation. Exact positive vectors verify that both the default and explicit-text layouts decode

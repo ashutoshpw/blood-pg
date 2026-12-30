@@ -83,8 +83,9 @@ The tested successful transcript is deliberately narrow:
 
 1. Unnamed Parse of one signed decimal int4 `SELECT` with zero declared parameter types emits
    ParseComplete and stores the parsed value in that session.
-2. The default unnamed Bind with zero parameter format codes, parameter values and result format
-   codes emits BindComplete and opens that session's unnamed portal.
+2. An unnamed Bind with zero parameter format codes and zero parameter values emits
+   BindComplete and opens the unnamed portal. The wire decoder accepts zero result format
+   codes (default text) or a single text code (0).
 3. Describe of the unnamed portal emits the int4 RowDescription.
 4. Unlimited Execute of the unnamed portal emits one text DataRow followed by `SELECT 1`
    CommandComplete.
