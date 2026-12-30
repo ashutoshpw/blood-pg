@@ -1,0 +1,399 @@
+namespace bloodpg.session_tests
+
+fn startup_packet(parameters: [u8]) -> Vec<u8> {
+    let packet = std.bytes.Bytes.with_capacity(parameters.len() + 9)
+    packet.push_u32_be(0)
+    packet.push_u32_be(bloodpg.wire.PROTOCOL_3_0)
+    packet.push_bytes(parameters)
+    packet.push_byte(0)
+    packet.put_u32_be(0, packet.len().to_u32())
+    packet.into_vec()
+}
+
+fn push_pair(mut parameters: std.bytes.Bytes, name: [u8], value: [u8]) {
+    parameters.push_bytes(name)
+    parameters.push_byte(0)
+    parameters.push_bytes(value)
+    parameters.push_byte(0)
+}
+
+fn valid_parameters(application_name: Option<[u8]>) -> Vec<u8> {
+    let parameters = std.bytes.Bytes.new()
+    push_pair(mut parameters, b"user", b"synthetic-user")
+    push_pair(mut parameters, b"database", b"postgres")
+    push_pair(mut parameters, b"client_encoding", b"UTF8")
+    push_pair(mut parameters, b"options", b"-c TimeZone=UTC -c DateStyle=ISO,MDY")
+    if application_name is .Some(name) {
+        push_pair(mut parameters, b"application_name", name)
+    }
+    parameters.into_vec()
+}
+
+fn bytes_equal(left: [u8], right: [u8]) -> bool {
+    std.bytes.cmp(left, right) == std.Ordering.Equal
+}
+
+fn expected_startup_response(application_name: bool) -> Vec<u8> {
+    let expected = std.bytes.Bytes.new()
+    expected.push_bytes(b"\x52\x00\x00\x00\x08\x00\x00\x00\x00")
+    expected.push_bytes(b"\x53\x00\x00\x00\x18server_version\x0018.6\x00")
+    expected.push_bytes(b"\x53\x00\x00\x00\x19server_encoding\x00UTF8\x00")
+    expected.push_bytes(b"\x53\x00\x00\x00\x19client_encoding\x00UTF8\x00")
+    expected.push_bytes(b"\x53\x00\x00\x00\x17DateStyle\x00ISO, MDY\x00")
+    expected.push_bytes(b"\x53\x00\x00\x00\x11TimeZone\x00UTC\x00")
+    if application_name {
+        expected.push_bytes(b"\x53\x00\x00\x00\x1fapplication_name\x00unit-test\x00")
+    }
+    expected.push_bytes(b"\x5a\x00\x00\x00\x05\x49")
+    expected.into_vec()
+}
+
+test "returns exact synthetic startup responses without BackendKeyData" {
+    let request = startup_packet(valid_parameters(.Some(b"unit-test")))
+    let reply = bloodpg.session.test_startup_step(
+        request,
+        b"synthetic-user",
+        true,
+        .Initial,
+    )?
+    assert match reply {
+        .StartupComplete { consumed, bytes } =>
+            consumed == request.len() && bytes_equal(bytes, expected_startup_response(true))
+        _ => false,
+    }
+
+    let request_without_application = startup_packet(valid_parameters(.None))
+    assert match bloodpg.session.test_startup_step(
+        request_without_application,
+        b"synthetic-user",
+        true,
+        .Initial,
+    )? {
+        .StartupComplete { consumed, bytes } =>
+            consumed == request_without_application.len()
+                && bytes_equal(bytes, expected_startup_response(false))
+        _ => false,
+    }
+}
+
+test "startup consumed length leaves later frames to the caller" {
+    let startup = startup_packet(valid_parameters(.None))
+    let query: [u8; 14] = b"\x51\x00\x00\x00\x0dSELECT 1\x00"
+    let joined = std.bytes.Bytes.with_capacity(startup.len() + query.len())
+    joined.push_bytes(startup)
+    joined.push_bytes(query)
+    let joined = joined.into_vec()
+
+    assert match bloodpg.session.test_startup_step(
+        joined,
+        b"synthetic-user",
+        true,
+        .Initial,
+    )? {
+        .StartupComplete { consumed, bytes } =>
+            consumed == startup.len() && bytes_equal(bytes, expected_startup_response(false))
+        _ => false,
+    }
+}
+
+test "preserves fragmented startup and SSLRequest minimum lengths" {
+    let request = startup_packet(valid_parameters(.None))
+    for split in 0..request.len() {
+        let expected_minimum = if split < 4 { 4 } else if split < 8 { 8 } else { request.len() }
+        assert match bloodpg.session.test_startup_step(
+            request[..split],
+            b"synthetic-user",
+            true,
+            .Initial,
+        )? {
+            .NeedMore { minimum } => minimum == expected_minimum
+            _ => false,
+        }
+    }
+    assert match bloodpg.session.test_startup_step(
+        request,
+        b"synthetic-user",
+        true,
+        .Initial,
+    )? {
+        .StartupComplete { consumed, .. } => consumed == request.len()
+        _ => false,
+    }
+
+    let ssl_request: [u8; 8] = b"\x00\x00\x00\x08\x04\xd2\x16\x2f"
+    for split in 0..ssl_request.len() {
+        let expected_minimum = if split < 4 { 4 } else { 8 }
+        assert match bloodpg.session.test_startup_step(
+            ssl_request[..split],
+            b"synthetic-user",
+            true,
+            .Initial,
+        )? {
+            .NeedMore { minimum } => minimum == expected_minimum
+            _ => false,
+        }
+    }
+}
+
+test "refuses one SSLRequest then accepts a separate startup packet" {
+    let ssl_request: [u8; 8] = b"\x00\x00\x00\x08\x04\xd2\x16\x2f"
+    assert match bloodpg.session.test_startup_step(
+        ssl_request,
+        b"synthetic-user",
+        true,
+        .Initial,
+    )? {
+        .SslRefused { consumed, bytes } => consumed == 8 && bytes_equal(bytes, b"N")
+        _ => false,
+    }
+
+    let startup = startup_packet(valid_parameters(.None))
+    assert match bloodpg.session.test_startup_step(
+        startup,
+        b"synthetic-user",
+        true,
+        .AfterSslRefusal,
+    )? {
+        .StartupComplete { consumed, bytes } =>
+            consumed == startup.len() && bytes_equal(bytes, expected_startup_response(false))
+        _ => false,
+    }
+
+    assert match bloodpg.session.test_startup_step(
+        ssl_request,
+        b"synthetic-user",
+        true,
+        .AfterSslRefusal,
+    ) {
+        .Err(.RepeatedSslRequest) => true
+        _ => false,
+    }
+}
+
+test "rejects plaintext pipelined behind SSLRequest" {
+    let ssl_request: [u8; 8] = b"\x00\x00\x00\x08\x04\xd2\x16\x2f"
+    let startup = startup_packet(valid_parameters(.None))
+    let joined = std.bytes.Bytes.with_capacity(ssl_request.len() + startup.len())
+    joined.push_bytes(ssl_request)
+    joined.push_bytes(startup)
+    let joined = joined.into_vec()
+
+    assert match bloodpg.session.test_startup_step(
+        joined,
+        b"synthetic-user",
+        true,
+        .Initial,
+    ) {
+        .Err(.PipelinedBytesAfterSslRequest { consumed, received }) =>
+            consumed == ssl_request.len() && received == joined.len()
+        _ => false,
+    }
+}
+
+test "requires explicit preauthorization and the caller supplied user" {
+    let request = startup_packet(valid_parameters(.None))
+    assert match bloodpg.session.test_startup_step(
+        request,
+        b"synthetic-user",
+        false,
+        .Initial,
+    ) {
+        .Err(.PreauthorizationRequired) => true
+        _ => false,
+    }
+    assert match bloodpg.session.test_startup_step(
+        request,
+        b"another-user",
+        true,
+        .Initial,
+    ) {
+        .Err(.UnsupportedValue { parameter: .User }) => true
+        _ => false,
+    }
+    assert match bloodpg.session.test_startup_step(
+        request,
+        b"\xff",
+        true,
+        .Initial,
+    ) {
+        .Err(.InvalidExpectedUser) => true
+        _ => false,
+    }
+    let long_user = std.bytes.Bytes.with_capacity(
+        bloodpg.session.MAX_TEST_STARTUP_USER_BYTES + 1,
+    )
+    for _ in 0..bloodpg.session.MAX_TEST_STARTUP_USER_BYTES + 1 {
+        long_user.push_byte('u')
+    }
+    assert match bloodpg.session.test_startup_step(
+        request,
+        long_user,
+        true,
+        .Initial,
+    ) {
+        .Err(.InvalidExpectedUser) => true
+        _ => false,
+    }
+}
+
+test "rejects wrong database, encoding, and options values" {
+    let wrong_database = std.bytes.Bytes.new()
+    push_pair(mut wrong_database, b"user", b"synthetic-user")
+    push_pair(mut wrong_database, b"database", b"template1")
+    push_pair(mut wrong_database, b"client_encoding", b"UTF8")
+    push_pair(mut wrong_database, b"options", b"-c TimeZone=UTC -c DateStyle=ISO,MDY")
+    assert match bloodpg.session.test_startup_step(
+        startup_packet(wrong_database),
+        b"synthetic-user",
+        true,
+        .Initial,
+    ) {
+        .Err(.UnsupportedValue { parameter: .Database }) => true
+        _ => false,
+    }
+
+    let wrong_encoding = std.bytes.Bytes.new()
+    push_pair(mut wrong_encoding, b"user", b"synthetic-user")
+    push_pair(mut wrong_encoding, b"database", b"postgres")
+    push_pair(mut wrong_encoding, b"client_encoding", b"LATIN1")
+    push_pair(mut wrong_encoding, b"options", b"-c TimeZone=UTC -c DateStyle=ISO,MDY")
+    assert match bloodpg.session.test_startup_step(
+        startup_packet(wrong_encoding),
+        b"synthetic-user",
+        true,
+        .Initial,
+    ) {
+        .Err(.UnsupportedValue { parameter: .ClientEncoding }) => true
+        _ => false,
+    }
+
+    let wrong_options = std.bytes.Bytes.new()
+    push_pair(mut wrong_options, b"user", b"synthetic-user")
+    push_pair(mut wrong_options, b"database", b"postgres")
+    push_pair(mut wrong_options, b"client_encoding", b"UTF8")
+    push_pair(mut wrong_options, b"options", b"-c TimeZone=local -c DateStyle=ISO,MDY")
+    assert match bloodpg.session.test_startup_step(
+        startup_packet(wrong_options),
+        b"synthetic-user",
+        true,
+        .Initial,
+    ) {
+        .Err(.UnsupportedValue { parameter: .Options }) => true
+        _ => false,
+    }
+}
+
+test "rejects duplicate and unrecognized parameters explicitly" {
+    let duplicate = std.bytes.Bytes.new()
+    push_pair(mut duplicate, b"user", b"synthetic-user")
+    push_pair(mut duplicate, b"database", b"postgres")
+    push_pair(mut duplicate, b"database", b"postgres")
+    push_pair(mut duplicate, b"client_encoding", b"UTF8")
+    push_pair(mut duplicate, b"options", b"-c TimeZone=UTC -c DateStyle=ISO,MDY")
+    assert match bloodpg.session.test_startup_step(
+        startup_packet(duplicate),
+        b"synthetic-user",
+        true,
+        .Initial,
+    ) {
+        .Err(.DuplicateParameter { index, name }) =>
+            index == 2 && bytes_equal(name, b"database")
+        _ => false,
+    }
+
+    let unknown = std.bytes.Bytes.new()
+    push_pair(mut unknown, b"user", b"synthetic-user")
+    push_pair(mut unknown, b"database", b"postgres")
+    push_pair(mut unknown, b"client_encoding", b"UTF8")
+    push_pair(mut unknown, b"options", b"-c TimeZone=UTC -c DateStyle=ISO,MDY")
+    push_pair(mut unknown, b"search_path", b"public")
+    assert match bloodpg.session.test_startup_step(
+        startup_packet(unknown),
+        b"synthetic-user",
+        true,
+        .Initial,
+    ) {
+        .Err(.UnrecognizedParameter { index, name }) =>
+            index == 4 && bytes_equal(name, b"search_path")
+        _ => false,
+    }
+}
+
+test "rejects malformed or incomplete startup parameters" {
+    let invalid_utf8 = std.bytes.Bytes.new()
+    push_pair(mut invalid_utf8, b"user", b"synthetic-user")
+    push_pair(mut invalid_utf8, b"database", b"postgres")
+    push_pair(mut invalid_utf8, b"client_encoding", b"UTF8")
+    push_pair(mut invalid_utf8, b"options", b"-c TimeZone=UTC -c DateStyle=ISO,MDY")
+    push_pair(mut invalid_utf8, b"application_name", b"\xff")
+    assert match bloodpg.session.test_startup_step(
+        startup_packet(invalid_utf8),
+        b"synthetic-user",
+        true,
+        .Initial,
+    ) {
+        .Err(.InvalidUtf8 { index, field: .Value }) => index == 4
+        _ => false,
+    }
+
+    let invalid_name = std.bytes.Bytes.new()
+    push_pair(mut invalid_name, b"user", b"synthetic-user")
+    push_pair(mut invalid_name, b"database", b"postgres")
+    push_pair(mut invalid_name, b"client_encoding", b"UTF8")
+    push_pair(mut invalid_name, b"options", b"-c TimeZone=UTC -c DateStyle=ISO,MDY")
+    push_pair(mut invalid_name, b"\xff", b"value")
+    assert match bloodpg.session.test_startup_step(
+        startup_packet(invalid_name),
+        b"synthetic-user",
+        true,
+        .Initial,
+    ) {
+        .Err(.InvalidUtf8 { index, field: .Name }) => index == 4
+        _ => false,
+    }
+
+    let long_application_name = std.bytes.Bytes.with_capacity(1_025)
+    for _ in 0..1_025 {
+        long_application_name.push_byte('a')
+    }
+    let long_application = std.bytes.Bytes.new()
+    push_pair(mut long_application, b"user", b"synthetic-user")
+    push_pair(mut long_application, b"database", b"postgres")
+    push_pair(mut long_application, b"client_encoding", b"UTF8")
+    push_pair(mut long_application, b"options", b"-c TimeZone=UTC -c DateStyle=ISO,MDY")
+    push_pair(mut long_application, b"application_name", long_application_name)
+    assert match bloodpg.session.test_startup_step(
+        startup_packet(long_application),
+        b"synthetic-user",
+        true,
+        .Initial,
+    ) {
+        .Err(.Encoding { error: .TestParameterStatusValueTooLong { length } }) => length == 1_025
+        _ => false,
+    }
+
+    let missing_options = std.bytes.Bytes.new()
+    push_pair(mut missing_options, b"user", b"synthetic-user")
+    push_pair(mut missing_options, b"database", b"postgres")
+    push_pair(mut missing_options, b"client_encoding", b"UTF8")
+    assert match bloodpg.session.test_startup_step(
+        startup_packet(missing_options),
+        b"synthetic-user",
+        true,
+        .Initial,
+    ) {
+        .Err(.MissingParameter { parameter: .Options }) => true
+        _ => false,
+    }
+
+    let malformed: [u8; 10] = b"\x00\x00\x00\x07\x00\x03\x00\x00\x00\x00"
+    assert match bloodpg.session.test_startup_step(
+        malformed,
+        b"synthetic-user",
+        true,
+        .Initial,
+    ) {
+        .Err(.Protocol { error: .InvalidLength { declared } }) => declared == 7
+        _ => false,
+    }
+}
