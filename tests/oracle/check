@@ -855,7 +855,8 @@ def live_check(fixtures: dict[str, Any], pg_bin: Path) -> None:
             "oracle libpq checks passed: "
             f"libpq=18.6 ({driver_report['libpq_version']}) protocol={driver_report['protocol']} "
             f"bounded_cases={driver_report['cases']} connections={driver_report['connection_count']} "
-            f"idle_after_each_case={driver_report['idle_after_each_case']}"
+            f"idle_after_each_case={driver_report['idle_after_each_case']} "
+            f"notice_probe={driver_report['notice_probe']}"
         )
 
 

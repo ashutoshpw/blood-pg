@@ -17,8 +17,15 @@ EXPECTED_PROTOCOL_MAJOR = 3
 EXPECTED_PROTOCOL_FULL = 30000
 CONNECTION_OK = 0
 TRANSACTION_IDLE = 0
+PGRES_COMMAND_OK = 1
 PGRES_TUPLES_OK = 2
 PGRES_FATAL_ERROR = 7
+NOTICE_SQL = b"DO $bloodpg_notice$ BEGIN RAISE NOTICE 'bloodpg oracle notice'; END; $bloodpg_notice$;"
+EXPECTED_NOTICE_FIELDS = {
+    "severity": "NOTICE",
+    "sqlstate": "00000",
+    "message": "bloodpg oracle notice",
+}
 
 ERROR_FIELD_NAMES = {
     "S": "severity",
@@ -271,6 +278,33 @@ def _connect(api: Any, socket_dir: Path, port: int, user: str, passfile: Path) -
     return connection
 
 
+def _check_notice_probe(api: Any, connection: int, state: dict[str, Any]) -> None:
+    state["notices"] = []
+    state["callback_errors"] = []
+    result = api.PQexec(connection, NOTICE_SQL)
+    if not result:
+        message = api.PQerrorMessage(connection)
+        text = message.decode("utf-8", errors="replace") if message else "no libpq error message"
+        fail(f"PQexec returned no result for the NOTICE probe: {text.strip()}")
+    try:
+        result_status = api.PQresultStatus(result)
+        command = _decode(api.PQcmdStatus(result), "NOTICE probe command tag")
+    finally:
+        api.PQclear(result)
+
+    if result_status != PGRES_COMMAND_OK or command != "DO":
+        fail(f"libpq NOTICE probe returned status={result_status}, command={command!r}; expected command tag DO")
+    if state["callback_errors"]:
+        fail(f"libpq NOTICE callback failed: {state['callback_errors']!r}")
+    if len(state["notices"]) != 1:
+        fail(f"libpq NOTICE probe expected exactly one callback, got {state['notices']!r}")
+    notice = state["notices"][0]
+    for field, expected in EXPECTED_NOTICE_FIELDS.items():
+        if notice.get(field) != expected:
+            fail(f"libpq NOTICE probe field {field} mismatch: expected {expected!r}, got {notice.get(field)!r}")
+    require_idle_transaction(int(api.PQtransactionStatus(connection)), "NOTICE probe")
+
+
 def run_live_driver_check(
     fixtures: dict[str, Any],
     library_path: Path,
@@ -298,9 +332,9 @@ def run_live_driver_check(
         os.environ.update(pg_environment)
 
     state: dict[str, Any] = {"notices": [], "callback_errors": []}
-    notice_callback_type = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+    notice_callback_type = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
 
-    def receive_notice(_argument: int, _connection: int, result: int) -> None:
+    def receive_notice(_argument: int, result: int) -> None:
         try:
             state["notices"].append(_error_fields(api, result))
         except Exception as error:  # ctypes callbacks cannot propagate exceptions across C.
@@ -320,6 +354,7 @@ def run_live_driver_check(
         protocol_full = int(api.PQfullProtocolVersion(connection))
         require_protocol_version(protocol_major, protocol_full)
         require_idle_transaction(int(api.PQtransactionStatus(connection)), "connection startup")
+        _check_notice_probe(api, connection, state)
 
         case_by_id = {case["id"]: case for case in fixtures["cases"]}
         case_ids = fixtures["bounded_simple_query_session"]["case_ids"]
@@ -357,8 +392,10 @@ def run_live_driver_check(
             "cases": len(case_ids),
             "connection_count": 1,
             "idle_after_each_case": True,
+            "notice_probe": True,
         }
     finally:
+        # Keep the Python callback alive until libpq releases the connection.
         api.PQfinish(connection)
 
 
@@ -436,6 +473,19 @@ class LibpqRegressionTests(unittest.TestCase):
         }
         with self.assertRaises(LibpqCheckError):
             assert_driver_result_matches(expected, actual, "incomplete-unary-sign-at-eof")
+
+    def test_driver_comparison_rejects_notice_drift(self) -> None:
+        expected = self.case("int4-zero")["expected"]
+        actual = {
+            "command": expected["command"],
+            "descriptor": expected["descriptor"],
+            "rows": expected["rows"],
+            "error": expected["error"],
+            "notices": [{"severity": "NOTICE", "sqlstate": "00000", "message": "unexpected notice"}],
+            "ready_status": "I",
+        }
+        with self.assertRaises(LibpqCheckError):
+            assert_driver_result_matches(expected, actual, "int4-zero")
 
     def test_driver_comparison_rejects_non_idle_ready_status(self) -> None:
         expected = self.case("successful-query-after-eof-error")["expected"]
