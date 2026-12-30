@@ -1,0 +1,292 @@
+namespace storage.linux_publish_probe
+
+@derive(Show)
+enum ProbeFailure {
+    Usage
+    SeedControlWrite { expected: u64, actual: u64 }
+    SeedWalWrite { expected: u64, actual: u64 }
+    SeedCandidateNotShorter
+    InvalidCandidateAccepted
+    RejectedCandidateMutatedFiles
+    SimulatorRejectedCandidate
+    SimulatorPublishFailed
+    ReceiptMismatch
+    SnapshotMismatch
+    StaleSuffixNotPreserved
+    WriteErrorAccepted
+    WrongWriteErrorPhase
+    WriteErrorMutatedFiles
+}
+
+fn fail_probe(message: str, reason: ProbeFailure) -> () needs { std.sys.Stdio } fails { ProbeFailure } {
+    std.sys.Stdio.eprintln(message)
+    fail reason
+}
+
+fn relation() -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: "things",
+        first_column: "id",
+        second_column: "value",
+        relation_oid: 16_384,
+        heap_page_id: 1,
+    }
+}
+
+fn catalog() -> storage.int4_catalog.Catalog {
+    let .Ok(value) = storage.int4_catalog.create(storage.int4_catalog.empty(), relation()) else { assert false }
+    value
+}
+
+fn heap_image(page_lsn: u64, value: i32) -> Vec<u8> {
+    let .Ok(heap) = storage.int4_heap.new(16_384) else { assert false }
+    let .Ok(heap) = storage.int4_heap.insert(heap, storage.int4_heap.Row { first: value, second: value + 1 }) else { assert false }
+    let .Ok(image) = storage.page_codec.encode(storage.page_codec.Page {
+        kind: .Heap,
+        page_id: 1,
+        page_lsn,
+        payload: storage.int4_heap.encode(heap),
+    }) else { assert false }
+    image
+}
+
+fn catalog_image(page_lsn: u64) -> Vec<u8> {
+    let .Ok(image) = storage.int4_catalog.encode_page(catalog(), page_lsn) else { assert false }
+    image
+}
+
+fn push_record(
+    mut bytes: std.bytes.Bytes,
+    lsn: u64,
+    transaction_id: u64,
+    kind: storage.wal_codec.RecordKind,
+) {
+    let .Ok(encoded) = storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn,
+        transaction_id,
+        kind: kind.clone(),
+    }) else { assert false }
+    bytes.push_bytes(encoded)
+}
+
+fn create_transaction() -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    push_record(mut bytes, 1, 1, .PageImage { page_id: 1, image: heap_image(1, 10) })
+    push_record(mut bytes, 2, 1, .PageImage { page_id: 0, image: catalog_image(2) })
+    push_record(mut bytes, 3, 1, .Commit)
+    bytes.into_vec()
+}
+
+fn heap_transaction(transaction_id: u64, image_lsn: u64, value: i32, abort: bool) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    push_record(mut bytes, image_lsn, transaction_id, .PageImage {
+        page_id: 1,
+        image: heap_image(image_lsn, value),
+    })
+    let terminal = if abort { storage.wal_codec.RecordKind.Abort } else { storage.wal_codec.RecordKind.Commit }
+    push_record(mut bytes, image_lsn + 1, transaction_id, terminal)
+    bytes.into_vec()
+}
+
+fn long_heap_transaction(transaction_id: u64, lsn: u64, value: i32) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    push_record(mut bytes, lsn, transaction_id, .PageImage { page_id: 0, image: catalog_image(lsn) })
+    push_record(mut bytes, lsn + 1, transaction_id, .PageImage {
+        page_id: 1,
+        image: heap_image(lsn + 1, value),
+    })
+    push_record(mut bytes, lsn + 2, transaction_id, .Commit)
+    bytes.into_vec()
+}
+
+fn initial_snapshot() -> storage.wal_publish.Snapshot {
+    let .Ok(simulator) = storage.wal_publish.Simulator.new() else { assert false }
+    match simulator.publish(create_transaction(), storage.wal_publish.FaultHooks.clean()) {
+        .Ok(.CommitEligible { transaction_id: 1, terminal_lsn: 3, .. }) => (),
+        _ => { assert false },
+    }
+    let .Ok(base) = simulator.stable_snapshot() else { assert false }
+    let stale = long_heap_transaction(2, 4, 99)
+    let wal = std.bytes.Bytes.with_capacity(base.wal.len() + stale.len())
+    wal.push_bytes(base.wal)
+    wal.push_bytes(stale)
+    storage.wal_publish.Snapshot { wal: wal.into_vec(), control: base.control.clone() }
+}
+
+fn seed_files(
+    control_path: str,
+    wal_path: str,
+    snapshot: storage.wal_publish.Snapshot,
+) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ProbeFailure } {
+    let control_fd = std.sys.Fs.open(control_path, .ReadWrite)?
+    defer std.sys.Fs.close(move control_fd)?
+    let wal_fd = std.sys.Fs.open(wal_path, .ReadWrite)?
+    defer std.sys.Fs.close(move wal_fd)?
+    std.sys.Fs.truncate(control_fd, 0)?
+    std.sys.Fs.truncate(wal_fd, 0)?
+
+    let control_count = std.sys.Fs.write_at(control_fd, 0, snapshot.control)?
+    if control_count != snapshot.control.len() {
+        fail_probe("fixture control write returned a short count", .SeedControlWrite {
+            expected: snapshot.control.len(),
+            actual: control_count,
+        })?
+    }
+    let wal_count = std.sys.Fs.write_at(wal_fd, 0, snapshot.wal)?
+    if wal_count != snapshot.wal.len() {
+        fail_probe("fixture WAL write returned a short count", .SeedWalWrite {
+            expected: snapshot.wal.len(),
+            actual: wal_count,
+        })?
+    }
+    std.sys.Fs.sync(control_fd, .Stable)?
+    std.sys.Fs.sync(wal_fd, .Stable)?
+}
+
+fn read_snapshot(
+    control_fd: std.os.Fd,
+    wal_fd: std.os.Fd,
+) -> storage.wal_publish.Snapshot needs { std.sys.Fs } fails { std.sys.IoError } {
+    let control_size = std.sys.Fs.size(control_fd)?
+    let wal_size = std.sys.Fs.size(wal_fd)?
+    let control = std.sys.Fs.read_exact_at(control_fd, 0, control_size)?
+    let wal = std.sys.Fs.read_exact_at(wal_fd, 0, wal_size)?
+    storage.wal_publish.Snapshot { wal, control }
+}
+
+fn clone_snapshot(snapshot: storage.wal_publish.Snapshot) -> storage.wal_publish.Snapshot {
+    storage.wal_publish.Snapshot { wal: snapshot.wal.clone(), control: snapshot.control.clone() }
+}
+
+fn same_snapshot(left: storage.wal_publish.Snapshot, right: storage.wal_publish.Snapshot) -> bool {
+    std.bytes.cmp(left.control, right.control) == .Equal && std.bytes.cmp(left.wal, right.wal) == .Equal
+}
+
+fn receipts_match(
+    expected: storage.wal_publish.PublishOutcome,
+    actual: storage.linux_publish.Outcome,
+    expect_abort: bool,
+) -> bool {
+    match expected {
+        .CommitEligible { transaction_id, terminal_lsn, wal_end } => {
+            if expect_abort { return false }
+            match actual {
+                .Committed { receipt } => receipt.transaction_id == transaction_id &&
+                    receipt.terminal_lsn == terminal_lsn && receipt.wal_end == wal_end,
+                _ => false,
+            }
+        },
+        .Aborted { transaction_id, terminal_lsn, wal_end } => {
+            if !expect_abort { return false }
+            match actual {
+                .Aborted { receipt } => receipt.transaction_id == transaction_id &&
+                    receipt.terminal_lsn == terminal_lsn && receipt.wal_end == wal_end,
+                _ => false,
+            }
+        },
+        .Uncertain { .. } => false,
+    }
+}
+
+fn receipt_end(outcome: storage.linux_publish.Outcome) -> u64 {
+    match outcome {
+        .Committed { receipt } => receipt.wal_end,
+        .Aborted { receipt } => receipt.wal_end,
+    }
+}
+
+fn run_case(
+    scenario: str,
+    control_path: str,
+    wal_path: str,
+) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ProbeFailure } {
+    let initial = initial_snapshot()
+    seed_files(control_path, wal_path, clone_snapshot(initial))?
+
+    let control_fd = std.sys.Fs.open(control_path, .ReadWrite)?
+    defer std.sys.Fs.close(move control_fd)?
+    let write_error_case = scenario == "write_error"
+    let wal_fd = std.sys.Fs.open(wal_path, if write_error_case { .Read } else { .ReadWrite })?
+    defer std.sys.Fs.close(move wal_fd)?
+
+    let before = read_snapshot(control_fd, wal_fd)?
+    let candidate = heap_transaction(2, 4, 20, scenario == "abort")
+    let stale_suffix = long_heap_transaction(2, 4, 99)
+    if candidate.len() >= stale_suffix.len() {
+        fail_probe("candidate must be shorter than the stale suffix", .SeedCandidateNotShorter)?
+    }
+
+    let rejected = storage.linux_publish.publish(control_fd, wal_fd, candidate[..candidate.len() - 1])
+    match rejected {
+        .Err(_) => (),
+        .Ok(_) => fail_probe("truncated candidate was accepted", .InvalidCandidateAccepted)?,
+    }
+    let after_rejection = read_snapshot(control_fd, wal_fd)?
+    if !same_snapshot(before, after_rejection) {
+        fail_probe("rejected candidate changed a file", .RejectedCandidateMutatedFiles)?
+    }
+
+    if write_error_case {
+        let result = storage.linux_publish.publish(control_fd, wal_fd, candidate)
+        match result {
+            .Err(.Io { phase: .WalWrite, .. }) => (),
+            .Err(_) => fail_probe("write failure was reported in the wrong phase", .WrongWriteErrorPhase)?,
+            .Ok(_) => fail_probe("read-only WAL descriptor accepted a write", .WriteErrorAccepted)?,
+        }
+        let after_error = read_snapshot(control_fd, wal_fd)?
+        if !same_snapshot(before, after_error) {
+            fail_probe("failed WAL write changed a file", .WriteErrorMutatedFiles)?
+        }
+        return
+    }
+
+    let .Ok(simulator) = storage.wal_publish.Simulator.from_snapshot(clone_snapshot(before)) else {
+        fail_probe("simulator rejected the same initial file bytes", .SimulatorRejectedCandidate)?
+        return
+    }
+    let simulated_result = simulator.publish(candidate, storage.wal_publish.FaultHooks.clean())
+    if simulated_result.is_err() {
+        fail_probe("simulator rejected the valid candidate", .SimulatorPublishFailed)?
+        return
+    }
+    let .Ok(simulated_outcome) = simulated_result else { assert false }
+    let .Ok(expected_snapshot) = simulator.stable_snapshot() else {
+        fail_probe("simulator could not return its stable bytes", .SimulatorPublishFailed)?
+        return
+    }
+
+    let actual_result = storage.linux_publish.publish(control_fd, wal_fd, candidate)
+    if actual_result.is_err() {
+        fail_probe("Linux publication rejected a simulator-accepted candidate", .ReceiptMismatch)?
+        return
+    }
+    let .Ok(actual_outcome) = actual_result else { assert false }
+    if !receipts_match(simulated_outcome, actual_outcome, scenario == "abort") {
+        fail_probe("Linux receipt differs from the simulator outcome", .ReceiptMismatch)?
+    }
+    let after_publish = read_snapshot(control_fd, wal_fd)?
+    if !same_snapshot(expected_snapshot, after_publish) {
+        fail_probe("published bytes differ from simulator bytes", .SnapshotMismatch)?
+    }
+    if after_publish.wal.len() != before.wal.len() || receipt_end(actual_outcome) >= after_publish.wal.len() {
+        fail_probe("stale suffix was not preserved beyond the certified end", .StaleSuffixNotPreserved)?
+    }
+}
+
+pub fn main() fails { std.sys.IoError, ProbeFailure } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 4 {
+            fail_probe("linux_publish probe requires a mode, control path, WAL path, and lock path", .Usage)?
+        }
+        let scenario = args[0]
+        if scenario != "commit" && scenario != "abort" && scenario != "write_error" {
+            fail_probe("unknown linux_publish scenario", .Usage)?
+        }
+        let lock_fd = std.sys.Fs.open(args[3], .ReadWrite)?
+        defer std.sys.Fs.close(move lock_fd)?
+        std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)?
+        run_case(scenario, args[1], args[2])?
+        std.sys.Stdio.write_out("linux_publish ${scenario} passed\n")?
+    }
+}
