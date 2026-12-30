@@ -1,0 +1,179 @@
+namespace storage.wal_scan
+
+/// Maximum caller-provided WAL buffer, including bytes after the certified end.
+pub const MAX_INPUT_BYTES: u64 = 1_048_576
+
+@derive(Eq)
+pub struct CommittedImage {
+    pub transaction_id: u64
+    pub page_id: u64
+    pub image_lsn: u64
+    pub image: Vec<u8>
+}
+
+@derive(Eq)
+pub struct ScanResult {
+    /// Images from committed transactions, in WAL order.
+    pub committed_images: Vec<CommittedImage>
+    /// The final commit or abort LSN; empty scans have no terminal LSN.
+    pub last_terminal_lsn: Option<u64>
+    /// Greatest transaction ID seen, including transactions that aborted.
+    pub max_transaction_id: u64
+    /// Input bytes after `required_end`; these bytes are not scanned.
+    pub trailing_byte_count: u64
+}
+
+@derive(Eq)
+pub enum ScanError {
+    InputTooLarge { actual: u64, maximum: u64 }
+    RequiredEndBeyondInput { required_end: u64, input_length: u64 }
+    RecordDecode { offset: u64, error: storage.wal_codec.DecodeError }
+    PartialRecord { offset: u64, minimum: u64, required_end: u64 }
+    LsnGap { offset: u64, expected: u64, found: u64 }
+    LsnOverflow { offset: u64 }
+    TransactionIdNotIncreasing { offset: u64, previous: u64, found: u64 }
+    WrongTransaction { offset: u64, expected: u64, found: u64 }
+    StrayTerminal { offset: u64, transaction_id: u64 }
+    DuplicatePage { offset: u64, transaction_id: u64, page_id: u64 }
+    UnterminatedTransaction { transaction_id: u64 }
+}
+
+/// Validate exactly `input[..required_end]` as a complete WAL prefix.
+///
+/// The caller supplies the boundary; this function neither discovers nor
+/// authorizes a durable boundary or tail truncation. Bytes after the boundary
+/// are ignored by record validation and are only counted in the result.
+pub fn scan(input: [u8], required_end: u64) -> Result<ScanResult, ScanError> {
+    if input.len() > MAX_INPUT_BYTES {
+        return .Err(.InputTooLarge { actual: input.len(), maximum: MAX_INPUT_BYTES })
+    }
+    if required_end > input.len() {
+        return .Err(.RequiredEndBeyondInput { required_end, input_length: input.len() })
+    }
+
+    let committed_images: Vec<CommittedImage> = []
+    let pending_images: Vec<CommittedImage> = []
+    let page_ids = Set.new<u64>()
+    let active_transaction: Option<u64> = .None
+    let previous_transaction_id = 0u64
+    let max_transaction_id = 0u64
+    let previous_lsn: Option<u64> = .None
+    let last_terminal_lsn: Option<u64> = .None
+    let offset = 0u64
+
+    while offset < required_end {
+        if previous_lsn is .Some(previous) {
+            if previous == std.u64.MAX { return .Err(.LsnOverflow { offset }) }
+        }
+
+        let decoded = match storage.wal_codec.decode_one(input[offset..required_end]) {
+            .Ok(result) => result,
+            .Err(error) => return .Err(.RecordDecode { offset, error }),
+        }
+        let .Record { consumed, record } = decoded else {
+            let .NeedMore { minimum } = decoded else { assert false }
+            return .Err(.PartialRecord { offset, minimum, required_end })
+        }
+
+        let lsn = record.lsn
+        let transaction_id = record.transaction_id
+        match previous_lsn {
+            .None => {
+                if lsn != 1 { return .Err(.LsnGap { offset, expected: 1, found: lsn }) }
+            },
+            .Some(previous) => {
+                let expected = previous + 1
+                if lsn != expected {
+                    return .Err(.LsnGap { offset, expected, found: lsn })
+                }
+            }
+        }
+        previous_lsn = .Some(lsn)
+        offset = offset + consumed
+
+        match record.kind {
+            .PageImage { page_id, image } => {
+                match active_transaction {
+                    .None => {
+                        if transaction_id <= previous_transaction_id {
+                            return .Err(.TransactionIdNotIncreasing {
+                                offset: offset - consumed,
+                                previous: previous_transaction_id,
+                                found: transaction_id,
+                            })
+                        }
+                        active_transaction = .Some(transaction_id)
+                        previous_transaction_id = transaction_id
+                        max_transaction_id = transaction_id
+                    },
+                    .Some(active_id) => {
+                        if transaction_id != active_id {
+                            return .Err(.WrongTransaction {
+                                offset: offset - consumed,
+                                expected: active_id,
+                                found: transaction_id,
+                            })
+                        }
+                    }
+                }
+                if page_ids.contains(page_id) {
+                    return .Err(.DuplicatePage {
+                        offset: offset - consumed,
+                        transaction_id,
+                        page_id,
+                    })
+                }
+                page_ids.insert(page_id)
+                pending_images.push(CommittedImage {
+                    transaction_id,
+                    page_id,
+                    image_lsn: lsn,
+                    image: image.clone(),
+                })
+            },
+            .Commit => {
+                let .Some(active_id) = active_transaction else {
+                    return .Err(.StrayTerminal { offset: offset - consumed, transaction_id })
+                }
+                if transaction_id != active_id {
+                    return .Err(.WrongTransaction {
+                        offset: offset - consumed,
+                        expected: active_id,
+                        found: transaction_id,
+                    })
+                }
+                for image in pending_images { committed_images.push(image.clone()) }
+                pending_images = []
+                page_ids = Set.new<u64>()
+                active_transaction = .None
+                last_terminal_lsn = .Some(lsn)
+            },
+            .Abort => {
+                let .Some(active_id) = active_transaction else {
+                    return .Err(.StrayTerminal { offset: offset - consumed, transaction_id })
+                }
+                if transaction_id != active_id {
+                    return .Err(.WrongTransaction {
+                        offset: offset - consumed,
+                        expected: active_id,
+                        found: transaction_id,
+                    })
+                }
+                pending_images = []
+                page_ids = Set.new<u64>()
+                active_transaction = .None
+                last_terminal_lsn = .Some(lsn)
+            }
+        }
+    }
+
+    if active_transaction is .Some(transaction_id) {
+        return .Err(.UnterminatedTransaction { transaction_id })
+    }
+    .Ok(ScanResult {
+        committed_images,
+        last_terminal_lsn,
+        max_transaction_id,
+        trailing_byte_count: input.len() - required_end,
+    })
+}
