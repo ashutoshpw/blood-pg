@@ -301,3 +301,20 @@ private evidence path for the SQL and both reply streams. The comparison
 uses the finite Linux probe. It permits consistent per-database relation
 OID mapping, PostgreSQL-only source fields in errors and unordered rows
 with duplicate counts preserved. Hosted CI leaves `PG_BIN` unset.
+
+## Committed deletes, socket interruption and libpq
+
+On Linux, `scripts/check` includes the offline tests in all three guides
+below. The process-kill scenario also runs without a PostgreSQL installation.
+
+* [Socket interruption](../tests/linux_socket_interrupt/README.md) kills
+  the connected process after a complete COMMIT reply, then kills another
+  after a staged UPDATE. Both repair reads must match the committed row
+  and the full data image captured on the first restart.
+* With `PG_BIN` set, [DELETE replay](../tests/linux_delete/README.md)
+  checks actual replies against PostgreSQL 18.6 and a separate row model.
+  Each dirty reopen must reproduce the preceding clean recovery image
+  with the same control and WAL bytes.
+* With `PG_BIN` set, [libpq](../tests/linux_libpq/README.md) checks
+  simple Query through the pinned client on two private Unix connections.
+  It checks failed transaction status, rollback, commit and a restart read.

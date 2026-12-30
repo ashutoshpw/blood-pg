@@ -416,3 +416,26 @@ passed on their respective merged trees.
 M3 remains open. Next verify committed deletes with duplicates, automate
 process kills after observed socket acknowledgments, and check transaction
 status and restart reads through libpq. Power loss remains untested.
+
+### M3 DELETE, socket interruption and driver evidence
+
+On 2026-12-30 on Linux with Blood 0.0.26, the [focused checks](testing.md#committed-deletes-socket-interruption-and-libpq)
+passed on their respective merged trees. Live checks used PostgreSQL 18.6.
+
+* [#87](https://github.com/ashutoshpw/blood-pg/pull/87) at `6fced5a`
+  merged as `91b16d4`. Across 42 sessions, 93 replies matched the
+  reference and independent model. Twelve dirty reopens matched clean
+  recovery images. A separate control changed byte 65,535 after a valid
+  read and the controller rejected the image at that offset.
+* [#88](https://github.com/ashutoshpw/blood-pg/pull/88) at `2a6ff8e`
+  merged as `6bae240`. The client observed COMMIT and idle status before
+  SIGKILL. A later update to 55 was still in a transaction at the second
+  kill. Both recovery reads returned 99 with matching data images.
+* [#86](https://github.com/ashutoshpw/blood-pg/pull/86) at `9aedfab`
+  merged as `2019272`. Two libpq connections checked 42P01, 25P02,
+  rollback to 70, commit and a fresh process reading 99. The forced
+  failure control reported both client and probe exits.
+
+M3 remains open for client disconnects around COMMIT and Linux no-space
+error handling. These checks cover one writer with a running kernel.
+Controlled power-loss evidence remains outstanding.

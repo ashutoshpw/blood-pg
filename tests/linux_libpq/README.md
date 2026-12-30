@@ -67,7 +67,7 @@ Environment: Linux `5.15.0-198-generic` x86_64, Python 3.14.5, Blood 0.0.26
 - `PG_BIN=/tmp/bpg-ref/pg/bin python3 tests/linux_libpq/check.py "$build_dir/probe"` passed both one-shot connections.
 - `python3 -m unittest discover -s tests/linux_libpq` passed 12 tests, including valid fake results and one-field changes through the live command, row and error validators, plus client/probe failure and timeout outcomes.
 - `PG_BIN=/tmp/bpg-ref/pg/bin python3 tests/linux_libpq/check.py /usr/bin/false` failed as expected and reported both child outcomes: libpq client exit 1 after socket closure and Blood probe exit 1.
-- `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 PG_BIN=/tmp/bpg-ref/pg/bin scripts/check` passed: 222 Blood tests, 44 oracle regressions, 12 live simple fixtures, 20 live transaction queries, the existing live extended and libpq checks, and 31 benchmark contract checks. That shared script does not invoke this new directory; the focused command above is its separate live gate.
+- `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 PG_BIN=/tmp/bpg-ref/pg/bin scripts/check` passed: 222 Blood tests, 44 oracle regressions, 12 live simple fixtures, 20 live transaction queries, the existing live extended and libpq checks, and 31 benchmark contract checks. This recorded run predates shared integration.
 
 ## Provenance and limits
 
@@ -84,5 +84,5 @@ This proves only the selected SQL and transaction sequence through one local
 test process per connection on the current host. It does not test extended
 query messages, parameters, authentication, TLS, TCP, concurrent clients,
 general SQL conformance, crash or power-loss durability, a standalone server,
-or production endpoints and data. The live check is separate from
-`scripts/check`; it does not modify shared CI or shared test wiring.
+or production endpoints and data. On Linux, `scripts/check` runs the offline
+tests and adds the live driver check when `PG_BIN` is set.
