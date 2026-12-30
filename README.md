@@ -4,14 +4,14 @@ An original database in Blood targeting PostgreSQL 18.6 behavior. The first ques
 
 **Research scaffold.** There is no runnable database yet. No compatibility, durability, footprint or speed result is claimed. Use only disposable synthetic data.
 
-On Linux x86-64 with Bash, Git, curl, tar, sha256sum and a native linker, run from a clean checkout
+On Linux x86-64 with Bash, Git, Python 3.10+, curl, tar, sha256sum and a native linker, run from a clean checkout
 
 ```sh
 scripts/install-blood   # once per checkout
 scripts/check
 ```
 
-With the exact compiler already installed, use `BLOOD="$HOME/.blood/blood" scripts/check`. Each engine library builds its test binary via `blood test` in the package directory. The initial check validates the compiler and scaffold and labels empty slices explicitly. See [testing](docs/testing.md) for the separate source build and oracle configuration.
+With the exact compiler already installed, use `BLOOD="$HOME/.blood/blood" scripts/check`. Each engine library builds its test binary via `blood test` in the package directory. The check runs the Blood packages, offline PostgreSQL fixtures and benchmark contract tests. Set PG_BIN to the absolute PostgreSQL 18.6 bin directory to include the live oracle. See [testing](docs/testing.md) for the separate source build and oracle configuration.
 
 - [Architecture and dependencies](docs/architecture.md)
 - [Milestones, owners and evidence](docs/plan.md)
