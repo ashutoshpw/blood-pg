@@ -13,12 +13,240 @@ pub enum SessionError {
     Encoding { error: bloodpg.wire.EncodeError }
 }
 
+/// Explicit state for one caller-owned extended-protocol session.
+///
+/// A session is idle until Parse succeeds, then advances through the one unnamed statement and
+/// portal used by this bounded subset. `Failed` discards supported queued messages until Sync.
+@derive(Copy)
+pub enum ExtendedSession {
+    Idle
+    Parsed { value: i32 }
+    Bound { value: i32 }
+    Executed { value: i32 }
+    Failed
+}
+
+@derive(Copy)
+pub enum ExtendedMessageKind {
+    Parse
+    Bind
+    DescribePortal
+    ExecutePortalAll
+}
+
+pub enum ExtendedSessionError {
+    Protocol { error: bloodpg.wire.ExtendedFrontendDecodeError }
+    InvalidQueryEncoding
+    UnsupportedQuery { position: u64 }
+    UnexpectedMessage { state: ExtendedSession, message: ExtendedMessageKind }
+    InvalidDiagnostic
+    Encoding { error: bloodpg.wire.EncodeError }
+}
+
+/// Result of processing at most one extended frontend frame.
+pub enum ExtendedStep {
+    /// The caller retains the full input and the returned session is unchanged.
+    NeedMore { minimum: u64, session: ExtendedSession }
+    /// One frame was consumed. `bytes` can be empty while discarding a failed cycle.
+    Reply { consumed: u64, bytes: Vec<u8>, session: ExtendedSession }
+    /// A typed failure occurred. `consumed` is present when a complete frame was decoded.
+    Failure { consumed: Option<u64>, error: ExtendedSessionError, session: ExtendedSession }
+}
+
+pub fn new_extended_session() -> ExtendedSession {
+    .Idle
+}
+
+fn encode_syntax_diagnostic(
+    diagnostic: Option<sql.SqlDiagnostic>,
+) -> Result<Vec<u8>, SessionError> {
+    let .Some(diagnostic) = diagnostic else { return .Err(.InvalidDiagnostic) }
+    if diagnostic.sqlstate != "42601" { return .Err(.InvalidDiagnostic) }
+
+    // The frontend decoder's one-megabyte frame cap keeps parser positions within u32.
+    let syntax = bloodpg.wire.SyntaxError {
+        message: std.bytes.of_str(diagnostic.message),
+        position: .Some(diagnostic.position.to_u32()),
+    }
+    match bloodpg.wire.encode_syntax_error(syntax) {
+        .Ok(frame) => .Ok(frame),
+        .Err(error) => .Err(.Encoding { error }),
+    }
+}
+
+fn encode_int4_description(name: str) -> Result<Vec<u8>, bloodpg.wire.EncodeError> {
+    bloodpg.wire.encode_int4_row_description(std.bytes.of_str(name))
+}
+
+fn extended_failure(
+    session: ExtendedSession,
+    consumed: Option<u64>,
+    move error: ExtendedSessionError,
+) -> ExtendedStep {
+    .Failure { consumed, error, session }
+}
+
+fn unexpected_extended_message(
+    state: ExtendedSession,
+    consumed: u64,
+    message: ExtendedMessageKind,
+) -> ExtendedStep {
+    extended_failure(
+        .Failed,
+        .Some(consumed),
+        .UnexpectedMessage { state, message },
+    )
+}
+
+/// Process at most one bounded post-startup extended-protocol frame.
+///
+/// Pass the session returned by each result into the next call. On `NeedMore`, the returned
+/// session is exactly the input session and the caller must retain all input bytes. A successful
+/// frame consumes only its own bytes. After a supported SQL syntax error, later supported frames
+/// are consumed with empty replies until Sync emits idle ReadyForQuery and resets the session.
+pub fn step_extended(session: ExtendedSession, input: [u8]) -> ExtendedStep {
+    match bloodpg.wire.decode_extended_frontend(input) {
+        .NeedMore { minimum } => .NeedMore { minimum, session },
+        .Error { error } => extended_failure(
+            session,
+            .None,
+            .Protocol { error },
+        ),
+        .Message { consumed, message } => match session {
+            .Failed => match message {
+                .Sync => .Reply {
+                    consumed,
+                    bytes: bloodpg.wire.encode_ready_for_query(.Idle),
+                    session: .Idle,
+                },
+                .Parse { .. } | .Bind | .DescribePortal | .ExecutePortalAll => .Reply {
+                    consumed,
+                    bytes: Vec.new<u8>(),
+                    session: .Failed,
+                },
+            },
+            .Idle => match message {
+                .Parse { query } => {
+                    let query = try {
+                        std.bytes.to_str(query)?
+                    } catch {
+                        std.Malformed { .. } => return extended_failure(
+                            .Failed,
+                            .Some(consumed),
+                            .InvalidQueryEncoding,
+                        )
+                    }
+                    match sql.parse_int4_select(query) {
+                        .Ok(parsed) => .Reply {
+                            consumed,
+                            bytes: bloodpg.wire.encode_parse_complete(),
+                            session: .Parsed { value: parsed.value },
+                        },
+                        .Err(error) => match error.kind {
+                            sql.RejectKind.Syntax => match encode_syntax_diagnostic(error.diagnostic) {
+                                .Ok(bytes) => .Reply {
+                                    consumed,
+                                    bytes,
+                                    session: .Failed,
+                                },
+                                .Err(.InvalidDiagnostic) => extended_failure(
+                                    .Failed,
+                                    .Some(consumed),
+                                    .InvalidDiagnostic,
+                                ),
+                                .Err(.Encoding { error }) => extended_failure(
+                                    .Failed,
+                                    .Some(consumed),
+                                    .Encoding { error },
+                                ),
+                                .Err(.Protocol { .. } | .Unsupported { .. }) => extended_failure(
+                                    .Failed,
+                                    .Some(consumed),
+                                    .InvalidDiagnostic,
+                                ),
+                            },
+                            sql.RejectKind.Unsupported => extended_failure(
+                                .Failed,
+                                .Some(consumed),
+                                .UnsupportedQuery { position: error.position },
+                            ),
+                        },
+                    }
+                },
+                .Sync => .Reply {
+                    consumed,
+                    bytes: bloodpg.wire.encode_ready_for_query(.Idle),
+                    session: .Idle,
+                },
+                .Bind => unexpected_extended_message(session, consumed, .Bind),
+                .DescribePortal => unexpected_extended_message(session, consumed, .DescribePortal),
+                .ExecutePortalAll => unexpected_extended_message(session, consumed, .ExecutePortalAll),
+            },
+            .Parsed { value } => match message {
+                .Bind => .Reply {
+                    consumed,
+                    bytes: bloodpg.wire.encode_bind_complete(),
+                    session: .Bound { value },
+                },
+                .Sync => .Reply {
+                    consumed,
+                    bytes: bloodpg.wire.encode_ready_for_query(.Idle),
+                    session: .Idle,
+                },
+                .Parse { .. } => unexpected_extended_message(session, consumed, .Parse),
+                .DescribePortal => unexpected_extended_message(session, consumed, .DescribePortal),
+                .ExecutePortalAll => unexpected_extended_message(session, consumed, .ExecutePortalAll),
+            },
+            .Bound { value } => match message {
+                .DescribePortal => {
+                    let descriptor = sql.int4_descriptor()
+                    match encode_int4_description(descriptor.name) {
+                        .Ok(bytes) => .Reply { consumed, bytes, session },
+                        .Err(error) => extended_failure(
+                            .Failed,
+                            .Some(consumed),
+                            .Encoding { error },
+                        ),
+                    }
+                },
+                .ExecutePortalAll => {
+                    let output = std.bytes.Bytes.new()
+                    output.push_bytes(bloodpg.wire.encode_int4_data_row(value))
+                    output.push_bytes(bloodpg.wire.encode_single_row_select_complete())
+                    .Reply {
+                        consumed,
+                        bytes: output.into_vec(),
+                        session: .Executed { value },
+                    }
+                },
+                .Sync => .Reply {
+                    consumed,
+                    bytes: bloodpg.wire.encode_ready_for_query(.Idle),
+                    session: .Idle,
+                },
+                .Parse { .. } => unexpected_extended_message(session, consumed, .Parse),
+                .Bind => unexpected_extended_message(session, consumed, .Bind),
+            },
+            .Executed { .. } => match message {
+                .Sync => .Reply {
+                    consumed,
+                    bytes: bloodpg.wire.encode_ready_for_query(.Idle),
+                    session: .Idle,
+                },
+                .Parse { .. } => unexpected_extended_message(session, consumed, .Parse),
+                .Bind => unexpected_extended_message(session, consumed, .Bind),
+                .DescribePortal => unexpected_extended_message(session, consumed, .DescribePortal),
+                .ExecutePortalAll => unexpected_extended_message(session, consumed, .ExecutePortalAll),
+            },
+        },
+    }
+}
+
 fn respond(query: str) -> Vec<u8> fails { SessionError } {
     let output = std.bytes.Bytes.new()
     match sql.parse_int4_select(query) {
         .Ok(parsed) => {
-            let name = std.bytes.of_str(parsed.descriptor.name)
-            match bloodpg.wire.encode_int4_row_description(name) {
+            match encode_int4_description(parsed.descriptor.name) {
                 .Ok(frame) => output.push_bytes(frame),
                 .Err(error) => fail .Encoding { error },
             }
@@ -29,16 +257,11 @@ fn respond(query: str) -> Vec<u8> fails { SessionError } {
             if error.kind is .Unsupported {
                 fail .Unsupported { position: error.position }
             }
-            let .Some(diagnostic) = error.diagnostic else { fail .InvalidDiagnostic }
-            if diagnostic.sqlstate != "42601" { fail .InvalidDiagnostic }
-            // The decoder bounds the query length well below u32::MAX.
-            let syntax = bloodpg.wire.SyntaxError {
-                message: std.bytes.of_str(diagnostic.message),
-                position: .Some(diagnostic.position.to_u32()),
-            }
-            match bloodpg.wire.encode_syntax_error(syntax) {
+            match encode_syntax_diagnostic(error.diagnostic) {
                 .Ok(frame) => output.push_bytes(frame),
-                .Err(error) => fail .Encoding { error },
+                .Err(.InvalidDiagnostic) => fail .InvalidDiagnostic,
+                .Err(.Encoding { error }) => fail .Encoding { error },
+                .Err(.Protocol { .. } | .Unsupported { .. }) => fail .InvalidDiagnostic,
             }
         },
     }

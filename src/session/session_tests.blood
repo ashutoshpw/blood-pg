@@ -25,3 +25,332 @@ test "syntax reply leaves the next complete frame for the caller" {
         _ => false,
     }
 }
+
+fn ext_parse_frame(query: [u8]) -> Vec<u8> {
+    let frame = std.bytes.Bytes.with_capacity(query.len() + 9)
+    frame.push_byte('P')
+    frame.push_u32_be((query.len() + 8).to_u32())
+    frame.push_byte(0) // unnamed statement
+    frame.push_bytes(query)
+    frame.push_byte(0)
+    frame.push_u16_be(0) // no inferred parameter types
+    frame.into_vec()
+}
+
+fn ext_bind_frame() -> Vec<u8> {
+    let frame = std.bytes.Bytes.new()
+    frame.push_bytes(b"\x42\x00\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x00")
+    frame.into_vec()
+}
+
+fn ext_describe_frame() -> Vec<u8> {
+    let frame = std.bytes.Bytes.new()
+    frame.push_bytes(b"\x44\x00\x00\x00\x06\x50\x00")
+    frame.into_vec()
+}
+
+fn ext_execute_frame() -> Vec<u8> {
+    let frame = std.bytes.Bytes.new()
+    frame.push_bytes(b"\x45\x00\x00\x00\x09\x00\x00\x00\x00\x00")
+    frame.into_vec()
+}
+
+fn ext_sync_frame() -> Vec<u8> {
+    let frame = std.bytes.Bytes.new()
+    frame.push_bytes(b"\x53\x00\x00\x00\x04")
+    frame.into_vec()
+}
+
+fn ext_concat(left: [u8], right: [u8]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(left.len() + right.len())
+    bytes.push_bytes(left)
+    bytes.push_bytes(right)
+    bytes.into_vec()
+}
+
+test "extended NeedMore retains session state and the caller retains all bytes" {
+    let query = ext_parse_frame(b"SELECT 1")
+    for split in 0..query.len() {
+        assert match bloodpg.session.step_extended(.Idle, query[..split]) {
+            .NeedMore { minimum, session } => minimum > split && session is .Idle,
+            _ => false,
+        }
+    }
+
+    let parsed = match bloodpg.session.step_extended(.Idle, query) {
+        .Reply { consumed, bytes, session } => {
+            assert consumed == query.len()
+            assert std.bytes.eq(bytes, b"\x31\x00\x00\x00\x04")
+            session
+        },
+        _ => bloodpg.session.ExtendedSession.Idle,
+    }
+    assert match parsed { .Parsed { value } => value == 1, _ => false }
+
+    let bind = ext_bind_frame()
+    assert match bloodpg.session.step_extended(parsed, bind[..bind.len() - 1]) {
+        .NeedMore { minimum, session } =>
+            minimum == bind.len() && match session { .Parsed { value } => value == 1, _ => false },
+        _ => false,
+    }
+}
+
+test "extended Parse Bind Describe Execute Sync emits exact frames in order" {
+    let parse = ext_parse_frame(b"SELECT -2147483648")
+    let bind = ext_bind_frame()
+    let describe = ext_describe_frame()
+    let execute = ext_execute_frame()
+    let sync = ext_sync_frame()
+    let first = ext_concat(parse, bind)
+    let second = ext_concat(first, describe)
+    let third = ext_concat(second, execute)
+    let pipeline = ext_concat(third, sync)
+    let position: u64 = 0
+    let session = bloodpg.session.new_extended_session()
+
+    session = match bloodpg.session.step_extended(session, pipeline[position..]) {
+        .Reply { consumed, bytes, session } => {
+            assert consumed == parse.len()
+            assert std.bytes.eq(bytes, b"\x31\x00\x00\x00\x04")
+            position += consumed
+            session
+        },
+        _ => { assert false; .Idle },
+    }
+    session = match bloodpg.session.step_extended(session, pipeline[position..]) {
+        .Reply { consumed, bytes, session } => {
+            assert consumed == bind.len()
+            assert std.bytes.eq(bytes, b"\x32\x00\x00\x00\x04")
+            position += consumed
+            session
+        },
+        _ => { assert false; .Idle },
+    }
+    session = match bloodpg.session.step_extended(session, pipeline[position..]) {
+        .Reply { consumed, bytes, session } => {
+            assert consumed == describe.len()
+            let canonical = match bloodpg.wire.encode_int4_row_description(b"?column?") {
+                .Ok(frame) => frame,
+                .Err(_) => Vec.new<u8>(),
+            }
+            assert std.bytes.eq(bytes, canonical)
+            assert std.bytes.eq(
+                bytes,
+                b"\x54\x00\x00\x00\x21\x00\x01\x3f\x63\x6f\x6c\x75\x6d\x6e\x3f\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00",
+            )
+            position += consumed
+            session
+        },
+        _ => { assert false; .Idle },
+    }
+    session = match bloodpg.session.step_extended(session, pipeline[position..]) {
+        .Reply { consumed, bytes, session } => {
+            let expected = std.bytes.Bytes.new()
+            expected.push_bytes(b"\x44\x00\x00\x00\x15\x00\x01\x00\x00\x00\x0b-2147483648")
+            expected.push_bytes(b"\x43\x00\x00\x00\x0dSELECT 1\x00")
+            assert consumed == execute.len()
+            assert std.bytes.eq(bytes, expected.view_of())
+            position += consumed
+            session
+        },
+        _ => { assert false; .Idle },
+    }
+    assert match session { .Executed { value } => value == -2147483648, _ => false }
+    session = match bloodpg.session.step_extended(session, pipeline[position..]) {
+        .Reply { consumed, bytes, session } => {
+            assert consumed == sync.len()
+            assert std.bytes.eq(bytes, b"\x5a\x00\x00\x00\x05\x49")
+            position += consumed
+            session
+        },
+        _ => { assert false; .Idle },
+    }
+    assert position == pipeline.len()
+    assert session is .Idle
+}
+
+fn assert_extended_int4_result(query: [u8], expected_data_row: [u8], expected_value: i32) {
+    let parse = ext_parse_frame(query)
+    let session = match bloodpg.session.step_extended(.Idle, parse) {
+        .Reply { bytes, session, .. } => {
+            assert std.bytes.eq(bytes, b"\x31\x00\x00\x00\x04")
+            session
+        },
+        _ => bloodpg.session.ExtendedSession.Idle,
+    }
+    let session = match bloodpg.session.step_extended(session, ext_bind_frame()) {
+        .Reply { bytes, session, .. } => {
+            assert std.bytes.eq(bytes, b"\x32\x00\x00\x00\x04")
+            session
+        },
+        _ => bloodpg.session.ExtendedSession.Idle,
+    }
+    assert match bloodpg.session.step_extended(session, ext_execute_frame()) {
+        .Reply { bytes, session, .. } => {
+            let expected = ext_concat(expected_data_row, b"\x43\x00\x00\x00\x0dSELECT 1\x00")
+            assert std.bytes.eq(bytes, expected)
+            match session {
+                .Executed { value } => value == expected_value,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+test "extended signed int4 Parse results keep maximum zero and minimum values" {
+    assert_extended_int4_result(
+        b"SELECT 2147483647",
+        b"\x44\x00\x00\x00\x14\x00\x01\x00\x00\x00\x0a2147483647",
+        2147483647,
+    )
+    assert_extended_int4_result(
+        b"SELECT 0",
+        b"\x44\x00\x00\x00\x0b\x00\x01\x00\x00\x00\x010",
+        0,
+    )
+    assert_extended_int4_result(
+        b"SELECT -2147483648",
+        b"\x44\x00\x00\x00\x15\x00\x01\x00\x00\x00\x0b-2147483648",
+        -2147483648,
+    )
+}
+
+test "extended syntax error drains supported messages through Sync and starts cleanly" {
+    let parse = ext_parse_frame(b"SELECT -")
+    let failed = match bloodpg.session.step_extended(.Idle, parse) {
+        .Reply { consumed, bytes, session } => {
+            assert consumed == parse.len()
+            let canonical = match bloodpg.wire.encode_syntax_error(bloodpg.wire.SyntaxError {
+                message: std.bytes.of_str("syntax error at end of input"),
+                position: .Some(9),
+            }) {
+                .Ok(frame) => frame,
+                .Err(_) => Vec.new<u8>(),
+            }
+            assert std.bytes.eq(bytes, canonical)
+            assert std.bytes.eq(
+                bytes,
+                b"\x45\x00\x00\x00\x3b\x53ERROR\x00VERROR\x00C42601\x00Msyntax error at end of input\x00P9\x00\x00",
+            )
+            session
+        },
+        _ => bloodpg.session.ExtendedSession.Idle,
+    }
+    assert failed is .Failed
+
+    let ignored = [ext_parse_frame(b"SELECT 99"), ext_bind_frame(), ext_describe_frame(), ext_execute_frame()]
+    for frame in ignored {
+        assert match bloodpg.session.step_extended(failed, frame) {
+            .Reply { consumed, bytes, session } =>
+                consumed == frame.len() && bytes.is_empty() && session is .Failed,
+            _ => false,
+        }
+    }
+
+    let idle = match bloodpg.session.step_extended(failed, ext_sync_frame()) {
+        .Reply { consumed, bytes, session } => {
+            assert consumed == ext_sync_frame().len()
+            assert std.bytes.eq(bytes, b"\x5a\x00\x00\x00\x05\x49")
+            session
+        },
+        _ => bloodpg.session.ExtendedSession.Failed,
+    }
+    assert idle is .Idle
+    assert match bloodpg.session.step_extended(idle, ext_parse_frame(b"SELECT 7")) {
+        .Reply { bytes, session, .. } =>
+            std.bytes.eq(bytes, b"\x31\x00\x00\x00\x04") &&
+                match session { .Parsed { value } => value == 7, _ => false },
+        _ => false,
+    }
+}
+
+test "unsupported SQL and message order return typed failures without success frames" {
+    let unsupported_parse = ext_parse_frame(b"SELECT 1 + 2")
+    assert match bloodpg.session.step_extended(.Idle, unsupported_parse) {
+        .Failure {
+            consumed: .Some(consumed),
+            error: .UnsupportedQuery { position },
+            session,
+        } => consumed == unsupported_parse.len() && position == 10 && session is .Failed,
+        _ => false,
+    }
+
+    let invalid_utf8 = ext_parse_frame(b"\xff")
+    assert match bloodpg.session.step_extended(.Idle, invalid_utf8) {
+        .Failure {
+            consumed: .Some(consumed),
+            error: .InvalidQueryEncoding,
+            session,
+        } => consumed == invalid_utf8.len() && session is .Failed,
+        _ => false,
+    }
+
+    let execute = ext_execute_frame()
+    assert match bloodpg.session.step_extended(.Idle, execute) {
+        .Failure {
+            consumed: .Some(consumed),
+            error: .UnexpectedMessage { state: .Idle, message: .ExecutePortalAll },
+            session,
+        } => consumed == execute.len() && session is .Failed,
+        _ => false,
+    }
+
+    let named_parse = b"\x50\x00\x00\x00\x15named\x00SELECT 1\x00\x00\x00"
+    assert match bloodpg.session.step_extended(.Idle, named_parse) {
+        .Failure {
+            consumed: .None,
+            error: .Protocol { error: .Unsupported { feature: .NamedParseStatement, .. } },
+            session,
+        } => session is .Idle,
+        _ => false,
+    }
+}
+
+test "extended sessions are isolated and a failed session cannot reuse old parse data" {
+    let parse = ext_parse_frame(b"SELECT 41")
+    let first = match bloodpg.session.step_extended(
+        bloodpg.session.new_extended_session(),
+        parse,
+    ) {
+        .Reply { session, .. } => session,
+        _ => bloodpg.session.ExtendedSession.Idle,
+    }
+    let second = bloodpg.session.new_extended_session()
+    assert match second { .Idle => true, _ => false }
+
+    let failed_second = match bloodpg.session.step_extended(second, ext_bind_frame()) {
+        .Failure { session, error: .UnexpectedMessage { state: .Idle, .. }, .. } => session,
+        _ => bloodpg.session.ExtendedSession.Idle,
+    }
+    assert failed_second is .Failed
+    assert match bloodpg.session.step_extended(first, ext_bind_frame()) {
+        .Reply { bytes, session, .. } =>
+            std.bytes.eq(bytes, b"\x32\x00\x00\x00\x04") &&
+                match session { .Bound { value } => value == 41, _ => false },
+        _ => false,
+    }
+    assert match bloodpg.session.step_extended(failed_second, ext_execute_frame()) {
+        .Reply { bytes, session, .. } => bytes.is_empty() && session is .Failed,
+        _ => false,
+    }
+
+    let execute = ext_execute_frame()
+    let failed_after_parse = match bloodpg.session.step_extended(first, execute) {
+        .Failure {
+            consumed: .Some(consumed),
+            error: .UnexpectedMessage { state: .Parsed { value }, message: .ExecutePortalAll },
+            session,
+        } => {
+            assert consumed == execute.len()
+            assert value == 41
+            session
+        },
+        _ => bloodpg.session.ExtendedSession.Idle,
+    }
+    assert failed_after_parse is .Failed
+    assert match bloodpg.session.step_extended(failed_after_parse, execute) {
+        .Reply { bytes, session, .. } => bytes.is_empty() && session is .Failed,
+        _ => false,
+    }
+}
