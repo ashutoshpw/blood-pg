@@ -142,6 +142,8 @@ pub enum ExtendedFrontendDecodeResult {
 
 /// PostgreSQL's maximum identifier length in a UTF-8 database, excluding its NUL terminator.
 pub const MAX_INT4_COLUMN_NAME_BYTES: u64 = 63
+/// The wire RowDescription attribute field is a signed Int16; positive catalog attributes fit this range.
+pub const MAX_INT4_ATTRIBUTE_NUMBER: u16 = 32_767
 /// The encoder accepts short syntax diagnostics only, keeping every frame explicitly bounded.
 pub const MAX_SYNTAX_ERROR_MESSAGE_BYTES: u64 = 1_024
 
@@ -149,6 +151,26 @@ pub enum TransactionStatus {
     Idle
     InTransaction
     Failed
+}
+
+/// Supported PostgreSQL 3.0 command tags for the bounded transaction-query fixtures.
+///
+/// Row counts are unsigned 64-bit values, matching PostgreSQL's textual completion counts.
+pub enum CommandComplete {
+    Begin
+    Commit
+    Rollback
+    CreateTable
+    Insert { pub rows: u64 }
+    Update { pub rows: u64 }
+    Delete { pub rows: u64 }
+    Select { pub rows: u64 }
+}
+
+/// Structured SQL errors emitted by the transaction-query wire fixtures.
+pub enum ErrorResponse {
+    MissingRelation { pub relation_name: Vec<u8>, pub position: u32 }
+    FailedTransaction
 }
 
 /// Input for the SQLSTATE 42601 ErrorResponse subset used for syntax diagnostics.
@@ -163,11 +185,16 @@ pub enum EncodeError {
     ColumnNameTooLong { length: u64 }
     ColumnNameContainsNul
     InvalidColumnNameUtf8
+    AttributeNumberTooLarge { number: u16 }
+    ZeroErrorPosition
+    EmptyRelationName
+    RelationNameTooLong { length: u64 }
+    RelationNameContainsNul
+    InvalidRelationNameUtf8
     EmptySyntaxMessage
     SyntaxMessageTooLong { length: u64 }
     SyntaxMessageContainsNul
     InvalidSyntaxMessageUtf8
-    ZeroErrorPosition
     EmptyTestParameterStatusName
     TestParameterStatusNameTooLong { length: u64 }
     TestParameterStatusNameContainsNul
@@ -192,11 +219,7 @@ fn finish_backend_frame(mut frame: std.bytes.Bytes) -> Vec<u8> {
     result
 }
 
-/// Encode a one-field text-format int4 RowDescription with an unbound expression name.
-///
-/// PostgreSQL UTF-8 identifiers are limited to 63 bytes. Names must be non-empty, valid UTF-8,
-/// and cannot contain the C-string terminator.
-pub fn encode_int4_row_description(column_name: [u8]) -> Result<Vec<u8>, EncodeError> {
+fn validate_column_name(column_name: [u8]) -> Result<(), EncodeError> {
     if column_name.is_empty() {
         return .Err(.EmptyColumnName)
     }
@@ -209,6 +232,21 @@ pub fn encode_int4_row_description(column_name: [u8]) -> Result<Vec<u8>, EncodeE
     if !std.bytes.is_valid_utf8(column_name) {
         return .Err(.InvalidColumnNameUtf8)
     }
+    .Ok(())
+}
+
+fn int4_text(value: i32) -> Vec<u8> {
+    let value_bytes = std.bytes.Bytes.with_capacity(11)
+    value_bytes.push_i64(value.to_i64())
+    value_bytes.into_vec()
+}
+
+/// Encode a one-field text-format int4 RowDescription with an unbound expression name.
+///
+/// PostgreSQL UTF-8 identifiers are limited to 63 bytes. Names must be non-empty, valid UTF-8,
+/// and cannot contain the C-string terminator.
+pub fn encode_int4_row_description(column_name: [u8]) -> Result<Vec<u8>, EncodeError> {
+    validate_column_name(column_name)?
 
     let frame = new_backend_frame('T', column_name.len() + 26)
     frame.push_u16_be(1)
@@ -223,11 +261,54 @@ pub fn encode_int4_row_description(column_name: [u8]) -> Result<Vec<u8>, EncodeE
     .Ok(finish_backend_frame(mut frame))
 }
 
+/// Encode two text-format int4 fields backed by one relation.
+///
+/// Each name must contain 1 to 63 UTF-8 bytes and no NUL. Attribute numbers use PostgreSQL's
+/// signed Int16 wire range; zero is retained for fields without a catalog attribute. Relation
+/// OIDs are encoded as the caller-supplied unsigned 32-bit value.
+pub fn encode_int4_pair_row_description(
+    first_column_name: [u8],
+    second_column_name: [u8],
+    relation_oid: u32,
+    first_attribute_number: u16,
+    second_attribute_number: u16,
+) -> Result<Vec<u8>, EncodeError> {
+    validate_column_name(first_column_name)?
+    validate_column_name(second_column_name)?
+    if first_attribute_number > MAX_INT4_ATTRIBUTE_NUMBER {
+        return .Err(.AttributeNumberTooLarge { number: first_attribute_number })
+    }
+    if second_attribute_number > MAX_INT4_ATTRIBUTE_NUMBER {
+        return .Err(.AttributeNumberTooLarge { number: second_attribute_number })
+    }
+
+    let frame = new_backend_frame(
+        'T',
+        first_column_name.len() + second_column_name.len() + 45,
+    )
+    frame.push_u16_be(2)
+    frame.push_bytes(first_column_name)
+    frame.push_byte(0)
+    frame.push_u32_be(relation_oid)
+    frame.push_u16_be(first_attribute_number)
+    frame.push_u32_be(23)
+    frame.push_u16_be(4)
+    frame.push_u32_be(4_294_967_295)
+    frame.push_u16_be(0)
+    frame.push_bytes(second_column_name)
+    frame.push_byte(0)
+    frame.push_u32_be(relation_oid)
+    frame.push_u16_be(second_attribute_number)
+    frame.push_u32_be(23)
+    frame.push_u16_be(4)
+    frame.push_u32_be(4_294_967_295)
+    frame.push_u16_be(0)
+    .Ok(finish_backend_frame(mut frame))
+}
+
 /// Encode one non-NULL int4 DataRow value in PostgreSQL text format.
 pub fn encode_int4_data_row(value: i32) -> Vec<u8> {
-    let value_bytes = std.bytes.Bytes.with_capacity(11)
-    value_bytes.push_i64(value.to_i64())
-    let value_bytes = value_bytes.into_vec()
+    let value_bytes = int4_text(value)
 
     let frame = new_backend_frame('D', value_bytes.len() + 11)
     frame.push_u16_be(1)
@@ -236,12 +317,54 @@ pub fn encode_int4_data_row(value: i32) -> Vec<u8> {
     finish_backend_frame(mut frame)
 }
 
-/// Encode the command tag for the one-row SELECT implemented by this bounded slice.
-pub fn encode_single_row_select_complete() -> Vec<u8> {
-    let frame = new_backend_frame('C', 14)
-    frame.push_str("SELECT 1")
+/// Encode a two-column, non-NULL int4 DataRow in text format.
+pub fn encode_int4_pair_data_row(first_value: i32, second_value: i32) -> Vec<u8> {
+    let first_bytes = int4_text(first_value)
+    let second_bytes = int4_text(second_value)
+    let frame = new_backend_frame('D', first_bytes.len() + second_bytes.len() + 15)
+    frame.push_u16_be(2)
+    frame.push_u32_be(first_bytes.len().to_u32())
+    frame.push_bytes(first_bytes)
+    frame.push_u32_be(second_bytes.len().to_u32())
+    frame.push_bytes(second_bytes)
+    finish_backend_frame(mut frame)
+}
+
+/// Encode one supported transaction-query CommandComplete tag.
+///
+/// The row count is formatted as an unsigned decimal integer. INSERT uses PostgreSQL's fixed
+/// zero OID field, since table OIDs are no longer supported for inserted rows.
+pub fn encode_command_complete(command: CommandComplete) -> Vec<u8> {
+    let frame = new_backend_frame('C', 35)
+    match command {
+        .Begin => frame.push_str("BEGIN"),
+        .Commit => frame.push_str("COMMIT"),
+        .Rollback => frame.push_str("ROLLBACK"),
+        .CreateTable => frame.push_str("CREATE TABLE"),
+        .Insert { rows } => {
+            frame.push_str("INSERT 0 ")
+            frame.push_u64(rows)
+        },
+        .Update { rows } => {
+            frame.push_str("UPDATE ")
+            frame.push_u64(rows)
+        },
+        .Delete { rows } => {
+            frame.push_str("DELETE ")
+            frame.push_u64(rows)
+        },
+        .Select { rows } => {
+            frame.push_str("SELECT ")
+            frame.push_u64(rows)
+        },
+    }
     frame.push_byte(0)
     finish_backend_frame(mut frame)
+}
+
+/// Encode the command tag for the one-row SELECT implemented by this bounded slice.
+pub fn encode_single_row_select_complete() -> Vec<u8> {
+    encode_command_complete(.Select { rows: 1 })
 }
 
 /// Encode ReadyForQuery for idle, active, or failed transaction state.
@@ -359,6 +482,80 @@ pub fn encode_syntax_error(error: SyntaxError) -> Result<Vec<u8>, EncodeError> {
         .Some(position) => {
             frame.push_byte('P')
             frame.push_i64(position.to_i64())
+            frame.push_byte(0)
+        },
+        .None => {},
+    }
+    frame.push_byte(0)
+    .Ok(finish_backend_frame(mut frame))
+}
+
+/// Encode either a missing-relation or failed-transaction ErrorResponse.
+///
+/// The missing relation name is non-empty UTF-8, NUL-free, and at most 63 bytes. Its position is
+/// a one-based character position. The failed-transaction form has no position. Both forms emit
+/// severity `ERROR`, nonlocalized severity `ERROR`, SQLSTATE, and message fields, while omitting
+/// PostgreSQL build-specific file, line, and routine fields (`F`, `L`, and `R`). The caller owns
+/// ReadyForQuery ordering and transaction status.
+pub fn encode_error_response(error: ErrorResponse) -> Result<Vec<u8>, EncodeError> {
+    match error {
+        .MissingRelation { relation_name, position } => {
+            if relation_name.is_empty() {
+                return .Err(.EmptyRelationName)
+            }
+            if relation_name.len() > MAX_INT4_COLUMN_NAME_BYTES {
+                return .Err(.RelationNameTooLong { length: relation_name.len() })
+            }
+            if std.bytes.count_byte(relation_name, 0) > 0 {
+                return .Err(.RelationNameContainsNul)
+            }
+            if !std.bytes.is_valid_utf8(relation_name) {
+                return .Err(.InvalidRelationNameUtf8)
+            }
+            if position == 0 {
+                return .Err(.ZeroErrorPosition)
+            }
+
+            let message = std.bytes.Bytes.with_capacity(relation_name.len() + 32)
+            message.push_str("relation \"")
+            message.push_bytes(relation_name)
+            message.push_str("\" does not exist")
+            encode_error_fields("42P01", message.into_vec(), .Some(position))
+        },
+        .FailedTransaction => encode_error_fields(
+            "25P02",
+            std.bytes.of_str("current transaction is aborted, commands ignored until end of transaction block"),
+            .None,
+        ),
+    }
+}
+
+fn encode_error_fields(
+    sqlstate: [u8],
+    message: [u8],
+    position: Option<u32>,
+) -> Result<Vec<u8>, EncodeError> {
+    let position_capacity = match position {
+        .Some(_) => 12,
+        .None => 0,
+    }
+    let frame = new_backend_frame('E', message.len() + position_capacity + 29)
+    frame.push_byte('S')
+    frame.push_str("ERROR")
+    frame.push_byte(0)
+    frame.push_byte('V')
+    frame.push_str("ERROR")
+    frame.push_byte(0)
+    frame.push_byte('C')
+    frame.push_bytes(sqlstate)
+    frame.push_byte(0)
+    frame.push_byte('M')
+    frame.push_bytes(message)
+    frame.push_byte(0)
+    match position {
+        .Some(value) => {
+            frame.push_byte('P')
+            frame.push_i64(value.to_i64())
             frame.push_byte(0)
         },
         .None => {},

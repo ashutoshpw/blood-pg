@@ -921,6 +921,249 @@ test "encodes SELECT completion and each ReadyForQuery status" {
     )
 }
 
+test "encodes transaction-query CommandComplete tags and checked row counts" {
+    assert bytes_equal(
+        bloodpg.wire.encode_command_complete(.Begin),
+        b"\x43\x00\x00\x00\x0aBEGIN\x00",
+    )
+    assert bytes_equal(
+        bloodpg.wire.encode_command_complete(.Commit),
+        b"\x43\x00\x00\x00\x0bCOMMIT\x00",
+    )
+    assert bytes_equal(
+        bloodpg.wire.encode_command_complete(.Rollback),
+        b"\x43\x00\x00\x00\x0dROLLBACK\x00",
+    )
+    assert bytes_equal(
+        bloodpg.wire.encode_command_complete(.CreateTable),
+        b"\x43\x00\x00\x00\x11CREATE TABLE\x00",
+    )
+    assert bytes_equal(
+        bloodpg.wire.encode_command_complete(.Insert { rows: 1 }),
+        b"\x43\x00\x00\x00\x0fINSERT 0 1\x00",
+    )
+    assert bytes_equal(
+        bloodpg.wire.encode_command_complete(.Insert { rows: 0 }),
+        b"\x43\x00\x00\x00\x0fINSERT 0 0\x00",
+    )
+    assert bytes_equal(
+        bloodpg.wire.encode_command_complete(.Update { rows: 1 }),
+        b"\x43\x00\x00\x00\x0dUPDATE 1\x00",
+    )
+    assert bytes_equal(
+        bloodpg.wire.encode_command_complete(.Delete { rows: 1 }),
+        b"\x43\x00\x00\x00\x0dDELETE 1\x00",
+    )
+    assert bytes_equal(
+        bloodpg.wire.encode_command_complete(.Select { rows: 0 }),
+        b"\x43\x00\x00\x00\x0dSELECT 0\x00",
+    )
+    assert bytes_equal(
+        bloodpg.wire.encode_command_complete(.Select { rows: 1 }),
+        b"\x43\x00\x00\x00\x0dSELECT 1\x00",
+    )
+    assert bytes_equal(
+        bloodpg.wire.encode_command_complete(.Insert { rows: 18_446_744_073_709_551_615 }),
+        b"\x43\x00\x00\x00\x22INSERT 0 18446744073709551615\x00",
+    )
+    assert bytes_equal(
+        bloodpg.wire.encode_command_complete(.Update { rows: 18_446_744_073_709_551_615 }),
+        b"\x43\x00\x00\x00\x20UPDATE 18446744073709551615\x00",
+    )
+    assert bytes_equal(
+        bloodpg.wire.encode_command_complete(.Delete { rows: 18_446_744_073_709_551_615 }),
+        b"\x43\x00\x00\x00\x20DELETE 18446744073709551615\x00",
+    )
+    assert bytes_equal(
+        bloodpg.wire.encode_command_complete(.Select { rows: 18_446_744_073_709_551_615 }),
+        b"\x43\x00\x00\x00\x20SELECT 18446744073709551615\x00",
+    )
+}
+
+test "encodes two-column relation-backed int4 RowDescription oracle and varied metadata" {
+    let fixture = bloodpg.wire.encode_int4_pair_row_description(b"id", b"v", 16_384, 1, 2)
+    let fixture_expected: [u8; 48] =
+        b"\x54\x00\x00\x00\x2f\x00\x02id\x00\x00\x00\x40\x00\x00\x01\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00v\x00\x00\x00\x40\x00\x00\x02\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00"
+    assert match fixture {
+        .Ok(actual) => bytes_equal(actual, fixture_expected)
+        _ => false,
+    }
+
+    let varied = bloodpg.wire.encode_int4_pair_row_description(b"left", b"right", 0x01020304, 3, 17)
+    let varied_expected: [u8; 54] =
+        b"\x54\x00\x00\x00\x35\x00\x02left\x00\x01\x02\x03\x04\x00\x03\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00right\x00\x01\x02\x03\x04\x00\x11\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00"
+    assert match varied {
+        .Ok(actual) => bytes_equal(actual, varied_expected)
+        _ => false,
+    }
+
+    let max_attribute = bloodpg.wire.encode_int4_pair_row_description(
+        b"x",
+        b"y",
+        4_294_967_295,
+        32_767,
+        32_767,
+    )
+    assert match max_attribute {
+        .Ok(actual) =>
+            actual.len() == 47
+                && std.bytes.load_u32_be(actual, 1) == 46
+                && std.bytes.load_u32_be(actual, 9) == 4_294_967_295
+                && std.bytes.load_u16_be(actual, 13) == 32_767
+        _ => false,
+    }
+}
+
+test "bounds paired RowDescription names and relation attribute numbers" {
+    let max_first_name = std.bytes.Bytes.with_capacity(63)
+    let max_second_name = std.bytes.Bytes.with_capacity(63)
+    for _ in 0..63 {
+        max_first_name.push_byte('x')
+        max_second_name.push_byte('y')
+    }
+    let max_names = bloodpg.wire.encode_int4_pair_row_description(
+        max_first_name,
+        max_second_name,
+        16_384,
+        1,
+        2,
+    )
+    assert match max_names {
+        .Ok(actual) => actual.len() == 171 && std.bytes.load_u32_be(actual, 1) == 170
+        _ => false,
+    }
+
+    let too_long_name = std.bytes.Bytes.with_capacity(64)
+    for _ in 0..64 {
+        too_long_name.push_byte('x')
+    }
+    assert match bloodpg.wire.encode_int4_pair_row_description(b"id", b"v", 16_384, 1, 2) {
+        .Ok(_) => true
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_int4_pair_row_description(b"", b"v", 16_384, 1, 2) {
+        .Err(.EmptyColumnName) => true
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_int4_pair_row_description(b"id", too_long_name, 16_384, 1, 2) {
+        .Err(.ColumnNameTooLong { length }) => length == 64
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_int4_pair_row_description(b"id", b"v\x00x", 16_384, 1, 2) {
+        .Err(.ColumnNameContainsNul) => true
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_int4_pair_row_description(b"id", b"\xc3\x28", 16_384, 1, 2) {
+        .Err(.InvalidColumnNameUtf8) => true
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_int4_pair_row_description(b"id", b"v", 16_384, 32_768, 2) {
+        .Err(.AttributeNumberTooLarge { number }) => number == 32_768
+        _ => false,
+    }
+}
+
+test "encodes two signed int4 fields in text DataRows" {
+    let fixture = bloodpg.wire.encode_int4_pair_data_row(1, 10)
+    assert bytes_equal(fixture, b"\x44\x00\x00\x00\x11\x00\x02\x00\x00\x00\x011\x00\x00\x00\x0210")
+
+    let next_fixture = bloodpg.wire.encode_int4_pair_data_row(1, 11)
+    assert bytes_equal(next_fixture, b"\x44\x00\x00\x00\x11\x00\x02\x00\x00\x00\x011\x00\x00\x00\x0211")
+
+    let signed_bounds = bloodpg.wire.encode_int4_pair_data_row(-2_147_483_648, 2_147_483_647)
+    let signed_bounds_expected: [u8; 36] =
+        b"\x44\x00\x00\x00\x23\x00\x02\x00\x00\x00\x0b-2147483648\x00\x00\x00\x0a2147483647"
+    assert bytes_equal(signed_bounds, signed_bounds_expected)
+}
+
+test "encodes missing-relation and failed-transaction ErrorResponse oracle vectors" {
+    let missing = bloodpg.wire.encode_error_response(.MissingRelation {
+        relation_name: byte_vec(b"missing_relation"),
+        position: 15,
+    })
+    let missing_expected: [u8; 75] =
+        b"\x45\x00\x00\x00\x4aSERROR\x00VERROR\x00C42P01\x00Mrelation \"missing_relation\" does not exist\x00P15\x00\x00"
+    assert match missing {
+        .Ok(actual) => bytes_equal(actual, missing_expected)
+        _ => false,
+    }
+
+    let failed = bloodpg.wire.encode_error_response(.FailedTransaction)
+    let failed_expected: [u8; 108] =
+        b"\x45\x00\x00\x00\x6bSERROR\x00VERROR\x00C25P02\x00Mcurrent transaction is aborted, commands ignored until end of transaction block\x00\x00"
+    assert match failed {
+        .Ok(actual) => bytes_equal(actual, failed_expected)
+        _ => false,
+    }
+
+    let unicode_max_position = bloodpg.wire.encode_error_response(.MissingRelation {
+        relation_name: byte_vec(b"\xc3\xa9"),
+        position: 4_294_967_295,
+    })
+    assert match unicode_max_position {
+        .Ok(actual) => bytes_equal(
+            actual,
+            b"\x45\x00\x00\x00\x44SERROR\x00VERROR\x00C42P01\x00Mrelation \"\xc3\xa9\" does not exist\x00P4294967295\x00\x00",
+        )
+        _ => false,
+    }
+}
+
+test "bounds missing-relation names and rejects invalid ErrorResponse positions" {
+    let max_name = std.bytes.Bytes.with_capacity(63)
+    for _ in 0..63 {
+        max_name.push_byte('r')
+    }
+    let max_name_result = bloodpg.wire.encode_error_response(.MissingRelation {
+        relation_name: max_name.into_vec(),
+        position: 1,
+    })
+    assert match max_name_result {
+        .Ok(actual) => actual.len() == 121 && std.bytes.load_u32_be(actual, 1) == 120
+        _ => false,
+    }
+
+    let too_long_name = std.bytes.Bytes.with_capacity(64)
+    for _ in 0..64 {
+        too_long_name.push_byte('r')
+    }
+    assert match bloodpg.wire.encode_error_response(.MissingRelation {
+        relation_name: byte_vec(b""),
+        position: 1,
+    }) {
+        .Err(.EmptyRelationName) => true
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_error_response(.MissingRelation {
+        relation_name: too_long_name.into_vec(),
+        position: 1,
+    }) {
+        .Err(.RelationNameTooLong { length }) => length == 64
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_error_response(.MissingRelation {
+        relation_name: byte_vec(b"bad\x00name"),
+        position: 1,
+    }) {
+        .Err(.RelationNameContainsNul) => true
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_error_response(.MissingRelation {
+        relation_name: byte_vec(b"\xc3\x28"),
+        position: 1,
+    }) {
+        .Err(.InvalidRelationNameUtf8) => true
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_error_response(.MissingRelation {
+        relation_name: byte_vec(b"missing"),
+        position: 0,
+    }) {
+        .Err(.ZeroErrorPosition) => true
+        _ => false,
+    }
+}
+
 test "encodes required structured syntax error fields and character positions" {
     let syntax = bloodpg.wire.encode_syntax_error(bloodpg.wire.SyntaxError {
         message: byte_vec(b"syntax error at end of input"),
