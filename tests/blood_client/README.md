@@ -64,7 +64,12 @@ BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test
 BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --release
 ```
 
-The repository check uses the same local Blood and PostgreSQL reference binaries:
+The workspace gate also pairs this client with the [Blood socket adapter](../int4/socket.blood)
+through the [private test controller](../int4/socket_check.py). Python accepts one Unix socket
+and passes it to the Blood process. The client runs in synthetic mode and checks startup,
+`SELECT 42`, idle status, Terminate and EOF. Both processes must succeed. This exchange and
+the 11 Python peer cases run without PostgreSQL. Set `PG_BIN` to include the reference smoke
+and libpq checks.
 
 ```sh
 BLOOD="$HOME/.blood/blood" PG_BIN=/tmp/bpg-ref/pg/bin BLOOD_NO_VERDICT_CACHE=1 scripts/check
@@ -83,11 +88,11 @@ BLOOD="$HOME/.blood/blood" PG_BIN=/tmp/bpg-ref/pg/bin BLOOD_NO_VERDICT_CACHE=1 s
   PostgreSQL 18 frontend/backend protocol documentation. The reference binaries are from the
   PostgreSQL 18.6 source release, licensed under the PostgreSQL License.
 - This proves a bounded client startup/query/termination exchange and local synthetic-peer
-  regressions. It does not exercise the paired BloodPG server driver, a listener, general SQL,
+  regressions. Coverage excludes a standalone BloodPG listener, general SQL,
   extended protocol, password authentication, TLS, TCP, concurrent sessions, production
   deployment, or durability.
 
-## Evidence
+## Standalone client evidence at `6dfc38e`
 
 Environment: Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`) and PostgreSQL 18.6 reference
 binaries at `/tmp/bpg-ref/pg/bin`.
@@ -103,6 +108,10 @@ binaries at `/tmp/bpg-ref/pg/bin`.
   tests/blood_client/check` passed the same 11 offline cases and the standalone PostgreSQL 18.6
   client smoke. Its private cluster was stopped and removed.
 
-Unverified: the synthetic mode has only been checked against the local Python peer harness. The
-parent-owned paired BloodPG driver integration remains the next dependency. No actual server
-listener, authentication system, or production endpoint was exercised.
+## Paired check evidence
+
+At `fb69b7c`, uncached `scripts/check` passed both with and without `PG_BIN`. Both runs
+included 66 workspace tests, 34 oracle regressions, the 11 local peer cases and the paired
+Blood exchange. The live run additionally checked the reference client against PostgreSQL
+18.6 and nine simple queries from libpq against each endpoint. See the
+[private socket limits](../../docs/testing.md#m2-private-socket-check).

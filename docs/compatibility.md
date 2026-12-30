@@ -8,7 +8,9 @@ The [private socket check](testing.md#m2-private-socket-check) adds a synthetic 
 
 ## Planned server checks
 
-Every server check below is pending at M1. The live oracle records PostgreSQL 18.6 responses only. BloodPG can decode an SSLRequest in isolation. It has no listener to refuse SSL, execute queries or send responses to a client.
+The table below records the M1 starting point. For M2 the test harness supplies a private
+socket. Blood can refuse one SSLRequest and return the bounded simple-query responses on
+that socket. Standalone listener and general server behavior remain pending.
 
 | Area | Pending server evidence | Later or excluded |
 |---|---|---|
