@@ -388,3 +388,57 @@ image fails even when both SQL reads succeed.
 Keep the printed private workspace on failure. The sync can flush earlier
 writes and the host kernel remains running. This schedule cannot establish
 survival of an immediate stop after acknowledgment or of power loss.
+
+## Linux guest stop after COMMIT
+
+Run the [guest controller](../tests/guest_restart/README.md#reproduction)
+with `--schedule commit-stop`. The host waits for a successful probe exit,
+checks all seven replies including CommandComplete(COMMIT) and idle
+ReadyForQuery, then kills its QEMU child. Guest init skips the extra
+sync, zeroing and measurement. Require the same two SQL reopens and
+clean reference hashes as above. The input may already be clean, so a
+matching image alone establishes no repair. Neither schedule interrupts
+an active transaction or drops the host page cache.
+
+### CPU compatibility check
+
+Use the [private scratch directory and pinned qemu-user package](../tests/guest_restart/README.md#generic-build-comparison)
+from the generic comparison. From the repository root, repeat the
+diagnostic with Blood 0.0.26 and QEMU 6.2. Run in a subshell to keep
+the environment and core limit local.
+
+~~~bash
+(
+  set -eu
+  ulimit -c 0
+  cd tests/guest_restart/stat_diag
+  export BLOOD_OBJ_CACHE=0 BLOOD_NO_VERDICT_CACHE=1
+  for cpu in generic x86-64-v2 x86-64-v3 default; do
+    if [ "$cpu" = default ]; then unset BLOOD_CPU; else export BLOOD_CPU="$cpu"; fi
+    bin="$scratch/diag-$cpu"
+    "$HOME/.blood/blood" build guest_stat_diag.main --offline -o "$bin"
+    sha256sum "$bin"
+    "$bin" fresh "$scratch/stat-input" </dev/null
+    rc=0
+    "$qemu_user/usr/bin/qemu-x86_64" -cpu max "$bin" fresh "$scratch/stat-input" </dev/null || rc=$?
+    printf '%s qemu exit %s\n' "$cpu" "$rc"
+  done
+  cmp "$scratch/diag-default" "$scratch/diag-x86-64-v3"
+  objdump -d -Mintel "$scratch/diag-default" | grep '70ec:'
+)
+~~~
+
+On the AMD Ryzen 9 3900 host all four builds printed offsets 9, 11, 13
+and `lstat=ok`. Under qemu-user only generic and v2 did so. Default
+and v3 were identical (SHA-256
+`7c6f83b6f01f515ca0b2322d50f5c7f7199a5685351ae1a8e35191482000110e`).
+Both printed incorrect offsets, reported a bounds trap and exited 132.
+The reported SIGILL address `0x40000070ec` corresponds to
+`vbroadcasti128` at offset `0x70ec`, which requires AVX2.
+
+With `-cpu max`, qemu-user CPUID reported AVX and AVX2 absent (leaf 1
+ECX bit 28 and leaf 7 subleaf 0 EBX bit 5). Requesting `max,+avx,+avx2`
+produced unsupported-feature warnings for both. The full-system TCG
+QMP `query-cpu-model-expansion` for `max` with type `full` also returned
+false for both. This explains the unsupported instruction in qemu-user.
+The incorrect offsets preceded SIGILL. Their cause remains open.
