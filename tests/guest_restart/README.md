@@ -19,9 +19,11 @@ QEMU stderr at 256 KiB.
 ## Schedules
 
 `--schedule synced-dirty-repair` is the default and preserves the original
-schedule described below: after the seed probe exits, the guest zeros only the
-derived `data` file, runs guest-wide `sync`, measures it, and then waits for
-the controller to kill QEMU after it has validated the COMMIT acknowledgment.
+schedule described below: after the seed probe exits, guest init zeros only the
+derived `data` file, runs guest-wide `sync`, and measures it. Independently,
+the controller validates the actual COMMIT response and confirms the dirty
+measurement before killing QEMU. There is no handshake ordering the host's
+COMMIT validation relative to the guest's zero-and-sync work.
 
 `--schedule commit-stop` selects a distinct immediate-stop schedule. The seed
 guest runs the same seven SQL operations and exits the probe with status zero.
@@ -43,10 +45,13 @@ data hashes, and the ledger classification. Successful runs print the ordered
 stage history before removing their private workspace; failed runs retain it.
 
 `--schedule recovery-write-interrupt` reuses the synced dirty seed and the
-pinned clean generic probe. After the controller validates the actual COMMIT
-response, that guest zeros the derived `data` file, runs guest-wide `sync`, and
-the controller kills its direct QEMU child. A second guest measures the
-all-zero input, then runs the pinned staged generic probe from
+pinned clean generic probe. The seed probe exits after its seven SQL
+operations; guest init then zeros the derived `data` file, runs guest-wide
+`sync`, and measures it. Independently, the controller validates the actual
+COMMIT response and confirms the all-zero measurement before killing its direct
+QEMU child. There is no handshake ordering COMMIT validation relative to the
+guest's zero-and-sync work. A second guest measures the all-zero input, then
+runs the pinned staged generic probe from
 `tests/linux_interrupt/build.py` with `after_repair_write`. Guest init captures
 the probe's stdout and stderr in private initramfs files, checks the exact stop
 text, confirms the target PID is still in `/proc` state `T`, requires zero
@@ -63,7 +68,11 @@ responses through the independent process ledger and checks the exact derived
 data digest after each process. The intermediate digest from the stopped guest
 is byte evidence of what that guest observed after the writes; it is not
 treated as proof that those bytes survived the QEMU stop. SQL recovery and
-image comparison are separate checks.
+image comparison are separate checks. The third guest's zero image is a strict
+precondition for witnessing that it repaired the data again. If intervening
+writeback changes that image before measurement, the controller reports the
+repeat-repair witness as unavailable; that result alone is not a database
+correctness failure.
 
 ## Result
 
@@ -108,16 +117,22 @@ passes. Both post-reopen data images matched
 `0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`. This
 schedule makes no dirty-input repair claim.
 
-The `recovery-write-interrupt` run used the same seven-response seed, including
-the validated idle COMMIT acknowledgment, and measured the synced dirty input
-as
+The `recovery-write-interrupt` run used the same seven-response seed. After the
+seed probe exited, guest init zeroed and synced the derived data file. The
+controller independently validated the idle COMMIT acknowledgment and
+confirmed the dirty measurement before killing the seed QEMU child. There was
+no handshake ordering host validation relative to the guest's disk work. The
+synced dirty input measured as
 `de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31` in both
 the seed and interrupt guests. The interrupt guest reported its targeted
 process stopped at `after_repair_write`, with state `T` and zero SQL stdout.
 Before data `fsync`, that guest measured
 `0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`, matching
 the independent clean reference. After the direct QEMU child was killed, the
-third guest again measured the all-zero input before recovery. Its two
+third guest again measured the all-zero input before recovery. That zero image
+is the strict precondition for witnessing a repeated repair; a writeback that
+changes it before measurement makes this witness unavailable without itself
+classifying database correctness. Its two
 separate SQL reopens returned `items=(7,80)` and `created=(9,90)`; the ledger
 classified the acknowledged COMMIT as published with two recovery passes.
 Both post-reopen images matched the same exact digest. This establishes that
@@ -471,10 +486,12 @@ license is asserted here because this checkout has no project `LICENSE`,
   with `-cpu max`, returning offsets `9/11/13` and `lstat=ok` in both runs.
 - `tests/process_ledger/check_linux.py` passed through qemu-user for both
   COMMIT and ROLLBACK, with two separate reopen processes per outcome.
-- The opt-in full-system controller passed with QEMU 6.2 TCG. The seed probe
-  exited, guest init zeroed the derived data file and ran guest-wide `sync`,
-  and the direct QEMU child was killed after the controller validated the
-  COMMIT acknowledgment. A new guest on the same private ext4 image returned
+- The opt-in full-system controller passed with QEMU 6.2 TCG. After the seed
+  probe exited, guest init zeroed the derived data file and ran guest-wide
+  `sync`. Independently, the controller validated the COMMIT acknowledgment
+  and confirmed the dirty measurement before killing the direct QEMU child.
+  There is no handshake that orders host validation relative to guest zeroing.
+  A new guest on the same private ext4 image returned
   the committed rows on two reopens. Both repair hashes matched the clean
   native reference.
 - The explicit `commit-stop` full-system run passed on a fresh image. After
@@ -485,11 +502,14 @@ license is asserted here because this checkout has no project `LICENSE`,
   image. The printed stage history placed the kill immediately after the seed
   SQL exchange.
 - The `recovery-write-interrupt` run passed with three guest boots. The first
-  validated the actual idle COMMIT, zeroed and synced the derived file, and
-  measured the all-zero digest. The second stopped the pinned staged probe at
-  `after_repair_write`; guest init confirmed the process remained in state `T`
-  and that stdout was empty. Its pre-sync data measurement matched the clean
-  reference. The controller killed the direct QEMU child with `-9`. In the
+  guest exited its seed probe, then zeroed and synced the derived file. The
+  controller independently validated the actual idle COMMIT and confirmed the
+  all-zero measurement before killing that QEMU child; there is no handshake
+  ordering validation relative to guest zeroing. The second guest stopped the
+  pinned staged probe at `after_repair_write`; guest init confirmed the process
+  remained in state `T` and that stdout was empty. Its pre-sync data measurement
+  matched the clean reference. The controller killed the direct QEMU child
+  with `-9`. In the
   third guest, two independent clean reopens returned ledger-validated SQL
   responses and each left the exact expected data digest. Its pre-reopen data
   measurement was still all-zero, so the byte repair was independently
@@ -499,7 +519,7 @@ license is asserted here because this checkout has no project `LICENSE`,
   `0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`.
 - The controller rejected a controlled stable-but-wrong repair digest and
   retained its private disk, stage, ledger, serial, and stderr evidence.
-- Fifteen focused `tests/guest_restart/test_controller.py` tests passed,
+- Sixteen focused `tests/guest_restart/test_controller.py` tests passed,
   including invalid or incomplete COMMIT, wrong recovery images, dirty and
   intermediate image controls, malformed or output-bearing stop reports,
   stage evidence, and schedule-specific init-script controls.

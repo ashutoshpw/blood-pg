@@ -1065,14 +1065,14 @@ def run_guest_restart(
                 ]
                 _write_private_json(workspace / "ledger.json", evidence)
                 print("seed guest: seven SQL responses matched; COMMIT C+Z acknowledgment verified")
-                set_stage("seed-derived-data-zero-and-sync")
+                set_stage("seed-wait-for-dirty-measurement")
                 dirty = seed.measurement("dirty")
                 if dirty.sha256 != ZERO_DATA_SHA256:
                     raise GuestRestartError("seed guest did not leave the expected all-zero derived data image")
                 evidence["seed_dirty_data_sha256"] = dirty.sha256
                 _write_private_json(workspace / "ledger.json", evidence)
                 seed.complete("seed")
-                set_stage("seed-sync-complete-before-qemu-kill")
+                set_stage("seed-dirty-measurement-validated-before-qemu-kill")
                 print(f"seed guest: derived data SHA-256 after guest-wide sync {dirty.sha256}")
                 seed_return_code = seed.kill_direct_child(require_live=True)
                 evidence["seed_stop"] = {
@@ -1148,14 +1148,14 @@ def run_guest_restart(
                     f"interrupted repair bytes: {before_interrupt.sha256} -> {intermediate.sha256} "
                     "(post-write, pre-sync guest-visible image matches the pinned clean reference)"
                 )
-                set_stage("repair-interrupt-child-killed")
+                set_stage("repair-interrupt-qemu-kill-requested")
                 interrupted_return_code = interrupted.kill_direct_child(require_live=True)
                 evidence["repair_interrupt_qemu_stop"] = {
                     "direct_qemu_return_code": interrupted_return_code,
                     "target_process_state_at_stop": "T",
                     "point": "after guest init confirmed target PID stopped at after_repair_write",
                 }
-                _write_private_json(workspace / "ledger.json", evidence)
+                set_stage("repair-interrupt-child-killed")
                 print("interrupt guest: direct QEMU child received SIGKILL and exited with status -9")
             finally:
                 cleanup_errors.extend(
@@ -1182,6 +1182,15 @@ def run_guest_restart(
                 before = verify.measurement("before")
                 evidence["recovery_data_before_sha256"] = before.sha256
                 _write_private_json(workspace / "ledger.json", evidence)
+                if (
+                    schedule == RECOVERY_WRITE_INTERRUPT_SCHEDULE
+                    and before.sha256 != ZERO_DATA_SHA256
+                ):
+                    raise GuestRestartError(
+                        "third-guest repeat-repair witness requires the exact all-zero precondition; "
+                        "a writeback before measurement leaves the witness unavailable and is not "
+                        "by itself a database-correctness verdict"
+                    )
             set_stage("recovery-reopen1")
             first_raw = verify.exchange("reopen1", recovery_input)
             after1 = verify.measurement("after1")

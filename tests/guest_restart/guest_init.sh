@@ -95,16 +95,7 @@ measure_data() {
 }
 
 case "$stage:$schedule" in
-    seed:synced-dirty-repair)
-        [ ! -e /mnt/db/runtime ] || fail seed-root-exists
-        /bin/busybox mkdir -m 0700 /mnt/db/runtime || fail make-root
-        run_probe seed fresh
-        /bin/busybox dd if=/dev/zero of=/mnt/db/runtime/database/data bs=65536 count=1 conv=notrunc || fail dirty-data
-        /bin/busybox sync || fail sync-dirty-data
-        measure_data dirty
-        printf 'BPG:PHASE-COMPLETE:seed\n'
-        ;;
-    seed:recovery-write-interrupt)
+    seed:synced-dirty-repair|seed:recovery-write-interrupt)
         [ ! -e /mnt/db/runtime ] || fail seed-root-exists
         /bin/busybox mkdir -m 0700 /mnt/db/runtime || fail make-root
         run_probe seed fresh
@@ -118,7 +109,7 @@ case "$stage:$schedule" in
         /bin/busybox mkdir -m 0700 /mnt/db/runtime || fail make-root
         run_probe seed fresh yes
         ;;
-    verify:synced-dirty-repair)
+    verify:synced-dirty-repair|verify:recovery-write-interrupt)
         [ -d /mnt/db/runtime/database ] || fail missing-recovery-root
         measure_data before
         run_probe reopen1 reopen
@@ -141,15 +132,6 @@ case "$stage:$schedule" in
         run_repair_interrupt reopen1
         measure_data intermediate
         printf 'BPG:PHASE-COMPLETE:interrupt\n'
-        ;;
-    verify:recovery-write-interrupt)
-        [ -d /mnt/db/runtime/database ] || fail missing-recovery-root
-        measure_data before
-        run_probe reopen1 reopen
-        measure_data after1
-        run_probe reopen2 reopen
-        measure_data after2
-        printf 'BPG:PHASE-COMPLETE:verify\n'
         ;;
     *)
         fail "unknown-stage-or-schedule-$stage-$schedule"
