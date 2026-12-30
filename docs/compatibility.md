@@ -1,0 +1,17 @@
+# PostgreSQL 18.6 compatibility ledger
+
+Every row starts at L0 (unsupported). L1 means isolated fixtures pass, L2 means differential server tests pass for a named subset, L3 means upstream suites and named clients pass with published exclusions, L4 adds sustained operations and failure testing for that scope. Record numerator, denominator, skips, versions and known deviations separately per row. No aggregate parity percentage.
+
+| Area | First evidence | Later or excluded |
+|---|---|---|
+| Wire | 3.0 startup, SSL refusal, simple Query, ReadyForQuery | 3.2 negotiation and cancellation, extended formats, COPY, pipeline, notifications |
+| SQL and errors | integer SELECT, exact tags, SQLSTATE, position, severity and message under C locale | DDL/DML, joins, subqueries, windows, procedures, multi-statement error recovery |
+| Types | int4 OID 23, signed boundaries, text and binary, NULL | numeric precision, UUID, JSONB, arrays, time zones, collation, non-UTF-8 |
+| Transactions | atomic rollback and failed block semantics | savepoints, read committed, repeatable read, serializable, two-phase commit |
+| Catalogs | built-in OIDs, pg_type and pg_class queries | namespaces, pg_attribute, information_schema, dependencies, invalidation |
+| Clients | psql/libpq 18.6 and pinned Blood pg | pgbench, JDBC, psycopg, Prisma migrations, pg_dump/restore with versioned transcripts |
+| Extensions | reject loading | evaluate SQL extensions individually, native C ABI excluded pending separate design |
+| Disk | own version checks and recovery | no reading PGDATA or PG WAL, logical migration first, physical interchange separate decision |
+| Operations | local startup, logs, metrics, clean shutdown and replay | roles, audited auth/TLS, backup/PITR, monitoring views, upgrades, failover and replication |
+
+Expose only tested capabilities. Unsupported SQL features use a documented error (typically 0A000), never fabricated success. Distinguish invalid syntax and protocol errors from valid features outside scope. Do not impersonate a stock release or accept external connections in research builds.

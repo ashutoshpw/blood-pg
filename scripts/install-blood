@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+version=$(cat BLOOD_VERSION)
+[[ $(uname -sm) == 'Linux x86_64' && $version == 0.0.26 ]] || { echo "Unsupported platform or pin" >&2; exit 1; }
+mkdir -p .local
+tmp=$(mktemp -d .local/install.XXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+curl -fsSL "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-linux-x86_64.tar.gz" -o "$tmp/release"
+echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  $tmp/release" | sha256sum -c -
+mkdir "$tmp/runtime"
+tar xzf "$tmp/release" -C "$tmp/runtime"
+"$tmp/runtime/blood" --version
+mv -T "$tmp/runtime" ".local/blood-$version"

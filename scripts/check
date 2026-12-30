@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+version=$(cat BLOOD_VERSION)
+blood=${BLOOD:-"$PWD/.local/blood-$version/blood"}
+[[ $blood = /* ]] || { echo 'Set BLOOD to an absolute path' >&2; exit 1; }
+actual=$("$blood" --version)
+echo "$actual"
+[[ $actual == "blood $version (#9278c48e, store vintage #33f2e756)" ]] || exit 1
+for doc in README AGENTS docs/{architecture,plan,compatibility,benchmarks,testing,adr/0001-foundations}; do
+  test -s "$doc.md" || { echo "Missing $doc.md" >&2; exit 1; }
+done
+for dir in src/wire src/sql src/storage tests/oracle benchmarks; do
+  echo "Checking $dir"
+  if [[ -f $dir/package.blood ]]; then
+    (cd "$dir"; "$blood" check; "$blood" test)
+  elif [[ -x $dir/check ]]; then
+    "$dir/check"
+  else
+    test -f "$dir/.pending" && [[ -z $(find "$dir" -mindepth 1 ! -name .pending -print -quit) ]] || { echo "Missing test entry in $dir" >&2; exit 1; }
+    echo 'planned only'
+  fi
+done
+git diff --check
