@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
 import random
+import stat
 import struct
 import sys
 import tempfile
@@ -84,14 +86,17 @@ def data_row(row: tuple[int, int]) -> bytes:
     return frame(b"D", bytes(payload))
 
 
-def expected_rows_response(rows: dict[int, int], status: str) -> bytes:
-    ordered = sorted(rows.items())
+def rows_response(rows: Sequence[tuple[int, int]], status: str) -> bytes:
     return (
         row_description()
-        + b"".join(data_row(row) for row in ordered)
-        + frame(b"C", f"SELECT {len(ordered)}".encode("ascii") + b"\0")
+        + b"".join(data_row(row) for row in rows)
+        + frame(b"C", f"SELECT {len(rows)}".encode("ascii") + b"\0")
         + frame(b"Z", status.encode("ascii"))
     )
+
+
+def expected_rows_response(rows: dict[int, int], status: str) -> bytes:
+    return rows_response(tuple(sorted(rows.items())), status)
 
 
 def _raw_preview(raw: bytes) -> str:
@@ -150,14 +155,16 @@ def expect_select(raw: bytes, rows: dict[int, int], status: str, context: str) -
             "format_code": 0,
         },
     ]
-    expected_ordered_rows = [[str(row_id), str(amount)] for row_id, amount in sorted(rows.items())]
-    actual_rows = sorted(parsed["rows"])
+    expected_row_multiset = Counter((str(row_id), str(amount)) for row_id, amount in rows.items())
+    actual_row_multiset = Counter(tuple(row) for row in parsed["rows"])
     expected_kinds = ["T", *(["D"] * len(rows)), "C", "Z"]
     differences: list[str] = []
     if parsed["descriptor"] != expected_descriptor:
         differences.append(f"descriptor expected {expected_descriptor!r}, got {parsed['descriptor']!r}")
-    if actual_rows != expected_ordered_rows:
-        differences.append(f"rows expected {expected_ordered_rows!r}, got {actual_rows!r}")
+    if actual_row_multiset != expected_row_multiset:
+        differences.append(
+            f"row multiset expected {expected_row_multiset!r}, got {actual_row_multiset!r}"
+        )
     if parsed["command"] != f"SELECT {len(rows)}":
         differences.append(f"command expected 'SELECT {len(rows)}', got {parsed['command']!r}")
     if parsed["error"] is not None or parsed["notices"]:
@@ -302,7 +309,10 @@ def build_history(seed: int) -> History:
         fresh.append(_insert(f"rollback-insert-{index + 1}", row_id, amount))
     fresh.extend((_select("rollback-inserts-staged-select"), _rollback("rollback-inserts-rollback")))
 
-    first_reopen: list[Statement] = [_begin("failed-insert-begin")]
+    first_reopen: list[Statement] = [
+        _statement("reopen-1-committed-select", "select-idle", "SELECT id, amount FROM history"),
+        _begin("failed-insert-begin"),
+    ]
     failed_id, failed_amount = new_row()
     first_reopen.extend(
         (
@@ -343,7 +353,10 @@ def build_history(seed: int) -> History:
         )
     first_reopen.extend((_select("commit-update-staged-select"), _commit("commit-update-commit")))
 
-    second_reopen: list[Statement] = [_begin("rollback-delete-begin")]
+    second_reopen: list[Statement] = [
+        _statement("reopen-2-committed-select", "select-idle", "SELECT id, amount FROM history"),
+        _begin("rollback-delete-begin"),
+    ]
     delete_id = random_source.choice(committed_ids)
     second_reopen.extend(
         (
@@ -397,6 +410,12 @@ def _apply_acknowledged_statement(model: AcknowledgedModel, statement: Statement
         if model.table_created:
             fail(f"{context}: schedule created the table more than once")
         model.table_created = True
+        return
+
+    if action == "select-idle":
+        if transaction is not None:
+            fail(f"{context}: first reopen observation unexpectedly started a transaction")
+        expect_select(raw, model.rows, "I", context)
         return
 
     if action == "begin":
@@ -633,6 +652,60 @@ def _expect_rejected(label: str, callback: Any) -> None:
     fail(f"negative control was accepted: {label}")
 
 
+def _expect_accepted(label: str, callback: Any) -> None:
+    try:
+        callback()
+    except Exception as error:
+        fail(f"positive control was rejected: {label}: {error}")
+
+
+def _test_failure_artifact_permissions() -> None:
+    environment_name = "BLOOD_HISTORY_FAILURE_DIR"
+    prior_directory = os.environ.get(environment_name)
+    with tempfile.TemporaryDirectory(prefix="bloodpg-history-failure-control-") as temporary:
+        root = Path(temporary)
+        supplied = root / "provided-failure-parent"
+        supplied.mkdir(mode=0o750)
+        supplied_mode = stat.S_IMODE(supplied.stat().st_mode)
+        history = build_history(SEEDS[0])
+        try:
+            os.environ[environment_name] = str(supplied)
+            artifact = preserve_failure(history, CheckError("permission regression sentinel"))
+        except CheckError as error:
+            fail(f"failure-artifact permission control could not write its private child: {error}")
+        finally:
+            if prior_directory is None:
+                os.environ.pop(environment_name, None)
+            else:
+                os.environ[environment_name] = prior_directory
+
+        if stat.S_IMODE(supplied.stat().st_mode) != supplied_mode:
+            fail("failure-artifact control changed the supplied directory mode")
+        if stat.S_IMODE(artifact.parent.stat().st_mode) != 0o700:
+            fail("failure-artifact control did not create its unique child as 0700")
+        if stat.S_IMODE(artifact.stat().st_mode) != 0o600:
+            fail("failure-artifact control did not create the schedule as 0600")
+
+        invalid_parent = root / "not-a-directory"
+        invalid_parent.write_bytes(b"sentinel")
+        try:
+            os.environ[environment_name] = str(invalid_parent)
+            preserve_failure(history, CheckError("original schedule failure sentinel"))
+        except CheckError as error:
+            message = str(error)
+            if "original schedule failure sentinel" not in message:
+                fail("failure-artifact setup error hid the original test failure")
+            if "failure schedule preservation failed" not in message:
+                fail("failure-artifact setup error did not describe the preservation failure")
+        else:
+            fail("failure-artifact control accepted a non-directory parent")
+        finally:
+            if prior_directory is None:
+                os.environ.pop(environment_name, None)
+            else:
+                os.environ[environment_name] = prior_directory
+
+
 def run_negative_controls() -> None:
     good = command_response("BEGIN", "T")
     _expect_rejected(
@@ -647,6 +720,34 @@ def run_negative_controls() -> None:
     rows = {42: 7}
     wrong_rows = expected_rows_response({}, "I")
     _expect_rejected("omitted committed row", lambda: expect_select(wrong_rows, rows, "I", "negative missing row"))
+    high_id_rows = {99_999: 1, 100_000: 2}
+    _expect_accepted(
+        "adjacent high IDs",
+        lambda: expect_select(
+            expected_rows_response(high_id_rows, "I"),
+            high_id_rows,
+            "I",
+            "positive adjacent high IDs",
+        ),
+    )
+    _expect_accepted(
+        "reversed SELECT row order",
+        lambda: expect_select(
+            rows_response(((100_000, 2), (99_999, 1)), "I"),
+            high_id_rows,
+            "I",
+            "positive reversed row order",
+        ),
+    )
+    _expect_rejected(
+        "duplicate SELECT row",
+        lambda: expect_select(
+            rows_response(((99_999, 1), (99_999, 1)), "I"),
+            {99_999: 1},
+            "I",
+            "negative duplicate row",
+        ),
+    )
     _expect_rejected(
         "truncated backend response",
         lambda: process_ledger_linux.split_at_ready(good[:-1], 1, "negative truncated response"),
@@ -663,35 +764,41 @@ def run_negative_controls() -> None:
             "negative SQLSTATE",
         ),
     )
+    _test_failure_artifact_permissions()
 
 
 def _failure_path(seed: int) -> Path:
     requested = os.environ.get("BLOOD_HISTORY_FAILURE_DIR")
-    directory = Path(requested).expanduser() if requested else Path(__file__).with_name("failures")
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    directory.chmod(0o700)
-    stem = f"seed-{seed}"
-    candidate = directory / f"{stem}.json"
-    suffix = 1
-    while candidate.exists():
-        candidate = directory / f"{stem}-{suffix:02d}.json"
-        suffix += 1
-    return candidate
+    directory = Path(requested).expanduser() if requested else Path(__file__).resolve().with_name("failures")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if not directory.is_dir():
+        raise NotADirectoryError(f"failure artifact parent is not a directory: {directory}")
+    private_child = Path(tempfile.mkdtemp(prefix=f"seed-{seed}-", dir=directory))
+    return private_child / "schedule.json"
 
 
 def preserve_failure(history: History, error: Exception) -> Path:
-    path = _failure_path(history.seed)
     body = {
         "format": "bloodpg-linux-history-failure-v1",
         **history.manifest(),
         "failure": f"{type(error).__name__}: {error}",
     }
+    descriptor: int | None = None
     try:
-        with path.open("x", encoding="utf-8") as handle:
+        path = _failure_path(history.seed)
+        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            descriptor = None
             handle.write(json.dumps(body, indent=2, sort_keys=True) + "\n")
-        path.chmod(0o600)
     except OSError as write_error:
-        fail(f"seed {history.seed}: test failed and failure schedule could not be preserved: {write_error}")
+        fail(
+            f"seed {history.seed}: original test failure {type(error).__name__}: {error}; "
+            f"failure schedule preservation failed: {write_error}"
+        )
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
     return path
 
 
@@ -717,7 +824,11 @@ def main(argv: list[str] | None = None) -> int:
 
     executable = validate_binary(args[0])
     run_negative_controls()
-    print("history negative controls passed: wrong tag, wrong status, omitted row, wrong SQLSTATE, and truncated frame rejected")
+    print(
+        "history response controls passed: wrong tag/status, omitted/duplicate row, wrong SQLSTATE, "
+        "and truncated frame rejected; adjacent high IDs, reversed row order, and private failure "
+        "artifacts accepted"
+    )
 
     total_processes = 0
     maximum_wal = 0
