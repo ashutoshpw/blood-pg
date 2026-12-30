@@ -1,0 +1,254 @@
+namespace storage.wal_codec
+
+/// A v1 page image carries exactly this many opaque bytes.
+pub const PAGE_IMAGE_BYTES: u64 = 4_096
+/// The fixed header is 28 bytes; it does not include the record checksum.
+pub const HEADER_BYTES: u64 = 28
+/// Commit and abort records contain only the header and checksum.
+pub const TERMINAL_RECORD_BYTES: u32 = 32
+/// Page image records contain the header, page ID, image, and checksum.
+pub const PAGE_IMAGE_RECORD_BYTES: u32 = 4_136
+
+const VERSION: u8 = 1
+const PAGE_IMAGE_KIND: u8 = 1
+const COMMIT_KIND: u8 = 2
+const ABORT_KIND: u8 = 3
+const CHECKSUM_BYTES: u64 = 4
+const CRC32C_REFLECTED_POLYNOMIAL: u32 = 0x82f6_3b78
+
+@derive(Eq)
+pub enum RecordKind {
+    PageImage { pub page_id: u64, pub image: Vec<u8> }
+    Commit
+    Abort
+}
+
+@derive(Eq)
+pub struct Record {
+    pub lsn: u64
+    pub transaction_id: u64
+    pub kind: RecordKind
+}
+
+@derive(Eq)
+pub enum EncodeError {
+    ZeroLsn
+    ZeroTransactionId
+    InvalidPageImageLength { length: u64 }
+}
+
+@derive(Eq)
+pub enum DecodeError {
+    InvalidMagic { offset: u64 }
+    UnsupportedVersion { version: u8 }
+    UnsupportedKind { kind: u8 }
+    InvalidHeaderLength { declared: u16 }
+    InvalidRecordLength { declared: u32, expected: u32 }
+    ZeroLsn
+    ZeroTransactionId
+    ChecksumMismatch { computed: u32, stored: u32 }
+}
+
+@derive(Eq)
+pub enum DecodeResult {
+    /// `minimum` is the total buffer size needed before this record can be returned.
+    NeedMore { minimum: u64 }
+    /// `consumed` is exactly one record; bytes after it remain for the caller.
+    Record { consumed: u64, record: Record }
+}
+
+/// Encode one private v1 record. This function only produces bytes; it does not
+/// append them to storage or imply that any bytes have become durable.
+pub fn encode(move record: Record) -> Result<Vec<u8>, EncodeError> {
+    if record.lsn == 0 { return .Err(.ZeroLsn) }
+    if record.transaction_id == 0 { return .Err(.ZeroTransactionId) }
+
+    let lsn = record.lsn
+    let transaction_id = record.transaction_id
+    match record.kind {
+        .PageImage { page_id, image } => encode_page_image(lsn, transaction_id, page_id, move image),
+        .Commit => .Ok(encode_terminal(lsn, transaction_id, COMMIT_KIND)),
+        .Abort => .Ok(encode_terminal(lsn, transaction_id, ABORT_KIND)),
+    }
+}
+
+/// Decode exactly one record from a bounded input slice.
+///
+/// A valid prefix returns `NeedMore`, malformed bytes return `Err`, and a full
+/// record returns its consumed size so the caller can retain any following
+/// record. This function never authorizes truncation or recovery decisions.
+pub fn decode_one(input: [u8]) -> Result<DecodeResult, DecodeError> {
+    let magic_bytes = if input.len() < 4 { input.len() } else { 4 }
+    for offset in 0..magic_bytes {
+        if input[offset] != magic_byte(offset) {
+            return .Err(.InvalidMagic { offset })
+        }
+    }
+    if input.len() < 4 { return .Ok(.NeedMore { minimum: 4 }) }
+
+    if input.len() >= 5 && input[4] != VERSION {
+        return .Err(.UnsupportedVersion { version: input[4] })
+    }
+    if input.len() < 5 { return .Ok(.NeedMore { minimum: 5 }) }
+
+    if input.len() < 6 { return .Ok(.NeedMore { minimum: 6 }) }
+    let kind = input[5]
+    let expected_length = match kind {
+        PAGE_IMAGE_KIND => PAGE_IMAGE_RECORD_BYTES,
+        COMMIT_KIND | ABORT_KIND => TERMINAL_RECORD_BYTES,
+        _ => return .Err(.UnsupportedKind { kind }),
+    }
+    if input.len() < 8 { return .Ok(.NeedMore { minimum: 8 }) }
+    let declared_header_length = read_u16_be(input, 6)
+    if declared_header_length != HEADER_BYTES.to_u16() {
+        return .Err(.InvalidHeaderLength { declared: declared_header_length })
+    }
+
+    if input.len() < 12 { return .Ok(.NeedMore { minimum: 12 }) }
+    let declared_length = read_u32_be(input, 8)
+    if declared_length != expected_length {
+        return .Err(.InvalidRecordLength { declared: declared_length, expected: expected_length })
+    }
+
+    if input.len() < HEADER_BYTES { return .Ok(.NeedMore { minimum: HEADER_BYTES }) }
+    let lsn = read_u64_be(input, 12)
+    if lsn == 0 { return .Err(.ZeroLsn) }
+    let transaction_id = read_u64_be(input, 20)
+    if transaction_id == 0 { return .Err(.ZeroTransactionId) }
+
+    let record_length = expected_length.to_u64()
+    if input.len() < record_length {
+        return .Ok(.NeedMore { minimum: record_length })
+    }
+
+    let checksum_offset = record_length - CHECKSUM_BYTES
+    let computed_checksum = crc32c(input[..checksum_offset])
+    let stored_checksum = read_u32_be(input, checksum_offset)
+    if computed_checksum != stored_checksum {
+        return .Err(.ChecksumMismatch { computed: computed_checksum, stored: stored_checksum })
+    }
+
+    let record_kind = match kind {
+        PAGE_IMAGE_KIND => {
+            let page_id = read_u64_be(input, HEADER_BYTES)
+            let image_start = HEADER_BYTES + 8
+            let image = copy_range(input, image_start, checksum_offset)
+            RecordKind.PageImage { page_id, image }
+        },
+        COMMIT_KIND => RecordKind.Commit,
+        ABORT_KIND => RecordKind.Abort,
+        _ => return .Err(.UnsupportedKind { kind }),
+    }
+    .Ok(.Record {
+        consumed: record_length,
+        record: Record { lsn, transaction_id, kind: record_kind },
+    })
+}
+
+/// Reflected CRC-32C (Castagnoli), with the standard all-ones initial and final XOR.
+/// This detects accidental corruption and provides no authenticity guarantee.
+pub fn crc32c(input: [u8]) -> u32 {
+    let crc = 0xffff_ffffu32
+    for byte in input {
+        crc = crc ^ byte.to_u32()
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ CRC32C_REFLECTED_POLYNOMIAL
+            } else {
+                crc = crc >> 1
+            }
+        }
+    }
+    crc ^ 0xffff_ffffu32
+}
+
+fn encode_page_image(
+    lsn: u64,
+    transaction_id: u64,
+    page_id: u64,
+    move image: Vec<u8>,
+) -> Result<Vec<u8>, EncodeError> {
+    if image.len() != PAGE_IMAGE_BYTES {
+        return .Err(.InvalidPageImageLength { length: image.len() })
+    }
+    let bytes = std.bytes.Bytes.with_capacity(PAGE_IMAGE_RECORD_BYTES.to_u64())
+    push_header(mut bytes, PAGE_IMAGE_KIND, PAGE_IMAGE_RECORD_BYTES, lsn, transaction_id)
+    bytes.push_u64_be(page_id)
+    bytes.push_bytes(image)
+    .Ok(finish_record(mut bytes))
+}
+
+fn encode_terminal(lsn: u64, transaction_id: u64, kind: u8) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(TERMINAL_RECORD_BYTES.to_u64())
+    push_header(mut bytes, kind, TERMINAL_RECORD_BYTES, lsn, transaction_id)
+    finish_record(mut bytes)
+}
+
+fn push_header(
+    mut bytes: std.bytes.Bytes,
+    kind: u8,
+    record_length: u32,
+    lsn: u64,
+    transaction_id: u64,
+) {
+    bytes.push_byte('B')
+    bytes.push_byte('P')
+    bytes.push_byte('G')
+    bytes.push_byte('W')
+    bytes.push_byte(VERSION)
+    bytes.push_byte(kind)
+    bytes.push_u16_be(HEADER_BYTES.to_u16())
+    bytes.push_u32_be(record_length)
+    bytes.push_u64_be(lsn)
+    bytes.push_u64_be(transaction_id)
+}
+
+fn finish_record(mut bytes: std.bytes.Bytes) -> Vec<u8> {
+    let checksum = crc32c(bytes.view_of())
+    bytes.push_u32_be(checksum)
+    let result = bytes.into_vec()
+    bytes = std.bytes.Bytes.new()
+    result
+}
+
+fn magic_byte(offset: u64) -> u8 {
+    match offset {
+        0 => 'B',
+        1 => 'P',
+        2 => 'G',
+        3 => 'W',
+        _ => 0,
+    }
+}
+
+fn read_u16_be(input: [u8], at: u64) -> u16 {
+    (input[at].to_u16() << 8) | input[at + 1].to_u16()
+}
+
+fn read_u32_be(input: [u8], at: u64) -> u32 {
+    (input[at].to_u32() << 24)
+        | (input[at + 1].to_u32() << 16)
+        | (input[at + 2].to_u32() << 8)
+        | input[at + 3].to_u32()
+}
+
+fn read_u64_be(input: [u8], at: u64) -> u64 {
+    (input[at].to_u64() << 56)
+        | (input[at + 1].to_u64() << 48)
+        | (input[at + 2].to_u64() << 40)
+        | (input[at + 3].to_u64() << 32)
+        | (input[at + 4].to_u64() << 24)
+        | (input[at + 5].to_u64() << 16)
+        | (input[at + 6].to_u64() << 8)
+        | input[at + 7].to_u64()
+}
+
+fn copy_range(input: [u8], start: u64, end: u64) -> Vec<u8> {
+    let result: Vec<u8> = []
+    let at = start
+    while at < end {
+        result.push(input[at])
+        at += 1
+    }
+    result
+}
