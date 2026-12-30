@@ -1,0 +1,424 @@
+namespace storage.wal_publish_tests
+
+const PAGE_BYTES: u64 = storage.wal_codec.PAGE_IMAGE_BYTES
+const CONTROL_BODY_OFFSET: u64 = storage.wal_control.CONTROL_HEADER_BYTES + storage.wal_control.CONTROL_SLOT_BYTES
+const CONTROL_MARKER_OFFSET: u64 = CONTROL_BODY_OFFSET + storage.wal_control.CONTROL_SLOT_BYTES - 1
+
+fn relation() -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: "things",
+        first_column: "id",
+        second_column: "value",
+        relation_oid: 16_384,
+        heap_page_id: 1,
+    }
+}
+
+fn catalog() -> storage.int4_catalog.Catalog {
+    let .Ok(value) = storage.int4_catalog.create(storage.int4_catalog.empty(), relation()) else { assert false }
+    value
+}
+
+fn heap_image(page_lsn: u64, value: i32) -> Vec<u8> {
+    let .Ok(heap) = storage.int4_heap.new(16_384) else { assert false }
+    let .Ok(heap) = storage.int4_heap.insert(heap, storage.int4_heap.Row { first: value, second: value + 1 }) else { assert false }
+    let .Ok(image) = storage.page_codec.encode(storage.page_codec.Page {
+        kind: .Heap,
+        page_id: 1,
+        page_lsn,
+        payload: storage.int4_heap.encode(heap),
+    }) else { assert false }
+    image
+}
+
+fn catalog_image(page_lsn: u64) -> Vec<u8> {
+    let .Ok(image) = storage.int4_catalog.encode_page(catalog(), page_lsn) else { assert false }
+    image
+}
+
+fn push_record(
+    mut bytes: std.bytes.Bytes,
+    lsn: u64,
+    transaction_id: u64,
+    kind: storage.wal_codec.RecordKind,
+) {
+    let .Ok(encoded) = storage.wal_codec.encode(storage.wal_codec.Record { lsn, transaction_id, kind: kind.clone() }) else { assert false }
+    bytes.push_bytes(encoded)
+}
+
+/// Initial transaction creates one catalog relation and its first heap image.
+fn create_transaction() -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    push_record(mut bytes, 1, 1, .PageImage { page_id: 1, image: heap_image(1, 10) })
+    push_record(mut bytes, 2, 1, .PageImage { page_id: 0, image: catalog_image(2) })
+    push_record(mut bytes, 3, 1, .Commit)
+    bytes.into_vec()
+}
+
+fn heap_transaction(transaction_id: u64, image_lsn: u64, value: i32, abort: bool) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    push_record(mut bytes, image_lsn, transaction_id, .PageImage {
+        page_id: 1,
+        image: heap_image(image_lsn, value),
+    })
+    push_record(
+        mut bytes,
+        image_lsn + 1,
+        transaction_id,
+        if abort { storage.wal_codec.RecordKind.Abort } else { storage.wal_codec.RecordKind.Commit },
+    )
+    bytes.into_vec()
+}
+
+/// A longer retry candidate rewrites the unchanged catalog plus the heap.
+fn long_heap_transaction(transaction_id: u64, lsn: u64, value: i32) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    push_record(mut bytes, lsn, transaction_id, .PageImage { page_id: 0, image: catalog_image(lsn) })
+    push_record(mut bytes, lsn + 1, transaction_id, .PageImage {
+        page_id: 1,
+        image: heap_image(lsn + 1, value),
+    })
+    push_record(mut bytes, lsn + 2, transaction_id, .Commit)
+    bytes.into_vec()
+}
+
+fn new_simulator() -> storage.wal_publish.Simulator {
+    let .Ok(simulator) = storage.wal_publish.Simulator.new() else { assert false }
+    simulator
+}
+
+fn seeded_simulator() -> storage.wal_publish.Simulator {
+    let simulator = new_simulator()
+    match simulator.publish(create_transaction(), storage.wal_publish.FaultHooks.clean()) {
+        .Ok(.CommitEligible { transaction_id: 1, terminal_lsn: 3, .. }) => simulator,
+        _ => { assert false; simulator },
+    }
+}
+
+fn snapshot(simulator: storage.wal_publish.Simulator) -> storage.wal_publish.Snapshot {
+    let .Ok(value) = simulator.stable_snapshot() else { assert false }
+    value
+}
+
+fn restart(snapshot: storage.wal_publish.Snapshot) -> storage.wal_publish.RecoveryState {
+    let simulator = match storage.wal_publish.Simulator.from_snapshot(snapshot.clone()) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; new_simulator() },
+    }
+    match simulator.power_loss_reopen() {
+        .Ok(state) => state,
+        .Err(_) => { assert false; storage.wal_publish.RecoveryState {
+            certified_end: 0,
+            published_slot_count: 0,
+            plan: storage.redo_plan.Plan { images: [] },
+        } },
+    }
+}
+
+fn assert_heap_value(state: storage.wal_publish.RecoveryState, expected: i32) {
+    assert state.plan.images.len() == 2
+    assert state.plan.images[0].page_id == 0
+    assert state.plan.images[1].page_id == 1
+    let .Ok(page) = storage.page_codec.decode(state.plan.images[1].image, 1) else { assert false }
+    let .Ok(heap) = storage.int4_heap.decode(page.payload, 16_384) else { assert false }
+    let rows = storage.int4_heap.read_all(heap)
+    assert rows.len() == 1
+    assert rows[0].first == expected
+    assert rows[0].second == expected + 1
+
+    let .Ok(decoded_catalog) = storage.int4_catalog.decode_page(state.plan.images[0].image) else { assert false }
+    assert storage.int4_catalog.lookup(decoded_catalog, "things").is_some()
+}
+
+fn assert_recovered(
+    stable: storage.wal_publish.Snapshot,
+    expected_end: u64,
+    expected_slots: u64,
+    expected_heap: i32,
+) {
+    let state = restart(stable)
+    assert state.certified_end == expected_end
+    assert state.published_slot_count == expected_slots
+    assert_heap_value(state, expected_heap)
+}
+
+test "empty simulator syncs an exact initialized control image" {
+    let simulator = new_simulator()
+    let stable = snapshot(simulator)
+    assert stable.wal.is_empty()
+    assert stable.control.len() == storage.wal_control.CONTROL_FILE_BYTES
+    assert stable.control[..8] == b"BPGCTL01"
+    for offset in 8..stable.control.len() { assert stable.control[offset] == 0 }
+
+    let state = restart(stable)
+    assert state.certified_end == 0
+    assert state.published_slot_count == 0
+    assert state.plan.images.is_empty()
+}
+
+test "catalog and heap commit becomes eligible only after marker sync" {
+    let simulator = new_simulator()
+    let transaction = create_transaction()
+    let expected_end = transaction.len()
+    let outcome = match simulator.publish(transaction, storage.wal_publish.FaultHooks.clean()) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; storage.wal_publish.PublishOutcome.Aborted {
+            transaction_id: 0,
+            terminal_lsn: 0,
+            wal_end: 0,
+        } },
+    }
+    match outcome {
+        .CommitEligible { transaction_id, terminal_lsn, wal_end } => {
+            assert transaction_id == 1
+            assert terminal_lsn == 3
+            assert wal_end == expected_end
+        },
+        _ => assert false,
+    }
+    assert_recovered(snapshot(simulator), expected_end, 1, 10)
+}
+
+test "incomplete and semantically invalid transactions are rejected before mutation" {
+    let simulator = new_simulator()
+    let before = match simulator.volatile_snapshot() {
+        .Ok(value) => value,
+        .Err(_) => { assert false; storage.wal_publish.Snapshot { wal: [], control: [] } },
+    }
+    let transaction = create_transaction()
+    assert simulator.publish(transaction[..transaction.len() - 1], storage.wal_publish.FaultHooks.clean()).is_err()
+
+    let bytes = std.bytes.Bytes.new()
+    push_record(mut bytes, 1, 1, .PageImage { page_id: 1, image: Vec.filled<u8>(PAGE_BYTES, 0) })
+    push_record(mut bytes, 2, 1, .Commit)
+    let invalid_image = bytes.into_vec()
+    match simulator.publish(invalid_image, storage.wal_publish.FaultHooks.clean()) {
+        .Err(.ProspectivePlan { .. }) => (),
+        _ => assert false,
+    }
+    let after = match simulator.volatile_snapshot() {
+        .Ok(value) => value,
+        .Err(_) => { assert false; storage.wal_publish.Snapshot { wal: [], control: [] } },
+    }
+    assert before == after
+    assert !simulator.is_fenced()
+}
+
+test "short writes are retried in WAL and control body phases" {
+    let simulator = new_simulator()
+    let transaction = create_transaction()
+    let expected_end = transaction.len()
+    let hooks = storage.wal_publish.FaultHooks.clean()
+    hooks.wal_write_steps.push(.Short { max_bytes: 19 })
+    hooks.wal_write_steps.push(.Short { max_bytes: 7 })
+    hooks.control_body_write_steps.push(.Short { max_bytes: 5 })
+    hooks.control_body_write_steps.push(.Short { max_bytes: 3 })
+    match simulator.publish(transaction, hooks) {
+        .Ok(.CommitEligible { wal_end, .. }) => assert wal_end == expected_end,
+        _ => assert false,
+    }
+    assert_recovered(snapshot(simulator), expected_end, 1, 10)
+}
+
+test "zero progress and write errors fence the whole writer until reopen" {
+    let simulator = new_simulator()
+    let transaction = create_transaction()
+    let hooks = storage.wal_publish.FaultHooks.clean()
+    hooks.wal_write_steps.push(.Short { max_bytes: 9 })
+    hooks.wal_write_steps.push(.Zero)
+    match simulator.publish(transaction, hooks) {
+        .Ok(.Uncertain { phase: .WalWrite, cause: .ZeroProgress }) => (),
+        _ => assert false,
+    }
+    assert simulator.is_fenced()
+    assert simulator.publish(create_transaction(), storage.wal_publish.FaultHooks.clean()).is_err()
+    let .Ok(old) = simulator.power_loss_reopen() else { assert false }
+    assert old.certified_end == 0
+    assert old.plan.images.is_empty()
+    assert !simulator.is_fenced()
+
+    let body_fault = seeded_simulator()
+    let next = heap_transaction(2, 4, 20, false)
+    let body_hooks = storage.wal_publish.FaultHooks.clean()
+    body_hooks.control_body_write_steps.push(.Short { max_bytes: 4 })
+    body_hooks.control_body_write_steps.push(.FailEio)
+    match body_fault.publish(next, body_hooks) {
+        .Ok(.Uncertain { phase: .ControlBodyWrite, cause: .WriteFailed { error: .Eio } }) => (),
+        _ => assert false,
+    }
+    assert body_fault.is_fenced()
+    let .Ok(prior) = body_fault.power_loss_reopen() else { assert false }
+    assert prior.published_slot_count == 1
+    assert_heap_value(prior, 10)
+
+    let marker_fault = seeded_simulator()
+    let marker_hooks = storage.wal_publish.FaultHooks.clean()
+    marker_hooks.marker_write_steps.push(.FailEnospc)
+    match marker_fault.publish(heap_transaction(2, 4, 21, false), marker_hooks) {
+        .Ok(.Uncertain { phase: .MarkerWrite, cause: .WriteFailed { error: .Enospc } }) => (),
+        _ => assert false,
+    }
+    assert marker_fault.is_fenced()
+    let .Ok(prior_marker) = marker_fault.power_loss_reopen() else { assert false }
+    assert prior_marker.published_slot_count == 1
+    assert_heap_value(prior_marker, 10)
+}
+
+test "failed WAL barriers with no partial and full persistence keep the old boundary" {
+    let cuts = [0u64, 1, 128, 4_135, 4_168]
+    for cut in cuts {
+        let simulator = seeded_simulator()
+        let old_end = create_transaction().len()
+        let transaction = heap_transaction(2, 4, 30, false)
+        assert transaction.len() == 4_168
+        let hooks = storage.wal_publish.FaultHooks.clean()
+        hooks.wal_sync = .Fail { persisted: [storage.fault_file.ByteRange { offset: old_end, length: cut }] }
+        match simulator.publish(transaction, hooks) {
+            .Ok(.Uncertain { phase: .WalSync, cause: .SyncFailed { error: .Eio } }) => (),
+            _ => assert false,
+        }
+        assert simulator.is_fenced()
+        assert_recovered(snapshot(simulator), old_end, 1, 10)
+    }
+}
+
+test "torn and fully staged control bodies are ignored and a retry rewrites them" {
+    for cut in [0u64, 1, 16, 31, 32] {
+        let simulator = seeded_simulator()
+        let old_end = create_transaction().len()
+        let transaction = heap_transaction(2, 4, 40, false)
+        let hooks = storage.wal_publish.FaultHooks.clean()
+        hooks.control_body_sync = .Fail {
+            persisted: [storage.fault_file.ByteRange { offset: CONTROL_BODY_OFFSET, length: cut }],
+        }
+        match simulator.publish(transaction, hooks) {
+            .Ok(.Uncertain { phase: .ControlBodySync, cause: .SyncFailed { error: .Eio } }) => (),
+            _ => assert false,
+        }
+        assert simulator.is_fenced()
+        let staged = snapshot(simulator)
+        assert staged.control[CONTROL_MARKER_OFFSET] == 0
+        assert_recovered(staged, old_end, 1, 10)
+    }
+
+    let simulator = seeded_simulator()
+    let old_end = create_transaction().len()
+    let transaction = heap_transaction(2, 4, 41, false)
+    let hooks = storage.wal_publish.FaultHooks.clean()
+    hooks.control_body_sync = .Fail {
+        persisted: [storage.fault_file.ByteRange { offset: CONTROL_BODY_OFFSET, length: 16 }],
+    }
+    let .Ok(.Uncertain { phase: .ControlBodySync, .. }) = simulator.publish(transaction, hooks) else { assert false }
+    assert simulator.is_fenced()
+    let .Ok(old) = simulator.power_loss_reopen() else { assert false }
+    assert old.published_slot_count == 1
+    assert_heap_value(old, 10)
+    match simulator.publish(heap_transaction(2, 4, 41, false), storage.wal_publish.FaultHooks.clean()) {
+        .Ok(.CommitEligible { .. }) => (),
+        _ => assert false,
+    }
+    assert_recovered(snapshot(simulator), old_end + heap_transaction(2, 4, 41, false).len(), 2, 41)
+}
+
+test "failed marker sync recovers either the previous or the new boundary" {
+    for persist_marker in [false, true] {
+        let simulator = seeded_simulator()
+        let old_end = create_transaction().len()
+        let transaction = heap_transaction(2, 4, 50, false)
+        let marker_ranges: Vec<storage.fault_file.ByteRange> = []
+        if persist_marker {
+            marker_ranges.push(storage.fault_file.ByteRange { offset: CONTROL_MARKER_OFFSET, length: 1 })
+        }
+        let hooks = storage.wal_publish.FaultHooks.clean()
+        hooks.marker_sync = .Fail { persisted: marker_ranges }
+        match simulator.publish(transaction.clone(), hooks) {
+            .Ok(.Uncertain { phase: .MarkerSync, cause: .SyncFailed { error: .Eio } }) => (),
+            _ => assert false,
+        }
+        assert simulator.is_fenced()
+        let stable = snapshot(simulator)
+        let expected_end = if persist_marker { old_end + transaction.len() } else { old_end }
+        let expected_slots = if persist_marker { 2 } else { 1 }
+        let expected_value = if persist_marker { 50 } else { 10 }
+        assert_recovered(stable, expected_end, expected_slots, expected_value)
+    }
+}
+
+test "lost reply is uncertain even though restart sees the synced commit" {
+    let simulator = seeded_simulator()
+    let old_end = create_transaction().len()
+    let transaction = heap_transaction(2, 4, 60, false)
+    let expected_end = old_end + transaction.len()
+    let hooks = storage.wal_publish.FaultHooks.clean()
+    hooks.lose_reply = true
+    match simulator.publish(transaction, hooks) {
+        .Ok(.Uncertain { phase: .Reply, cause: .LostReply }) => (),
+        _ => assert false,
+    }
+    assert simulator.is_fenced()
+    assert_recovered(snapshot(simulator), expected_end, 2, 60)
+}
+
+test "abort is certified but leaves the committed redo plan unchanged" {
+    let simulator = seeded_simulator()
+    let old_end = create_transaction().len()
+    let transaction = heap_transaction(2, 4, 70, true)
+    match simulator.publish(transaction.clone(), storage.wal_publish.FaultHooks.clean()) {
+        .Ok(.Aborted { transaction_id: 2, terminal_lsn: 5, wal_end }) => assert wal_end == old_end + transaction.len(),
+        _ => assert false,
+    }
+    assert_recovered(snapshot(simulator), old_end + transaction.len(), 2, 10)
+}
+
+test "shorter retry overwrites from the certified end and ignores a stale suffix" {
+    let simulator = seeded_simulator()
+    let old_end = create_transaction().len()
+    let long = long_heap_transaction(2, 4, 80)
+    let fail = storage.wal_publish.FaultHooks.clean()
+    fail.wal_sync = .Fail {
+        persisted: [storage.fault_file.ByteRange { offset: old_end, length: long.len() }],
+    }
+    let .Ok(.Uncertain { phase: .WalSync, .. }) = simulator.publish(long.clone(), fail) else { assert false }
+    let .Ok(old) = simulator.power_loss_reopen() else { assert false }
+    assert old.certified_end == old_end
+    assert old.published_slot_count == 1
+    assert_heap_value(old, 10)
+
+    let short = heap_transaction(2, 4, 81, false)
+    assert short.len() < long.len()
+    match simulator.publish(short.clone(), storage.wal_publish.FaultHooks.clean()) {
+        .Ok(.CommitEligible { wal_end, .. }) => assert wal_end == old_end + short.len(),
+        _ => assert false,
+    }
+    let stable = snapshot(simulator)
+    assert stable.wal.len() == old_end + long.len()
+    let validation = match storage.wal_control.validate(stable.control, stable.wal) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; storage.wal_control.Validation {
+            certified_end: 0,
+            published_slot_count: 0,
+            scan: storage.wal_scan.ScanResult {
+                committed_images: [],
+                last_terminal_lsn: .None,
+                max_transaction_id: 0,
+                trailing_byte_count: 0,
+            },
+        } },
+    }
+    assert validation.certified_end == old_end + short.len()
+    assert validation.scan.trailing_byte_count == long.len() - short.len()
+    assert_recovered(stable, old_end + short.len(), 2, 81)
+}
+
+test "snapshot restoration fails closed on an unknown publication marker" {
+    let simulator = seeded_simulator()
+    let stable = snapshot(simulator)
+    let control = std.bytes.Bytes.with_capacity(stable.control.len())
+    control.push_bytes(stable.control)
+    control.set(storage.wal_control.CONTROL_HEADER_BYTES + storage.wal_control.CONTROL_SLOT_BYTES - 1, 0x7f)
+    let corrupt = storage.wal_publish.Snapshot { wal: stable.wal, control: control.into_vec() }
+    match storage.wal_publish.Simulator.from_snapshot(corrupt) {
+        .Err(.Control { error: .InvalidMarker { slot: 0, marker: 0x7f } }) => (),
+        _ => assert false,
+    }
+}

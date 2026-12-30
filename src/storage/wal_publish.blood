@@ -1,0 +1,482 @@
+namespace storage.wal_publish
+
+/// Maximum in-memory WAL file size for the ADR 0002 experiment.
+pub const WAL_CAPACITY: u64 = storage.wal_control.MAX_WAL_BYTES
+
+@derive(Copy, Eq)
+pub enum Phase {
+    WalWrite,
+    WalSync,
+    ControlBodyWrite,
+    ControlBodySync,
+    MarkerWrite,
+    MarkerSync,
+    Reply,
+}
+
+@derive(Copy, Eq)
+pub enum UncertainCause {
+    WriteFailed { error: storage.fault_file.FileError },
+    ZeroProgress,
+    SyncFailed { error: storage.fault_file.FileError },
+    LostReply,
+    RevalidationFailed,
+}
+
+/// A durable commit is eligible for a commit response only after this result.
+/// An abort is certified but never eligible for a commit response. An
+/// uncertain result fences the writer until power loss and full revalidation.
+@derive(Eq)
+pub enum PublishOutcome {
+    CommitEligible { transaction_id: u64, terminal_lsn: u64, wal_end: u64 },
+    Aborted { transaction_id: u64, terminal_lsn: u64, wal_end: u64 },
+    Uncertain { phase: Phase, cause: UncertainCause },
+}
+
+@derive(Eq)
+pub enum RejectError {
+    Fenced,
+    CurrentState { error: RecoveryError },
+    WalCapacityExceeded { certified_end: u64, transaction_bytes: u64, maximum: u64 },
+    ProspectiveBoundary { error: storage.wal_control.ControlError },
+    ProspectiveScan { error: storage.wal_scan.ScanError },
+    ProspectivePlan { error: storage.redo_plan.Error },
+    MissingTerminal,
+}
+
+@derive(Eq)
+pub enum RecoveryError {
+    WalFile { error: storage.fault_file.FileError },
+    ControlFile { error: storage.fault_file.FileError },
+    WalTooLarge { actual: u64, maximum: u64 },
+    InvalidControlLength { actual: u64 },
+    Control { error: storage.wal_control.ControlError },
+    Plan { error: storage.redo_plan.Error },
+}
+
+@derive(Eq)
+pub enum InitError {
+    WalFile { error: storage.fault_file.FileError },
+    ControlFile { error: storage.fault_file.FileError },
+    ControlWrite { error: storage.fault_file.FileError },
+    ControlSync { error: storage.fault_file.FileError },
+    Validation { error: RecoveryError },
+}
+
+/// Stable bytes only. These snapshots are suitable for constructing a fresh
+/// simulator and checking what the model can recover after power loss.
+@derive(Eq)
+pub struct Snapshot {
+    pub wal: Vec<u8>,
+    pub control: Vec<u8>,
+}
+
+/// The metadata-certified WAL boundary and the latest committed image set.
+@derive(Eq)
+pub struct RecoveryState {
+    pub certified_end: u64,
+    pub published_slot_count: u64,
+    pub plan: storage.redo_plan.Plan,
+}
+
+/// A barrier either copies the complete volatile file or reports EIO after
+/// persisting precisely the listed ranges. Ranges use absolute file offsets.
+@derive(Eq)
+pub enum SyncHook {
+    Complete,
+    Fail { persisted: Vec<storage.fault_file.ByteRange> },
+}
+
+/// Each write phase consumes one mode per underlying write call. After the
+/// listed modes, writes default to Complete. Short writes are retried; zero
+/// progress and errors stop the phase and fence the writer.
+@derive(Eq)
+pub struct FaultHooks {
+    pub wal_write_steps: Vec<storage.fault_file.WriteMode>,
+    pub wal_sync: SyncHook,
+    pub control_body_write_steps: Vec<storage.fault_file.WriteMode>,
+    pub control_body_sync: SyncHook,
+    pub marker_write_steps: Vec<storage.fault_file.WriteMode>,
+    pub marker_sync: SyncHook,
+    pub lose_reply: bool,
+}
+
+pub fn FaultHooks.clean() -> FaultHooks {
+    FaultHooks {
+        wal_write_steps: [],
+        wal_sync: .Complete,
+        control_body_write_steps: [],
+        control_body_sync: .Complete,
+        marker_write_steps: [],
+        marker_sync: .Complete,
+        lose_reply: false,
+    }
+}
+
+/// Owns the two in-memory fault files and a process-wide writer fence.
+/// Neither file reaches an operating system.
+pub struct Simulator {
+    wal: storage.fault_file.File,
+    control: storage.fault_file.File,
+    writer_fenced: bool,
+}
+
+@derive(Eq)
+enum WriteFailure {
+    ZeroProgress,
+    File { error: storage.fault_file.FileError },
+}
+
+/// Create an empty WAL and the exact preinitialized control file from ADR 0002.
+pub fn Simulator.new() -> Result<Simulator, InitError> {
+    let wal = match storage.fault_file.File.new(WAL_CAPACITY) {
+        .Ok(file) => file,
+        .Err(error) => return .Err(.WalFile { error }),
+    }
+    let control = match storage.fault_file.File.new(storage.wal_control.CONTROL_FILE_BYTES) {
+        .Ok(file) => file,
+        .Err(error) => return .Err(.ControlFile { error }),
+    }
+    let initialized = storage.wal_control.initialized_bytes()
+    match control.write_at(0, initialized, .Complete) {
+        .Ok(written) => if written != storage.wal_control.CONTROL_FILE_BYTES {
+            return .Err(.ControlWrite { error: .Eio })
+        },
+        .Err(error) => return .Err(.ControlWrite { error }),
+    }
+    match control.sync() {
+        .Ok(()) => (),
+        .Err(error) => return .Err(.ControlSync { error }),
+    }
+
+    let simulator = Simulator { wal, control, writer_fenced: false }
+    match read_state(simulator.wal, simulator.control) {
+        .Ok(_) => .Ok(simulator),
+        .Err(error) => .Err(.Validation { error }),
+    }
+}
+
+/// Recreate modeled files from stable bytes and fully validate the published
+/// prefix and every committed page image before returning an open writer.
+pub fn Simulator.from_snapshot(move snapshot: Snapshot) -> Result<Simulator, RecoveryError> {
+    if snapshot.wal.len() > WAL_CAPACITY {
+        return .Err(.WalTooLarge { actual: snapshot.wal.len(), maximum: WAL_CAPACITY })
+    }
+    if snapshot.control.len() != storage.wal_control.CONTROL_FILE_BYTES {
+        return .Err(.InvalidControlLength { actual: snapshot.control.len() })
+    }
+
+    let wal = match storage.fault_file.File.new(WAL_CAPACITY) {
+        .Ok(file) => file,
+        .Err(error) => return .Err(.WalFile { error }),
+    }
+    let control = match storage.fault_file.File.new(storage.wal_control.CONTROL_FILE_BYTES) {
+        .Ok(file) => file,
+        .Err(error) => return .Err(.ControlFile { error }),
+    }
+    match wal.write_at(0, snapshot.wal, .Complete) {
+        .Ok(written) => if written != snapshot.wal.len() {
+            return .Err(.WalFile { error: .Eio })
+        },
+        .Err(error) => return .Err(.WalFile { error }),
+    }
+    match control.write_at(0, snapshot.control, .Complete) {
+        .Ok(written) => if written != storage.wal_control.CONTROL_FILE_BYTES {
+            return .Err(.ControlFile { error: .Eio })
+        },
+        .Err(error) => return .Err(.ControlFile { error }),
+    }
+    match wal.sync() {
+        .Ok(()) => (),
+        .Err(error) => return .Err(.WalFile { error }),
+    }
+    match control.sync() {
+        .Ok(()) => (),
+        .Err(error) => return .Err(.ControlFile { error }),
+    }
+
+    let simulator = Simulator { wal, control, writer_fenced: true }
+    match read_state(simulator.wal, simulator.control) {
+        .Ok(_) => .Ok(Simulator { wal: simulator.wal, control: simulator.control, writer_fenced: false }),
+        .Err(error) => .Err(error),
+    }
+}
+
+/// Discard volatile bytes, reopen both modeled files, and revalidate control,
+/// the certified WAL prefix, and the complete committed redo plan.
+pub fn Simulator.power_loss_reopen(mut simulator: Simulator) -> Result<RecoveryState, RecoveryError> {
+    simulator.writer_fenced = true
+    match simulator.wal.power_loss_reopen() {
+        .Ok(()) => (),
+        .Err(error) => return .Err(.WalFile { error }),
+    }
+    match simulator.control.power_loss_reopen() {
+        .Ok(()) => (),
+        .Err(error) => return .Err(.ControlFile { error }),
+    }
+    match read_state(simulator.wal, simulator.control) {
+        .Ok(state) => {
+            simulator.writer_fenced = false
+            .Ok(state)
+        },
+        .Err(error) => .Err(error),
+    }
+}
+
+pub fn Simulator.is_fenced(simulator: Simulator) -> bool {
+    simulator.writer_fenced
+}
+
+/// Copy the stable bytes of both files without changing the model.
+pub fn Simulator.stable_snapshot(simulator: Simulator) -> Result<Snapshot, RecoveryError> {
+    let wal = match simulator.wal.read_stable_at(0, simulator.wal.stable_len()) {
+        .Ok(bytes) => bytes,
+        .Err(error) => return .Err(.WalFile { error }),
+    }
+    let control = match simulator.control.read_stable_at(0, simulator.control.stable_len()) {
+        .Ok(bytes) => bytes,
+        .Err(error) => return .Err(.ControlFile { error }),
+    }
+    .Ok(Snapshot { wal, control })
+}
+
+/// Copy volatile bytes for verifying that rejected inputs made no mutation.
+pub fn Simulator.volatile_snapshot(simulator: Simulator) -> Result<Snapshot, RecoveryError> {
+    let wal = match simulator.wal.read_at(0, simulator.wal.volatile_len()) {
+        .Ok(bytes) => bytes,
+        .Err(error) => return .Err(.WalFile { error }),
+    }
+    let control = match simulator.control.read_at(0, simulator.control.volatile_len()) {
+        .Ok(bytes) => bytes,
+        .Err(error) => return .Err(.ControlFile { error }),
+    }
+    .Ok(Snapshot { wal, control })
+}
+
+/// Validate a complete encoded transaction before mutation, then publish its
+/// exact prefix by WAL sync, control body sync, and marker-only sync.
+pub fn Simulator.publish(
+    mut simulator: Simulator,
+    transaction_bytes: [u8],
+    move hooks: FaultHooks,
+) -> Result<PublishOutcome, RejectError> {
+    if simulator.writer_fenced { return .Err(.Fenced) }
+
+    let current = match read_state(simulator.wal, simulator.control) {
+        .Ok(state) => state,
+        .Err(error) => return .Err(.CurrentState { error }),
+    }
+    if transaction_bytes.len() > WAL_CAPACITY - current.certified_end {
+        return .Err(.WalCapacityExceeded {
+            certified_end: current.certified_end,
+            transaction_bytes: transaction_bytes.len(),
+            maximum: WAL_CAPACITY,
+        })
+    }
+    let prospective_end = current.certified_end + transaction_bytes.len()
+    let current_wal = match simulator.wal.read_at(0, simulator.wal.volatile_len()) {
+        .Ok(bytes) => bytes,
+        .Err(error) => return .Err(.CurrentState { error: .WalFile { error } }),
+    }
+    let current_control = match simulator.control.read_at(0, simulator.control.volatile_len()) {
+        .Ok(bytes) => bytes,
+        .Err(error) => return .Err(.CurrentState { error: .ControlFile { error } }),
+    }
+    let prospective = std.bytes.Bytes.with_capacity(prospective_end)
+    prospective.push_bytes(current_wal[0..current.certified_end])
+    prospective.push_bytes(transaction_bytes)
+    let prospective_wal = prospective.into_vec()
+
+    let prepared = match storage.wal_control.prepare_next(
+        current_control,
+        prospective_wal,
+        prospective_end,
+    ) {
+        .Ok(slot) => slot,
+        .Err(error) => return .Err(.ProspectiveBoundary { error }),
+    }
+    let scan = match storage.wal_scan.scan(prospective_wal, prospective_end) {
+        .Ok(result) => result,
+        .Err(error) => return .Err(.ProspectiveScan { error }),
+    }
+    match storage.redo_plan.build(scan) {
+        .Ok(_) => (),
+        .Err(error) => return .Err(.ProspectivePlan { error }),
+    }
+    let terminal_is_abort = match transaction_terminal_is_abort(transaction_bytes) {
+        .Some(is_abort) => is_abort,
+        .None => return .Err(.MissingTerminal),
+    }
+
+    let FaultHooks {
+        wal_write_steps,
+        wal_sync,
+        control_body_write_steps,
+        control_body_sync,
+        marker_write_steps,
+        marker_sync,
+        lose_reply,
+    } = hooks
+
+    match write_all(mut simulator.wal, current.certified_end, transaction_bytes, wal_write_steps) {
+        .Ok(()) => (),
+        .Err(failure) => {
+            simulator.writer_fenced = true
+            return .Ok(.Uncertain { phase: .WalWrite, cause: write_cause(failure) })
+        },
+    }
+    match apply_sync(mut simulator.wal, wal_sync) {
+        .Ok(()) => (),
+        .Err(error) => {
+            simulator.writer_fenced = true
+            return .Ok(.Uncertain { phase: .WalSync, cause: .SyncFailed { error } })
+        },
+    }
+
+    match write_all(
+        mut simulator.control,
+        prepared.slot_offset,
+        prepared.body,
+        control_body_write_steps,
+    ) {
+        .Ok(()) => (),
+        .Err(failure) => {
+            simulator.writer_fenced = true
+            return .Ok(.Uncertain { phase: .ControlBodyWrite, cause: write_cause(failure) })
+        },
+    }
+    match apply_sync(mut simulator.control, control_body_sync) {
+        .Ok(()) => (),
+        .Err(error) => {
+            simulator.writer_fenced = true
+            return .Ok(.Uncertain { phase: .ControlBodySync, cause: .SyncFailed { error } })
+        },
+    }
+
+    let marker: [u8] = [0xa5]
+    match write_all(mut simulator.control, prepared.marker_offset, marker, marker_write_steps) {
+        .Ok(()) => (),
+        .Err(failure) => {
+            simulator.writer_fenced = true
+            return .Ok(.Uncertain { phase: .MarkerWrite, cause: write_cause(failure) })
+        },
+    }
+    match apply_sync(mut simulator.control, marker_sync) {
+        .Ok(()) => (),
+        .Err(error) => {
+            simulator.writer_fenced = true
+            return .Ok(.Uncertain { phase: .MarkerSync, cause: .SyncFailed { error } })
+        },
+    }
+
+    if read_state(simulator.wal, simulator.control).is_err() {
+        simulator.writer_fenced = true
+        return .Ok(.Uncertain { phase: .MarkerSync, cause: .RevalidationFailed })
+    }
+    if lose_reply {
+        simulator.writer_fenced = true
+        return .Ok(.Uncertain { phase: .Reply, cause: .LostReply })
+    }
+    if terminal_is_abort {
+        .Ok(.Aborted {
+            transaction_id: prepared.transaction_id,
+            terminal_lsn: prepared.terminal_lsn,
+            wal_end: prepared.wal_end,
+        })
+    } else {
+        .Ok(.CommitEligible {
+            transaction_id: prepared.transaction_id,
+            terminal_lsn: prepared.terminal_lsn,
+            wal_end: prepared.wal_end,
+        })
+    }
+}
+
+fn read_state(
+    wal_file: storage.fault_file.File,
+    control_file: storage.fault_file.File,
+) -> Result<RecoveryState, RecoveryError> {
+    let wal = match wal_file.read_at(0, wal_file.volatile_len()) {
+        .Ok(bytes) => bytes,
+        .Err(error) => return .Err(.WalFile { error }),
+    }
+    let control = match control_file.read_at(0, control_file.volatile_len()) {
+        .Ok(bytes) => bytes,
+        .Err(error) => return .Err(.ControlFile { error }),
+    }
+    let validation = match storage.wal_control.validate(control, wal) {
+        .Ok(result) => result,
+        .Err(error) => return .Err(.Control { error }),
+    }
+    let certified_end = validation.certified_end
+    let published_slot_count = validation.published_slot_count
+    let plan = match storage.redo_plan.build(validation.scan) {
+        .Ok(result) => result,
+        .Err(error) => return .Err(.Plan { error }),
+    }
+    .Ok(RecoveryState { certified_end, published_slot_count, plan })
+}
+
+fn write_all(
+    mut file: storage.fault_file.File,
+    offset: u64,
+    input: [u8],
+    modes: [storage.fault_file.WriteMode],
+) -> Result<(), WriteFailure> {
+    let written = 0u64
+    let step = 0u64
+    while written < input.len() {
+        let mode = if step < modes.len() {
+            modes[step]
+        } else {
+            storage.fault_file.WriteMode.Complete
+        }
+        match file.write_at(offset + written, input[written..], mode) {
+            .Ok(0) => return .Err(.ZeroProgress),
+            .Ok(count) => written += count,
+            .Err(error) => return .Err(.File { error }),
+        }
+        step += 1
+    }
+    .Ok(())
+}
+
+fn apply_sync(
+    mut file: storage.fault_file.File,
+    hook: SyncHook,
+) -> Result<(), storage.fault_file.FileError> {
+    match hook {
+        .Complete => file.sync(),
+        .Fail { persisted } => match file.fail_sync(persisted) {
+            .Err(error) => .Err(error),
+            .Ok(()) => .Err(.Eio),
+        },
+    }
+}
+
+fn write_cause(failure: WriteFailure) -> UncertainCause {
+    match failure {
+        .ZeroProgress => .ZeroProgress,
+        .File { error } => .WriteFailed { error },
+    }
+}
+
+fn transaction_terminal_is_abort(input: [u8]) -> Option<bool> {
+    let offset = 0u64
+    while offset < input.len() {
+        let decoded = match storage.wal_codec.decode_one(input[offset..]) {
+            .Ok(result) => result,
+            .Err(_) => return .None,
+        }
+        let .Record { consumed, record } = decoded else { return .None }
+        if offset + consumed == input.len() {
+            return match record.kind {
+                .Commit => .Some(false),
+                .Abort => .Some(true),
+                .PageImage { .. } => .None,
+            }
+        }
+        offset += consumed
+    }
+    .None
+}
