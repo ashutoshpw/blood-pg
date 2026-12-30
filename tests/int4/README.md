@@ -21,7 +21,15 @@ write. It checks all response bytes with the [existing error exclusions](../../d
 Two negative cases check Bind without Parse and Query before Sync.
 
 The adapter and controller are original BloodPG test code using the existing PostgreSQL
-18.6 behavioral captures. The controller supplies the listener. This gate exercises
-unnamed, zero-parameter, default-text messages only. The libpq leg currently uses simple
-queries. No standalone server, real authentication, named statements, parameter values,
+18.6 behavioral captures. The controller supplies the listener. The raw extended
+gate exercises unnamed, zero-parameter, default-text messages only.
+
+With `PG_BIN`, libpq 18.6 sends nine simple queries followed by three zero-parameter
+`PQexecParams` calls on the same connection. Its Bind explicitly requests one text
+result format. The [shared oracle](../oracle/libpq_live.py) checks typed rows, tags,
+diagnostics, absence of notices and idle status after each extended result. Expect 42,
+SQLSTATE 42601 at position 9, then 42 again. Only the Blood expectations exclude
+PostgreSQL's scanner file, line and routine. The original reference stays intact.
+
+No standalone server, real authentication, named statements, parameter values,
 binary results, explicit transactions or cross-Sync statement reuse are covered.
