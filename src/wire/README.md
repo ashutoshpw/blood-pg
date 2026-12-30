@@ -78,8 +78,8 @@ independently in this worktree. Regression vectors preserve the strict M1 behavi
 
 ## M2 response encoders
 
-The package now also emits five PostgreSQL protocol 3.0 backend response forms without transport
-or session behavior:
+The package emits PostgreSQL protocol 3.0 backend response forms without transport or session
+behavior:
 
 - `encode_int4_row_description` writes one UTF-8 text-format int4 field (OID 23, width 4, typmod
   -1, expression relation and attribute zero). The name must contain 1 to 63 UTF-8 bytes and no
@@ -87,19 +87,64 @@ or session behavior:
 - `encode_int4_data_row` writes one non-NULL int4 as decimal text. Its `i32` input bounds the
   value to the supported type.
 - `encode_single_row_select_complete` writes `SELECT 1`.
+- `encode_command_complete` writes the typed `BEGIN`, `COMMIT`, `ROLLBACK`, `CREATE TABLE`,
+  `INSERT 0 n`, `UPDATE n`, `DELETE n`, and `SELECT n` completion tags. Count variants accept
+  unsigned 64-bit counts and format the full value in decimal; `INSERT` always writes OID zero.
+- `encode_int4_pair_row_description` writes two text-format int4 fields with caller-supplied names,
+  relation OID, and attribute numbers. It validates each name as non-empty, valid UTF-8, NUL-free,
+  and at most 63 bytes. Attribute inputs must fit the nonnegative signed Int16 range (0 through
+  32,767); OIDs accept the full unsigned 32-bit range.
+- `encode_int4_pair_data_row` writes exactly two non-NULL int4 values as decimal text. Both values
+  are bounded by the `i32` input type.
 - `encode_ready_for_query` writes the `I`, `T`, or `E` transaction status.
 - `encode_syntax_error` writes severity `ERROR`, SQLSTATE `42601`, a non-empty UTF-8 message of
   at most 1,024 bytes, and an optional one-based character position. A present position must be
   from 1 through 4,294,967,295. Embedded NUL, malformed UTF-8, empty values, and over-limit inputs
   return typed errors before a frame is built.
+- `encode_error_response` writes the fixture's `42P01` missing-relation response or `25P02` failed-
+  transaction response. Missing relation names use the same 1-to-63-byte UTF-8 and NUL-free bound;
+  their supplied character position must be from 1 through 4,294,967,295. The failed-transaction
+  message is fixed and has no position. Both forms include severity, nonlocalized severity, SQLSTATE,
+  message, and the final terminator, omitting only PostgreSQL-specific source fields `F`, `L`, and
+  `R`.
 
 Every backend frame writes its length from the finished bounded payload. Row descriptions and
-diagnostic messages use UTF-8 only; client encoding negotiation is outside this package. The
-syntax encoder omits optional PostgreSQL `F`, `L`, and `R` source fields because those identify a
-particular backend build. It also does not accept detail or hint fields. The caller must provide
-the SQL diagnostic and character position, select the correct ReadyForQuery state, and order
+diagnostic messages use UTF-8 only; client encoding negotiation is outside this package. Error
+encoders do not accept detail or hint fields. The caller selects the ReadyForQuery state and orders
 ErrorResponse and ReadyForQuery. There is no parser, query loop, transaction state machine, socket,
-authentication mechanism, binary format, NULL DataRow, or extended-query support here.
+authentication mechanism, binary format, NULL DataRow, or extended-query execution support here.
+
+### Transaction-query response provenance
+
+The two-column RowDescription, two-value DataRow, command tags, and SQLSTATE error forms were
+implemented from PostgreSQL 18.6 `doc/src/sgml/protocol.sgml` sections “CommandComplete”, “DataRow”,
+“ErrorResponse”, and “RowDescription”. Exact expected bytes are independent literals checked against
+the reviewed raw protocol vectors in
+[`tests/oracle/transaction_query_fixtures.json`](../../tests/oracle/transaction_query_fixtures.json),
+captured by the standard-library client in the oracle's disposable private PostgreSQL 18.6 cluster.
+The ErrorResponse vectors omit only the `F`, `L`, and `R` field triples and recompute the frame
+length. Tests also cover the unsigned 64-bit count limit, zero counts, full int4 signed boundaries,
+caller-varying OIDs and attributes, maximum names and positions, malformed UTF-8, and embedded NUL.
+
+PostgreSQL 18.6 source and protocol documents are covered by the PostgreSQL License. No PostgreSQL
+or pgrust implementation code, upstream fixture, test, or generated translation was copied. The
+encoder implementation and local vector literals are original BloodPG code.
+
+### Transaction-query encoder evidence
+
+On 2026-12-30 with Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`):
+
+- From `src/wire`, uncached `blood check` passed.
+- From `src/wire`, uncached `blood test` and `blood test --release` each passed all 78 workspace
+  tests (78 executed, 0 failed, 0 skipped, 0 refused).
+- From the repository root,
+  `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 PG_BIN=/tmp/bpg-ref/pg/bin scripts/check`
+  passed: 78 Blood tests, 44 oracle tests, 12 live fixtures, 20 transaction-query cases, 3 raw
+  extended exchanges, the nine-query simple libpq replay, 11 Blood client cases, and 31 benchmark
+  contract tests. The private PostgreSQL 18.6 cluster was stopped and removed.
+
+These are local vector and harness results. They do not connect the new encoders to SQL or session
+execution, add transaction semantics, or claim a standalone BloodPG server implementation.
 
 ### Test-only startup response vectors
 
