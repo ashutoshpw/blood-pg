@@ -27,9 +27,15 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/linux_commit_send_failure/check.py \
 
 The probe build is offline. The controller uses private mode `0700` temporary
 roots, mode `0600` evidence files, a three-second socket timeout and a
-five-second child timeout. The response reader is capped at 64 KiB, child
-output at 1 MiB and syscall trace at 4 MiB. A failed check retains its raw
-evidence under a private `failure-evidence` directory and prints its path.
+five-second child timeout. The protocol response reader enforces the existing
+1 MiB frame and total-response bounds while reading. `strace` prints at most
+1 KiB of each syscall string so exact COMMIT frames stay visible while large
+database buffers stay small. Child stdout and stderr are each checked against
+1 MiB after `communicate` captures them; the syscall trace is checked against
+4 MiB after the child exits and `strace` closes its file. Those two
+post-capture checks do not bound peak memory or trace-file size during capture.
+A failed check retains its raw evidence under a private `failure-evidence`
+directory and prints its path.
 Successful runs remove their temporary workspace.
 
 ## Schedule and evidence
@@ -45,19 +51,26 @@ Each of two fresh roots runs the same baseline:
    Control, WAL and data must still equal the acknowledged baseline.
 
 The clean control receives and records the complete target COMMIT response,
-then exits normally after `Terminate`. Its trace must contain successful,
-exact baseline and target COMMIT sends.
+then exits normally after `Terminate` with empty stdout and stderr. Its full
+trace must contain successful, exact baseline and target COMMIT sends and the
+ordered WAL, control, control publication barriers on the exact database file
+paths.
 
 For the failure case, the client calls `shutdown(SHUT_RD)` immediately before
 sending the complete target COMMIT query. It does not call `recv` after that
 shutdown. Its ledger stores no response bytes for the target (`null`), so
 local read shutdown is not misreported as peer EOF or as server evidence. The
 server evidence comes from the child-only strace: the exact baseline COMMIT
-send succeeds, a successful WAL barrier and two successful control barriers
-follow the staged UPDATE reply, and the exact target COMMIT response send
-returns `EPIPE`. The child exits nonzero. A zero exit, wrong payload, absent
-publication barriers, missing send, or SIGPIPE is rejected or reported as a
-blocker. SIGPIPE is never ignored or converted into EPIPE.
+send succeeds, the ordered successful WAL, control, control barriers follow
+the staged UPDATE reply on the exact database paths, and the exact target
+COMMIT response send returns `EPIPE`. The child exits normally with status 1
+and exactly `blood failure: std.os.Errno\n` on stderr. A zero or signal exit,
+unexpected diagnostics, wrong payload, absent or reordered publication
+barriers, missing send, or SIGPIPE is rejected or reported as a blocker.
+SIGPIPE is never ignored or converted into EPIPE. Before any post-target file
+snapshot or SQL reopen, the verifier scans the entire child trace and rejects
+failed database I/O, including mutation, sync, and close calls, even when a
+later barrier succeeds.
 The unmodified server order in
 [`tests/int4/linux_socket.blood`](../int4/linux_socket.blood) calls publication,
 assigns the proposed engine, and then sends the response at lines 128 through
@@ -73,24 +86,37 @@ reopen must repair every byte to the clean reference while preserving exact
 control and WAL bytes. The target COMMIT is therefore recovered even though
 the independent client ledger did not acknowledge it.
 
-The offline unit suite has 9 tests and exercises 8 controller controls. Five
-reject invalid outcomes: false-success status, a successful send after read
-shutdown, a wrong COMMIT payload, a missing target send, and EPIPE in the clean
-case. Three validate the clean trace, EPIPE classification and independent
-acknowledgment ledger. A separate unit test confirms SIGPIPE is classified
-without masking it.
+Each query exchange has its own evidence label. The exact baseline ledger is
+saved immediately after its acknowledgment is observed, then a separate final
+ledger records whether the target response was acknowledged. A rejected trace
+cannot call the post-target snapshot and SQL-reopen path.
+
+The offline unit suite has 16 tests and exercises 15 controller controls.
+Regressions reject signal termination, unexpected diagnostics, failed database
+sync, mutation or close calls, swapped WAL/control barriers, and any attempt
+to enter recovery after a rejected trace. Other cases cover false-success
+status, a successful send after read shutdown, a wrong COMMIT payload, a
+missing target send, EPIPE in the clean control, and the independent
+acknowledgment ledger.
 
 ## Recorded local evidence
 
-Environment: Linux 5.15.0-198-generic x86-64, ext4 (`rw,relatime`), Python
-3.14.5, strace 5.16, Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`).
+Environment: Linux 5.15.0-198-generic x86-64, Python 3.14.5, strace 5.16,
+Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`).
 
 | Check | Result |
 |---|---|
-| `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/linux_commit_send_failure -p 'test_*.py' -v` | 9 tests passed. |
+| `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/linux_commit_send_failure -p 'test_*.py' -v` | 16 tests passed, including trace-order, failed database I/O, exact EPIPE diagnostics, signal rejection, and no-recovery regressions. |
 | `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" build int4_probe.linux_socket.main --offline -o "$build_dir/probe"` | Built the existing socket entry from this checkout. |
-| `python3 tests/linux_commit_send_failure/check.py "$build_dir/probe"` | Passed. Clean control and target COMMIT sends classified `SUCCESS` and `EPIPE`; all 8 offline controls passed, including 5 invalid-outcome rejection checks. Both roots passed 3 SQL reopen processes each, including 4 dirty-data repairs total. |
-| `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check` | Passed on this host: 222 Blood checks and the existing offline/Linux gates passed. PostgreSQL live checks were skipped because `PG_BIN` was unset. This assigned-directory test is run separately and is not wired into the shared script. |
+| `PYTHONDONTWRITEBYTECODE=1 python3 tests/linux_commit_send_failure/check.py "$build_dir/probe"` | Passed: clean control `SUCCESS`, failed target send `EPIPE`, 15 offline controls, and six SQL reopen processes across both roots. Four dirty-data repairs matched the clean 65,536-byte data images. |
+| `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check` | Passed: 222/222 Blood checks, 44 oracle offline regressions and the existing offline/Linux gates. PostgreSQL live checks were skipped because `PG_BIN` was unset. This assigned-directory test is run separately and is not wired into the shared script. |
+
+An initial live run with `strace -s 65536` captured an 8,098,743-byte trace,
+which failed the 4 MiB post-capture check before any post-target snapshot or
+SQL reopen. Its private raw evidence remains at
+`/tmp/bloodpg-linux-commit-send-failure-8wrcl8r3`. Reducing the per-string
+strace display limit to 1,024 bytes retained complete COMMIT frames and exact
+fd paths; the focused and shared checks passed on rerun.
 
 The process and file results cover the current Linux host and running kernel.
 They do not establish device durability, controlled restart, power-loss

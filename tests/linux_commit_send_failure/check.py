@@ -17,27 +17,63 @@ import stat
 import subprocess
 import sys
 import tempfile
-from typing import Any
+from typing import Any, Callable
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-MAX_RESPONSE_BYTES = 64 * 1024
+MAX_STRACE_STRING_BYTES = 1024
 SOCKET_TIMEOUT_SECONDS = 3.0
 CHILD_TIMEOUT_SECONDS = 5.0
 MAX_CHILD_OUTPUT_BYTES = 1_048_576
 MAX_TRACE_BYTES = 4 * 1_048_576
 DIR_MODE = 0o700
 FILE_MODE = 0o600
+EXPECTED_EPIPE_STDERR = b"blood failure: std.os.Errno\n"
 SEND_SYSCALLS = frozenset(("sendto", "sendmsg", "write", "writev"))
+DATABASE_IO_SYSCALLS = frozenset(
+    (
+        "open",
+        "openat",
+        "openat2",
+        "read",
+        "readv",
+        "pread64",
+        "preadv",
+        "preadv2",
+        "write",
+        "writev",
+        "pwrite64",
+        "pwritev",
+        "pwritev2",
+        "fsync",
+        "fdatasync",
+        "close",
+        "ftruncate",
+        "fallocate",
+        "truncate",
+        "rename",
+        "renameat",
+        "renameat2",
+        "unlink",
+        "unlinkat",
+        "mkdir",
+        "mkdirat",
+    )
+)
 TRACE_SYSCALLS = (
-    "sendto,sendmsg,write,writev,pwrite64,pwritev,pwritev2,"
-    "fsync,fdatasync,openat,openat2,close"
+    "sendto,sendmsg,read,readv,pread64,preadv,preadv2,write,writev,"
+    "pwrite64,pwritev,pwritev2,fsync,fdatasync,open,openat,openat2,close,"
+    "ftruncate,fallocate,truncate,rename,renameat,renameat2,unlink,unlinkat,mkdir,mkdirat"
 )
 TRACE_LINE = re.compile(
     r"^\s*(?:(?:\[pid\s+\d+\]|\d+)\s+)?([A-Za-z0-9_]+)\((.*)\)\s+=\s+(.*)$"
 )
 HEX_RUN = re.compile(r"(?:\\x[0-9a-fA-F]{2})+")
+FD_PATH_RUN = re.compile(r"<([^<>]*)>")
 ERRNO_PATTERN = re.compile(r"\bE[A-Z0-9]+\b")
+SIGNAL_LINE = re.compile(
+    r"(?m)^(?:--- SIG[A-Z0-9]+(?:\s|$)|\+\+\+ killed by SIG[A-Z0-9]+(?:\s|$))"
+)
 
 
 class CheckError(RuntimeError):
@@ -51,7 +87,6 @@ class CheckBlocked(RuntimeError):
 class SendOutcome(str, Enum):
     SUCCESS = "SUCCESS"
     EPIPE = "EPIPE"
-    SIGPIPE = "SIGPIPE"
 
 
 def fail(message: str) -> None:
@@ -88,6 +123,7 @@ class TraceEvent:
     result: str
     errno: str | None
     payloads: tuple[bytes, ...]
+    fd_paths: tuple[bytes, ...]
 
 
 @dataclass(frozen=True)
@@ -172,6 +208,9 @@ def parse_trace(trace: str) -> tuple[TraceEvent, ...]:
                 payloads.append(bytes.fromhex(literal.replace("\\x", "")))
             except ValueError as error:
                 fail(f"could not decode strace hex buffer on line {line_index + 1}: {error}")
+        fd_paths: list[bytes] = []
+        for literal in FD_PATH_RUN.findall(args):
+            fd_paths.append(_decode_strace_path(literal))
         events.append(
             TraceEvent(
                 line_index=line_index,
@@ -180,6 +219,7 @@ def parse_trace(trace: str) -> tuple[TraceEvent, ...]:
                 result=result,
                 errno=None if errno_match is None else errno_match.group(0),
                 payloads=tuple(payloads),
+                fd_paths=tuple(fd_paths),
             )
         )
     return tuple(events)
@@ -192,12 +232,30 @@ def _successful_send(event: TraceEvent, expected: bytes) -> bool:
     return result is not None and int(result.group(1)) == len(expected)
 
 
+def _decode_strace_path(literal: str) -> bytes:
+    raw = bytearray()
+    offset = 0
+    while offset < len(literal):
+        if literal.startswith("\\x", offset):
+            encoded = literal[offset + 2 : offset + 4]
+            if len(encoded) != 2 or not re.fullmatch(r"[0-9a-fA-F]{2}", encoded):
+                fail(f"invalid escaped path byte in strace fd annotation: {literal!r}")
+            raw.append(int(encoded, 16))
+            offset += 4
+            continue
+        raw.extend(literal[offset].encode("utf-8", errors="surrogateescape"))
+        offset += 1
+    return bytes(raw)
+
+
 def _matching_commit_sends(trace: str) -> tuple[TraceEvent, ...]:
     expected = expected_commit_bytes()
     return tuple(
         event
         for event in parse_trace(trace)
-        if event.syscall in SEND_SYSCALLS and expected in event.payloads
+        if event.syscall in SEND_SYSCALLS
+        and "UNIX-STREAM:" in event.args
+        and expected in event.payloads
     )
 
 
@@ -205,14 +263,92 @@ def _matching_response_sends(trace: str, expected: bytes) -> tuple[TraceEvent, .
     return tuple(
         event
         for event in parse_trace(trace)
-        if event.syscall in SEND_SYSCALLS and expected in event.payloads
+        if event.syscall in SEND_SYSCALLS
+        and "UNIX-STREAM:" in event.args
+        and expected in event.payloads
     )
+
+
+def _database_directory(root: Path) -> bytes:
+    database = root.resolve(strict=False) / "database"
+    return os.fsencode(str(database))
+
+
+def _event_touches_database(event: TraceEvent, database_directory: bytes) -> bool:
+    paths = list(event.fd_paths)
+    if event.syscall in {
+        "open",
+        "openat",
+        "openat2",
+        "truncate",
+        "rename",
+        "renameat",
+        "renameat2",
+        "unlink",
+        "unlinkat",
+        "mkdir",
+        "mkdirat",
+    }:
+        path_arguments = list(event.payloads)
+        paths.extend(path_arguments)
+        if event.syscall in {
+            "openat",
+            "openat2",
+            "mkdirat",
+            "renameat",
+            "renameat2",
+            "unlinkat",
+        }:
+            for path in path_arguments:
+                if path.startswith(b"/"):
+                    continue
+                for directory in event.fd_paths:
+                    if directory.startswith(b"/"):
+                        paths.append(os.path.normpath(os.path.join(directory, path)))
+    normalized_database = os.path.normpath(database_directory)
+    prefix = normalized_database.rstrip(b"/") + b"/"
+    return any(
+        os.path.normpath(path) == normalized_database
+        or os.path.normpath(path).startswith(prefix)
+        for path in paths
+        if path
+    )
+
+
+def _database_file_paths(event: TraceEvent, database_directory: bytes) -> tuple[bytes, ...]:
+    normalized_database = os.path.normpath(database_directory)
+    prefix = normalized_database.rstrip(b"/") + b"/"
+    paths = {
+        os.path.normpath(path)
+        for path in event.fd_paths
+        if path
+        and (
+            os.path.normpath(path) == normalized_database
+            or os.path.normpath(path).startswith(prefix)
+        )
+    }
+    return tuple(sorted(paths))
+
+
+def _reject_failed_database_io(trace: str, database_root: Path, *, context: str) -> None:
+    database_directory = _database_directory(database_root)
+    for event in parse_trace(trace):
+        if (
+            event.syscall in DATABASE_IO_SYSCALLS
+            and event.errno is not None
+            and _event_touches_database(event, database_directory)
+        ):
+            raise CheckError(
+                f"{context}: database syscall {event.syscall} failed with "
+                f"{event.errno} at trace line {event.line_index + 1}"
+            )
 
 
 def _require_target_publication_barriers(
     trace: str,
     matches: tuple[TraceEvent, ...],
     *,
+    database_root: Path,
     context: str,
 ) -> None:
     events = parse_trace(trace)
@@ -229,35 +365,41 @@ def _require_target_publication_barriers(
         )
     if not first.line_index < updates[-1].line_index < target.line_index:
         raise CheckError(f"{context}: target COMMIT is not after the staged UPDATE reply")
-    before_target = (
+    database_directory = _database_directory(database_root)
+    wal_path = database_directory + b"/wal"
+    control_path = database_directory + b"/control"
+    database_syncs = [
         event
         for event in events
         if updates[-1].line_index < event.line_index < target.line_index
-    )
-    successful_barriers = [
-        event
-        for event in before_target
-        if event.syscall in {"fsync", "fdatasync"}
-        and event.result.strip().startswith("0")
+        and event.syscall in {"fsync", "fdatasync"}
+        and _event_touches_database(event, database_directory)
     ]
-    wal_barriers = [
-        event
-        for event in successful_barriers
-        if any(b"/database/wal" in payload for payload in event.payloads)
-    ]
-    control_barriers = [
-        event
-        for event in successful_barriers
-        if any(b"/database/control" in payload for payload in event.payloads)
-    ]
-    if not wal_barriers or len(control_barriers) < 2:
+    barrier_paths: list[bytes] = []
+    for event in database_syncs:
+        paths = _database_file_paths(event, database_directory)
+        if len(paths) != 1 or paths[0] not in {wal_path, control_path}:
+            raise CheckError(
+                f"{context}: publication sync did not use one exact WAL/control path: "
+                f"{[os.fsdecode(path) for path in paths]}"
+            )
+        if event.errno is not None or event.result.strip() != "0":
+            raise CheckError(
+                f"{context}: publication sync on {os.fsdecode(paths[0])} did not succeed: "
+                f"{event.result!r}"
+            )
+        barrier_paths.append(paths[0])
+    if barrier_paths[-3:] != [wal_path, control_path, control_path]:
         raise CheckError(
-            f"{context}: expected target publication barriers after staged UPDATE: "
-            f"WAL={len(wal_barriers)}, control={len(control_barriers)}"
+            f"{context}: expected final WAL/control/control barriers on exact paths, "
+            f"got {[os.fsdecode(path) for path in barrier_paths[-3:]]}"
         )
 
 
-def verify_clean_send_trace(trace: str) -> SendOutcome:
+def verify_clean_send_trace(trace: str, *, database_root: Path) -> SendOutcome:
+    _reject_failed_database_io(trace, database_root, context="clean control")
+    if SIGNAL_LINE.search(trace):
+        raise CheckError("clean control trace contains a process signal")
     expected = expected_commit_bytes()
     matches = _matching_commit_sends(trace)
     if len(matches) != 2:
@@ -267,18 +409,31 @@ def verify_clean_send_trace(trace: str) -> SendOutcome:
         )
     if not all(_successful_send(event, expected) for event in matches):
         raise CheckError("clean control did not successfully send both exact COMMIT responses")
-    _require_target_publication_barriers(trace, matches, context="clean control")
-    if "SIGPIPE" in trace:
-        raise CheckError("clean control trace contains SIGPIPE")
+    _require_target_publication_barriers(
+        trace, matches, database_root=database_root, context="clean control"
+    )
     return SendOutcome.SUCCESS
 
 
 def verify_failed_send_trace(
     trace: str,
     *,
+    database_root: Path,
     returncode: int,
     stdout: bytes,
+    stderr: bytes,
 ) -> SendOutcome:
+    _reject_failed_database_io(trace, database_root, context="failed-send case")
+    if SIGNAL_LINE.search(trace):
+        raise CheckBlocked(
+            "target send trace contains a process signal; preserve the signal outcome "
+            "without recovery"
+        )
+    if returncode < 0:
+        raise CheckBlocked(
+            f"target send child was terminated by signal {-returncode}; preserve the "
+            "signal outcome without recovery"
+        )
     expected = expected_commit_bytes()
     matches = _matching_commit_sends(trace)
     if len(matches) != 2:
@@ -288,22 +443,24 @@ def verify_failed_send_trace(
         )
     if not _successful_send(matches[0], expected):
         raise CheckError("the acknowledged baseline COMMIT was not a successful backend send")
-    _require_target_publication_barriers(trace, matches, context="failed-send case")
+    _require_target_publication_barriers(
+        trace, matches, database_root=database_root, context="failed-send case"
+    )
     if stdout:
         raise CheckError(f"probe wrote unexpected stdout after target COMMIT failure: {stdout!r}")
 
     target = matches[1]
     if target.errno == "EPIPE":
-        if "SIGPIPE" in trace:
-            raise CheckError("EPIPE trace also contains SIGPIPE; preserve the unmasked signal result")
-        if returncode == 0:
-            raise CheckError("probe reported success after the traced target send returned EPIPE")
+        if returncode != 1:
+            raise CheckError(
+                f"probe exit after target EPIPE was {returncode}, expected normal error exit 1"
+            )
+        if stderr != EXPECTED_EPIPE_STDERR:
+            raise CheckError(
+                "probe diagnostics after target EPIPE differed from the exact expected error: "
+                f"expected={EXPECTED_EPIPE_STDERR!r}, actual={stderr!r}"
+            )
         return SendOutcome.EPIPE
-
-    if "SIGPIPE" in trace:
-        if returncode == 0:
-            raise CheckError("probe reported success after the traced target send raised SIGPIPE")
-        return SendOutcome.SIGPIPE
 
     if target.errno is None and _successful_send(target, expected):
         raise CheckBlocked(
@@ -314,6 +471,17 @@ def verify_failed_send_trace(
         "target backend COMMIT send had unsupported or unrecognized outcome: "
         f"result={target.result!r}, errno={target.errno!r}"
     )
+
+
+def verify_trace_then_recover(
+    trace: str,
+    verifier: Callable[..., SendOutcome],
+    recover: Callable[[], Any],
+    **verification_arguments: Any,
+) -> tuple[SendOutcome, Any]:
+    """Run snapshot/reopen work only after the complete trace verdict succeeds."""
+    outcome = verifier(trace, **verification_arguments)
+    return outcome, recover()
 
 
 def expect_client_ledger(
@@ -345,7 +513,19 @@ def _check_private_directory(path: Path) -> None:
 
 
 def _record_bytes(harness: Any, label: str, raw: bytes) -> None:
+    safe = "".join(char if char.isalnum() or char in "-_" else "_" for char in label)
+    key = f"{safe}.bin"
+    if key in harness.evidence:
+        raise CheckError(f"evidence label was reused and would overwrite prior bytes: {label}")
     reply_loss._record_bytes(harness.evidence, label, raw)
+
+
+def _record_ledger(harness: Any, label: str, ledger: ClientLedger) -> None:
+    _record_bytes(
+        harness,
+        label,
+        json.dumps(ledger.as_json(), sort_keys=True).encode("utf-8"),
+    )
 
 
 def _record_snapshot(harness: Any, label: str, snapshot: Any) -> None:
@@ -401,6 +581,7 @@ class ProbeProcess:
         self.label = label
         self.harness = harness
         self.trace_path = trace_path
+        self.exchange_number = 0
         self.client, probe_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self.client.settimeout(SOCKET_TIMEOUT_SECONDS)
         probe_command = [str(probe), mode, str(root)]
@@ -418,7 +599,7 @@ class ProbeProcess:
                 "-yy",
                 "-xx",
                 "-s",
-                str(MAX_RESPONSE_BYTES),
+                str(MAX_STRACE_STRING_BYTES),
                 "-e",
                 f"trace={TRACE_SYSCALLS}",
                 "-o",
@@ -454,7 +635,14 @@ class ProbeProcess:
             }
         )
 
+    def _next_exchange_label(self, kind: str) -> str:
+        self.exchange_number += 1
+        return f"{self.label}-exchange-{self.exchange_number:04d}-{kind}"
+
     def _read_response(self, label: str) -> tuple[bytes, list[BackendFrame]]:
+        evidence_label = (
+            label if label.startswith(f"{self.label}-") else f"{self.label}-{label}"
+        )
         captured = bytearray()
         try:
             frames = socket_helpers.read_until_ready(
@@ -462,7 +650,11 @@ class ProbeProcess:
             )
             return bytes(captured), frames
         finally:
-            _record_bytes(self.harness, f"{self.label}-{label}-backend-to-client", bytes(captured))
+            _record_bytes(
+                self.harness,
+                f"{evidence_label}-backend-to-client",
+                bytes(captured),
+            )
 
     def startup(self) -> bytes:
         request = socket_helpers.startup()
@@ -479,10 +671,10 @@ class ProbeProcess:
 
     def query(self, sql: str, expected: list[BackendFrame]) -> bytes:
         request = socket_helpers.frontend_query(sql)
-        request_label = f"{self.label}-query-{len(self.harness.events):04d}"
-        _record_bytes(self.harness, f"{request_label}-request", request)
+        exchange_label = self._next_exchange_label("query")
+        _record_bytes(self.harness, f"{exchange_label}-request", request)
         self.client.sendall(request)
-        raw, frames = self._read_response(request_label)
+        raw, frames = self._read_response(exchange_label)
         socket_helpers.expect_frames(f"{self.label} Query {sql!r}", frames, expected)
         socket_helpers.expect_no_trailing_response(self.client, f"{self.label} Query {sql!r}")
         if self.child.poll() is not None:
@@ -504,11 +696,13 @@ class ProbeProcess:
     def commit_with_read_shutdown(self) -> tuple[int, bytes, bytes, str]:
         self.client.shutdown(socket.SHUT_RD)
         request = socket_helpers.frontend_query("COMMIT")
-        _record_bytes(self.harness, f"{self.label}-target-commit-request", request)
+        exchange_label = self._next_exchange_label("target-commit")
+        _record_bytes(self.harness, f"{exchange_label}-request", request)
         self.harness.events.append(
             {
                 "event": "client_read_shutdown_before_complete_commit",
                 "label": self.label,
+                "exchange_label": exchange_label,
                 "read_shutdown": True,
                 "complete_request_bytes": len(request),
                 "client_ack_bytes_observed": None,
@@ -625,6 +819,7 @@ def _query_baseline_and_stage(
     ledger = ClientLedger(()).record(
         "baseline-commit", baseline_raw, read_shutdown_before_request=False
     )
+    _record_ledger(harness, f"{label}-ack-ledger-after-baseline", ledger)
     if not ledger.entries[-1].acknowledged:
         raise CheckError(f"{label}: baseline COMMIT was not exactly acknowledged")
     session.query(
@@ -702,17 +897,17 @@ def _run_control_case(
             expected_acknowledgments=2,
             context=label,
         )
-        _record_bytes(
-            harness,
-            f"{label}-ack-ledger-json",
-            json.dumps(ledger.as_json(), sort_keys=True).encode("utf-8"),
-        )
+        _record_ledger(harness, f"{label}-ack-ledger-after-target", ledger)
         session.terminate_cleanly()
         trace_bytes = _read_trace_file(trace_path)
         _record_bytes(harness, f"{label}-strace", trace_bytes)
         trace = trace_bytes.decode("utf-8", errors="replace")
-        verify_clean_send_trace(trace)
-        committed = reply_loss.read_snapshot(root)
+        _, committed = verify_trace_then_recover(
+            trace,
+            verify_clean_send_trace,
+            lambda: reply_loss.read_snapshot(root),
+            database_root=root,
+        )
         if committed.control == baseline.control:
             raise CheckError(f"{label}: target COMMIT did not change control")
         _require_wal_extension(f"{label} target COMMIT", committed.wal, baseline.wal)
@@ -756,22 +951,16 @@ def _run_failed_send_case(
             expected_acknowledgments=1,
             context=label,
         )
-        _record_bytes(
-            harness,
-            f"{label}-ack-ledger-json",
-            json.dumps(ledger.as_json(), sort_keys=True).encode("utf-8"),
+        _record_ledger(harness, f"{label}-ack-ledger-after-target", ledger)
+        outcome, committed = verify_trace_then_recover(
+            trace,
+            verify_failed_send_trace,
+            lambda: reply_loss.read_snapshot(root),
+            database_root=root,
+            returncode=returncode,
+            stdout=stdout,
+            stderr=stderr,
         )
-        outcome = verify_failed_send_trace(trace, returncode=returncode, stdout=stdout)
-        if outcome is SendOutcome.SIGPIPE:
-            harness.events.append(
-                {
-                    "event": "server_send_blocker",
-                    "label": label,
-                    "outcome": "SIGPIPE",
-                    "stderr_hex": stderr.hex(),
-                }
-            )
-        committed = reply_loss.read_snapshot(root)
         if committed.control == baseline.control:
             raise CheckError(f"{label}: failed COMMIT send preceded publication")
         _require_wal_extension(f"{label} published COMMIT", committed.wal, baseline.wal)
@@ -795,6 +984,7 @@ def _run_failed_send_case(
 
 
 def negative_controls() -> int:
+    database_root = Path("/tmp/root")
     commit = expected_commit_bytes()
     update = b"".join(
         reply_loss._backend_frame_bytes(frame)
@@ -809,14 +999,17 @@ def negative_controls() -> int:
         )
 
     def sync(path: bytes) -> str:
-        escaped = "".join(f"\\x{byte:02x}" for byte in path)
-        return f" fsync(4<{escaped}>) = 0\n"
+        return f" fsync(4<{os.fsdecode(path)}>) = 0\n"
+
+    def database_call(syscall: str, path: bytes, result: str) -> str:
+        return f" {syscall}(4<{os.fsdecode(path)}>) = {result}\n"
 
     baseline_update = send(update, str(len(update)))
     first = baseline_update + send(commit, str(len(commit)))
     second_update = send(update, str(len(update)))
+    wal_sync = sync(b"/tmp/root/database/wal")
     barriers = (
-        sync(b"/tmp/root/database/wal")
+        wal_sync
         + sync(b"/tmp/root/database/control")
         + sync(b"/tmp/root/database/control")
     )
@@ -824,30 +1017,134 @@ def negative_controls() -> int:
     epipe = send(commit, "-1 EPIPE (Broken pipe)")
     success = first + second_update + barriers + target_success
     valid_failed = first + second_update + barriers + epipe
-    verify_clean_send_trace(success)
-    if verify_failed_send_trace(valid_failed, returncode=1, stdout=b"") is not SendOutcome.EPIPE:
+    verify_clean_send_trace(success, database_root=database_root)
+    if verify_failed_send_trace(
+        valid_failed,
+        database_root=database_root,
+        returncode=1,
+        stdout=b"",
+        stderr=EXPECTED_EPIPE_STDERR,
+    ) is not SendOutcome.EPIPE:
         raise CheckError("offline EPIPE trace control did not classify as EPIPE")
 
     controls = 2
-    for label, trace, returncode in (
-        ("failed target send with false-success exit", valid_failed, 0),
-        ("target COMMIT send succeeded after read shutdown", success, 0),
-        ("missing target COMMIT send", first + second_update + barriers, 1),
-        (
-            "EPIPE on a non-COMMIT payload",
-            first + second_update + barriers + send(b"X\x00\x00\x00\x04", "-1 EPIPE (Broken pipe)"),
-            1,
-        ),
-    ):
+    def rejected(label: str, operation: Callable[[], Any]) -> None:
+        nonlocal controls
         try:
-            verify_failed_send_trace(trace, returncode=returncode, stdout=b"")
+            operation()
         except (CheckError, CheckBlocked):
             controls += 1
-            continue
-        raise CheckError(f"offline negative control was accepted: {label}")
+        else:
+            raise CheckError(f"offline negative control was accepted: {label}")
+
+    rejected(
+        "failed target send with false-success exit",
+        lambda: verify_failed_send_trace(
+            valid_failed,
+            database_root=database_root,
+            returncode=0,
+            stdout=b"",
+            stderr=EXPECTED_EPIPE_STDERR,
+        ),
+    )
+    rejected(
+        "target COMMIT send succeeded after read shutdown",
+        lambda: verify_failed_send_trace(
+            success,
+            database_root=database_root,
+            returncode=0,
+            stdout=b"",
+            stderr=b"",
+        ),
+    )
+    rejected(
+        "missing target COMMIT send",
+        lambda: verify_failed_send_trace(
+            first + second_update + barriers,
+            database_root=database_root,
+            returncode=1,
+            stdout=b"",
+            stderr=EXPECTED_EPIPE_STDERR,
+        ),
+    )
+    rejected(
+        "EPIPE on a non-COMMIT payload",
+        lambda: verify_failed_send_trace(
+            first + second_update + barriers + send(b"X\x00\x00\x00\x04", "-1 EPIPE (Broken pipe)"),
+            database_root=database_root,
+            returncode=1,
+            stdout=b"",
+            stderr=EXPECTED_EPIPE_STDERR,
+        ),
+    )
+    rejected(
+        "signal termination despite an EPIPE-looking trace",
+        lambda: verify_failed_send_trace(
+            valid_failed + "+++ killed by SIGSEGV +++\n",
+            database_root=database_root,
+            returncode=-11,
+            stdout=b"",
+            stderr=EXPECTED_EPIPE_STDERR,
+        ),
+    )
+    rejected(
+        "unexpected diagnostic after target EPIPE",
+        lambda: verify_failed_send_trace(
+            valid_failed,
+            database_root=database_root,
+            returncode=1,
+            stdout=b"",
+            stderr=EXPECTED_EPIPE_STDERR + b"unexpected\n",
+        ),
+    )
+
+    failed_control_sync = database_call(
+        "fsync", b"/tmp/root/database/control", "-1 EIO (Input/output error)"
+    )
+    failed_mutation = database_call(
+        "pwrite64", b"/tmp/root/database/wal", "-1 EIO (Input/output error)"
+    )
+    failed_close = database_call(
+        "close", b"/tmp/root/database/control", "-1 EIO (Input/output error)"
+    )
+    for label, failed_call in (
+        ("failed database sync", failed_control_sync),
+        ("failed database mutation", failed_mutation),
+        ("failed database close", failed_close),
+    ):
+        failed_trace = valid_failed.replace(wal_sync, failed_call + wal_sync, 1)
+        rejected(
+            label,
+            lambda failed_trace=failed_trace: verify_failed_send_trace(
+                failed_trace,
+                database_root=database_root,
+                returncode=1,
+                stdout=b"",
+                stderr=EXPECTED_EPIPE_STDERR,
+            ),
+        )
+
+    swapped = (
+        first
+        + second_update
+        + sync(b"/tmp/root/database/control")
+        + sync(b"/tmp/root/database/wal")
+        + sync(b"/tmp/root/database/control")
+        + epipe
+    )
+    rejected(
+        "swapped final publication barriers",
+        lambda: verify_failed_send_trace(
+            swapped,
+            database_root=database_root,
+            returncode=1,
+            stdout=b"",
+            stderr=EXPECTED_EPIPE_STDERR,
+        ),
+    )
 
     try:
-        verify_clean_send_trace(valid_failed)
+        verify_clean_send_trace(valid_failed, database_root=database_root)
     except CheckError:
         controls += 1
     else:
@@ -864,6 +1161,22 @@ def negative_controls() -> int:
         context="offline independent ledger control",
     )
     controls += 1
+
+    recovery_calls: list[str] = []
+    rejected(
+        "recovery after a failed storage syscall",
+        lambda: verify_trace_then_recover(
+            valid_failed.replace(wal_sync, failed_control_sync + wal_sync, 1),
+            verify_failed_send_trace,
+            lambda: recovery_calls.append("snapshot and SQL reopen"),
+            database_root=database_root,
+            returncode=1,
+            stdout=b"",
+            stderr=EXPECTED_EPIPE_STDERR,
+        ),
+    )
+    if recovery_calls:
+        raise CheckError("rejected trace entered recovery")
     return controls
 
 
@@ -884,11 +1197,6 @@ def run_check(probe: Path) -> tuple[int, tuple[SendOutcome, SendOutcome]]:
         controls = negative_controls()
         clean_outcome = _run_control_case(probe, workspace, harness)
         _, outcome = _run_failed_send_case(probe, workspace, harness)
-        if outcome is SendOutcome.SIGPIPE:
-            raise CheckBlocked(
-                "server COMMIT send terminated the unmodified probe with SIGPIPE; "
-                "the signal was not masked and requires parent review"
-            )
         harness.events.append(
             {
                 "event": "check_passed",
