@@ -1,0 +1,35 @@
+namespace int4_probe.transaction
+
+enum ReplayError {
+    Incomplete { offset: u64, minimum: u64 },
+    TrailingInput,
+}
+
+/// Bounded, single-process simple-query replay. Require a terminal Terminate frame.
+pub fn main() fails {
+    std.sys.IoError,
+    std.Malformed,
+    bloodpg.session.TransactionError,
+    ReplayError,
+} {
+    provide { std.sys.Host } {
+        let input = std.sys.Stdio.read_all_bytes(8192)?
+        let offset: u64 = 0
+        let engine = bloodpg.session.new_transaction_engine()
+        loop {
+            match bloodpg.session.step_transaction(engine, input.view_range(offset, input.len())) {
+                .NeedMore { minimum, .. } => fail .Incomplete { offset, minimum },
+                .Reply { consumed, bytes, engine: next } => {
+                    std.sys.Stdio.write_out(bytes)?
+                    engine = next
+                    offset += consumed
+                },
+                .Terminate { consumed, .. } => {
+                    if offset + consumed != input.len() { fail .TrailingInput }
+                    return
+                },
+                .Rejected { error, .. } => fail error,
+            }
+        }
+    }
+}
