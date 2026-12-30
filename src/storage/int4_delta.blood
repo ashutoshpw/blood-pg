@@ -1,0 +1,309 @@
+namespace storage.int4_delta
+
+/// A page image to include when the proposed logical state differs from the
+/// latest certified state. Page LSNs are assigned only after the final order is
+/// known.
+@derive(Eq)
+struct ImageDraft {
+    page_id: u64
+    kind: storage.page_codec.PageKind
+    payload: Vec<u8>
+}
+
+struct CurrentPage {
+    page_id: u64
+    payload: Vec<u8>
+}
+
+/// Result of comparing one proposed catalog and heap set with certified WAL.
+/// `Unchanged` has no transaction bytes and remains valid at every capacity
+/// boundary because it requires no publication.
+@derive(Eq)
+pub enum BuildResult {
+    Unchanged
+    Changed {
+        transaction_id: u64
+        first_lsn: u64
+        terminal_lsn: u64
+        wal_end: u64
+        transaction_bytes: Vec<u8>
+    }
+}
+
+@derive(Eq)
+pub enum Error {
+    InvalidControl { error: storage.wal_control.ControlError }
+    InvalidHistory { error: storage.redo_plan.Error }
+    InvalidHistoryPage { page_id: u64, error: storage.page_codec.DecodeError }
+    InvalidHistoryCatalog { error: storage.int4_catalog.DecodeError }
+    CatalogDropped { relation_index: u64 }
+    RelationReassigned { relation_index: u64 }
+    CatalogAltered { relation_index: u64 }
+    MissingProposedHeap { relation_index: u64, page_id: u64 }
+    OrphanProposedHeap { heap_index: u64, relation_oid: u32 }
+    HeapOrderMismatch {
+        relation_index: u64,
+        page_id: u64,
+        expected_relation_oid: u32,
+        found_relation_oid: u32,
+    }
+    PublicationExhausted
+    TransactionIdExhausted
+    LsnExhausted
+    WalCapacityExceeded { certified_end: u64, required_bytes: u64, maximum: u64 }
+    PageEncode { page_id: u64, error: storage.page_codec.EncodeError }
+    WalEncode { record_index: u64, error: storage.wal_codec.EncodeError }
+}
+
+/// Compare a complete proposed int4 catalog and its heaps with the latest
+/// committed state at the control file's certified WAL boundary. The heap
+/// slice must use catalog descriptor order.
+///
+/// A changed result contains one encoded commit transaction for
+/// `storage.wal_publish.Simulator.publish`. This function performs no writes.
+pub fn build(
+    control: [u8],
+    stable_wal: [u8],
+    proposed_catalog: storage.int4_catalog.Catalog,
+    proposed_heaps: [storage.int4_heap.Heap],
+) -> Result<BuildResult, Error> {
+    let validation = match storage.wal_control.validate(control, stable_wal) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(.InvalidControl { error }),
+    }
+    let certified_end = validation.certified_end
+    let published_slot_count = validation.published_slot_count
+    let max_transaction_id = validation.scan.max_transaction_id
+    let last_terminal_lsn = validation.scan.last_terminal_lsn
+    let plan = match storage.redo_plan.build(validation.scan) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(.InvalidHistory { error }),
+    }
+
+    let current_pages: Vec<CurrentPage> = []
+    let current_catalog = storage.int4_catalog.empty()
+    let current_catalog_payload: Option<Vec<u8>> = .None
+    for planned in plan.images {
+        let page = match storage.page_codec.decode_wal_image(
+            planned.image,
+            planned.page_id,
+            planned.image_lsn,
+        ) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(.InvalidHistoryPage { page_id: planned.page_id, error }),
+        }
+        current_pages.push(CurrentPage { page_id: planned.page_id, payload: page.payload.clone() })
+        if planned.page_id == storage.int4_catalog.GLOBAL_PAGE_ID {
+            current_catalog = match storage.int4_catalog.decode(page.payload) {
+                .Ok(value) => value,
+                .Err(error) => return .Err(.InvalidHistoryCatalog { error }),
+            }
+            current_catalog_payload = .Some(page.payload)
+        }
+    }
+
+    validate_catalog_extension(current_catalog, proposed_catalog)?
+    validate_heap_inputs(proposed_catalog, proposed_heaps)?
+
+    let drafts: Vec<ImageDraft> = []
+    let proposed_catalog_payload = storage.int4_catalog.encode(proposed_catalog)
+    let baseline_catalog_payload = match current_catalog_payload {
+        .Some(payload) => payload,
+        .None => storage.int4_catalog.encode(storage.int4_catalog.empty()),
+    }
+    if proposed_catalog_payload != baseline_catalog_payload {
+        drafts.push(ImageDraft {
+            page_id: storage.int4_catalog.GLOBAL_PAGE_ID,
+            kind: .Catalog,
+            payload: proposed_catalog_payload,
+        })
+    }
+
+    let relation_count = storage.int4_catalog.len(proposed_catalog)
+    let relation_index = 0u64
+    while relation_index < relation_count {
+        let .Some(relation) = storage.int4_catalog.relation_at(proposed_catalog, relation_index) else {
+            assert false
+        }
+        let proposed_payload = storage.int4_heap.encode(proposed_heaps[relation_index])
+        let existing_payload = current_payload(current_pages, relation.heap_page_id)
+        let changed = match existing_payload {
+            .Some(payload) => payload != proposed_payload,
+            .None => true,
+        }
+        if changed {
+            drafts.push(ImageDraft {
+                page_id: relation.heap_page_id,
+                kind: .Heap,
+                payload: proposed_payload,
+            })
+        }
+        relation_index += 1
+    }
+
+    if drafts.is_empty() { return .Ok(.Unchanged) }
+    if published_slot_count >= storage.wal_control.MAX_PUBLICATIONS {
+        return .Err(.PublicationExhausted)
+    }
+
+    let image_count = drafts.len()
+    let record_count = image_count + 1
+    let required_bytes = image_count * storage.wal_codec.PAGE_IMAGE_RECORD_BYTES.to_u64() +
+        storage.wal_codec.TERMINAL_RECORD_BYTES.to_u64()
+    if required_bytes > storage.wal_publish.WAL_CAPACITY - certified_end {
+        return .Err(.WalCapacityExceeded {
+            certified_end,
+            required_bytes,
+            maximum: storage.wal_publish.WAL_CAPACITY,
+        })
+    }
+
+    if max_transaction_id == std.u64.MAX { return .Err(.TransactionIdExhausted) }
+    let transaction_id = max_transaction_id + 1
+
+    let previous_lsn = match last_terminal_lsn {
+        .Some(value) => value,
+        .None => 0,
+    }
+    if record_count > std.u64.MAX - previous_lsn { return .Err(.LsnExhausted) }
+    let first_lsn = previous_lsn + 1
+    let terminal_lsn = previous_lsn + record_count
+    let wal_end = certified_end + required_bytes
+
+    sort_drafts(mut drafts)
+    let bytes = std.bytes.Bytes.with_capacity(required_bytes)
+    let image_index = 0u64
+    while image_index < drafts.len() {
+        let draft = drafts[image_index]
+        let image_lsn = first_lsn + image_index
+        let image = match storage.page_codec.encode(storage.page_codec.Page {
+            kind: draft.kind,
+            page_id: draft.page_id,
+            page_lsn: image_lsn,
+            payload: draft.payload.clone(),
+        }) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(.PageEncode { page_id: draft.page_id, error }),
+        }
+        let encoded = match storage.wal_codec.encode(storage.wal_codec.Record {
+            lsn: image_lsn,
+            transaction_id,
+            kind: .PageImage { page_id: draft.page_id, image },
+        }) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(.WalEncode { record_index: image_index, error }),
+        }
+        bytes.push_bytes(encoded)
+        image_index += 1
+    }
+
+    let encoded_commit = match storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn: terminal_lsn,
+        transaction_id,
+        kind: .Commit,
+    }) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(.WalEncode { record_index: image_count, error }),
+    }
+    bytes.push_bytes(encoded_commit)
+
+    .Ok(.Changed {
+        transaction_id,
+        first_lsn,
+        terminal_lsn,
+        wal_end,
+        transaction_bytes: bytes.into_vec(),
+    })
+}
+
+fn validate_catalog_extension(
+    previous: storage.int4_catalog.Catalog,
+    next: storage.int4_catalog.Catalog,
+) -> Result<(), Error> {
+    let previous_count = storage.int4_catalog.len(previous)
+    let next_count = storage.int4_catalog.len(next)
+    if next_count < previous_count {
+        return .Err(.CatalogDropped { relation_index: next_count })
+    }
+
+    let relation_index = 0u64
+    while relation_index < previous_count {
+        let .Some(previous_relation) = storage.int4_catalog.relation_at(previous, relation_index) else {
+            assert false
+        }
+        let .Some(next_relation) = storage.int4_catalog.relation_at(next, relation_index) else {
+            assert false
+        }
+        if previous_relation != next_relation {
+            if previous_relation.relation_oid != next_relation.relation_oid ||
+                previous_relation.heap_page_id != next_relation.heap_page_id {
+                return .Err(.RelationReassigned { relation_index })
+            }
+            return .Err(.CatalogAltered { relation_index })
+        }
+        relation_index += 1
+    }
+    .Ok(())
+}
+
+fn validate_heap_inputs(
+    catalog: storage.int4_catalog.Catalog,
+    heaps: [storage.int4_heap.Heap],
+) -> Result<(), Error> {
+    let relation_count = storage.int4_catalog.len(catalog)
+    if heaps.len() < relation_count {
+        let relation_index = heaps.len()
+        let .Some(relation) = storage.int4_catalog.relation_at(catalog, relation_index) else {
+            assert false
+        }
+        return .Err(.MissingProposedHeap { relation_index, page_id: relation.heap_page_id })
+    }
+    if heaps.len() > relation_count {
+        let heap_index = relation_count
+        return .Err(.OrphanProposedHeap {
+            heap_index,
+            relation_oid: storage.int4_heap.relation_oid(heaps[heap_index]),
+        })
+    }
+
+    let relation_index = 0u64
+    while relation_index < relation_count {
+        let .Some(relation) = storage.int4_catalog.relation_at(catalog, relation_index) else {
+            assert false
+        }
+        let found_relation_oid = storage.int4_heap.relation_oid(heaps[relation_index])
+        if found_relation_oid != relation.relation_oid {
+            return .Err(.HeapOrderMismatch {
+                relation_index,
+                page_id: relation.heap_page_id,
+                expected_relation_oid: relation.relation_oid,
+                found_relation_oid,
+            })
+        }
+        relation_index += 1
+    }
+    .Ok(())
+}
+
+fn current_payload(pages: [CurrentPage], page_id: u64) -> Option<Vec<u8>> {
+    for page in pages {
+        if page.page_id == page_id { return .Some(page.payload.clone()) }
+    }
+    .None
+}
+
+fn sort_drafts(mut drafts: Vec<ImageDraft>) {
+    let index = 0u64
+    while index < drafts.len() {
+        let lowest = index
+        let candidate = index + 1
+        while candidate < drafts.len() {
+            if drafts[candidate].page_id < drafts[lowest].page_id {
+                lowest = candidate
+            }
+            candidate += 1
+        }
+        if lowest != index { drafts.swap(index, lowest) }
+        index += 1
+    }
+}
