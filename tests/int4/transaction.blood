@@ -1,8 +1,9 @@
 namespace int4_probe.transaction
 
-enum ReplayError {
+pub enum ReplayError {
     Incomplete { offset: u64, minimum: u64 },
     TrailingInput,
+    MissingRestart,
 }
 
 /// Bounded, single-process simple-query replay. Require a terminal Terminate frame.
@@ -13,23 +14,38 @@ pub fn main() fails {
     bloodpg.session.publication.Error,
     ReplayError,
 } {
-    provide { std.sys.Host } {
-        let input = std.sys.Stdio.read_all_bytes(8192)?
-        let offset: u64 = 0
-        let session = bloodpg.session.publication.Session.new()?
-        loop {
-            match session.step(input.view_range(offset, input.len()))? {
-                .NeedMore { minimum, .. } => fail .Incomplete { offset, minimum },
-                .Reply { consumed, bytes } => {
-                    std.sys.Stdio.write_out(bytes)?
-                    offset += consumed
-                },
-                .Terminate { consumed, .. } => {
-                    if offset + consumed != input.len() { fail .TrailingInput }
+    provide { std.sys.Host } { replay(false)? }
+}
+
+pub fn replay(restart: bool) needs { std.sys.Stdio } fails {
+    std.sys.IoError,
+    std.Malformed,
+    bloodpg.session.TransactionError,
+    bloodpg.session.publication.Error,
+    ReplayError,
+} {
+    let input = std.sys.Stdio.read_all_bytes(8192)?
+    let offset: u64 = 0
+    let remaining = if restart { 2u64 } else { 0u64 }
+    let session = bloodpg.session.publication.Session.new()?
+    loop {
+        match session.step(input.view_range(offset, input.len()))? {
+            .NeedMore { minimum, .. } => fail .Incomplete { offset, minimum },
+            .Reply { consumed, bytes } => {
+                std.sys.Stdio.write_out(bytes)?
+                offset += consumed
+            },
+            .Terminate { consumed, .. } => {
+                offset += consumed
+                if remaining == 0 {
+                    if offset != input.len() { fail .TrailingInput }
                     return
-                },
-                .Rejected { error, .. } => fail error,
-            }
+                }
+                if offset == input.len() { fail .MissingRestart }
+                let _repair = session.restart([], .Complete)?
+                remaining -= 1
+            },
+            .Rejected { error, .. } => fail error,
         }
     }
 }

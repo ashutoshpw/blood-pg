@@ -60,8 +60,8 @@ uncached full command above also passed at Blood 0.0.26
 44 oracle regressions, 12 live reference fixtures, 20 transaction queries,
 3 extended exchanges, both libpq runs, 13 transaction comparator checks,
 11 client regressions, and 31 benchmark contract checks. The private
-PostgreSQL cluster was stopped and removed. The existing root script does not
-discover this new directory, so its result is separate from the 14 focused
+PostgreSQL cluster was stopped and removed. The root script at that commit did not
+discover this new directory, so its result was separate from the 14 focused
 ledger tests.
 
 The ledger uses the existing generic simple-query wire parser in
@@ -95,3 +95,20 @@ the local raw PostgreSQL simple-query decoder from tests/oracle/check; no
 external implementation, fixture, generated translation, production data,
 or endpoint is used. No repository LICENSE, COPYING, or NOTICE file was
 present in this checkout, so no project license is asserted here.
+
+## Shared simulated restart gate
+
+The current `scripts/check` runs the 15 synthetic controls, including rejection
+of both tables agreeing on the wrong state for a known outcome. It then builds
+`int4_probe.restart.main` and runs `check_simulated.py` separately. For each
+of COMMIT and ROLLBACK, one Blood process receives three simple-query streams.
+The first two Terminate frames fence the session and trigger
+`Session.restart` with clean hooks. Each restart reopens simulated files,
+applies redo, and restores an idle engine before the next pair of SELECTs.
+The final Terminate must end the input. The original 20-query candidate still
+accepts one stream only.
+
+The parent splits actual responses at ReadyForQuery and checks all seven
+operation replies and both SELECT pairs against the ledger. This exercises
+one process with in-memory files. The process-crash gate still requires
+independent OS processes, scheduled interruptions and a real file adapter.

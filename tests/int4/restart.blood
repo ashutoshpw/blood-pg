@@ -1,0 +1,12 @@
+namespace int4_probe.restart
+
+/// Test-only three streams, separated by simulated power loss after Terminate.
+pub fn main() fails {
+    std.sys.IoError,
+    std.Malformed,
+    bloodpg.session.TransactionError,
+    bloodpg.session.publication.Error,
+    int4_probe.transaction.ReplayError,
+} {
+    provide { std.sys.Host } { int4_probe.transaction.replay(true)? }
+}

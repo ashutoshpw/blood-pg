@@ -153,6 +153,18 @@ class ProcessRestartLedgerTests(unittest.TestCase):
         self.assertTrue(report.terminal_acknowledged)
         self.assertEqual(report.recovered_state, RecoveryState.UNPUBLISHED)
 
+    def test_rejects_whole_state_contradicting_known_outcome(self) -> None:
+        for outcome, wrong in (
+            (Outcome.CLEAN, RecoveryState.UNPUBLISHED),
+            (Outcome.MARKER_SYNCED_REPLY_LOST, RecoveryState.UNPUBLISHED),
+            (Outcome.PRE_MARKER, RecoveryState.PUBLISHED),
+            (Outcome.ROLLED_BACK, RecoveryState.PUBLISHED),
+        ):
+            with self.subTest(outcome=outcome):
+                run = build_run(outcome, (wrong, wrong), terminal_disconnected=True)
+                with self.assertRaisesRegex(LedgerMismatch, "expected .* recovery"):
+                    evaluate_process_run(run)
+
     def test_rejects_lost_commit_ack_for_clean_outcome(self) -> None:
         run = build_run(
             Outcome.CLEAN,

@@ -252,3 +252,12 @@ Run `BLOOD="$HOME/.blood/blood" scripts/check` for the offline path.
 Next connect the validated WAL and repair logic to one locked database
 directory and test restart under a separate process ledger. Successful
 sync returns alone establish no crash or power-loss guarantee.
+
+### M3 cross-table restart ledger
+
+At `a6ce8286591b459f8499ef021938d7b3ae16f9a9`, the 14 synthetic ledger
+controls passed separately from the 217 Blood tests. The shared gate now
+includes a fifteenth control for contradictory whole states and a separate
+[Blood replay](../tests/process_ledger/README.md#shared-simulated-restart-gate).
+The parent checks two simulated reopens after COMMIT and two after ROLLBACK.
+M3 still requires real file publication, recovery and process interruption.
