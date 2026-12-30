@@ -231,6 +231,54 @@ fn source_bytes(fixture: Fixture) -> (Vec<u8>, Vec<u8>) {
     (reopened_stable(fixture.control), reopened_stable(fixture.wal))
 }
 
+test "prepare image exactly matches applied recovery" {
+    let fixture = full_fixture()
+    let (control, wal) = source_bytes(fixture.clone())
+    let data = initialized_data(0x7c)
+    let before_volatile = volatile_bytes(data)
+    let before_stable = stable_bytes(data)
+
+    let .Ok(prepared) = storage.redo_apply.prepare(control.clone(), wal.clone()) else {
+        assert false
+    }
+    assert prepared.data_image().len() == storage.redo_apply.DATA_FILE_BYTES
+    assert prepared.certified_end() == fixture.certified_end
+    assert prepared.published_slot_count() == 3
+    assert prepared.repaired_page_count() == 2
+    assert std.bytes.eq(prepared.data_image(), fixture.expected)
+    assert std.bytes.eq(volatile_bytes(data), before_volatile)
+    assert std.bytes.eq(stable_bytes(data), before_stable)
+
+    let .Ok(recovery) = storage.redo_apply.recover(
+        control,
+        wal,
+        mut data,
+        [],
+        .Complete,
+    ) else { assert false }
+    assert recovery.certified_end == prepared.certified_end()
+    assert recovery.published_slot_count == prepared.published_slot_count()
+    assert recovery.repaired_page_count == prepared.repaired_page_count()
+    assert data.power_loss_reopen().is_ok()
+    assert std.bytes.eq(stable_bytes(data), prepared.data_image())
+}
+
+test "prepare excludes aborted and stale-tail images and zeroes unused pages" {
+    let fixture = full_fixture()
+    let (control, wal) = source_bytes(fixture.clone())
+    let .Ok(prepared) = storage.redo_apply.prepare(control, wal) else { assert false }
+
+    assert std.bytes.eq(prepared.data_image(), fixture.expected)
+    let .Ok(heap_page) = storage.page_codec.decode(page_bytes(prepared.data_image(), 1), 1) else {
+        assert false
+    }
+    // The abort at LSN 6 and unpublished commit at LSN 8 are both excluded.
+    assert heap_page.page_lsn == 4
+    for page_id in 2..16 {
+        for byte in page_bytes(prepared.data_image(), page_id) { assert byte == 0 }
+    }
+}
+
 test "validated publication repairs the full derived file and ignores abort and suffix" {
     let fixture = full_fixture()
     let (control, wal) = source_bytes(fixture.clone())
@@ -388,6 +436,10 @@ test "bad control, required WAL, and required page bytes are rejected before wri
     bad_control.push_bytes(control)
     bad_control.set(0, 0)
     let bad_control = bad_control.into_vec()
+    let .Err(.ControlValidation { .. }) = storage.redo_apply.prepare(
+        bad_control.clone(),
+        wal.clone(),
+    ) else { assert false }
     assert storage.redo_apply.recover(
         bad_control,
         wal.clone(),
@@ -402,6 +454,10 @@ test "bad control, required WAL, and required page bytes are rejected before wri
     bad_wal.push_bytes(wal)
     bad_wal.set(40, bad_wal.view_of()[40] ^ 1)
     let bad_wal = bad_wal.into_vec()
+    let .Err(.ControlValidation { .. }) = storage.redo_apply.prepare(
+        control.clone(),
+        bad_wal.clone(),
+    ) else { assert false }
     assert storage.redo_apply.recover(
         control,
         bad_wal,
@@ -417,6 +473,10 @@ test "bad control, required WAL, and required page bytes are rejected before wri
         assert false
     }
     assert storage.redo_plan.build(validated.scan).is_err()
+    let .Err(.RedoPlanning { .. }) = storage.redo_apply.prepare(
+        bad_page_control.clone(),
+        bad_page_wal.clone(),
+    ) else { assert false }
     assert storage.redo_apply.recover(
         bad_page_control,
         bad_page_wal,
