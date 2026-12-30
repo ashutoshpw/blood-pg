@@ -48,13 +48,28 @@ copied. Decoder implementation and test vectors are original BloodPG code.
 
 Evidence captured on 2026-12-30 with Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`):
 
-- From this directory, `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test` passed all 10 tests
-  (10 executed, 0 failed, 0 skipped, 0 refused).
+- From this directory, `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test` and the same command
+  with `--release` each passed all 12 tests (12 executed, 0 failed, 0 skipped, 0 refused).
 - From the repository root, `BLOOD="$HOME/.blood/blood" scripts/check` passed. It checked this
   package and reported the SQL, storage, oracle and benchmark slices as planned only.
 - `blood map --sig std/bytes.blood` and the package map confirmed the standard byte helpers and
   decoder signatures used here.
 
-The decoder has no differential server transcript yet. It preserves duplicate parameters in input
-order; interpretation of duplicate settings, database defaulting, encoding validation and SSL
-transport policy remain adapter or session contracts.
+No differential startup transcript artifact is retained yet. The decoder preserves duplicate
+parameters in input order; interpretation of duplicate settings, database defaulting, encoding
+validation and SSL transport policy remain adapter or session contracts.
+
+### Intentional M1 compatibility differences
+
+These are intentional exclusions from the M1 PostgreSQL 18.6 compatibility scope pending M2. The
+decoder keeps two strict checks even though a private Unix socket review observed looser behavior:
+
+- **SSLRequest length:** expected in M1 is exactly 8 bytes; a 9-byte request containing code
+  `80877103` and `x` returns `InvalidSslRequestLength`. The PG 18.6 observation was a one-byte `N`
+  response to that 9-byte request.
+- **Startup terminator:** expected in M1 is a final NUL after the parameter pairs. The packet
+  `user\0alice\0database\0appdb\0x` has both value NULs but no final packet NUL, so M1 returns
+  `MissingStringTerminator`. The PG 18.6 observation was that this packet reached `AuthenticationOk`.
+
+Both observed differences are recorded from the review's private-socket run and were not reproduced
+independently in this worktree. Regression vectors preserve the strict M1 behavior.

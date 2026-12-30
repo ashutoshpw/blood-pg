@@ -36,6 +36,24 @@ test "decodes protocol 3.0 parameter vectors as raw bytes" {
     }
 }
 
+test "decodes independent literal protocol 3.0 and SSLRequest vectors" {
+    let startup: [u8; 20] = b"\x00\x00\x00\x14\x00\x03\x00\x00user\x00alice\x00\x00"
+    assert match bloodpg.wire.decode(startup) {
+        .Message { consumed, message: .Startup { parameters } } =>
+            consumed == 20
+                && parameters.len() == 1
+                && bytes_equal(parameters[0].name, b"user")
+                && bytes_equal(parameters[0].value, b"alice")
+        _ => false,
+    }
+
+    let ssl: [u8; 8] = b"\x00\x00\x00\x08\x04\xd2\x16\x2f"
+    assert match bloodpg.wire.decode(ssl) {
+        .Message { consumed, message: .SslRequest } => consumed == 8
+        _ => false,
+    }
+}
+
 test "requests more bytes at every valid startup packet split" {
     let packet = raw_packet(bloodpg.wire.PROTOCOL_3_0, b"user\x00alice\x00\x00")
     for split in 0..packet.len() {
@@ -198,6 +216,22 @@ test "requires a non-empty user parameter, including after duplicates" {
     let duplicate = raw_packet(bloodpg.wire.PROTOCOL_3_0, b"user\x00alice\x00user\x00\x00\x00")
     assert match bloodpg.wire.decode(duplicate) {
         .Error { error: .MissingUser } => true
+        _ => false,
+    }
+}
+
+test "rejects a trailing byte after valid pairs without the final packet terminator" {
+    let packet = raw_packet(
+        bloodpg.wire.PROTOCOL_3_0,
+        b"user\x00alice\x00database\x00appdb\x00x",
+    )
+    assert match bloodpg.wire.decode(packet) {
+        .Error {
+            error: .InvalidLayout {
+                issue: .MissingStringTerminator,
+                ..,
+            },
+        } => true
         _ => false,
     }
 }
