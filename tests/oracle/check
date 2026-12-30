@@ -42,6 +42,28 @@ ERROR_FIELD_NAMES = {
     "L": "line",
     "R": "routine",
 }
+BOUNDED_SESSION_ID = "simple-query-int4-and-syntax-recovery"
+BOUNDED_SESSION_CASE_IDS = [
+    "int4-minimum",
+    "int4-maximum",
+    "int4-zero",
+    "int4-positive-sign-whitespace",
+    "int4-negative-sign-whitespace",
+    "incomplete-unary-sign-before-semicolon",
+    "successful-query-after-semicolon-error",
+    "incomplete-unary-sign-at-eof",
+    "successful-query-after-eof-error",
+]
+BOUNDED_RECOVERY_PAIRS = [
+    {
+        "error_case_id": "incomplete-unary-sign-before-semicolon",
+        "success_case_id": "successful-query-after-semicolon-error",
+    },
+    {
+        "error_case_id": "incomplete-unary-sign-at-eof",
+        "success_case_id": "successful-query-after-eof-error",
+    },
+]
 
 
 class OracleError(Exception):
@@ -50,6 +72,33 @@ class OracleError(Exception):
 
 def fail(message: str) -> None:
     raise OracleError(message)
+
+
+def validate_bounded_simple_query_session(cases: list[dict[str, Any]], session: Any) -> None:
+    if not isinstance(session, dict) or set(session) != {"id", "case_ids", "recovery_pairs"}:
+        fail("fixtures must describe the bounded same-session simple-query sequence")
+    if session["id"] != BOUNDED_SESSION_ID:
+        fail(f"bounded simple-query session id must be {BOUNDED_SESSION_ID!r}")
+    sequence_ids = session["case_ids"]
+    if sequence_ids != BOUNDED_SESSION_CASE_IDS:
+        fail("bounded simple-query session case_ids do not match the required ordered int4 cases")
+    case_order = [case["id"] for case in cases]
+    if any(identifier not in case_order for identifier in sequence_ids):
+        fail("bounded simple-query session case_ids must be fixture ids")
+    start = case_order.index(sequence_ids[0])
+    if case_order[start : start + len(sequence_ids)] != sequence_ids:
+        fail("bounded simple-query session case_ids must be contiguous and in fixture order")
+    recovery_pairs = session["recovery_pairs"]
+    if recovery_pairs != BOUNDED_RECOVERY_PAIRS:
+        fail("bounded simple-query session must retain both distinct, ordered syntax-error recovery pairs")
+    cases_by_id = {case["id"]: case for case in cases}
+    for pair in recovery_pairs:
+        error_case = cases_by_id[pair["error_case_id"]]
+        success_case = cases_by_id[pair["success_case_id"]]
+        if error_case["kind"] != "negative" or error_case["expected"]["protocol"]["ready_status"] != "I":
+            fail(f"recovery case {pair['error_case_id']} must be a negative response ending idle")
+        if success_case["kind"] != "positive" or success_case["expected"]["protocol"]["ready_status"] != "I":
+            fail(f"recovery follow-up {pair['success_case_id']} must be a positive response ending idle")
 
 
 def read_fixtures() -> dict[str, Any]:
@@ -149,41 +198,7 @@ def read_fixtures() -> dict[str, Any]:
     if kinds != {"positive", "negative"}:
         fail("fixtures must include both positive and negative cases")
 
-    bounded_session = fixtures.get("bounded_simple_query_session")
-    if not isinstance(bounded_session, dict) or set(bounded_session) != {"id", "case_ids", "recovery_pairs"}:
-        fail("fixtures must describe the bounded same-session simple-query sequence")
-    if not isinstance(bounded_session["id"], str) or not bounded_session["id"]:
-        fail("bounded simple-query session needs a non-empty id")
-    sequence_ids = bounded_session["case_ids"]
-    case_order = [case["id"] for case in cases]
-    if (
-        not isinstance(sequence_ids, list)
-        or not sequence_ids
-        or any(not isinstance(identifier, str) for identifier in sequence_ids)
-        or len(set(sequence_ids)) != len(sequence_ids)
-        or any(identifier not in case_order for identifier in sequence_ids)
-    ):
-        fail("bounded simple-query session case_ids must be unique fixture ids")
-    start = case_order.index(sequence_ids[0])
-    if case_order[start : start + len(sequence_ids)] != sequence_ids:
-        fail("bounded simple-query session case_ids must be contiguous and in fixture order")
-    recovery_pairs = bounded_session["recovery_pairs"]
-    if not isinstance(recovery_pairs, list) or len(recovery_pairs) != 2:
-        fail("bounded simple-query session must record both syntax-error recovery pairs")
-    for pair in recovery_pairs:
-        if not isinstance(pair, dict) or set(pair) != {"error_case_id", "success_case_id"}:
-            fail("each recovery pair must identify one error case and its successful follow-up")
-        error_id, success_id = pair["error_case_id"], pair["success_case_id"]
-        if error_id not in sequence_ids or success_id not in sequence_ids:
-            fail("recovery pair cases must belong to the bounded simple-query session")
-        if sequence_ids.index(success_id) != sequence_ids.index(error_id) + 1:
-            fail("each successful recovery case must immediately follow its syntax error")
-        error_case = next(case for case in cases if case["id"] == error_id)
-        success_case = next(case for case in cases if case["id"] == success_id)
-        if error_case["kind"] != "negative" or error_case["expected"]["protocol"]["ready_status"] != "I":
-            fail(f"recovery case {error_id} must be a negative response ending idle")
-        if success_case["kind"] != "positive" or success_case["expected"]["protocol"]["ready_status"] != "I":
-            fail(f"recovery follow-up {success_id} must be a positive response ending idle")
+    validate_bounded_simple_query_session(cases, fixtures.get("bounded_simple_query_session"))
     return fixtures
 
 
@@ -599,20 +614,8 @@ class ProtocolRegressionTests(unittest.TestCase):
 
     def test_bounded_session_keeps_each_recovery_query_immediately_after_error(self) -> None:
         session = self.fixtures["bounded_simple_query_session"]
-        self.assertEqual(
-            session["case_ids"],
-            [
-                "int4-minimum",
-                "int4-maximum",
-                "int4-zero",
-                "int4-positive-sign-whitespace",
-                "int4-negative-sign-whitespace",
-                "incomplete-unary-sign-before-semicolon",
-                "successful-query-after-semicolon-error",
-                "incomplete-unary-sign-at-eof",
-                "successful-query-after-eof-error",
-            ],
-        )
+        self.assertEqual(session["case_ids"], BOUNDED_SESSION_CASE_IDS)
+        self.assertEqual(session["recovery_pairs"], BOUNDED_RECOVERY_PAIRS)
         for pair in session["recovery_pairs"]:
             error = self.case(pair["error_case_id"])["expected"]
             success = self.case(pair["success_case_id"])["expected"]
@@ -623,23 +626,41 @@ class ProtocolRegressionTests(unittest.TestCase):
             self.assertEqual(success["descriptor"][0]["type_oid"], 23)
             self.assertEqual(len(success["rows"]), 1)
 
+    def test_duplicate_recovery_pair_is_rejected(self) -> None:
+        session = self.fixtures["bounded_simple_query_session"]
+        duplicated = dict(session)
+        duplicated["recovery_pairs"] = [session["recovery_pairs"][0], session["recovery_pairs"][0]]
+        with self.assertRaises(OracleError):
+            validate_bounded_simple_query_session(self.fixtures["cases"], duplicated)
+
     def test_bounded_single_int4_cases_match_required_values(self) -> None:
         expected_cases = {
-            "int4-minimum": ("SELECT '-2147483648'::int4 AS value", "-2147483648"),
-            "int4-maximum": ("SELECT 2147483647::int4 AS value", "2147483647"),
-            "int4-zero": ("SELECT 0::int4 AS value", "0"),
-            "int4-positive-sign-whitespace": ("SELECT +   17::int4 AS value", "17"),
-            "int4-negative-sign-whitespace": ("SELECT -   17::int4 AS value", "-17"),
-            "successful-query-after-semicolon-error": ("SELECT 41::int4 AS value", "41"),
-            "successful-query-after-eof-error": ("SELECT 42::int4 AS value", "42"),
+            "int4-minimum": ("SELECT -2147483648", "-2147483648"),
+            "int4-maximum": ("SELECT 2147483647", "2147483647"),
+            "int4-zero": ("SELECT 0", "0"),
+            "int4-positive-sign-whitespace": ("SELECT +   17", "17"),
+            "int4-negative-sign-whitespace": ("SELECT -   17", "-17"),
+            "successful-query-after-semicolon-error": ("SELECT 41", "41"),
+            "successful-query-after-eof-error": ("SELECT 42", "42"),
         }
+        expected_descriptor = [
+            {
+                "name": "?column?",
+                "table_oid": 0,
+                "attribute_number": 0,
+                "type_oid": 23,
+                "type_size": 4,
+                "type_modifier": -1,
+                "format_code": 0,
+            }
+        ]
         for identifier, (sql, value) in expected_cases.items():
             case = self.case(identifier)
             expected = case["expected"]
             self.assertEqual(case["sql"], sql)
             self.assertEqual(expected["command"], "SELECT 1")
             self.assertIsNone(expected["error"])
-            self.assertEqual(expected["descriptor"][0]["type_oid"], 23)
+            self.assertEqual(expected["descriptor"], expected_descriptor)
             self.assertEqual(expected["rows"], [[value]])
             self.assertEqual(expected["protocol"]["message_kinds"], ["T", "D", "C", "Z"])
 
