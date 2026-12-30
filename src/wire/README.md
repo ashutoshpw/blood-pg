@@ -73,3 +73,64 @@ decoder keeps two strict checks even though a private Unix socket review observe
 
 Both observed differences are recorded from the review's private-socket run and were not reproduced
 independently in this worktree. Regression vectors preserve the strict M1 behavior.
+
+## M2 response encoders
+
+The package now also emits five PostgreSQL protocol 3.0 backend response forms without transport
+or session behavior:
+
+- `encode_int4_row_description` writes one UTF-8 text-format int4 field (OID 23, width 4, typmod
+  -1, expression relation and attribute zero). The name must contain 1 to 63 UTF-8 bytes and no
+  NUL.
+- `encode_int4_data_row` writes one non-NULL int4 as decimal text. Its `i32` input bounds the
+  value to the supported type.
+- `encode_single_row_select_complete` writes `SELECT 1`.
+- `encode_ready_for_query` writes the `I`, `T`, or `E` transaction status.
+- `encode_syntax_error` writes severity `ERROR`, SQLSTATE `42601`, a non-empty UTF-8 message of
+  at most 1,024 bytes, and an optional one-based character position. A present position must be
+  from 1 through 4,294,967,295. Embedded NUL, malformed UTF-8, empty values, and over-limit inputs
+  return typed errors before a frame is built.
+
+Every backend frame writes its length from the finished bounded payload. Row descriptions and
+diagnostic messages use UTF-8 only; client encoding negotiation is outside this package. The
+syntax encoder omits optional PostgreSQL `F`, `L`, and `R` source fields because those identify a
+particular backend build. It also does not accept detail or hint fields. The caller must provide
+the SQL diagnostic and character position, select the correct ReadyForQuery state, and order
+ErrorResponse and ReadyForQuery. There is no parser, query loop, transaction state machine, socket,
+authentication, binary format, NULL DataRow, or extended-query support here.
+
+### PostgreSQL 18.6 reference evidence
+
+Captured on 2026-12-30 from `/tmp/bpg-ref/pg/bin` in a disposable UTF-8 cluster under
+`/tmp/bloodpg-m2-wire.WhGvNG`; `listen_addresses` was empty and the client used only a private Unix
+socket. A small Python standard-library client sent protocol 3.0 startup and simple Query messages.
+The source protocol layouts were also checked in
+`/tmp/bpg-ref/postgresql-18.6/doc/src/sgml/protocol.sgml`. The PostgreSQL source release is covered
+by the PostgreSQL License. No PostgreSQL or pgrust implementation code, fixtures, or generated
+translations were copied; the test vectors below were written as independent literals.
+
+Observed complete messages for `SELECT -2147483648` were:
+
+```text
+T 540000002100013f636f6c756d6e3f00000000000000000000170004ffffffff0000
+D 440000001500010000000b2d32313437343833363438
+C 430000000d53454c454354203100
+Z 5a0000000549
+```
+
+`SELECT 2147483647` returned `D 440000001400010000000a32313437343833363437`. Both descriptor frames
+reported int4 OID 23, four-byte width, typmod -1, and text format. `SELECT 42 AS "é"` returned a
+RowDescription whose field name bytes were `c3a9`, confirming the UTF-8 name encoding.
+
+For `SELECT +`, PostgreSQL returned SQLSTATE `42601`, message `syntax error at end of input`,
+position 9, then idle ReadyForQuery. Its ErrorResponse also contained `F=scan.l`, `L=1228`, and
+`R=scanner_yyerror`; the encoder deliberately emits only the stable required fields. For
+`SELECT 'é' +`, PostgreSQL reported position 13. The query has 12 Unicode characters and 13 UTF-8
+bytes, so this confirms that the protocol position is a character index. The test vectors pin
+required ErrorResponse fields, UTF-8 message bytes, omitted positions, position 9, position 3, and
+the maximum accepted position.
+
+On 2026-12-30 with Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`), package check passed and
+all 17 package tests passed uncached in both normal and release modes. The repository
+`scripts/check` also passed with `BLOOD="$HOME/.blood/blood"` and
+`PG_BIN=/tmp/bpg-ref/pg/bin`.

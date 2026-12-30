@@ -41,6 +41,161 @@ pub enum DecodeResult {
     Error { error: DecodeError }
 }
 
+/// PostgreSQL's maximum identifier length in a UTF-8 database, excluding its NUL terminator.
+pub const MAX_INT4_COLUMN_NAME_BYTES: u64 = 63
+/// The encoder accepts short syntax diagnostics only, keeping every frame explicitly bounded.
+pub const MAX_SYNTAX_ERROR_MESSAGE_BYTES: u64 = 1_024
+
+pub enum TransactionStatus {
+    Idle
+    InTransaction
+    Failed
+}
+
+/// Input for the SQLSTATE 42601 ErrorResponse subset used for syntax diagnostics.
+/// `position` is a one-based character index in the original query, not a byte offset.
+pub struct SyntaxError {
+    pub message: Vec<u8>
+    pub position: Option<u32>
+}
+
+pub enum EncodeError {
+    EmptyColumnName
+    ColumnNameTooLong { length: u64 }
+    ColumnNameContainsNul
+    InvalidColumnNameUtf8
+    EmptySyntaxMessage
+    SyntaxMessageTooLong { length: u64 }
+    SyntaxMessageContainsNul
+    InvalidSyntaxMessageUtf8
+    ZeroErrorPosition
+}
+
+fn new_backend_frame(tag: u8, capacity: u64) -> std.bytes.Bytes {
+    let frame = std.bytes.Bytes.with_capacity(capacity)
+    frame.push_byte(tag)
+    frame.push_u32_be(0)
+    frame
+}
+
+fn finish_backend_frame(mut frame: std.bytes.Bytes) -> Vec<u8> {
+    // The protocol length includes the four-byte length word, but not the tag byte.
+    frame.put_u32_be(1, (frame.len() - 1).to_u32())
+    let result = frame.into_vec()
+    frame = std.bytes.Bytes.new()
+    result
+}
+
+/// Encode a one-field text-format int4 RowDescription with an unbound expression name.
+///
+/// PostgreSQL UTF-8 identifiers are limited to 63 bytes. Names must be non-empty, valid UTF-8,
+/// and cannot contain the C-string terminator.
+pub fn encode_int4_row_description(column_name: [u8]) -> Result<Vec<u8>, EncodeError> {
+    if column_name.is_empty() {
+        return .Err(.EmptyColumnName)
+    }
+    if column_name.len() > MAX_INT4_COLUMN_NAME_BYTES {
+        return .Err(.ColumnNameTooLong { length: column_name.len() })
+    }
+    if std.bytes.count_byte(column_name, 0) > 0 {
+        return .Err(.ColumnNameContainsNul)
+    }
+    if !std.bytes.is_valid_utf8(column_name) {
+        return .Err(.InvalidColumnNameUtf8)
+    }
+
+    let frame = new_backend_frame('T', column_name.len() + 26)
+    frame.push_u16_be(1)
+    frame.push_bytes(column_name)
+    frame.push_byte(0)
+    frame.push_u32_be(0) // expression has no source relation
+    frame.push_u16_be(0) // expression has no source attribute
+    frame.push_u32_be(23) // int4 OID
+    frame.push_u16_be(4) // int4 width
+    frame.push_u32_be(4_294_967_295) // type modifier -1
+    frame.push_u16_be(0) // text format
+    .Ok(finish_backend_frame(mut frame))
+}
+
+/// Encode one non-NULL int4 DataRow value in PostgreSQL text format.
+pub fn encode_int4_data_row(value: i32) -> Vec<u8> {
+    let value_bytes = std.bytes.Bytes.with_capacity(11)
+    value_bytes.push_i64(value.to_i64())
+    let value_bytes = value_bytes.into_vec()
+
+    let frame = new_backend_frame('D', value_bytes.len() + 11)
+    frame.push_u16_be(1)
+    frame.push_u32_be(value_bytes.len().to_u32())
+    frame.push_bytes(value_bytes)
+    finish_backend_frame(mut frame)
+}
+
+/// Encode the command tag for the one-row SELECT implemented by this bounded slice.
+pub fn encode_single_row_select_complete() -> Vec<u8> {
+    let frame = new_backend_frame('C', 14)
+    frame.push_str("SELECT 1")
+    frame.push_byte(0)
+    finish_backend_frame(mut frame)
+}
+
+/// Encode ReadyForQuery for idle, active, or failed transaction state.
+pub fn encode_ready_for_query(status: TransactionStatus) -> Vec<u8> {
+    let frame = new_backend_frame('Z', 6)
+    frame.push_byte(match status {
+        .Idle => 'I',
+        .InTransaction => 'T',
+        .Failed => 'E',
+    })
+    finish_backend_frame(mut frame)
+}
+
+/// Encode the required fields of a PostgreSQL syntax ErrorResponse.
+///
+/// Severity is ERROR, SQLSTATE is 42601, and the optional position is a one-based character
+/// position supplied by the caller. PostgreSQL-specific file, line, and routine fields are not
+/// included, since those identify a particular backend build rather than the SQL diagnostic.
+pub fn encode_syntax_error(error: SyntaxError) -> Result<Vec<u8>, EncodeError> {
+    if error.message.is_empty() {
+        return .Err(.EmptySyntaxMessage)
+    }
+    if error.message.len() > MAX_SYNTAX_ERROR_MESSAGE_BYTES {
+        return .Err(.SyntaxMessageTooLong { length: error.message.len() })
+    }
+    if std.bytes.count_byte(error.message, 0) > 0 {
+        return .Err(.SyntaxMessageContainsNul)
+    }
+    if !std.bytes.is_valid_utf8(error.message) {
+        return .Err(.InvalidSyntaxMessageUtf8)
+    }
+    if error.position is .Some(0) {
+        return .Err(.ZeroErrorPosition)
+    }
+
+    let frame = new_backend_frame('E', MAX_SYNTAX_ERROR_MESSAGE_BYTES + 41)
+    frame.push_byte('S')
+    frame.push_str("ERROR")
+    frame.push_byte(0)
+    frame.push_byte('V')
+    frame.push_str("ERROR")
+    frame.push_byte(0)
+    frame.push_byte('C')
+    frame.push_str("42601")
+    frame.push_byte(0)
+    frame.push_byte('M')
+    frame.push_bytes(error.message)
+    frame.push_byte(0)
+    match error.position {
+        .Some(position) => {
+            frame.push_byte('P')
+            frame.push_i64(position.to_i64())
+            frame.push_byte(0)
+        },
+        .None => {},
+    }
+    frame.push_byte(0)
+    .Ok(finish_backend_frame(mut frame))
+}
+
 fn read_u32_be(bytes: [u8], at: u64) -> u32 {
     (bytes[at].to_u32() << 24)
         | (bytes[at + 1].to_u32() << 16)
