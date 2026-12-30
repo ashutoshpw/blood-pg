@@ -53,9 +53,9 @@ The short-positive-write loop retries from the next positional offset. The
 runtime check does not inject a short positive write count.
 
 The full uncached storage normal and release suites each passed 217/217 tests.
-The repository `scripts/check` command with PostgreSQL 18.6 also completed
-successfully. It does not include this new runner, which remains a separate
-focused command so the shared gate files stay outside this task's ownership.
+At the time of this run, the lifecycle probe ran separately from the passing
+PostgreSQL 18.6 `scripts/check` run. On Linux, `scripts/check` now includes
+this probe alongside the [publication and repair probes](../../docs/testing.md#linux-file-adapters).
 
 ## Limits
 
