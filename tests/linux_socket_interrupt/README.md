@@ -86,6 +86,5 @@ Environment: Linux 5.15.0-198-generic x86-64, Python 3.14.5, and Blood 0.0.26
 | `python3 tests/linux_socket_interrupt/check.py "$build_dir/probe"` | Passed both connected direct-child SIGKILL cases, the exact COMMIT reply check, unchanged certified files and data after the uncommitted update, and two byte-identical `99` reads after dirty-data repair. |
 | `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check` | Passed the uncached shared suite. `PG_BIN` was unset, so live PostgreSQL checks were not run. |
 
-The focused controller is standalone and is not added to the shared gate by
-this slice. The shared `scripts/check` run therefore verifies the existing
-gate on this base, while the first three rows verify this new check separately.
+On Linux, `scripts/check` now runs the unit tests and the connected
+interruption scenario using the same binary as the socketpair smoke test.

@@ -1,6 +1,6 @@
 # Linux DELETE persistence regression
 
-This owner-slice check runs the unmodified `int4_probe.linux.main` executable
+This check runs the unmodified `int4_probe.linux.main` executable
 against private Linux roots and compares every simple Query response with a
 private PostgreSQL 18.6 database. It covers duplicate matching rows, an explicit
 committed delete, `DELETE 0`, a rolled-back delete, a committed delete to empty,
@@ -37,7 +37,7 @@ Offline regressions require only Python 3.10+ standard library:
 python3 -m unittest discover -s tests/linux_delete
 ```
 
-The owner-slice records successful and failed raw session replies under the
+The controller records successful and failed raw session replies under the
 ignored `tests/linux_delete/evidence/` directory. The parent and run directories
 are mode `0700`; JSON files are mode `0600`. Set
 `BLOOD_LINUX_DELETE_EVIDENCE_DIR` to use another absolute private directory.
@@ -108,7 +108,7 @@ ran:
 PG_BIN=/tmp/bpg-ref/pg/bin python3 tests/linux_delete/check.py /tmp/bpg-linux-delete-final.gauBxX/probe
 ```
 
-All 10 owner-slice offline regressions passed with:
+All 10 offline regressions passed with:
 
 ```sh
 python3 -m unittest discover -s tests/linux_delete -v
@@ -124,9 +124,9 @@ BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 \
 It passed all 222 Blood tests, 44 oracle regressions, 12 live simple fixtures,
 20 live transaction-query responses, three extended exchanges, the existing
 Linux process/history/corruption/capacity/interruption/contention/recovery
-checks, and 31 benchmark contract tests. The repository script does not invoke
-this owner-slice controller; its focused and offline commands above ran
-separately.
+checks, and 31 benchmark contract tests. This run predates shared integration.
+On Linux, `scripts/check` now runs the offline tests and adds the live
+comparison when `PG_BIN` is set.
 
 An initial controller attempt incorrectly expected a clean reopen to preserve
 derived data bytes. Reopen can replay newly committed WAL into that file, so
