@@ -1,0 +1,166 @@
+namespace storage.wal_crash_tests
+
+// Test-only schedule. Each transaction writes one distinct page and a terminal
+// record. The client ledger lives outside the file and never drives decoding.
+const IMAGE: u64 = storage.wal_codec.PAGE_IMAGE_RECORD_BYTES.to_u64()
+const PAIR: u64 = IMAGE + storage.wal_codec.TERMINAL_RECORD_BYTES.to_u64()
+
+fn append_pair(mut file: storage.fault_file.File, tx: u64, value: u8, commit: bool) {
+    let image = Vec.filled<u8>(storage.wal_codec.PAGE_IMAGE_BYTES, value)
+    let .Ok(page) = storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn: tx * 2 - 1, transaction_id: tx, kind: .PageImage { page_id: tx, image },
+    }) else { assert false }
+    let kind = if commit { storage.wal_codec.RecordKind.Commit } else { storage.wal_codec.RecordKind.Abort }
+    let .Ok(end) = storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn: tx * 2, transaction_id: tx, kind,
+    }) else { assert false }
+    assert file.append(page, .Complete) == .Ok(IMAGE)
+    assert file.append(end, .Complete) == .Ok(PAIR - IMAGE)
+}
+
+fn acknowledge(mut file: storage.fault_file.File, mut ledger: Vec<u8>, value: u8) {
+    assert file.sync().is_ok()
+    ledger.push(value)
+}
+
+// Inspect a pair in isolation, including the complete image bytes. Never
+// publish an image from an incomplete transaction or skip an invalid record.
+@derive(Eq)
+enum Outcome {
+    Incomplete
+    Invalid
+    Aborted
+    Committed { value: u8 }
+}
+
+fn inspect_pair(input: [u8], tx: u64) -> Outcome {
+    let page = match storage.wal_codec.decode_one(input) {
+        .Err(_) => return .Invalid,
+        .Ok(.NeedMore { .. }) => return .Incomplete,
+        .Ok(.Record { consumed, record }) => {
+            if consumed != IMAGE { return .Invalid }
+            record
+        },
+    }
+    if page.transaction_id != tx || page.lsn != tx * 2 - 1 { return .Invalid }
+    let .PageImage { page_id, image } = page.kind else { return .Invalid }
+    if page_id != tx || image.len() != storage.wal_codec.PAGE_IMAGE_BYTES { return .Invalid }
+    let value = image[0]
+    for byte in image { if byte != value { return .Invalid } }
+
+    match storage.wal_codec.decode_one(input[IMAGE..]) {
+        .Err(_) => .Invalid,
+        .Ok(.NeedMore { .. }) => .Incomplete,
+        .Ok(.Record { consumed, record }) => {
+            if consumed != PAIR - IMAGE || record.transaction_id != tx || record.lsn != tx * 2 {
+                return .Invalid
+            }
+            match record.kind {
+                .Commit => .Committed { value },
+                .Abort => .Aborted,
+                _ => .Invalid,
+            }
+        },
+    }
+}
+
+fn check_restart(mut file: storage.fault_file.File, ledger: [u8], second: Outcome) {
+    assert ledger.len() == 1 || ledger.len() == 2
+    for _ in 0..2 {
+        assert file.power_loss_reopen().is_ok()
+        let .Ok(bytes) = file.read_at(0, file.capacity()) else { assert false }
+        assert bytes.len() >= PAIR * ledger.len()
+        assert bytes.len() <= PAIR * 2
+        for index in 0..ledger.len() {
+            assert inspect_pair(bytes[index * PAIR..], index + 1) == .Committed { value: ledger[index] }
+        }
+        assert inspect_pair(bytes[PAIR..], 2) == second
+    }
+}
+
+fn prepared_file(mut ledger: Vec<u8>, commit: bool) -> storage.fault_file.File {
+    let .Ok(file) = storage.fault_file.File.new(storage.fault_file.MIN_CAPACITY) else { assert false }
+    append_pair(mut file, 1, 17, true)
+    acknowledge(mut file, mut ledger, 17)
+    append_pair(mut file, 2, 42, commit)
+    file
+}
+
+test "failed sync preserves the acknowledged pair at image and terminal cuts" {
+    let cuts = [0u64, 1, 7, 8, 12, 20, 28, 36, 512, 2048, 4096, IMAGE - 4, IMAGE - 1]
+    for cut in cuts { failed_prefix(cut) }
+    for cut in IMAGE..=PAIR { failed_prefix(cut) }
+}
+
+fn failed_prefix(cut: u64) {
+    let ledger: Vec<u8> = []
+    let file = prepared_file(mut ledger, true)
+    let ranges = [storage.fault_file.ByteRange { offset: PAIR, length: cut }]
+    let .Err(.Eio) = file.fail_sync(ranges) else { assert false }
+    assert file.is_fenced()
+    assert file.stable_len() == PAIR + cut
+    let expected = if cut == PAIR { Outcome.Committed { value: 42 } } else { Outcome.Incomplete }
+    check_restart(mut file, ledger, expected)
+}
+
+test "terminal writeback before image is invalid even with an intact commit record" {
+    let ledger: Vec<u8> = []
+    let file = prepared_file(mut ledger, true)
+    assert file.persist_range(PAIR + IMAGE, PAIR - IMAGE).is_ok()
+    assert file.persist_range(PAIR, 512).is_ok()
+
+    // Pair inspection stops at the torn image. Verify the later commit independently.
+    assert file.power_loss_reopen().is_ok()
+    let .Ok(tail) = file.read_at(PAIR + IMAGE, PAIR - IMAGE) else { assert false }
+    let .Ok(.Record { consumed, record }) = storage.wal_codec.decode_one(tail) else { assert false }
+    assert consumed == PAIR - IMAGE
+    assert record.transaction_id == 2
+    assert record.lsn == 4
+    assert record.kind == .Commit
+    let .Ok(page) = file.read_at(PAIR, IMAGE) else { assert false }
+    let .Err(.ChecksumMismatch { .. }) = storage.wal_codec.decode_one(page) else { assert false }
+    check_restart(mut file, ledger, .Invalid)
+}
+
+test "successful sync preserves both commits or one commit followed by abort" {
+    for commit in [true, false] {
+        let ledger: Vec<u8> = []
+        let file = prepared_file(mut ledger, commit)
+        if commit {
+            acknowledge(mut file, mut ledger, 42)
+            check_restart(mut file, ledger, .Committed { value: 42 })
+        } else {
+            assert file.sync().is_ok()
+            check_restart(mut file, ledger, .Aborted)
+        }
+    }
+}
+
+test "crash before acknowledgment may retain a complete synced transaction" {
+    for synced in [true, false] {
+        let ledger: Vec<u8> = []
+        let file = prepared_file(mut ledger, true)
+        if synced {
+            assert file.sync().is_ok()
+            check_restart(mut file, ledger, .Committed { value: 42 })
+        } else {
+            assert file.stable_len() == PAIR
+            check_restart(mut file, ledger, .Incomplete)
+        }
+    }
+}
+
+test "checksummed terminal with wrong transaction or sequence cannot complete the image" {
+    for wrong_tx in [true, false] {
+        let ledger: Vec<u8> = []
+        let file = prepared_file(mut ledger, true)
+        let .Ok(other) = storage.wal_codec.encode(storage.wal_codec.Record {
+            lsn: if wrong_tx { 4 } else { 5 },
+            transaction_id: if wrong_tx { 3 } else { 2 },
+            kind: .Commit,
+        }) else { assert false }
+        assert file.write_at(PAIR + IMAGE, other, .Complete) == .Ok(PAIR - IMAGE)
+        assert file.sync().is_ok()
+        check_restart(mut file, ledger, .Invalid)
+    }
+}

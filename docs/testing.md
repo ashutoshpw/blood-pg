@@ -95,3 +95,27 @@ Check the int4 descriptor, values, tags, error fields, absence of notices and id
 status after each result. PostgreSQL retains the scanner fields and separately
 exercises delivery of a positive notice. Blood excludes only F/L/R on errors.
 The raw exchanges remain necessary because libpq hides individual backend frames.
+
+## Paired WAL crash schedule
+
+Run `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test src/storage --release`
+or the full root gate. These original BloodPG tests use only the private v1
+codec and simulated file. Two synthetic transactions each write a distinct
+uniform 4,096-byte image followed by a commit or abort. The client ledger
+records the expected byte for each acknowledged page only after successful
+sync. Its index identifies the transaction. It supplies no bytes to the decoder.
+
+After acknowledging the first transaction, fail the second sync with 13 selected
+prefixes before the end of the image record and all 33 cuts from the start to
+the end of the commit record. A failed sync can still leave the full transaction
+present. Other cases cover out-of-order persistence, success before and after
+acknowledgment, abort, and checksummed terminals with the wrong transaction or
+sequence. The out-of-order case first reopens and independently verifies an intact
+commit and a page checksum failure. In every case, reopen twice for the ledger
+checks. Check every acknowledged image, page ID,
+sequence, transaction ID and terminal, and classify the second pair separately.
+
+The test knows the two record-pair offsets. It cannot infer a safe truncation
+point, repair corruption or prove a general recovery algorithm. Reopening the
+simulated file twice exercises no redo writes. There is no filesystem, real
+power loss, client network acknowledgment or database durability result.
