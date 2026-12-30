@@ -880,7 +880,10 @@ pub fn decode_extended_frontend(input: [u8]) -> ExtendedFrontendDecodeResult {
         if parameter_count > 0 {
             return extended_unsupported(tag, .BindParameterValues)
         }
-        if result_count > 0 {
+        if result_count > 1
+            || (result_count == 1
+                && std.bytes.load_u16_be(input, result_formats_at) != 0)
+        {
             return extended_unsupported(tag, .BindResultFormatCodes)
         }
         return .Message { consumed: total, message: .Bind }

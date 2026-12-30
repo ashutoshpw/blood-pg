@@ -479,6 +479,13 @@ test "decodes independent protocol 3.0 extended frontend vectors" {
         _ => false,
     }
 
+    let bind_explicit_text: [u8; 15] =
+        b"B\x00\x00\x00\x0e\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00"
+    assert match bloodpg.wire.decode_extended_frontend(bind_explicit_text) {
+        .Message { consumed, message: .Bind } => consumed == bind_explicit_text.len()
+        _ => false,
+    }
+
     let describe_portal: [u8; 7] = b"D\x00\x00\x00\x06P\x00"
     assert match bloodpg.wire.decode_extended_frontend(describe_portal) {
         .Message { consumed, message: .DescribePortal } => consumed == 7
@@ -611,11 +618,45 @@ test "rejects malformed and unsupported Bind layouts without conflating them" {
         _ => false,
     }
 
-    let result_format: [u8; 15] = b"B\x00\x00\x00\x0e\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00"
-    assert match bloodpg.wire.decode_extended_frontend(result_format) {
+    let result_format_binary: [u8; 15] =
+        b"B\x00\x00\x00\x0e\x00\x00\x00\x00\x00\x00\x00\x01\x00\x01"
+    assert match bloodpg.wire.decode_extended_frontend(result_format_binary) {
         .Error {
             error: .Unsupported { feature: .BindResultFormatCodes, .. },
         } => true
+        _ => false,
+    }
+
+    let multiple_result_formats: [u8; 17] =
+        b"B\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00"
+    assert match bloodpg.wire.decode_extended_frontend(multiple_result_formats) {
+        .Error {
+            error: .Unsupported { feature: .BindResultFormatCodes, .. },
+        } => true
+        _ => false,
+    }
+
+    let truncated_result_formats: [u8; 14] =
+        b"B\x00\x00\x00\x0d\x00\x00\x00\x00\x00\x00\x00\x01\x00"
+    assert match bloodpg.wire.decode_extended_frontend(truncated_result_formats) {
+        .Error {
+            error: .Malformed {
+                issue: .TruncatedField { expected, remaining },
+                ..,
+            },
+        } => expected == 2 && remaining == 1
+        _ => false,
+    }
+
+    let invalid_result_format: [u8; 15] =
+        b"B\x00\x00\x00\x0e\x00\x00\x00\x00\x00\x00\x00\x01\x00\x02"
+    assert match bloodpg.wire.decode_extended_frontend(invalid_result_format) {
+        .Error {
+            error: .Malformed {
+                issue: .InvalidFormatCode { value },
+                ..,
+            },
+        } => value == 2
         _ => false,
     }
 
@@ -772,19 +813,23 @@ test "bounds extended frames before body waits and accepts the exact cap" {
 test "requests exact incremental bytes and preserves concatenated extended frames" {
     let parse: [u8; 17] = b"P\x00\x00\x00\x10\x00SELECT 1\x00\x00\x00"
     let bind: [u8; 13] = b"B\x00\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x00"
+    let bind_explicit_text: [u8; 15] =
+        b"B\x00\x00\x00\x0e\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00"
     let describe: [u8; 7] = b"D\x00\x00\x00\x06P\x00"
     let execute: [u8; 10] = b"E\x00\x00\x00\x09\x00\x00\x00\x00\x00"
     let sync: [u8; 5] = b"S\x00\x00\x00\x04"
 
     assert every_extended_split_is_incomplete(parse)
     assert every_extended_split_is_incomplete(bind)
+    assert every_extended_split_is_incomplete(bind_explicit_text)
     assert every_extended_split_is_incomplete(describe)
     assert every_extended_split_is_incomplete(execute)
     assert every_extended_split_is_incomplete(sync)
 
-    let joined = std.bytes.Bytes.with_capacity(52)
+    let joined = std.bytes.Bytes.with_capacity(65)
     joined.push_bytes(parse)
     joined.push_bytes(bind)
+    joined.push_bytes(bind_explicit_text)
     joined.push_bytes(describe)
     joined.push_bytes(execute)
     joined.push_bytes(sync)
@@ -801,6 +846,11 @@ test "requests exact incremental bytes and preserves concatenated extended frame
         _ => false,
     }
     offset += bind.len()
+    assert match bloodpg.wire.decode_extended_frontend(joined[offset..]) {
+        .Message { consumed, message: .Bind } => consumed == bind_explicit_text.len()
+        _ => false,
+    }
+    offset += bind_explicit_text.len()
     assert match bloodpg.wire.decode_extended_frontend(joined[offset..]) {
         .Message { consumed, message: .DescribePortal } => consumed == describe.len()
         _ => false,
