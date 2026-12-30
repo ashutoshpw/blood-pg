@@ -1,0 +1,100 @@
+{
+  "oracle_version": "18.6",
+  "protocol_version": "3.0",
+  "environment": {
+    "encoding": "UTF8",
+    "locale": "C",
+    "timezone": "UTC",
+    "client_message_locale": "C"
+  },
+  "provenance": {
+    "source": "PostgreSQL source release 18.6",
+    "source_url": "https://ftp.postgresql.org/pub/source/v18.6/postgresql-18.6.tar.bz2",
+    "license": "PostgreSQL License",
+    "capture_client": "tests/oracle/check; Python standard library only",
+    "captured_at": "2026-12-30"
+  },
+  "cases": [
+    {
+      "id": "typed-row-description-and-null",
+      "kind": "positive",
+      "sql": "SELECT 180006::int4 AS answer, 'blood'::text AS label, NULL::text AS absent",
+      "expected": {
+        "command": "SELECT 1",
+        "descriptor": [
+          {
+            "name": "answer",
+            "table_oid": 0,
+            "attribute_number": 0,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0
+          },
+          {
+            "name": "label",
+            "table_oid": 0,
+            "attribute_number": 0,
+            "type_oid": 25,
+            "type_size": -1,
+            "type_modifier": -1,
+            "format_code": 0
+          },
+          {
+            "name": "absent",
+            "table_oid": 0,
+            "attribute_number": 0,
+            "type_oid": 25,
+            "type_size": -1,
+            "type_modifier": -1,
+            "format_code": 0
+          }
+        ],
+        "rows": [["180006", "blood", null]],
+        "error": null,
+        "notices": []
+      }
+    },
+    {
+      "id": "division-by-zero-error",
+      "kind": "negative",
+      "sql": "SELECT 1::int4 / 0::int4 AS quotient",
+      "expected": {
+        "command": null,
+        "descriptor": [],
+        "rows": [],
+        "error": {
+          "severity": "ERROR",
+          "severity_nonlocalized": "ERROR",
+          "sqlstate": "22012",
+          "message": "division by zero",
+          "file": "int.c",
+          "line": "870",
+          "routine": "int4div"
+        },
+        "notices": []
+      }
+    },
+    {
+      "id": "undefined-column-error",
+      "kind": "negative",
+      "sql": "SELECT missing_column FROM (VALUES (1)) AS source(value)",
+      "expected": {
+        "command": null,
+        "descriptor": [],
+        "rows": [],
+        "error": {
+          "severity": "ERROR",
+          "severity_nonlocalized": "ERROR",
+          "sqlstate": "42703",
+          "message": "column \"missing_column\" does not exist",
+          "position": "8",
+          "file": "parse_relation.c",
+          "line": "3854",
+          "routine": "errorMissingColumn"
+        },
+        "notices": []
+      }
+    }
+  ]
+}
