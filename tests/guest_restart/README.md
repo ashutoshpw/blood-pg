@@ -1,10 +1,11 @@
 # QEMU guest restart check
 
-Status: both the default synced dirty-repair schedule and the explicit
-commit-stop schedule passed bounded guest-to-guest SQL restarts with Blood
-0.0.26 built for `BLOOD_CPU=generic`, QEMU 6.2 TCG, Ubuntu's 5.15.0-198 guest
-kernel, and private 64 MiB ext4 images. The earlier default-build failure
-remains recorded below; these results do not identify its cause.
+Status: the default synced dirty-repair, explicit commit-stop, and
+`recovery-write-interrupt` schedules passed bounded guest-to-guest SQL restarts
+with Blood 0.0.26 built for `BLOOD_CPU=generic`, QEMU 6.2 TCG, Ubuntu's
+5.15.0-198 guest kernel, and private 64 MiB ext4 images. The interrupt schedule
+used three guests and a hash-pinned staged probe. The earlier default-build
+failure remains recorded below; these results do not identify its cause.
 
 This is an opt-in Linux test. The controller runs a hash-pinned build of the
 existing, unmodified `tests/int4/linux.blood` probe, extracts hash-pinned
@@ -40,6 +41,29 @@ each reopen. The evidence records the selected schedule, ordered stage history,
 validated seed replies, direct QEMU exit status, both recovery replies, both
 data hashes, and the ledger classification. Successful runs print the ordered
 stage history before removing their private workspace; failed runs retain it.
+
+`--schedule recovery-write-interrupt` reuses the synced dirty seed and the
+pinned clean generic probe. After the controller validates the actual COMMIT
+response, that guest zeros the derived `data` file, runs guest-wide `sync`, and
+the controller kills its direct QEMU child. A second guest measures the
+all-zero input, then runs the pinned staged generic probe from
+`tests/linux_interrupt/build.py` with `after_repair_write`. Guest init captures
+the probe's stdout and stderr in private initramfs files, checks the exact stop
+text, confirms the target PID is still in `/proc` state `T`, requires zero
+stdout bytes, and reports the measured stderr length. The controller rejects
+any serial bytes between the request marker and this stop report, so no SQL
+reply may have been emitted. It measures the derived file after all repair
+`pwrite` bytes and before the repair `fsync`, then kills only the direct QEMU
+child while the targeted guest process remains stopped.
+
+A third guest boots the same private ext4 image with the clean generic probe.
+It requires the dirty input to still be the all-zero image, then starts two
+separate ordinary `reopen` processes. The controller validates both raw SQL
+responses through the independent process ledger and checks the exact derived
+data digest after each process. The intermediate digest from the stopped guest
+is byte evidence of what that guest observed after the writes; it is not
+treated as proof that those bytes survived the QEMU stop. SQL recovery and
+image comparison are separate checks.
 
 ## Result
 
@@ -83,6 +107,22 @@ Two separate reopens in the new guest returned `items=(7,80)` and
 passes. Both post-reopen data images matched
 `0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`. This
 schedule makes no dirty-input repair claim.
+
+The `recovery-write-interrupt` run used the same seven-response seed, including
+the validated idle COMMIT acknowledgment, and measured the synced dirty input
+as
+`de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31` in both
+the seed and interrupt guests. The interrupt guest reported its targeted
+process stopped at `after_repair_write`, with state `T` and zero SQL stdout.
+Before data `fsync`, that guest measured
+`0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`, matching
+the independent clean reference. After the direct QEMU child was killed, the
+third guest again measured the all-zero input before recovery. Its two
+separate SQL reopens returned `items=(7,80)` and `created=(9,90)`; the ledger
+classified the acknowledged COMMIT as published with two recovery passes.
+Both post-reopen images matched the same exact digest. This establishes that
+the new guest repaired the dirty input again and that the observed SQL rows
+alone were not used to infer byte repair.
 
 ## Clean native repair reference
 
@@ -297,11 +337,11 @@ apt-get download \
   'linux-modules-5.15.0-198-generic=5.15.0-198.208'
 ~~~
 
-Build the probe as shown above, then run the opt-in controller from the
-repository root. Replace `$scratch` with the same private directory used for
-the package downloads and build. The first command preserves the original
-default schedule; run the second command on a fresh controller invocation to
-select immediate stop:
+Build the clean and staged probes in the same private scratch directory, then
+run the opt-in controller from the repository root. Replace `$scratch` with
+the same private directory used for the package downloads and build. The first
+command preserves the original default schedule; the second selects immediate
+stop; the third runs the new recovery-write interruption:
 
 ~~~bash
 PYTHONDONTWRITEBYTECODE=1 python3 tests/guest_restart/check.py \
@@ -318,6 +358,18 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/guest_restart/check.py \
   --probe "$scratch/probe-generic" \
   --busybox /usr/bin/busybox \
   --qemu /usr/bin/qemu-system-x86_64
+
+BLOOD="$HOME/.blood/blood" BLOOD_CPU=generic BLOOD_OBJ_CACHE=0 BLOOD_NO_VERDICT_CACHE=1 \
+  python3 tests/linux_interrupt/build.py "$scratch/probe-interrupt"
+
+PYTHONDONTWRITEBYTECODE=1 python3 tests/guest_restart/check.py \
+  --schedule recovery-write-interrupt \
+  --kernel-image-deb "$scratch/pkgs/linux-image-5.15.0-198-generic_5.15.0-198.208_amd64.deb" \
+  --kernel-modules-deb "$scratch/pkgs/linux-modules-5.15.0-198-generic_5.15.0-198.208_amd64.deb" \
+  --probe "$scratch/probe-generic" \
+  --interrupt-probe "$scratch/probe-interrupt" \
+  --busybox /usr/bin/busybox \
+  --qemu /usr/bin/qemu-system-x86_64
 ~~~
 
 Remove the scratch files after the comparison and guest run:
@@ -329,19 +381,22 @@ rm -rf "$scratch"
 The controller extracts both packages only under its own mode-0700 temporary
 directory. It creates a mode-0600 64 MiB raw ext4 image there and passes it as
 the guest's sole block device. It uses no KVM, host mount, host device, guest
-network, external service, elevation, or host reset. Both schedules send
-SIGKILL only to the direct QEMU child. The default waits for the guest
-zero-and-sync phase; `commit-stop` kills immediately after validating the
-complete COMMIT and probe-exit status. Cleanup also targets only that direct
-child.
+network, external service, elevation, or host reset. All schedules send
+SIGKILL only to the direct QEMU child. The default and recovery-write
+interruption wait for their guest phases; `commit-stop` kills immediately
+after validating the complete COMMIT and probe-exit status. Cleanup also
+targets only that direct child. The interrupt guest polls the probe's `/proc`
+state for at most 30 seconds; the existing 90-second whole-guest timeout and
+serial/stderr caps still apply.
 
 When a run fails after workspace creation, the controller leaves the private
 mode-0700 workspace in place and prints its path. It retains the private ext4
 image, current stage, `ledger.json` with raw SQL response bytes and ledger
 result when available, and separate `seed.serial`, `seed.stderr`,
-`verify.serial`, and `verify.stderr` logs. The original failure and any QEMU or
-workspace cleanup errors are reported. Successful runs remove their workspace;
-a cleanup error is reported with the remaining path.
+`interrupt.serial`, `interrupt.stderr`, `verify.serial`, and `verify.stderr`
+logs. The original failure and any QEMU or workspace cleanup errors are
+reported. Successful runs remove their workspace; a cleanup error is reported
+with the remaining path.
 
 ## Environment and provenance
 
@@ -384,16 +439,20 @@ downloaded `.deb` files matched those values.
 | Blood CLI `/home/ashutosh/.blood/blood` | 0.0.26 (`#9278c48e`, store `#33f2e756`) | — | f6f1c44da629d35f7fc79dfb3fe16bbc4ed8aaeaba0877659229b579e2413f40 |
 | Blood Linux probe, default build | Blood 0.0.26 | — | 78f10a07d523805e6ed7660b3a25ed8a3ebceff505f935a6252d438bc0f5b024 |
 | Blood Linux probe, generic build | Blood 0.0.26, `BLOOD_CPU=generic` | — | be181405b0e37adbcfa0d735e8b2468053732d6b209ebcc7a6cefe68bb602401 |
+| Staged Linux interrupt probe | Blood 0.0.26, `BLOOD_CPU=generic`, `tests/linux_interrupt/build.py` | — | 0ee866a3e1e4ec9dbd28eca124b42d1c8a5554fbc4391cb6999e91765291cf9f |
 | Blood stat diagnostic source | Original Blood | — | 2c8eec668eb0f4d26f4f6ddff4d4dd3b1445594b9e14d7ee9240f663a8949256 |
 | Blood stat diagnostic, generic build | Blood 0.0.26, `BLOOD_CPU=generic` | — | f3640fbb1e2a332466fbc89e97c446f87fc7ec6086cc01ed717db3d8267fa337 |
 
 The matching host kernel config reported `PROC_FS=y`, `SYSFS=y`, `DEVTMPFS=y`,
 `VIRTIO=y`, `VIRTIO_PCI=y`, `VIRTIO_BLK=m`, and `EXT4_FS=y`; the config SHA-256
 was `9fc6a5e2fbaa0a9f49bf867c7f2bb0fcd7b222c913c007a63e5bbb185fdf2cff`.
-The full guest used the unmodified probe, static BusyBox, its libc and loader,
-and the matching `virtio_blk.ko`. The controller enforces hashes for the
-kernel packages, extracted kernel and module, probe, BusyBox, QEMU, cpio, ext4
-formatter, libc, and loader.
+The seed and final recovery guests used the unmodified generic probe. The
+interruption guest used the staged probe from `tests/linux_interrupt/build.py`
+with only its test stop hooks added in the builder's private copy. All guests
+used static BusyBox, its libc and loader, and the matching `virtio_blk.ko`. The
+controller enforces hashes for the clean and staged probes, kernel packages,
+extracted kernel and module, BusyBox, QEMU, cpio, ext4 formatter, libc, and
+loader.
 
 The controller and focused tests are original BloodPG Python standard-library
 code. The guest init script is original test tooling. SQL streams and response
@@ -425,30 +484,39 @@ license is asserted here because this checkout has no project `LICENSE`,
   published recovery passes. Both data hashes matched the pinned expected
   image. The printed stage history placed the kill immediately after the seed
   SQL exchange.
+- The `recovery-write-interrupt` run passed with three guest boots. The first
+  validated the actual idle COMMIT, zeroed and synced the derived file, and
+  measured the all-zero digest. The second stopped the pinned staged probe at
+  `after_repair_write`; guest init confirmed the process remained in state `T`
+  and that stdout was empty. Its pre-sync data measurement matched the clean
+  reference. The controller killed the direct QEMU child with `-9`. In the
+  third guest, two independent clean reopens returned ledger-validated SQL
+  responses and each left the exact expected data digest. Its pre-reopen data
+  measurement was still all-zero, so the byte repair was independently
+  observed in that guest after the interrupted guest's writes.
 - The clean native reference command above passed twice with the hash-pinned
   generic probe; both reopen hashes were
   `0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`.
 - The controller rejected a controlled stable-but-wrong repair digest and
   retained its private disk, stage, ledger, serial, and stderr evidence.
-- Thirteen focused `tests/guest_restart/test_controller.py` tests passed,
-  including invalid or incomplete COMMIT, wrong first or second reopen image,
+- Fifteen focused `tests/guest_restart/test_controller.py` tests passed,
+  including invalid or incomplete COMMIT, wrong recovery images, dirty and
+  intermediate image controls, malformed or output-bearing stop reports,
   stage evidence, and schedule-specific init-script controls.
-- `BLOOD=/home/ashutosh/.blood/blood BLOOD_OBJ_CACHE=0 BLOOD_NO_VERDICT_CACHE=1 scripts/check`
-  exited zero. Blood tests passed 222/222; the process-ledger unit suite
-  passed 44/44; offline oracle checks passed 12 fixtures, 3 extended exchanges,
-  20 transaction queries, and 44 protocol regressions; benchmark contracts
-  passed 31/31. All configured Linux process, interruption, writer, corruption,
-  capacity, socket, and client preflights passed. `PG_BIN` was unset, so live
-  PostgreSQL reference checks were not run.
+- `BLOOD=$HOME/.blood/blood BLOOD_NO_VERDICT_CACHE=1 scripts/check` passed on
+  the task branch. Blood passed 222/222, the process-ledger suite passed 44/44,
+  offline oracle checks passed 12 fixtures, 3 extended exchanges, 20
+  transaction queries and 44 protocol regressions, and benchmark contracts
+  passed 31/31. `PG_BIN` was unset, so live PostgreSQL checks did not run.
 
 The default schedule deliberately zeros the derived data file and syncs before
 QEMU stop; its first reopen repairs that test input. The commit-stop schedule
 does not dirty or measure the derived image before the stop and does not claim
 that it repaired data. It stops after the probe has exited with a validated
 COMMIT reply, so it is distinct from interrupting a transaction in flight.
-Both runs leave the host kernel and its page cache running. They do not test a
-host reset, loss of host page cache, a power cut, storage-cache loss, device
-ordering, or storage-device behavior, and neither implies a durability or
-cache guarantee. The next dependencies are an independent diagnosis of the
-default-build stat/ISA failure and, if the M3 gate requires it, a separate
-bounded schedule that interrupts a transaction inside the guest.
+All three schedules leave the host kernel and its page cache running. They do
+not test a host reset, loss of host page cache, a power cut, storage-cache loss,
+device ordering, or storage-device behavior, and they imply no durability or
+cache guarantee. `recovery-write-interrupt` interrupts the actual repair path;
+it does not stop a transaction while it is publishing. The default-build
+stat/ISA failure also remains unexplained.
