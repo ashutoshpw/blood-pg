@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+repository_root="$(cd -- "$script_dir/../.." && pwd)"
+blood="${BLOOD:-$HOME/.blood/blood}"
+expected_blood="blood 0.0.26 (#9278c48e, store vintage #33f2e756)"
+[[ "$blood" == /* ]] || { echo 'Set BLOOD to an absolute path' >&2; exit 1; }
+actual_blood="$("$blood" --version)"
+[[ "$actual_blood" == "$expected_blood" ]] || {
+  echo "Expected $expected_blood, got $actual_blood" >&2
+  exit 1
+}
+capacity_tmpdir="$(mktemp -d)"
+chmod 0700 "$capacity_tmpdir"
+trap 'rm -rf -- "$capacity_tmpdir"' EXIT
+
+(
+  cd "$repository_root"
+  BLOOD_NO_VERDICT_CACHE=1 "$blood" build int4_probe.linux.main \
+    -o "$capacity_tmpdir/linux-capacity-probe"
+)
+python3 "$script_dir/check.py" "$capacity_tmpdir/linux-capacity-probe"
