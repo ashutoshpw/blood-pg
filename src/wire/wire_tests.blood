@@ -10,6 +10,15 @@ fn raw_packet(version: u32, payload: [u8]) -> Vec<u8> {
     bytes.into_vec()
 }
 
+fn raw_query(query: [u8]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(query.len() + 6)
+    bytes.push_byte(bloodpg.wire.QUERY_MESSAGE_TAG)
+    bytes.push_u32_be((query.len() + 5).to_u32())
+    bytes.push_bytes(query)
+    bytes.push_byte(0)
+    bytes.into_vec()
+}
+
 fn bytes_equal(left: [u8], right: [u8]) -> bool {
     std.bytes.cmp(left, right) == std.Ordering.Equal
 }
@@ -258,6 +267,175 @@ test "consumed length leaves a following frame to the caller" {
     joined.push_bytes(startup)
     assert match bloodpg.wire.decode(joined) {
         .Message { consumed, message: .SslRequest } => consumed == 8
+        _ => false,
+    }
+}
+
+test "decodes literal simple Query and Terminate frontend frames" {
+    let query: [u8; 14] = b"\x51\x00\x00\x00\x0dSELECT 1\x00"
+    assert match bloodpg.wire.decode_frontend(query) {
+        .Message { consumed, message: .Query { query: decoded } } =>
+            consumed == 14 && bytes_equal(decoded, b"SELECT 1")
+        _ => false,
+    }
+
+    let terminate: [u8; 5] = b"\x58\x00\x00\x00\x04"
+    assert match bloodpg.wire.decode_frontend(terminate) {
+        .Message { consumed, message: .Terminate } => consumed == 5
+        _ => false,
+    }
+
+    let empty_query: [u8; 6] = b"Q\x00\x00\x00\x05\x00"
+    assert match bloodpg.wire.decode_frontend(empty_query) {
+        .Message { consumed, message: .Query { query } } => consumed == 6 && query.is_empty()
+        _ => false,
+    }
+}
+
+test "requests more bytes at every simple Query and Terminate frame split" {
+    let query: [u8; 14] = b"\x51\x00\x00\x00\x0dSELECT 1\x00"
+    for split in 0..query.len() {
+        let minimum = if split == 0 { 1 } else if split < 5 { 5 } else { query.len() }
+        assert match bloodpg.wire.decode_frontend(query[..split]) {
+            .NeedMore { minimum: needed } => needed == minimum
+            _ => false,
+        }
+        assert match bloodpg.wire.finish_frontend(query[..split]) {
+            .Error {
+                error: .IncompleteInput { received, expected },
+            } => received == split && expected == minimum
+            _ => false,
+        }
+    }
+
+    let terminate: [u8; 5] = b"\x58\x00\x00\x00\x04"
+    for split in 0..terminate.len() {
+        let minimum = if split == 0 { 1 } else { 5 }
+        assert match bloodpg.wire.decode_frontend(terminate[..split]) {
+            .NeedMore { minimum: needed } => needed == minimum
+            _ => false,
+        }
+    }
+}
+
+test "consumed frontend length preserves a pipelined frame" {
+    let query: [u8; 14] = b"\x51\x00\x00\x00\x0dSELECT 1\x00"
+    let terminate: [u8; 5] = b"\x58\x00\x00\x00\x04"
+    let joined = std.bytes.Bytes.with_capacity(query.len() + terminate.len())
+    joined.push_bytes(query)
+    joined.push_bytes(terminate)
+    let joined = joined.into_vec()
+
+    assert match bloodpg.wire.decode_frontend(joined) {
+        .Message { consumed, message: .Query { query: decoded } } =>
+            consumed == query.len() && bytes_equal(decoded, b"SELECT 1")
+        _ => false,
+    }
+    assert match bloodpg.wire.decode_frontend(joined[query.len()..]) {
+        .Message { consumed, message: .Terminate } => consumed == terminate.len()
+        _ => false,
+    }
+}
+
+test "rejects malformed frontend lengths and unsupported tags from headers" {
+    assert match bloodpg.wire.decode_frontend(b"Q\x00\x00\x00\x03") {
+        .Error { error: .InvalidLength { tag, declared } } => tag == 'Q' && declared == 3
+        _ => false,
+    }
+    assert match bloodpg.wire.decode_frontend(b"Q\x00\x00\x00\x04") {
+        .Error { error: .InvalidQueryLength { declared } } => declared == 4
+        _ => false,
+    }
+    assert match bloodpg.wire.decode_frontend(b"X\x00\x00\x00\x05") {
+        .Error { error: .InvalidTerminateLength { declared } } => declared == 5
+        _ => false,
+    }
+    assert match bloodpg.wire.decode_frontend(b"P") {
+        .Error { error: .UnsupportedTag { tag } } => tag == 'P'
+        _ => false,
+    }
+
+    let above_limit: [u8; 5] = b"Q\x00\x0f\x42\x41"
+    assert match bloodpg.wire.decode_frontend(above_limit) {
+        .Error {
+            error: .InvalidLength { tag, declared },
+        } => tag == 'Q' && declared == bloodpg.wire.MAX_FRONTEND_MESSAGE_LENGTH + 1
+        _ => false,
+    }
+}
+
+test "requires one final Query NUL and rejects embedded NUL bytes" {
+    assert match bloodpg.wire.decode_frontend(b"Q\x00\x00\x00\x07abc") {
+        .Error { error: .MissingQueryTerminator } => true
+        _ => false,
+    }
+
+    let embedded = raw_query(b"a\x00b")
+    assert match bloodpg.wire.decode_frontend(embedded) {
+        .Error { error: .EmbeddedQueryNul { offset } } => offset == 6
+        _ => false,
+    }
+
+    let repeated_final = raw_query(b"a\x00")
+    assert match bloodpg.wire.decode_frontend(repeated_final) {
+        .Error { error: .EmbeddedQueryNul { offset } } => offset == 6
+        _ => false,
+    }
+}
+
+test "keeps UTF-8 test bytes and invalid UTF-8 raw without a decoder policy" {
+    let utf8 = raw_query(b"SELECT '\xc3\xa9'")
+    assert match bloodpg.wire.decode_frontend(utf8) {
+        .Message { message: .Query { query }, .. } =>
+            bytes_equal(query, b"SELECT '\xc3\xa9'")
+        _ => false,
+    }
+
+    let invalid_utf8 = raw_query(b"\xff")
+    assert match bloodpg.wire.decode_frontend(invalid_utf8) {
+        .Message { message: .Query { query }, .. } => bytes_equal(query, b"\xff")
+        _ => false,
+    }
+}
+
+test "accepts the exact frontend length cap and rejects one byte above it" {
+    let frame = std.bytes.Bytes.with_capacity(
+        bloodpg.wire.MAX_FRONTEND_MESSAGE_LENGTH.to_u64() + 1,
+    )
+    frame.push_byte('Q')
+    frame.push_u32_be(bloodpg.wire.MAX_FRONTEND_MESSAGE_LENGTH)
+    let query_length = bloodpg.wire.MAX_FRONTEND_MESSAGE_LENGTH.to_u64() - 5
+    let i = 0
+    while i < query_length {
+        frame.push_byte('x')
+        i += 1
+    }
+    frame.push_byte(0)
+    let frame = frame.into_vec()
+    assert match bloodpg.wire.decode_frontend(frame) {
+        .Message { consumed, message: .Query { query } } =>
+            consumed == bloodpg.wire.MAX_FRONTEND_MESSAGE_LENGTH.to_u64() + 1
+                && query.len() == query_length
+        _ => false,
+    }
+}
+
+test "reports EOF for a partial frontend header or body" {
+    assert match bloodpg.wire.finish_frontend(b"") {
+        .Error { error: .IncompleteInput { received, expected } } =>
+            received == 0 && expected == 1
+        _ => false,
+    }
+
+    assert match bloodpg.wire.finish_frontend(b"Q\x00\x00") {
+        .Error { error: .IncompleteInput { received, expected } } =>
+            received == 3 && expected == 5
+        _ => false,
+    }
+
+    assert match bloodpg.wire.finish_frontend(b"Q\x00\x00\x00\x08a") {
+        .Error { error: .IncompleteInput { received, expected } } =>
+            received == 6 && expected == 9
         _ => false,
     }
 }
