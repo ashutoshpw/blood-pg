@@ -96,8 +96,7 @@ fn fold_identifier(query: str, from: u64, to: u64) -> str {
     folded
 }
 
-// PostgreSQL reserved words plus this grammar's command/type words. This is
-// not a full PostgreSQL keyword classification.
+// PostgreSQL 18.6's RESERVED_KEYWORD class.
 fn is_reserved_identifier(name: str) -> bool {
     name == "all" || name == "analyse" || name == "analyze" || name == "and" ||
         name == "any" || name == "array" || name == "as" || name == "asc" ||
@@ -120,9 +119,31 @@ fn is_reserved_identifier(name: str) -> bool {
         name == "system_user" || name == "table" || name == "then" || name == "to" ||
         name == "trailing" || name == "true" || name == "union" || name == "unique" ||
         name == "user" || name == "using" || name == "variadic" || name == "when" ||
-        name == "where" || name == "window" || name == "with" || name == "begin" ||
-        name == "commit" || name == "rollback" || name == "insert" || name == "update" ||
-        name == "delete" || name == "set" || name == "values" || name == "int4"
+        name == "where" || name == "window" || name == "with"
+}
+
+// gram.y's ColId accepts unreserved_keyword and col_name_keyword, but not
+// type_func_name_keyword. Keep that exclusion for relation and column names.
+fn is_type_func_name_keyword(name: str) -> bool {
+    name == "authorization" || name == "binary" || name == "collation" ||
+        name == "concurrently" || name == "cross" || name == "current_schema" ||
+        name == "freeze" || name == "full" || name == "ilike" || name == "inner" ||
+        name == "is" || name == "isnull" || name == "join" || name == "left" ||
+        name == "like" || name == "natural" || name == "notnull" || name == "outer" ||
+        name == "overlaps" || name == "right" || name == "similar" ||
+        name == "tablesample" || name == "verbose"
+}
+
+fn is_subset_command_or_type_word(name: str) -> bool {
+    name == "begin" || name == "commit" || name == "rollback" || name == "create" ||
+        name == "table" || name == "int4" || name == "insert" || name == "into" ||
+        name == "values" || name == "select" || name == "update" || name == "set" ||
+        name == "delete" || name == "from" || name == "where"
+}
+
+fn is_disallowed_identifier(name: str) -> bool {
+    is_reserved_identifier(name) || is_type_func_name_keyword(name) ||
+        is_subset_command_or_type_word(name)
 }
 
 fn is_symbol(token: Token, wanted: u8) -> bool {
@@ -224,7 +245,7 @@ fn expect_identifier(query: str, from: u64) -> Result<(Identifier, u64), ParseEr
     let end = token.end
     match token.kind {
         .Word(name) => {
-            if is_reserved_identifier(name) {
+            if is_disallowed_identifier(name) || name.len() > 63 {
                 .Err(reject_unsupported(query, position))
             } else {
                 .Ok((Identifier { name, position: character_position(query, position) }, end))
@@ -248,7 +269,8 @@ fn parse_int4_value(query: str, from: u64) -> Result<(Int4Literal, u64), ParseEr
     match number.kind {
         .Number { magnitude, too_large } => {
             let limit: u64 = if negative { 2147483648 } else { 2147483647 }
-            if too_large || magnitude > limit {
+            let followed_by_identifier = next < query.len() && is_identifier_start(query.byte(next))
+            if followed_by_identifier || too_large || magnitude > limit {
                 .Err(reject_unsupported(query, position))
             } else {
                 let signed = if negative { -(magnitude.to_i64()) } else { magnitude.to_i64() }
@@ -539,6 +561,15 @@ test "update and delete parse equality predicates with varied values" {
         _ => assert false,
     }
 
+    let separated = parse_statement("UPDATE t SET v = +1 WHERE id = 2")?
+    match separated {
+        Statement.Update(update) => {
+            assert update.assignment_value.value == 1
+            assert update.predicate_value.value == 2
+        },
+        _ => assert false,
+    }
+
     let deleted = parse_statement("delete from T where id = - 2147483648")?
     match deleted {
         Statement.Delete(delete) => {
@@ -557,6 +588,8 @@ test "keyword boundaries reserved names and extra statements are rejected" {
     expect_statement_unsupported("CREATE TABLE select (a int4, b int4)", 14)
     expect_statement_unsupported("CREATE TABLE system_user (a int4, b int4)", 14)
     expect_statement_unsupported("CREATE TABLE t (from int4, b int4)", 17)
+    expect_statement_unsupported("SELECT * FROM join", 15)
+    expect_statement_unsupported("CREATE TABLE t (left int4, v int4)", 17)
     expect_statement_unsupported("SELECT * FROM missing_relation; SELECT 1", 33)
     expect_statement_unsupported("BEGIN; COMMIT", 8)
     expect_statement_unsupported("SELECT * FROM café", 18)
@@ -571,6 +604,8 @@ test "syntax outside each supported statement shape is rejected" {
     expect_statement_unsupported("SELECT id FROM t", 11)
     expect_statement_unsupported("SELECT id, v FROM t WHERE id = 1", 21)
     expect_statement_unsupported("UPDATE t SET v = 1, id = 2 WHERE id = 3", 19)
+    expect_statement_unsupported("UPDATE t SET v=1WHERE id=2", 16)
+    expect_statement_unsupported("UPDATE t SET v=+1WHERE id=2", 17)
     expect_statement_unsupported("DELETE FROM t WHERE id > 1", 24)
     expect_statement_unsupported("DELETE FROM t", 14)
     expect_statement_unsupported("SELECT * FROM public.t", 21)
@@ -585,4 +620,22 @@ test "int4 overflow and non-integer values are rejected" {
     expect_statement_unsupported("DELETE FROM t WHERE id = -2147483649", 27)
     expect_statement_unsupported("INSERT INTO t (a, b) VALUES (1.5, 2)", 31)
     expect_statement_unsupported("UPDATE t SET v = NULL WHERE id = 1", 18)
+}
+
+test "identifiers are bounded to 63 ASCII bytes" {
+    let relation63 = std.text.repeat("r", 63)
+    let column63 = std.text.repeat("c", 63)
+    let accepted = parse_statement("CREATE TABLE ${relation63} (${column63} int4, v int4)")?
+    match accepted {
+        Statement.CreateTable(table) => {
+            assert table.relation.name.len() == 63
+            assert table.first_column.name.len() == 63
+        },
+        _ => assert false,
+    }
+
+    let relation64 = std.text.repeat("r", 64)
+    let column64 = std.text.repeat("c", 64)
+    expect_statement_unsupported("CREATE TABLE ${relation64} (a int4, b int4)", 14)
+    expect_statement_unsupported("CREATE TABLE t (${column64} int4, v int4)", 17)
 }

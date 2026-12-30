@@ -25,8 +25,10 @@ wire rows.
 Identifiers and values are read from tokens, not fixture-specific strings.
 Unquoted identifiers use ASCII letters or `_` initially, then ASCII letters,
 digits, `_`, or `$`; names fold to ASCII lowercase. The scanner rejects
-PostgreSQL 18.6 reserved words plus this grammar's command/type words as bare
-names. Quoted and non-ASCII identifiers, comments, qualified names,
+PostgreSQL 18.6 `RESERVED_KEYWORD` and `TYPE_FUNC_NAME_KEYWORD` words, plus this
+grammar's command/type words, as bare names. Identifiers are limited to 63
+ASCII bytes; longer names are rejected instead of being truncated. Quoted and
+non-ASCII identifiers, comments, qualified names,
 constraints, aliases, expressions, extra columns or assignments, multi-row
 inserts, extra predicates, and multi-statement input are outside this subset.
 The table definition accepts only the `int4` type spelling.
@@ -47,8 +49,9 @@ means the input is outside this package's accepted shape; its position marks
 the first disqualifying token or end of input. It is not a general PostgreSQL
 grammar diagnosis or SQLSTATE mapping, and its `diagnostic` is `None`. DML
 integer overflow is `Unsupported`, including positive `2147483648` and
-negative `-2147483649`; `-2147483648` is accepted. `Syntax` remains limited to
-an incomplete unary sign after a recognized literal `SELECT`; its typed
+negative `-2147483649`; `-2147483648` is accepted. DML integer tokens attached
+to an identifier-start character are also rejected. `Syntax` remains limited
+to an incomplete unary sign after a recognized literal `SELECT`; its typed
 `SqlDiagnostic` carries SQLSTATE `42601`, the English C-locale message, and the
 same one-based position. No second grammar pass is performed.
 
@@ -71,8 +74,8 @@ BLOOD="$HOME/.blood/blood" PG_BIN=/tmp/bpg-ref/pg/bin \
 
 On 2026-12-30, Linux x86-64 with Blood `0.0.26 (#9278c48e, store vintage
 #33f2e756)`, `blood check` passed, `blood test` and `blood test --release` each
-passed all 80 workspace tests, and `blood test -k 'sql.'` passed all 14 SQL
-tests. The full uncached `scripts/check` passed those 80 Blood tests, 44 oracle
+passed all 81 workspace tests, and `blood test -k 'sql.'` passed all 15 SQL
+tests. The full uncached `scripts/check` passed those 81 Blood tests, 44 oracle
 regressions, 12 live simple fixtures, 20 transaction-query cases, 3 extended
 exchanges, reference and Blood libpq checks, the Blood client and socket checks,
 and 31 benchmark contract tests. Its PostgreSQL 18.6 private cluster was
@@ -154,6 +157,7 @@ protocol ErrorResponse. Existing type behavior also follows PostgreSQL 18.6
 `src/backend/parser/parse_node.c` (`make_const`, natural integer type
 selection and source positions), `src/backend/parser/gram.y` (unary sign
 expression location), `src/include/catalog/pg_type.dat` (int4 OID 23 and
-four-byte length), and `src/include/parser/kwlist.h` (reserved-word classes).
+four-byte length), `src/include/parser/kwlist.h` (keyword classes), and
+`src/backend/parser/gram.y` (`ColId` name classification).
 PostgreSQL source is covered by the PostgreSQL License; no PostgreSQL or
 third-party implementation text, code or fixtures are copied here.
