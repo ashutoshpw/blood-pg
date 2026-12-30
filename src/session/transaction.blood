@@ -23,6 +23,14 @@ pub struct TransactionEngine {
     state: TransactionState,
 }
 
+/// A detached copy of committed session data. Heaps follow catalog descriptor order.
+/// It intentionally does not carry active or failed transaction state.
+@derive(Eq)
+pub struct CommittedSnapshot {
+    pub catalog: storage.int4_catalog.Catalog,
+    pub heaps: Vec<storage.int4_heap.Heap>,
+}
+
 @derive(Copy, Eq)
 enum ColumnPosition {
     First,
@@ -51,6 +59,14 @@ pub enum TransactionError {
     CatalogCapacity,
     HeapCapacity,
     InvalidStorageState,
+    UnsupportedSystemColumn { relation_index: u64, column_name: str },
+    IncompatibleAllocatorLayout {
+        relation_index: u64,
+        expected_oid: u32,
+        found_oid: u32,
+        expected_page_id: u64,
+        found_page_id: u64,
+    },
     Protocol { error: bloodpg.wire.FrontendDecodeError },
     Encoding { error: bloodpg.wire.EncodeError },
 }
@@ -83,6 +99,80 @@ pub fn new_transaction_engine() -> TransactionEngine {
         },
         state: .Idle,
     }
+}
+
+/// Copy only the committed database, even when the engine has staged or failed work.
+/// Heaps are returned in catalog descriptor order and are detached from the engine.
+pub fn committed_snapshot(engine: TransactionEngine) -> Result<CommittedSnapshot, TransactionError> {
+    let catalog = engine.committed.catalog.clone()
+    let heaps: Vec<storage.int4_heap.Heap> = []
+    let index = 0u64
+    while index < storage.int4_catalog.len(catalog) {
+        let relation = match storage.int4_catalog.relation_at(catalog, index) {
+            .Some(relation) => relation,
+            .None => return .Err(.InvalidStorageState),
+        }
+        match require_heap(engine.committed.heaps.view_of(), relation.heap_page_id) {
+            .Ok(heap) => heaps.push(heap),
+            .Err(_) => return .Err(.InvalidStorageState),
+        }
+        index += 1
+    }
+    if heaps.len() != engine.committed.heaps.len() {
+        return .Err(.InvalidStorageState)
+    }
+    .Ok(CommittedSnapshot { catalog, heaps })
+}
+
+/// Build a fresh idle engine from a detached committed snapshot.
+/// This also checks that the snapshot heap vector matches the catalog exactly.
+pub fn engine_from_committed_snapshot(
+    move snapshot: CommittedSnapshot,
+) -> Result<TransactionEngine, TransactionError> {
+    if snapshot.heaps.len() != storage.int4_catalog.len(snapshot.catalog) {
+        return .Err(.InvalidStorageState)
+    }
+    let heaps: Vec<HeapSlot> = []
+    let index = 0u64
+    while index < snapshot.heaps.len() {
+        let relation = match storage.int4_catalog.relation_at(snapshot.catalog, index) {
+            .Some(relation) => relation,
+            .None => return .Err(.InvalidStorageState),
+        }
+        let expected_oid = storage.int4_catalog.MIN_RELATION_OID + index.to_u32()
+        let expected_page_id = index + 1
+        if relation.relation_oid != expected_oid || relation.heap_page_id != expected_page_id {
+            return .Err(.IncompatibleAllocatorLayout {
+                relation_index: index,
+                expected_oid,
+                found_oid: relation.relation_oid,
+                expected_page_id,
+                found_page_id: relation.heap_page_id,
+            })
+        }
+        if is_system_column(relation.first_column) {
+            return .Err(.UnsupportedSystemColumn {
+                relation_index: index,
+                column_name: relation.first_column.clone(),
+            })
+        }
+        if is_system_column(relation.second_column) {
+            return .Err(.UnsupportedSystemColumn {
+                relation_index: index,
+                column_name: relation.second_column.clone(),
+            })
+        }
+        let heap = snapshot.heaps[index]
+        if storage.int4_heap.relation_oid(heap) != relation.relation_oid {
+            return .Err(.InvalidStorageState)
+        }
+        heaps.push(HeapSlot { page_id: relation.heap_page_id, heap: heap.clone() })
+        index += 1
+    }
+    .Ok(TransactionEngine {
+        committed: Database { catalog: snapshot.catalog, heaps },
+        state: .Idle,
+    })
 }
 
 /// Current PostgreSQL simple-query ReadyForQuery state.
