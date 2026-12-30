@@ -21,6 +21,10 @@ from model import (
 def validate_sample_file(path: Path) -> int:
     count = 0
     requested_samples: int | None = None
+    root_identity: tuple[int, int] | None = None
+    process_identities: dict[int, int] = {}
+    last_started_at = 0
+    last_captured_at = 0
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError) as exc:
@@ -50,6 +54,38 @@ def validate_sample_file(path: Path) -> int:
             validate_process_sample(sample)
         except ValidationError as exc:
             raise ValidationError(f"sample log line {line_number}: {exc}") from exc
+
+        started_at = sample.get("sample_started_at_monotonic_ns")
+        captured_at = sample.get("captured_at_monotonic_ns")
+        captured_unix = sample.get("captured_at_unix_ns")
+        for field_name, value in (
+            ("sample_started_at_monotonic_ns", started_at),
+            ("captured_at_monotonic_ns", captured_at),
+            ("captured_at_unix_ns", captured_unix),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValidationError(f"sample log line {line_number} has invalid {field_name}")
+        if captured_at < started_at:
+            raise ValidationError(f"sample log line {line_number} was captured before it started")
+        if started_at <= last_started_at or captured_at <= last_captured_at:
+            raise ValidationError("sample monotonic timestamps must strictly increase")
+        if started_at <= last_captured_at:
+            raise ValidationError("each sample must start after the previous sample was captured")
+        last_started_at = started_at
+        last_captured_at = captured_at
+
+        candidate_root_identity = (sample["root_pid"], sample["root_starttime_ticks"])
+        if root_identity is None:
+            root_identity = candidate_root_identity
+        elif candidate_root_identity != root_identity:
+            raise ValidationError("sample log changed root (PID, starttime) identity")
+        for process in sample["processes"]:
+            pid = process["pid"]
+            starttime = process["starttime_ticks"]
+            previous_starttime = process_identities.get(pid)
+            if previous_starttime is not None and previous_starttime != starttime:
+                raise ValidationError(f"sample log changed starttime for reused PID {pid}")
+            process_identities[pid] = starttime
         count += 1
     if requested_samples != count:
         raise ValidationError(f"sample log is truncated: expected {requested_samples} samples, found {count}")

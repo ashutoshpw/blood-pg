@@ -118,11 +118,23 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
     }:
         raise ValidationError("primary controls must preserve durability and matched engine settings")
     if primary.get("outcome_requirements") != {
-        "identical_outcomes": True,
-        "unexpected_errors": 0,
-        "timeouts": 0,
+        "timed_pgbench": {
+            "same_transaction_count_required": False,
+            "same_final_state_required": False,
+            "each_engine_reconciles_its_own_acknowledged_commits": True,
+            "reconcile_against": ["independent ledger", "balances/history", "invariants"],
+            "equivalent_semantics_and_durability": True,
+            "unexpected_errors": 0,
+            "timeouts": 0,
+        },
+        "fixed_trace_replay": {
+            "deterministic": True,
+            "fixed_count": True,
+            "controlled_ordering": True,
+            "require_exact_canonical_cross_engine_state": True,
+        },
     }:
-        raise ValidationError("primary outcome_requirements must reject correctness or availability failures")
+        raise ValidationError("primary outcome_requirements must separate timed reconciliation from fixed-trace parity")
     expected_metadata = [
         "git SHA",
         "compiler and flags",
@@ -150,6 +162,18 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
         "base + zero-based database index; keep the same per-database seed across paired engines"
     ):
         raise ValidationError("primary.random_seed_rule must define reproducible paired seeds")
+    expected_observations = [
+        "successful transactions per second",
+        "individual transaction latency logs",
+        "pooled p50, p95 and p99 transaction latency",
+        "failures and retries",
+        "process-tree PSS, RSS and private bytes",
+        "cgroup memory.current and memory.peak",
+        "CPU, I/O, WAL, sync and checkpoint stalls",
+        "all samples and paired bootstrap 95 percent intervals",
+    ]
+    if primary.get("required_observations") != expected_observations:
+        raise ValidationError("primary.required_observations must retain the complete evidence list")
 
     synthetic = manifest.get("synthetic_input")
     if not isinstance(synthetic, dict):
@@ -206,6 +230,18 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
         raise ValidationError("workload mix must match the predeclared 70/10/15/5 percentages")
     if mix.get("page_size") != 500 or mix.get("query_mode") != "parameterized extended queries":
         raise ValidationError("workload pagination or query mode differs from docs/benchmarks.md")
+    if mix.get("ordering") != ["app_id", "entity_id", "attr_id", "value_md5"]:
+        raise ValidationError("workload ordering must preserve stable app-scoped pages")
+    if mix.get("operations") != [
+        "ensure app",
+        "insert transaction returning id",
+        "retract one value",
+        "upsert five values from attribute flags with conflict handling",
+        "verify each engine against its own ledger, balances/history, and invariants; compare exact canonical state only in a separate deterministic fixed-trace replay",
+    ]:
+        raise ValidationError("workload operations must preserve transaction and per-engine reconciliation contracts")
+    if mix.get("full_app_reload") != "measure separately":
+        raise ValidationError("full app reloads must remain a separate measurement")
 
     workload_input = manifest.get("workload_input")
     if not isinstance(workload_input, dict):
@@ -447,17 +483,21 @@ def render_pgbench_commands(
     engine: str,
     trial_dir: str,
     database_names: Iterable[str],
+    pgbench_binary: Path,
 ) -> list[dict[str, Any]]:
-    """Materialize manifest argv arrays without running a database command."""
+    """Materialize argv using an absolute binary after checking only its version."""
     validate_manifest(manifest)
     if not isinstance(engine, str) or not engine or not isinstance(trial_dir, str) or not trial_dir:
         raise ValidationError("engine and trial_dir must be nonempty")
+    if not isinstance(pgbench_binary, Path) or not pgbench_binary.is_absolute():
+        raise ValidationError("pgbench_binary must be an absolute pathlib.Path")
     names = list(database_names)
     primary = manifest["primary"]
     if len(names) != primary["databases"] or any(not isinstance(name, str) or not name for name in names):
         raise ValidationError(f"exactly {primary['databases']} nonempty database names are required")
     if len(set(names)) != len(names):
         raise ValidationError("database names must be unique")
+    verify_pgbench(pgbench_binary)
     commands = []
     for index, database in enumerate(names):
         seed = primary["random_seed_base"] + index
@@ -472,8 +512,14 @@ def render_pgbench_commands(
                 "database_index": index,
                 "database": database,
                 "seed": seed,
-                "initialize_argv": [part.format(**replacements) for part in primary["initialize_argv"]],
-                "run_argv": [part.format(**replacements) for part in primary["run_argv"]],
+                "initialize_argv": [
+                    str(pgbench_binary) if part == "pgbench" else part.format(**replacements)
+                    for part in primary["initialize_argv"]
+                ],
+                "run_argv": [
+                    str(pgbench_binary) if part == "pgbench" else part.format(**replacements)
+                    for part in primary["run_argv"]
+                ],
             }
         )
     return commands
@@ -485,21 +531,27 @@ def validate_process_sample(sample: dict[str, Any]) -> None:
     if sample.get("complete") is not True:
         raise ValidationError("process sample is incomplete and must be rejected")
     root_pid = sample.get("root_pid")
+    root_starttime = sample.get("root_starttime_ticks")
     processes = sample.get("processes")
     if isinstance(root_pid, bool) or not isinstance(root_pid, int) or root_pid <= 0:
         raise ValidationError("process sample root_pid must be a positive integer")
+    if isinstance(root_starttime, bool) or not isinstance(root_starttime, int) or root_starttime < 0:
+        raise ValidationError("process sample root_starttime_ticks must be a nonnegative integer")
     if not isinstance(processes, list) or not processes:
         raise ValidationError("process sample must contain at least the root process")
 
-    seen: set[int] = set()
+    seen: dict[int, int] = {}
     totals = {"pss_kib": 0, "rss_kib": 0, "private_kib": 0}
     for process in processes:
         if not isinstance(process, dict):
             raise ValidationError("each process sample entry must be an object")
         pid = process.get("pid")
+        starttime = process.get("starttime_ticks")
         if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid in seen:
             raise ValidationError("process sample PIDs must be positive and unique")
-        seen.add(pid)
+        if isinstance(starttime, bool) or not isinstance(starttime, int) or starttime < 0:
+            raise ValidationError("process sample starttime_ticks must be a nonnegative integer")
+        seen[pid] = starttime
         for key in totals:
             value = process.get(key)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -511,6 +563,8 @@ def validate_process_sample(sample: dict[str, Any]) -> None:
             raise ValidationError("per-process private bytes cannot exceed RSS")
     if root_pid not in seen:
         raise ValidationError("process sample does not include its requested root PID")
+    if seen[root_pid] != root_starttime:
+        raise ValidationError("process sample root PID and starttime do not identify the same process")
     for key, expected in totals.items():
         actual = sample.get(key)
         if isinstance(actual, bool) or not isinstance(actual, int) or actual != expected:

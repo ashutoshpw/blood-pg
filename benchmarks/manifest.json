@@ -80,9 +80,21 @@
       "same_memory_budget": true
     },
     "outcome_requirements": {
-      "identical_outcomes": true,
-      "unexpected_errors": 0,
-      "timeouts": 0
+      "timed_pgbench": {
+        "same_transaction_count_required": false,
+        "same_final_state_required": false,
+        "each_engine_reconciles_its_own_acknowledged_commits": true,
+        "reconcile_against": ["independent ledger", "balances/history", "invariants"],
+        "equivalent_semantics_and_durability": true,
+        "unexpected_errors": 0,
+        "timeouts": 0
+      },
+      "fixed_trace_replay": {
+        "deterministic": true,
+        "fixed_count": true,
+        "controlled_ordering": true,
+        "require_exact_canonical_cross_engine_state": true
+      }
     },
     "required_run_metadata": [
       "git SHA",
@@ -141,7 +153,7 @@
       "insert transaction returning id",
       "retract one value",
       "upsert five values from attribute flags with conflict handling",
-      "verify tenant separation, cardinality, rollback and canonical final rows against an independent ledger"
+      "verify each engine against its own ledger, balances/history, and invariants; compare exact canonical state only in a separate deterministic fixed-trace replay"
     ],
     "full_app_reload": "measure separately"
   },

@@ -74,6 +74,7 @@ def collect_process_sample(
     """Take a sample only if the process tree stayed stable while it was read."""
     if isinstance(sample_index, bool) or not isinstance(sample_index, int) or sample_index < 0:
         raise ValidationError("sample index must be a nonnegative integer")
+    sample_started_at_monotonic_ns = time.monotonic_ns()
     before = discover_process_tree(root_pid, proc_root)
     before_identities = {pid: read_process_start_time(pid, proc_root) for pid in before}
     processes = []
@@ -82,7 +83,7 @@ def collect_process_sample(
             raw = (proc_root / str(pid) / "smaps_rollup").read_text(encoding="ascii")
         except (OSError, UnicodeError) as exc:
             raise ValidationError(f"cannot read smaps_rollup for process {pid}: {exc}") from exc
-        processes.append({"pid": pid, **parse_smaps_rollup(raw)})
+        processes.append({"pid": pid, "starttime_ticks": before_identities[pid], **parse_smaps_rollup(raw)})
     after = discover_process_tree(root_pid, proc_root)
     after_identities = {pid: read_process_start_time(pid, proc_root) for pid in after}
     if before != after or before_identities != after_identities:
@@ -90,9 +91,11 @@ def collect_process_sample(
 
     sample: dict[str, object] = {
         "sample_index": sample_index,
+        "sample_started_at_monotonic_ns": sample_started_at_monotonic_ns,
         "captured_at_unix_ns": time.time_ns(),
         "captured_at_monotonic_ns": time.monotonic_ns(),
         "root_pid": root_pid,
+        "root_starttime_ticks": before_identities[root_pid],
         "complete": True,
         "processes": processes,
     }
@@ -145,13 +148,22 @@ def main(argv: list[str] | None = None) -> int:
         print(f"sampler: {exc}", file=sys.stderr)
         return 2
 
+    root_identity: tuple[int, int] | None = None
+    process_identities: dict[int, int] = {}
+    schedule_started_at = time.monotonic()
     try:
-        next_sample_at = time.monotonic()
         for sample_index in range(args.samples):
-            if sample_index:
-                time.sleep(max(0.0, next_sample_at - time.monotonic()))
+            deadline = schedule_started_at + sample_index * args.interval
+            time.sleep(max(0.0, deadline - time.monotonic()))
             try:
                 sample = collect_process_sample(args.pid, sample_index)
+                candidate_root_identity = (sample["root_pid"], sample["root_starttime_ticks"])
+                if root_identity is not None and candidate_root_identity != root_identity:
+                    raise ValidationError("root process identity changed during the sample collection")
+                for process in sample["processes"]:
+                    previous_starttime = process_identities.get(process["pid"])
+                    if previous_starttime is not None and previous_starttime != process["starttime_ticks"]:
+                        raise ValidationError(f"process identity changed for reused PID {process['pid']}")
             except ValidationError as exc:
                 rejection = {
                     "sample_index": sample_index,
@@ -164,10 +176,14 @@ def main(argv: list[str] | None = None) -> int:
                 output.flush()
                 print(f"sampler: rejected incomplete sample {sample_index}: {exc}", file=sys.stderr)
                 return 2
+            if root_identity is None:
+                root_identity = candidate_root_identity
+            process_identities.update(
+                {process["pid"]: process["starttime_ticks"] for process in sample["processes"]}
+            )
             sample["requested_samples"] = args.samples
             output.write(json.dumps(sample, sort_keys=True, separators=(",", ":")) + "\n")
             output.flush()
-            next_sample_at = time.monotonic() + args.interval
     except BrokenPipeError:
         return 2
     finally:

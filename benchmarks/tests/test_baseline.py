@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
 import sys
 import tempfile
 import unittest
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from contextlib import redirect_stderr
 
 BENCHMARKS = Path(__file__).resolve().parents[1]
 if str(BENCHMARKS) not in sys.path:
@@ -16,6 +19,32 @@ if str(BENCHMARKS) not in sys.path:
 import model
 import sampler
 import validate
+
+
+def sample_record(
+    index: int,
+    started_at: int,
+    captured_at: int,
+    root_pid: int = 100,
+    root_starttime: int = 1000,
+    processes: list[dict[str, int]] | None = None,
+) -> dict[str, object]:
+    if processes is None:
+        processes = [{"pid": root_pid, "starttime_ticks": root_starttime, "pss_kib": 4, "rss_kib": 8, "private_kib": 2}]
+    return {
+        "sample_index": index,
+        "requested_samples": 2,
+        "sample_started_at_monotonic_ns": started_at,
+        "captured_at_monotonic_ns": captured_at,
+        "captured_at_unix_ns": 1_800_000_000_000_000_000 + captured_at,
+        "root_pid": root_pid,
+        "root_starttime_ticks": root_starttime,
+        "complete": True,
+        "processes": processes,
+        "pss_kib": sum(process["pss_kib"] for process in processes),
+        "rss_kib": sum(process["rss_kib"] for process in processes),
+        "private_kib": sum(process["private_kib"] for process in processes),
+    }
 
 
 class ManifestTests(unittest.TestCase):
@@ -44,6 +73,12 @@ class ManifestTests(unittest.TestCase):
         with self.assertRaisesRegex(model.ValidationError, "decision_gates"):
             model.validate_manifest(changed)
 
+    def test_manifest_rejects_removed_required_observation(self) -> None:
+        changed = copy.deepcopy(self.manifest)
+        changed["primary"]["required_observations"].pop()
+        with self.assertRaisesRegex(model.ValidationError, "complete evidence list"):
+            model.validate_manifest(changed)
+
     def test_manifest_rejects_a_different_workload_mix(self) -> None:
         changed = copy.deepcopy(self.manifest)
         changed["workload_mix"]["intentional_rollbacks_percent"] = 0
@@ -56,6 +91,38 @@ class ManifestTests(unittest.TestCase):
         with self.assertRaisesRegex(model.ValidationError, "index contract fields"):
             model.validate_manifest(changed)
 
+    def test_manifest_rejects_weakened_workload_ordering_and_operations(self) -> None:
+        changed = copy.deepcopy(self.manifest)
+        changed["workload_mix"]["ordering"] = ["entity_id", "app_id"]
+        with self.assertRaisesRegex(model.ValidationError, "workload ordering"):
+            model.validate_manifest(changed)
+        changed = copy.deepcopy(self.manifest)
+        changed["workload_mix"]["operations"] = []
+        with self.assertRaisesRegex(model.ValidationError, "workload operations"):
+            model.validate_manifest(changed)
+
+    def test_manifest_rejects_timed_run_cross_engine_final_state_requirement(self) -> None:
+        changed = copy.deepcopy(self.manifest)
+        changed["primary"]["outcome_requirements"]["timed_pgbench"][
+            "same_final_state_required"
+        ] = True
+        with self.assertRaisesRegex(model.ValidationError, "separate timed reconciliation"):
+            model.validate_manifest(changed)
+
+    def test_manifest_requires_exact_state_comparison_in_fixed_trace_replay(self) -> None:
+        changed = copy.deepcopy(self.manifest)
+        changed["primary"]["outcome_requirements"]["fixed_trace_replay"][
+            "require_exact_canonical_cross_engine_state"
+        ] = False
+        with self.assertRaisesRegex(model.ValidationError, "separate timed reconciliation"):
+            model.validate_manifest(changed)
+
+    def _versioned_pgbench(self, directory: str, version: str = "18.6") -> Path:
+        path = Path(directory) / "pgbench"
+        path.write_text(f"#!/bin/sh\nprintf '%s\\n' 'pgbench (PostgreSQL) {version}'\n", encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
     def test_fixture_digest_mismatch_is_rejected(self) -> None:
         changed = copy.deepcopy(self.manifest)
         changed["synthetic_input"]["sha256"] = "0" * 64
@@ -64,16 +131,33 @@ class ManifestTests(unittest.TestCase):
 
     def test_pgbench_commands_have_pairable_seeds_and_distinct_logs(self) -> None:
         names = [f"db_{index:02d}" for index in range(16)]
-        commands = model.render_pgbench_commands(self.manifest, "postgres", "trial-01", names)
+        with tempfile.TemporaryDirectory() as temporary:
+            binary = self._versioned_pgbench(temporary)
+            commands = model.render_pgbench_commands(self.manifest, "postgres", "trial-01", names, binary)
         self.assertEqual(len(commands), 16)
         self.assertEqual([entry["seed"] for entry in commands], list(range(42, 58)))
         self.assertEqual(len({entry["run_argv"][entry["run_argv"].index("--log-prefix") + 1] for entry in commands}), 16)
-        self.assertEqual(commands[0]["initialize_argv"], ["pgbench", "-i", "-s", "1", "db_00"])
+        self.assertEqual(commands[0]["initialize_argv"], [str(binary), "-i", "-s", "1", "db_00"])
+        self.assertEqual(commands[0]["run_argv"][0], str(binary))
 
     def test_pgbench_render_rejects_duplicate_database_names(self) -> None:
         names = ["same"] * 16
-        with self.assertRaisesRegex(model.ValidationError, "unique"):
-            model.render_pgbench_commands(self.manifest, "postgres", "trial-01", names)
+        with tempfile.TemporaryDirectory() as temporary:
+            binary = self._versioned_pgbench(temporary)
+            with self.assertRaisesRegex(model.ValidationError, "unique"):
+                model.render_pgbench_commands(self.manifest, "postgres", "trial-01", names, binary)
+
+    def test_pgbench_render_rejects_wrong_binary_version(self) -> None:
+        names = [f"db_{index:02d}" for index in range(16)]
+        with tempfile.TemporaryDirectory() as temporary:
+            binary = self._versioned_pgbench(temporary, "12.22")
+            with self.assertRaisesRegex(model.ValidationError, "must report PostgreSQL 18.6"):
+                model.render_pgbench_commands(self.manifest, "postgres", "trial-01", names, binary)
+
+    def test_pgbench_render_requires_absolute_binary_path(self) -> None:
+        names = [f"db_{index:02d}" for index in range(16)]
+        with self.assertRaisesRegex(model.ValidationError, "absolute"):
+            model.render_pgbench_commands(self.manifest, "postgres", "trial-01", names, Path("pgbench"))
 
 
 class SyntheticInputTests(unittest.TestCase):
@@ -164,6 +248,43 @@ class FootprintTests(unittest.TestCase):
                 with self.assertRaisesRegex(model.ValidationError, "changed during sampling"):
                     sampler.collect_process_sample(100, 0, root)
 
+    def test_sampler_rejects_root_replacement_between_samples(self) -> None:
+        def fake_sample(index: int, starttime: int) -> dict[str, object]:
+            started = time.monotonic_ns()
+            captured = time.monotonic_ns()
+            return {
+                "sample_index": index,
+                "sample_started_at_monotonic_ns": started,
+                "captured_at_monotonic_ns": captured,
+                "captured_at_unix_ns": time.time_ns(),
+                "root_pid": 100,
+                "root_starttime_ticks": starttime,
+                "complete": True,
+                "processes": [{
+                    "pid": 100,
+                    "starttime_ticks": starttime,
+                    "pss_kib": 4,
+                    "rss_kib": 8,
+                    "private_kib": 2,
+                }],
+                "pss_kib": 4,
+                "rss_kib": 8,
+                "private_kib": 2,
+            }
+
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "samples.jsonl"
+            with patch.object(
+                sampler,
+                "collect_process_sample",
+                side_effect=[fake_sample(0, 1000), fake_sample(1, 2000)],
+            ), redirect_stderr(io.StringIO()):
+                result = sampler.main(["--pid", "100", "--interval", "0.001", "--samples", "2", "--output", str(output)])
+            self.assertEqual(result, 2)
+            lines = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(lines[-1]["complete"], False)
+            self.assertIn("root process identity changed", lines[-1]["error"])
+
     def test_smaps_parser_rejects_missing_private_fields(self) -> None:
         with self.assertRaisesRegex(model.ValidationError, "missing Private_Dirty"):
             model.parse_smaps_rollup("Rss: 50 kB\nPss: 40 kB\nPrivate_Clean: 10 kB\n")
@@ -174,7 +295,8 @@ class FootprintTests(unittest.TestCase):
         sample = {
             "complete": True,
             "root_pid": 10,
-            "processes": [{"pid": 10, "pss_kib": 20, "rss_kib": 10, "private_kib": 5}],
+            "root_starttime_ticks": 100,
+            "processes": [{"pid": 10, "starttime_ticks": 100, "pss_kib": 20, "rss_kib": 10, "private_kib": 5}],
             "pss_kib": 20,
             "rss_kib": 10,
             "private_kib": 5,
@@ -195,20 +317,59 @@ class FootprintTests(unittest.TestCase):
                 validate.validate_sample_file(path)
 
     def test_sample_file_rejects_truncated_collection(self) -> None:
-        sample = {
-            "sample_index": 0,
-            "requested_samples": 2,
-            "root_pid": 10,
-            "complete": True,
-            "processes": [{"pid": 10, "pss_kib": 4, "rss_kib": 8, "private_kib": 2}],
-            "pss_kib": 4,
-            "rss_kib": 8,
-            "private_kib": 2,
-        }
+        sample = sample_record(0, 100, 200)
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "samples.jsonl"
             path.write_text(json.dumps(sample) + "\n", encoding="utf-8")
             with self.assertRaisesRegex(model.ValidationError, "truncated"):
+                validate.validate_sample_file(path)
+
+    def test_sample_file_rejects_changed_root_pid_even_when_child_is_present(self) -> None:
+        processes = [
+            {"pid": 100, "starttime_ticks": 1000, "pss_kib": 4, "rss_kib": 8, "private_kib": 2},
+            {"pid": 101, "starttime_ticks": 1010, "pss_kib": 3, "rss_kib": 6, "private_kib": 2},
+        ]
+        first = sample_record(0, 100, 200, processes=processes)
+        second = sample_record(1, 300, 400, root_pid=101, root_starttime=1010, processes=processes)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "samples.jsonl"
+            path.write_text("\n".join(json.dumps(sample) for sample in (first, second)) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(model.ValidationError, r"changed root \(PID, starttime\)"):
+                validate.validate_sample_file(path)
+
+    def test_sample_file_rejects_reused_child_pid(self) -> None:
+        first_processes = [
+            {"pid": 100, "starttime_ticks": 1000, "pss_kib": 4, "rss_kib": 8, "private_kib": 2},
+            {"pid": 101, "starttime_ticks": 1010, "pss_kib": 3, "rss_kib": 6, "private_kib": 2},
+        ]
+        second_processes = [
+            {"pid": 100, "starttime_ticks": 1000, "pss_kib": 4, "rss_kib": 8, "private_kib": 2},
+            {"pid": 101, "starttime_ticks": 2010, "pss_kib": 3, "rss_kib": 6, "private_kib": 2},
+        ]
+        first = sample_record(0, 100, 200, processes=first_processes)
+        second = sample_record(1, 300, 400, processes=second_processes)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "samples.jsonl"
+            path.write_text("\n".join(json.dumps(sample) for sample in (first, second)) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(model.ValidationError, "changed starttime for reused PID 101"):
+                validate.validate_sample_file(path)
+
+    def test_sample_file_requires_timestamp_fields(self) -> None:
+        sample = sample_record(0, 100, 200)
+        sample.pop("captured_at_unix_ns")
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "samples.jsonl"
+            path.write_text(json.dumps(sample) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(model.ValidationError, "captured_at_unix_ns"):
+                validate.validate_sample_file(path)
+
+    def test_sample_file_rejects_non_monotonic_timestamps(self) -> None:
+        first = sample_record(0, 100, 200)
+        second = sample_record(1, 120, 150)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "samples.jsonl"
+            path.write_text("\n".join(json.dumps(sample) for sample in (first, second)) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(model.ValidationError, "strictly increase"):
                 validate.validate_sample_file(path)
 
 
