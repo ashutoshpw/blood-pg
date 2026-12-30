@@ -109,7 +109,7 @@ Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`).
 | `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/linux_commit_send_failure -p 'test_*.py' -v` | 16 tests passed, including trace-order, failed database I/O, exact EPIPE diagnostics, signal rejection, and no-recovery regressions. |
 | `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" build int4_probe.linux_socket.main --offline -o "$build_dir/probe"` | Built the existing socket entry from this checkout. |
 | `PYTHONDONTWRITEBYTECODE=1 python3 tests/linux_commit_send_failure/check.py "$build_dir/probe"` | Passed: clean control `SUCCESS`, failed target send `EPIPE`, 15 offline controls, and six SQL reopen processes across both roots. Four dirty-data repairs matched the clean 65,536-byte data images. |
-| `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check` | Passed: 222/222 Blood checks, 44 oracle offline regressions and the existing offline/Linux gates. PostgreSQL live checks were skipped because `PG_BIN` was unset. This assigned-directory test is run separately and is not wired into the shared script. |
+| `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check` | Passed: 222/222 Blood checks, 44 oracle offline regressions and the existing offline/Linux gates. PostgreSQL live checks were skipped because `PG_BIN` was unset. This run preceded integration of the 16 offline tests. The live `strace` controller still runs separately. |
 
 An initial live run with `strace -s 65536` captured an 8,098,743-byte trace,
 which failed the 4 MiB post-capture check before any post-target snapshot or
