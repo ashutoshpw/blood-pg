@@ -10,15 +10,13 @@ echo "$actual"
 for doc in README AGENTS docs/{architecture,plan,compatibility,benchmarks,testing,adr/0001-foundations}; do
   test -s "$doc.md" || { echo "Missing $doc.md" >&2; exit 1; }
 done
-for dir in src/wire src/sql src/storage tests/oracle benchmarks; do
-  echo "Checking $dir"
-  if [[ -f $dir/package.blood ]]; then
-    (cd "$dir"; "$blood" check; "$blood" test)
-  elif [[ -x $dir/check ]]; then
-    "$dir/check"
-  else
-    test -f "$dir/.pending" && [[ -z $(find "$dir" -mindepth 1 ! -name .pending -print -quit) ]] || { echo "Missing test entry in $dir" >&2; exit 1; }
-    echo 'planned only'
-  fi
-done
+# Blood checks all members of workspace.blood together.
+"$blood" check
+"$blood" test
+tests/oracle/check
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+"$blood" build int4_probe.main -o "$tmp/int4-probe"
+python3 tests/int4/check.py "$tmp/int4-probe"
+benchmarks/check
 git diff --check

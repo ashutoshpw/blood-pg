@@ -45,3 +45,9 @@ PG_BIN="${PG_BIN:?set the PostgreSQL 18.6 bin directory}" BLOOD_NO_VERDICT_CACHE
 ```
 
 All 27 Blood tests, 6 oracle regressions, 3 live PostgreSQL fixtures and 31 benchmark tests passed. Hosted CI runs the offline checks. The live checks exercise PostgreSQL only.
+
+## M2 integration in progress
+
+The [test adapter](../tests/int4/main.blood) connects the signed int4 parser to the text response encoders. The [comparison](../tests/int4/check.py) reads the nine M2 cases from the validated PostgreSQL oracle. Seven successful queries must reproduce all four frames exactly. The other two must report syntax errors at the expected positions. Each invocation has fresh state. Only the PostgreSQL reference runs the recovery sequence on one connection.
+
+The next steps are incoming Query and Terminate decoding, structured SQL diagnostics, and a session loop that keeps a connection usable after an error. Startup responses, private socket tests with real drivers, and extended protocol remain pending.
