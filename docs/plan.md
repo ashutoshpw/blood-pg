@@ -180,3 +180,16 @@ durability guarantee.
 M3 remains open. Next verify actual publication and interrupted repair together
 against an independent acknowledgment ledger, then connect staged SQL changes
 to that path. Real filesystem crash tests remain separate.
+
+### M3 simulated publication at f7b65f3
+
+[#46](https://github.com/ashutoshpw/blood-pg/pull/46) added the 20-response
+candidate comparison to CI. [#47](https://github.com/ashutoshpw/blood-pg/pull/47)
+added the single-writer simulator. At `f7b65f3f6afa63615a6d5053190ca3b52cdb6f35`,
+the live gate passed with 187 Blood tests and all 20 candidate responses.
+The [combined schedule](testing.md#publication-and-applied-recovery) now
+checks stable rows against an external test ledger after interrupted repairs.
+
+M3 remains open. Next stage SQL changes for publication, withhold success
+until the commit is eligible, and restore the session from repaired pages.
+Real process and filesystem failure gates remain separate.

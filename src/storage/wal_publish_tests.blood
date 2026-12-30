@@ -422,3 +422,120 @@ test "snapshot restoration fails closed on an unknown publication marker" {
         _ => assert false,
     }
 }
+
+// A second transaction atomically adds a descriptor and its populated heap.
+// The observer below never supplies expected values to the recovery path.
+fn add_relation_transaction(abort: bool) -> Vec<u8> {
+    let .Ok(next) = storage.int4_catalog.create(catalog(), storage.int4_catalog.Relation {
+        name: "extra", first_column: "id", second_column: "value",
+        relation_oid: 16_385, heap_page_id: 2,
+    }) else { assert false }
+    let .Ok(descriptors) = storage.int4_catalog.encode_page(next, 4) else { assert false }
+    let .Ok(empty) = storage.int4_heap.new(16_385) else { assert false }
+    let .Ok(heap) = storage.int4_heap.insert(empty, storage.int4_heap.Row {
+        first: 20, second: 21,
+    }) else { assert false }
+    let .Ok(image) = storage.page_codec.encode(storage.page_codec.Page {
+        kind: .Heap, page_id: 2, page_lsn: 5, payload: storage.int4_heap.encode(heap),
+    }) else { assert false }
+    let bytes = std.bytes.Bytes.new()
+    push_record(mut bytes, 4, 2, .PageImage { page_id: 0, image: descriptors })
+    push_record(mut bytes, 5, 2, .PageImage { page_id: 2, image })
+    push_record(mut bytes, 6, 2, if abort { storage.wal_codec.RecordKind.Abort } else { storage.wal_codec.RecordKind.Commit })
+    bytes.into_vec()
+}
+
+fn check_repaired_file(data: storage.fault_file.File, expected: [i32]) {
+    let .Ok(bytes) = data.read_stable_at(0, 65_536) else { assert false }
+    let .Ok(descriptors) = storage.int4_catalog.decode_page(bytes[..PAGE_BYTES]) else { assert false }
+    assert storage.int4_catalog.len(descriptors) == expected.len()
+    for index in 0..expected.len() {
+        let name = if index == 0 { "things" } else { "extra" }
+        let .Some(entry) = storage.int4_catalog.lookup(descriptors, name) else { assert false }
+        let id = index + 1
+        assert entry.heap_page_id == id
+        assert entry.relation_oid == 16_384 + index.to_u32()
+        let .Ok(page) = storage.page_codec.decode(bytes[id * PAGE_BYTES..(id + 1) * PAGE_BYTES], id) else { assert false }
+        assert page.kind == .Heap
+        let .Ok(heap) = storage.int4_heap.decode(page.payload, entry.relation_oid) else { assert false }
+        assert storage.int4_heap.read_all(heap) == [
+            storage.int4_heap.Row { first: expected[index], second: expected[index] + 1 }
+        ]
+    }
+    for byte in bytes[(expected.len() + 1) * PAGE_BYTES..] { assert byte == 0 }
+}
+
+fn repair_after_two_interruptions(mut writer: storage.wal_publish.Simulator, mut data: storage.fault_file.File) {
+    // Tear both sides of the catalog/heap and heap/heap boundaries in turn.
+    for offset in [4093u64, 8189] {
+        assert writer.power_loss_reopen().is_ok()
+        assert data.power_loss_reopen().is_ok()
+        let source = snapshot(writer)
+        let .Err(.SyncFailed { error: .Eio }) = storage.redo_apply.recover(
+            source.control, source.wal, mut data, [], .Fail {
+                persisted: [storage.fault_file.ByteRange { offset, length: 11 }],
+            },
+        ) else { assert false }
+        assert data.is_fenced()
+    }
+    assert writer.power_loss_reopen().is_ok()
+    assert data.power_loss_reopen().is_ok()
+    let source = snapshot(writer)
+    assert storage.redo_apply.recover(source.control, source.wal, mut data, [], .Complete).is_ok()
+    assert data.power_loss_reopen().is_ok()
+}
+
+test "published acknowledgments survive torn repairs and uncertain DDL is atomic" {
+    for abort in [false, true] {
+        for cut in 0..9u64 {
+            let writer = new_simulator()
+            let ledger: Vec<i32> = []
+            let .Ok(.CommitEligible { transaction_id: 1, .. }) = writer.publish(
+                create_transaction(), storage.wal_publish.FaultHooks.clean(),
+            ) else { assert false }
+            ledger.push(10)
+            let hooks = storage.wal_publish.FaultHooks.clean()
+            let tx = add_relation_transaction(abort)
+            let start = create_transaction().len()
+            match cut {
+                0 => hooks.wal_write_steps.push(.FailEnospc),
+                1 => hooks.wal_sync = .Fail { persisted: [storage.fault_file.ByteRange { offset: start, length: tx.len() }] },
+                2 => hooks.control_body_write_steps.push(.Zero),
+                3 => hooks.control_body_sync = .Fail { persisted: [storage.fault_file.ByteRange { offset: CONTROL_BODY_OFFSET, length: 19 }] },
+                4 => hooks.marker_write_steps.push(.FailEio),
+                5 => hooks.marker_sync = .Fail { persisted: [] },
+                6 => hooks.marker_sync = .Fail { persisted: [storage.fault_file.ByteRange { offset: CONTROL_MARKER_OFFSET, length: 1 }] },
+                7 => hooks.lose_reply = true,
+                _ => (),
+            }
+            match writer.publish(tx, hooks) {
+                .Ok(.CommitEligible { transaction_id: 2, .. }) => {
+                    assert cut == 8 && !abort
+                    ledger.push(20)
+                },
+                .Ok(.Aborted { transaction_id: 2, .. }) => assert cut == 8 && abort,
+                .Ok(.Uncertain { phase, .. }) => {
+                    let phases = [
+                        storage.wal_publish.Phase.WalWrite, .WalSync, .ControlBodyWrite,
+                        .ControlBodySync, .MarkerWrite, .MarkerSync, .MarkerSync, .Reply,
+                    ]
+                    assert cut < phases.len()
+                    assert phase == phases[cut]
+                    assert writer.is_fenced()
+                },
+                _ => assert false,
+            }
+            let .Ok(data) = storage.fault_file.File.new(65_536) else { assert false }
+            assert data.write_at(0, Vec.filled<u8>(65_536, 0x7c), .Complete).is_ok()
+            assert data.sync().is_ok()
+            // The chosen persisted marker and lost reply require the complete
+            // effect despite the absence of a second client acknowledgment.
+            let expected = ledger.clone()
+            if !abort && (cut == 6 || cut == 7) { expected.push(20) }
+            for _ in 0..2 {
+                repair_after_two_interruptions(mut writer, mut data)
+                check_repaired_file(data, expected)
+            }
+        }
+    }
+}
