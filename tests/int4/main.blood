@@ -1,0 +1,31 @@
+namespace int4_probe
+
+// Test-only adapter. One query per process, no connection or transaction state.
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let query = std.sys.Stdio.read_all_bytes(4096)?.to_str()?
+        match sql.parse_int4_select(query) {
+            .Ok(parsed) => {
+                let name = std.bytes.of_str(parsed.descriptor.name)
+                let .Ok(description) = bloodpg.wire.encode_int4_row_description(name) else {
+                    std.sys.Stdio.write_out(b"invalid descriptor")?
+                    return
+                }
+                std.sys.Stdio.write_out(description)?
+                std.sys.Stdio.write_out(bloodpg.wire.encode_int4_data_row(parsed.value))?
+                std.sys.Stdio.write_out(bloodpg.wire.encode_single_row_select_complete())?
+                std.sys.Stdio.write_out(bloodpg.wire.encode_ready_for_query(.Idle))?
+            },
+            .Err(error) => {
+                // A local test marker until SQL diagnostics are connected.
+                let marker = std.bytes.Bytes.new()
+                match error.kind {
+                    .Syntax => marker.push_str("syntax "),
+                    .Unsupported => marker.push_str("unsupported "),
+                }
+                marker.push_u64(error.position)
+                std.sys.Stdio.write_out(marker)?
+            },
+        }
+    }
+}
