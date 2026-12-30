@@ -1,0 +1,55 @@
+namespace os_lock_probe
+
+enum LockAttempt {
+    Acquired
+    Contended
+}
+
+enum ProbeError {
+    Usage { argument_count: u64 }
+    UnknownMode { mode: str }
+    BadRelease { byte_count: u64 }
+    BadReleaseToken
+}
+
+fn lock_once(path: str) -> LockAttempt needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close(move fd)?
+    try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        .Acquired
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => .Contended,
+        error => fail error,
+    }
+}
+
+fn hold_until_release(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ProbeError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    std.sys.Stdio.write_out(b"READY\n")?
+    let release = std.sys.Stdio.read_all_bytes(1)?
+    if release.len() != 1 { fail .BadRelease { byte_count: release.len() } }
+    if release.view_of()[0] != 'R' { fail .BadReleaseToken }
+}
+
+pub fn main() fails { std.sys.IoError, ProbeError } {
+    provide { std.sys.Host } {
+        let arguments = std.os.args()
+        if arguments.len() != 2 { fail .Usage { argument_count: arguments.len() } }
+        let mode = arguments[0]
+        let path = arguments[1]
+        if mode == "hold" {
+            hold_until_release(path)?
+            std.sys.Stdio.write_out(b"RELEASED\n")?
+        } else if mode == "probe" {
+            match lock_once(path)? {
+                .Acquired => std.sys.Stdio.write_out(b"ACQUIRED\n")?,
+                .Contended => std.sys.Stdio.write_out(b"CONTENDED\n")?,
+            }
+        } else {
+            fail .UnknownMode { mode: mode.clone() }
+        }
+    }
+}
