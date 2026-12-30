@@ -457,3 +457,17 @@ Controlled power-loss evidence remains outstanding.
 M3 remains open for partial and lost COMMIT replies and controlled
 restart evidence. Syscall substitution and process exits on a running
 kernel do not establish power-loss durability.
+
+### M3 Linux COMMIT reply loss
+
+[#93](https://github.com/ashutoshpw/blood-pg/pull/93) at `ccd2834` merged
+as `174cce6`. The [reply-loss checks](testing.md#linux-commit-reply-loss)
+passed 16 unit tests and three delivery schedules. All nine SQL reopens
+returned 99, including when the client received no reply or only
+CommandComplete. Both reopens after dirtying the data in each schedule
+matched all 65,536 bytes of the clean reference. Independent controls
+rejected a single command tag, an extra ReadyForQuery tag and a dirty
+last byte on either recovery read.
+
+M3 remains open for controlled restart evidence. The relay tests use
+clean server exits and a running kernel.

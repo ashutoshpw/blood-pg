@@ -88,9 +88,8 @@ Environment: Linux 5.15.0-198-generic x86-64, Python 3.14.5, and Blood 0.0.26
 | `python3 tests/linux_reply_loss/check.py "$build_dir/probe"` | Passed full delivery, zero-byte delivery, and `CommandComplete`-only delivery. The baseline was acknowledged at `70`; a clean reference reopen and two dirty-data SQL reopens returned `99` in every mode. Both repair images matched all 65,536 clean reference bytes. All 12 probe processes exited cleanly. |
 | `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check` | Passed at `bc69190a9c4013d8948c94de9618bee9f6bf28cf` on the Linux host. The 222 Blood tests, 44 offline oracle protocol regressions, and shared offline/Linux checks passed, including the merged half-close suite. PostgreSQL live checks were skipped because `PG_BIN` was unset. |
 
-The shared `scripts/check` integration for this directory is owned by the
-integration owner and is the next dependency. This work adds files only under
-`tests/linux_reply_loss/`.
+On Linux, `scripts/check` runs the offline controls and all three delivery
+modes using the shared socket probe. No PostgreSQL installation is required.
 
 ## Provenance and limits
 
