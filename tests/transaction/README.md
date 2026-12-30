@@ -71,5 +71,18 @@ int4 DML, commit, rollback, transactional DDL error recovery, and text-format
 responses. It does not cover concurrent sessions, savepoints, isolation-level
 behavior, crash durability, multi-statement Query strings, extended protocol,
 bound parameters, binary results, non-int4 DML, or general PostgreSQL
-conformance. The next dependency is a transaction-capable BloodPG runner that
-can supply these 20 raw response streams to the comparator.
+conformance.
+
+## Candidate execution
+
+After the synthetic tests, [scripts/check](../../scripts/check) builds
+`int4_probe.transaction.main`. The [runner](run_candidate.py) sends the 20
+SQL statements as Query frames to one in-memory BloodPG process over stdio.
+It splits the actual output at ReadyForQuery frames and passes those streams
+to the comparator. A failed process, missing response or mismatch fails the
+check.
+
+Both offline CI and local runs compare against the checked-in capture. Setting
+`PG_BIN` also verifies the capture against a private PostgreSQL 18.6 cluster.
+The [session](../../src/session/transaction.md) runs independently of the
+simulated WAL and recovery tests.
