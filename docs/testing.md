@@ -147,3 +147,32 @@ files. The first acknowledged row must always survive.
 Run with `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --release`.
 This exercises modeled reply delivery and byte persistence. It does not send
 a network response, execute SQL, kill a process or test a storage device.
+
+## Linux file adapters
+
+On Linux, `scripts/check` runs the following offline probes even when
+`PG_BIN` is unset. To reproduce them separately with the pinned compiler,
+run these commands from the repository root.
+
+```sh
+export BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1
+tests/linux_files/check
+python3 tests/linux_publish/check.py
+python3 tests/linux_repair/check.py
+```
+
+Each probe stages its own Blood driver under a private temporary directory.
+A failed probe fails the shared gate. Keep their evidence separate.
+
+- [File lifecycle](../tests/linux_files/README.md) checks exclusive creation,
+  lock contention, exact layout, permissions and distinct file identities.
+  Invalid reopens must return the expected error and leave files unchanged.
+- [Publication](../tests/linux_publish/README.md) compares Linux WAL and control
+  bytes and receipts with the simulator, including abort and a stale suffix.
+  It also checks aliased descriptors and a read-only WAL.
+- [Repair](../tests/linux_repair/README.md) prepares from synthetic history,
+  overwrites a partially repaired file, syncs and checks full readback,
+  then repeats recovery. It also checks invalid destinations.
+
+These runs do not interrupt a process or inject sync errors. They cannot
+establish survival of acknowledged SQL commits across a crash.

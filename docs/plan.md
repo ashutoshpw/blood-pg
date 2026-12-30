@@ -261,3 +261,17 @@ includes a fifteenth control for contradictory whole states and a separate
 [Blood replay](../tests/process_ledger/README.md#shared-simulated-restart-gate).
 The parent checks two simulated reopens after COMMIT and two after ROLLBACK.
 M3 still requires real file publication, recovery and process interruption.
+
+### M3 Linux file adapters
+
+At `78c97d45fa5287c6f2ffe156509e562879a889b6`, local normal and release
+runs passed 222 Blood tests each. The three standalone Linux probes passed
+alongside the live PostgreSQL 18.6 checks. The [Linux gate](testing.md#linux-file-adapters)
+now runs the probes individually. They exercise real file operations on
+synthetic inputs. SQL restart evidence still comes from the simulator.
+
+M3 remains open. Next run the same COMMIT and ROLLBACK schedules through
+the locked file adapters, collect actual SQL responses in a separate parent
+and compare both tables after two independent process reopens. Then interrupt
+publication and repair at controlled boundaries and reconcile acknowledged
+commits. A clean process exit cannot establish crash or power-loss durability.
