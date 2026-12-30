@@ -52,4 +52,6 @@ On 2026-12-30 the integrated base at `426cf23` passed 40 Blood tests, 12 offline
 
 The [session step](../src/session/session.blood) now connects these components. The [test adapter](../tests/int4/main.blood) replays nine Query messages and Terminate through one process. Its [comparison](../tests/int4/check.py) covers seven successes and two errors, each followed immediately by a success. See [the comparison limits](testing.md#m2-post-startup-replay).
 
-Startup responses and a private libpq reference replay can proceed independently. The next integration needs both, a private socket adapter, and driver tests against BloodPG. The Blood client and extended protocol are still pending.
+On 2026-12-30, #12 added single-process replay, #13 added startup encoders, #14 verified libpq against PostgreSQL including a separate live notice, and #15 added synthetic startup policy. Merged main at `23921ba` passed 53 Blood tests, 22 oracle regressions, 12 live fixtures, the nine-query reference driver replay, the finite Blood replay and 31 benchmark tests.
+
+The [private socket check](testing.md#m2-private-socket-check) connects the Blood startup and session steps. Reference and candidate use the same nine queries. The Blood client, extended protocol and a standalone transport remain separate gates.
