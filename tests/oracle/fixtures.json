@@ -12,7 +12,9 @@
     "source_url": "https://ftp.postgresql.org/pub/source/v18.6/postgresql-18.6.tar.bz2",
     "license": "PostgreSQL License",
     "capture_client": "tests/oracle/check; Python standard library only",
-    "captured_at": "2026-12-30"
+    "captured_at": "2026-12-30",
+    "capture_method": "Python standard-library PostgreSQL protocol 3.0 client; raw backend frames retained verbatim",
+    "capture_environment": "PostgreSQL 18.6 in a disposable local-only cluster via PG_BIN=/tmp/bpg-ref/pg/bin"
   },
   "cases": [
     {
@@ -59,11 +61,29 @@
             "format_code": 0
           }
         ],
-        "rows": [["180006", "blood", "", null]],
+        "rows": [
+          [
+            "180006",
+            "blood",
+            "",
+            null
+          ]
+        ],
         "error": null,
         "notices": [],
+        "raw_backend_frames": [
+          "540000006d0004616e7377657200000000000000000000170004ffffffff00006c6162656c0000000000000000000019ffffffffffff0000656d7074795f746578740000000000000000000019ffffffffffff0000616273656e740000000000000000000019ffffffffffff0000",
+          "440000002100040000000631383030303600000005626c6f6f6400000000ffffffff",
+          "430000000d53454c454354203100",
+          "5a0000000549"
+        ],
         "protocol": {
-          "message_kinds": ["T", "D", "C", "Z"],
+          "message_kinds": [
+            "T",
+            "D",
+            "C",
+            "Z"
+          ],
           "ready_status": "I"
         }
       }
@@ -86,8 +106,15 @@
           "routine": "int4div"
         },
         "notices": [],
+        "raw_backend_frames": [
+          "4500000041534552524f5200564552524f5200433232303132004d6469766973696f6e206279207a65726f0046696e742e63004c3837300052696e74346469760000",
+          "5a0000000549"
+        ],
         "protocol": {
-          "message_kinds": ["E", "Z"],
+          "message_kinds": [
+            "E",
+            "Z"
+          ],
           "ready_status": "I"
         }
       }
@@ -111,11 +138,393 @@
           "routine": "errorMissingColumn"
         },
         "notices": [],
+        "raw_backend_frames": [
+          "4500000071534552524f5200564552524f5200433432373033004d636f6c756d6e20226d697373696e675f636f6c756d6e2220646f6573206e6f74206578697374005038004670617273655f72656c6174696f6e2e63004c3338353400526572726f724d697373696e67436f6c756d6e0000",
+          "5a0000000549"
+        ],
         "protocol": {
-          "message_kinds": ["E", "Z"],
+          "message_kinds": [
+            "E",
+            "Z"
+          ],
+          "ready_status": "I"
+        }
+      }
+    },
+    {
+      "id": "int4-minimum",
+      "kind": "positive",
+      "sql": "SELECT '-2147483648'::int4 AS value",
+      "expected": {
+        "command": "SELECT 1",
+        "descriptor": [
+          {
+            "name": "value",
+            "table_oid": 0,
+            "attribute_number": 0,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0
+          }
+        ],
+        "rows": [
+          [
+            "-2147483648"
+          ]
+        ],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "540000001e000176616c756500000000000000000000170004ffffffff0000",
+          "440000001500010000000b2d32313437343833363438",
+          "430000000d53454c454354203100",
+          "5a0000000549"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "T",
+            "D",
+            "C",
+            "Z"
+          ],
+          "ready_status": "I"
+        }
+      }
+    },
+    {
+      "id": "int4-maximum",
+      "kind": "positive",
+      "sql": "SELECT 2147483647::int4 AS value",
+      "expected": {
+        "command": "SELECT 1",
+        "descriptor": [
+          {
+            "name": "value",
+            "table_oid": 0,
+            "attribute_number": 0,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0
+          }
+        ],
+        "rows": [
+          [
+            "2147483647"
+          ]
+        ],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "540000001e000176616c756500000000000000000000170004ffffffff0000",
+          "440000001400010000000a32313437343833363437",
+          "430000000d53454c454354203100",
+          "5a0000000549"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "T",
+            "D",
+            "C",
+            "Z"
+          ],
+          "ready_status": "I"
+        }
+      }
+    },
+    {
+      "id": "int4-zero",
+      "kind": "positive",
+      "sql": "SELECT 0::int4 AS value",
+      "expected": {
+        "command": "SELECT 1",
+        "descriptor": [
+          {
+            "name": "value",
+            "table_oid": 0,
+            "attribute_number": 0,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0
+          }
+        ],
+        "rows": [
+          [
+            "0"
+          ]
+        ],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "540000001e000176616c756500000000000000000000170004ffffffff0000",
+          "440000000b00010000000130",
+          "430000000d53454c454354203100",
+          "5a0000000549"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "T",
+            "D",
+            "C",
+            "Z"
+          ],
+          "ready_status": "I"
+        }
+      }
+    },
+    {
+      "id": "int4-positive-sign-whitespace",
+      "kind": "positive",
+      "sql": "SELECT +   17::int4 AS value",
+      "expected": {
+        "command": "SELECT 1",
+        "descriptor": [
+          {
+            "name": "value",
+            "table_oid": 0,
+            "attribute_number": 0,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0
+          }
+        ],
+        "rows": [
+          [
+            "17"
+          ]
+        ],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "540000001e000176616c756500000000000000000000170004ffffffff0000",
+          "440000000c0001000000023137",
+          "430000000d53454c454354203100",
+          "5a0000000549"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "T",
+            "D",
+            "C",
+            "Z"
+          ],
+          "ready_status": "I"
+        }
+      }
+    },
+    {
+      "id": "int4-negative-sign-whitespace",
+      "kind": "positive",
+      "sql": "SELECT -   17::int4 AS value",
+      "expected": {
+        "command": "SELECT 1",
+        "descriptor": [
+          {
+            "name": "value",
+            "table_oid": 0,
+            "attribute_number": 0,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0
+          }
+        ],
+        "rows": [
+          [
+            "-17"
+          ]
+        ],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "540000001e000176616c756500000000000000000000170004ffffffff0000",
+          "440000000d0001000000032d3137",
+          "430000000d53454c454354203100",
+          "5a0000000549"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "T",
+            "D",
+            "C",
+            "Z"
+          ],
+          "ready_status": "I"
+        }
+      }
+    },
+    {
+      "id": "incomplete-unary-sign-before-semicolon",
+      "kind": "negative",
+      "sql": "SELECT -;",
+      "expected": {
+        "command": null,
+        "descriptor": [],
+        "rows": [],
+        "error": {
+          "severity": "ERROR",
+          "severity_nonlocalized": "ERROR",
+          "sqlstate": "42601",
+          "message": "syntax error at or near \";\"",
+          "position": "9",
+          "file": "scan.l",
+          "line": "1236",
+          "routine": "scanner_yyerror"
+        },
+        "notices": [],
+        "raw_backend_frames": [
+          "4500000059534552524f5200564552524f5200433432363031004d73796e746178206572726f72206174206f72206e65617220223b2200503900467363616e2e6c004c3132333600527363616e6e65725f79796572726f720000",
+          "5a0000000549"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "E",
+            "Z"
+          ],
+          "ready_status": "I"
+        }
+      }
+    },
+    {
+      "id": "successful-query-after-semicolon-error",
+      "kind": "positive",
+      "sql": "SELECT 41::int4 AS value",
+      "expected": {
+        "command": "SELECT 1",
+        "descriptor": [
+          {
+            "name": "value",
+            "table_oid": 0,
+            "attribute_number": 0,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0
+          }
+        ],
+        "rows": [
+          [
+            "41"
+          ]
+        ],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "540000001e000176616c756500000000000000000000170004ffffffff0000",
+          "440000000c0001000000023431",
+          "430000000d53454c454354203100",
+          "5a0000000549"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "T",
+            "D",
+            "C",
+            "Z"
+          ],
+          "ready_status": "I"
+        }
+      }
+    },
+    {
+      "id": "incomplete-unary-sign-at-eof",
+      "kind": "negative",
+      "sql": "SELECT -",
+      "expected": {
+        "command": null,
+        "descriptor": [],
+        "rows": [],
+        "error": {
+          "severity": "ERROR",
+          "severity_nonlocalized": "ERROR",
+          "sqlstate": "42601",
+          "message": "syntax error at end of input",
+          "position": "9",
+          "file": "scan.l",
+          "line": "1228",
+          "routine": "scanner_yyerror"
+        },
+        "notices": [],
+        "raw_backend_frames": [
+          "450000005a534552524f5200564552524f5200433432363031004d73796e746178206572726f7220617420656e64206f6620696e70757400503900467363616e2e6c004c3132323800527363616e6e65725f79796572726f720000",
+          "5a0000000549"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "E",
+            "Z"
+          ],
+          "ready_status": "I"
+        }
+      }
+    },
+    {
+      "id": "successful-query-after-eof-error",
+      "kind": "positive",
+      "sql": "SELECT 42::int4 AS value",
+      "expected": {
+        "command": "SELECT 1",
+        "descriptor": [
+          {
+            "name": "value",
+            "table_oid": 0,
+            "attribute_number": 0,
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0
+          }
+        ],
+        "rows": [
+          [
+            "42"
+          ]
+        ],
+        "error": null,
+        "notices": [],
+        "raw_backend_frames": [
+          "540000001e000176616c756500000000000000000000170004ffffffff0000",
+          "440000000c0001000000023432",
+          "430000000d53454c454354203100",
+          "5a0000000549"
+        ],
+        "protocol": {
+          "message_kinds": [
+            "T",
+            "D",
+            "C",
+            "Z"
+          ],
           "ready_status": "I"
         }
       }
     }
-  ]
+  ],
+  "bounded_simple_query_session": {
+    "id": "simple-query-int4-and-syntax-recovery",
+    "case_ids": [
+      "int4-minimum",
+      "int4-maximum",
+      "int4-zero",
+      "int4-positive-sign-whitespace",
+      "int4-negative-sign-whitespace",
+      "incomplete-unary-sign-before-semicolon",
+      "successful-query-after-semicolon-error",
+      "incomplete-unary-sign-at-eof",
+      "successful-query-after-eof-error"
+    ],
+    "recovery_pairs": [
+      {
+        "error_case_id": "incomplete-unary-sign-before-semicolon",
+        "success_case_id": "successful-query-after-semicolon-error"
+      },
+      {
+        "error_case_id": "incomplete-unary-sign-at-eof",
+        "success_case_id": "successful-query-after-eof-error"
+      }
+    ]
+  }
 }
