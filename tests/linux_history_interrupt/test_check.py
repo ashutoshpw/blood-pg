@@ -52,11 +52,18 @@ class HistoryScheduleTests(unittest.TestCase):
         self.assertEqual(statements[-1].action, "commit")
 
     def test_undelivered_commit_is_not_acknowledged(self) -> None:
-        self.assertFalse(check._acknowledged_final_commit("after_marker_sync", 35, 99))
-        self.assertFalse(check._acknowledged_final_commit("after_marker_write", 35, 99))
-        self.assertTrue(check._acknowledged_final_commit("after_reply", 99, 99))
+        statements = combined_statements()
+        selected_query, prior_commit_acks = check.selected_commit_context("after_marker_sync", statements)
+        self.assertEqual((selected_query, prior_commit_acks), (36, 2))
+        self.assertFalse(check._selected_commit_acknowledged("after_marker_sync", 35, 36, 99))
+        self.assertFalse(check._selected_commit_acknowledged("after_marker_write", 35, 36, 99))
+        final_query, prior_final_acks = check.selected_commit_context("after_reply", statements)
+        self.assertEqual((final_query, prior_final_acks), (99, 8))
+        self.assertTrue(check._selected_commit_acknowledged("after_reply", 99, 99, 99))
         with self.assertRaises(check.CheckError):
-            check._acknowledged_final_commit("after_reply", 98, 99)
+            check._selected_commit_acknowledged("after_reply", 98, 99, 99)
+        with self.assertRaises(check.CheckError):
+            check._selected_commit_acknowledged("after_marker_sync", 34, 36, 99)
 
     def test_incomplete_or_extra_response_prefix_is_rejected(self) -> None:
         response = HISTORY.command_response("CREATE TABLE", "I")
@@ -138,6 +145,50 @@ class FailureArtifactTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE((artifact / "history-schedule.json").stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE((artifact / "history-evidence.json").stat().st_mode), 0o600)
             self.assertEqual((artifact / "failure.txt").read_text(encoding="utf-8"), "CheckError: artifact permission sentinel\n")
+
+    def test_bad_failure_parent_reports_original_error_and_retains_source_workspace(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bloodpg-history-artifact-fallback-") as temporary:
+            temporary_path = Path(temporary)
+            source_workspace = temporary_path / "source-workspace"
+            source_workspace.mkdir(mode=0o700)
+            scenario = source_workspace / "scenario"
+            scenario.mkdir(mode=0o700)
+            root = scenario / "root"
+            bad_parent = temporary_path / "failure-parent-is-a-file"
+            bad_parent.write_bytes(b"not a directory")
+            trace = check.supervision.ScenarioTrace(
+                kind="linux_history_interrupt",
+                event="unit-invalid-parent",
+                root=root,
+                scenario_dir=scenario,
+                mount={},
+            )
+            trace.source_workspace = source_workspace
+            original = check.CheckError("original scheduled history failure")
+            prior = os.environ.get(check.FAILURE_ENVIRONMENT)
+            try:
+                os.environ[check.FAILURE_ENVIRONMENT] = str(bad_parent)
+                with self.assertRaises(check.FailureArtifactError) as raised:
+                    check.preserve_failure(trace, original, combined_statements())
+            finally:
+                if prior is None:
+                    os.environ.pop(check.FAILURE_ENVIRONMENT, None)
+                else:
+                    os.environ[check.FAILURE_ENVIRONMENT] = prior
+
+            message = str(raised.exception)
+            self.assertIn("original scheduled history failure", message)
+            self.assertIn("configured failure-artifact destination failed", message)
+            self.assertIn("fallback evidence preserved at", message)
+            self.assertIn(str(source_workspace), message)
+            self.assertEqual(raised.exception.source_workspace, source_workspace)
+            self.assertTrue(source_workspace.is_dir())
+            fallback = next(source_workspace.glob("failure-artifact-fallback-*/failure-artifacts"))
+            self.assertEqual(
+                (fallback / "failure.txt").read_text(encoding="utf-8"),
+                "CheckError: original scheduled history failure\n",
+            )
+            self.assertEqual(stat.S_IMODE(fallback.parent.stat().st_mode), 0o700)
 
 
 if __name__ == "__main__":

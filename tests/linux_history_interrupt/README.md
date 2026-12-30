@@ -6,10 +6,12 @@ six idle SELECTs, removes only the duplicate CREATE statements, and validates
 each complete raw response through the existing acknowledged row model. The
 combined stream is bounded by the existing 8 KiB probe input limit.
 
-The fourth publication is the CREATE followed by three successful COMMITs. The
-controller interrupts the fourth COMMIT before its marker write, after marker
-write and before marker sync, and after marker sync before the reply. A fourth
-case stops after the final COMMIT reply at the end of the concatenated history.
+The fourth publication is the third explicit COMMIT: CREATE is publication one,
+then COMMITs at queries 8, 24, and 36 are publications two through four. The
+controller interrupts the selected COMMIT at query 36 before its marker write,
+after marker write and before marker sync, and after marker sync before the
+reply. A fourth case stops after the final COMMIT reply at query 99, which is
+publication ten and the ninth explicit COMMIT.
 It requires the interrupted stdout to equal the matching complete prefix from
 an unmodified clean baseline and separately applies every response to the
 acknowledged model. This checks the earlier failed block, its rollback, and all
@@ -19,8 +21,10 @@ For `before_marker_write`, clean recovery must retain the previous complete
 state. After marker write and before sync, recovery may expose either complete
 state, but repeated clean reopens must agree. After marker sync with no COMMIT
 reply delivered, recovery must expose the complete candidate transaction while
-the harness still records that COMMIT as unacknowledged. Only the stop after
-the final complete COMMIT response counts as an acknowledgment.
+the harness still records the selected query-36 COMMIT as unacknowledged. The
+two earlier COMMIT responses are still counted as acknowledged. The final
+query-99 case reports eight prior acknowledged COMMITs and counts its selected
+COMMIT only after the complete reply is observed.
 
 Every publication case writes one known dirty derived-data image and then runs
 two separate unmodified Linux probe `reopen` processes. Both SELECTs in each
@@ -69,7 +73,10 @@ Failures create a unique `0700` child under
 combined SQL manifest, event and acknowledgment summary, raw process streams,
 control/WAL/data snapshots, kernel and mount details, and the original failure.
 Set `BLOOD_HISTORY_INTERRUPT_FAILURE_DIR` to use another parent; an existing
-parent's mode is preserved.
+parent's mode is preserved. If that configured destination fails, the
+controller preserves a fallback bundle under the private source workspace,
+reports both the original schedule error and artifact destination error, and
+retains and prints the workspace path.
 
 ## Provenance and limits
 
@@ -95,14 +102,19 @@ I/O error. Results and unresolved limits are recorded below.
 Recorded on 2026-12-30 on Linux 5.15.0-198-generic x86_64 with Python 3.14.5
 and Blood 0.0.26 (`#9278c48e`, store `#33f2e756`).
 
-- The focused unittest suite passed 7/7 controls, including schedule bounds,
-  response-prefix rejection, acknowledgment classification, exact staged
-  source-anchor counts, source-drift rejection, and private artifact modes.
+- The focused unittest suite passed 8/8 controls, including schedule bounds,
+  response-prefix rejection, selected-COMMIT and prior-ack counts, exact staged
+  source-anchor counts, source-drift rejection, private artifact modes, and
+  fallback preservation when the requested failure parent is a regular file.
 - The focused staged build and real process controller passed. The combined
   input was 99 queries and 3,581 bytes. It stopped and killed at all four
   requested publication/reply boundaries. The three early cases recovered
   `pre-marker`, `marker-uncertain`, and `marker-synced-reply-lost` respectively;
-  the final reply case retained the acknowledged complete state. That case
+  each reports `selected-query=36`, `prior-commit-acks=2`, and
+  `selected-commit-acknowledged=false`. The final reply case reports
+  `selected-query=99`, `prior-commit-acks=8`, and
+  `selected-commit-acknowledged=true`, then retained the acknowledged complete
+  state. That case
   passed eight interrupted repair processes, two at each repair boundary,
   without reseeding, then two clean full-state SQL reopens with stable repaired
   data and unchanged WAL/control.

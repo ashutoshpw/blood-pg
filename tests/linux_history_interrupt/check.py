@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import sys
 import tempfile
@@ -26,6 +27,7 @@ from history_schedule import (  # noqa: E402
     combined_statements,
     final_commit_query,
     manifest as schedule_manifest,
+    publication_query_indices,
     queries as schedule_queries,
     target_publication_query,
 )
@@ -47,6 +49,14 @@ RECOVERY_QUERIES = (
 
 class CheckError(RuntimeError):
     """An actionable failure in the bounded Linux history interrupt check."""
+
+
+class FailureArtifactError(CheckError):
+    """Failure artifact setup failed and the caller must retain its source workspace."""
+
+    def __init__(self, message: str, source_workspace: Path) -> None:
+        super().__init__(message)
+        self.source_workspace = source_workspace
 
 
 def fail(message: str) -> None:
@@ -123,13 +133,33 @@ def _validate_pending_publication(model: Any, context: str) -> tuple[dict[int, i
     return old_rows, new_rows
 
 
-def _acknowledged_final_commit(event: str, reply_count: int, total_queries: int) -> bool:
+def selected_commit_context(event: str, statements: tuple[Any, ...]) -> tuple[int, int]:
+    selected_query = final_commit_query(statements) if event == "after_reply" else target_publication_query(statements)
+    if statements[selected_query - 1].action != "commit":
+        fail(f"selected query {selected_query} is not a COMMIT")
+    prior_commit_acks = sum(
+        1
+        for index in publication_query_indices(statements)
+        if index < selected_query and statements[index - 1].action == "commit"
+    )
+    return selected_query, prior_commit_acks
+
+
+def _selected_commit_acknowledged(
+    event: str,
+    reply_count: int,
+    selected_query: int,
+    total_queries: int,
+) -> bool:
     if event == "after_reply":
-        if reply_count != total_queries:
-            fail("after_reply stop did not include every complete response")
+        if selected_query != total_queries or reply_count != selected_query:
+            fail("after_reply stop did not include the selected final COMMIT response")
         return True
-    if reply_count >= total_queries:
-        fail(f"{event}: all responses appeared before the selected final-reply stop")
+    if reply_count != selected_query - 1:
+        fail(
+            f"{event}: expected complete replies through query {selected_query - 1}, "
+            f"received {reply_count} before selected COMMIT query {selected_query}"
+        )
     return False
 
 
@@ -138,10 +168,10 @@ def _verify_response_prefix(
     actual_raw: bytes,
     baseline_replies: tuple[bytes, ...],
     statements: tuple[Any, ...],
-) -> tuple[Any, int, bool, dict[str, dict[int, int]]]:
-    fourth_commit = target_publication_query(statements)
+) -> tuple[Any, int, int, int, bool, dict[str, dict[int, int]]]:
+    selected_query, prior_commit_acks = selected_commit_context(event, statements)
     total_queries = len(statements)
-    expected_count = total_queries if event == "after_reply" else fourth_commit - 1
+    expected_count = selected_query if event == "after_reply" else selected_query - 1
     try:
         actual_replies = check_linux.split_at_ready(
             actual_raw,
@@ -157,7 +187,7 @@ def _verify_response_prefix(
             f"at or before response {expected_count}"
         )
     model = _model_prefix(statements[:expected_count], actual_replies, event)
-    acknowledged = _acknowledged_final_commit(event, expected_count, total_queries)
+    acknowledged = _selected_commit_acknowledged(event, expected_count, selected_query, total_queries)
     if event == "after_reply":
         _validate_model_invariants(model, event)
         if not acknowledged:
@@ -166,7 +196,7 @@ def _verify_response_prefix(
     else:
         old_rows, new_rows = _validate_pending_publication(model, event)
         if acknowledged:
-            fail(f"{event}: an undelivered final COMMIT was counted as acknowledged")
+            fail(f"{event}: the selected COMMIT was counted as acknowledged before its reply")
         if event == "before_marker_write":
             states = {"pre-marker": old_rows}
         elif event == "after_marker_write":
@@ -175,7 +205,7 @@ def _verify_response_prefix(
             states = {"marker-synced-reply-lost": new_rows}
         else:
             fail(f"unsupported publication event {event!r}")
-    return model, expected_count, acknowledged, states
+    return model, expected_count, selected_query, prior_commit_acks, acknowledged, states
 
 
 def _classify_select(raw: bytes, candidates: dict[str, dict[int, int]], context: str) -> str:
@@ -313,13 +343,15 @@ def _new_trace(event: str, private_parent: Path) -> supervision.ScenarioTrace:
     except check_linux.CheckError as error:
         fail(f"cannot create private root for {event}: {error}")
     root = root.resolve(strict=True)
-    return supervision.ScenarioTrace(
+    trace = supervision.ScenarioTrace(
         kind="linux_history_interrupt",
         event=event,
         root=root,
         scenario_dir=scenario_dir,
         mount=supervision._mount_details(scenario_dir),
     )
+    trace.source_workspace = private_parent
+    return trace
 
 
 def _run_case(
@@ -336,8 +368,10 @@ def _run_case(
         "seeds": list(SEEDS),
         "fourth_publication_query": target_publication_query(statements),
         "final_commit_query": final_commit_query(statements),
-        "commit_acknowledged": False,
         "selected_event": event,
+        "selected_query": None,
+        "prior_commit_acks": None,
+        "selected_commit_acknowledged": False,
         "repair_reseed_count": 0,
     }
     try:
@@ -349,14 +383,23 @@ def _run_case(
             schedule_queries(statements),
             trace=trace,
         )
-        model, reply_count, acknowledged, candidates = _verify_response_prefix(
+        (
+            model,
+            reply_count,
+            selected_query,
+            prior_commit_acks,
+            acknowledged,
+            candidates,
+        ) = _verify_response_prefix(
             event,
             capture.stdout,
             baseline_replies,
             statements,
         )
         trace.history_evidence["reply_count"] = reply_count
-        trace.history_evidence["commit_acknowledged"] = acknowledged
+        trace.history_evidence["selected_query"] = selected_query
+        trace.history_evidence["prior_commit_acks"] = prior_commit_acks
+        trace.history_evidence["selected_commit_acknowledged"] = acknowledged
         trace.history_evidence["candidate_state_names"] = sorted(candidates)
         interrupted = _record_snapshot(trace, "after-publication-stop-and-kill")
         dirty = check_linux.seed_dirty_data(trace.root)
@@ -394,7 +437,9 @@ def _run_case(
             return {
                 "event": event,
                 "replies": reply_count,
-                "commit_acknowledged": True,
+                "selected_query": selected_query,
+                "prior_commit_acks": prior_commit_acks,
+                "selected_commit_acknowledged": True,
                 "recovered_state": recovered,
                 "repair_interruptions": len(REPAIR_EVENTS) * 2,
                 "reseed_count": 1,
@@ -419,7 +464,9 @@ def _run_case(
         return {
             "event": event,
             "replies": reply_count,
-            "commit_acknowledged": False,
+            "selected_query": selected_query,
+            "prior_commit_acks": prior_commit_acks,
+            "selected_commit_acknowledged": False,
             "recovered_state": recovered,
             "allowed_states": sorted(allowed),
             "repair_interruptions": 0,
@@ -460,42 +507,70 @@ def _write_private(path: Path, data: bytes) -> None:
         os.close(descriptor)
 
 
+def _write_failure_bundle(
+    trace: supervision.ScenarioTrace,
+    artifact_dir: Path,
+    error: Exception,
+    statements: tuple[Any, ...],
+) -> Path:
+    trace.scenario_dir = artifact_dir
+    supervision._write_failure_artifacts(trace, error)
+    evidence = artifact_dir / "failure-artifacts"
+    _write_private(
+        evidence / "history-schedule.json",
+        (json.dumps(schedule_manifest(statements), indent=2, sort_keys=True) + "\n").encode("utf-8"),
+    )
+    _write_private(
+        evidence / "history-evidence.json",
+        (
+            json.dumps(
+                {
+                    "error": f"{type(error).__name__}: {error}",
+                    "history_evidence": getattr(trace, "history_evidence", {}),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n"
+        ).encode("utf-8"),
+    )
+    return evidence
+
+
 def preserve_failure(
     trace: supervision.ScenarioTrace,
     error: Exception,
     statements: tuple[Any, ...],
 ) -> Path:
-    parent = _failure_parent()
-    artifact_dir = Path(tempfile.mkdtemp(prefix=f"{trace.event}-", dir=parent))
-    os.chmod(artifact_dir, 0o700)
-    trace.scenario_dir = artifact_dir
     try:
-        supervision._write_failure_artifacts(trace, error)
-        evidence = artifact_dir / "failure-artifacts"
-        _write_private(
-            evidence / "history-schedule.json",
-            (json.dumps(schedule_manifest(statements), indent=2, sort_keys=True) + "\n").encode("utf-8"),
-        )
-        _write_private(
-            evidence / "history-evidence.json",
-            (
-                json.dumps(
-                    {
-                        "error": f"{type(error).__name__}: {error}",
-                        "history_evidence": getattr(trace, "history_evidence", {}),
-                    },
-                    indent=2,
-                    sort_keys=True,
-                )
-                + "\n"
-            ).encode("utf-8"),
-        )
+        parent = _failure_parent()
+        artifact_dir = Path(tempfile.mkdtemp(prefix=f"{trace.event}-", dir=parent))
+        os.chmod(artifact_dir, 0o700)
+        return _write_failure_bundle(trace, artifact_dir, error, statements)
     except Exception as artifact_error:
-        fail(
+        source_workspace = Path(
+            getattr(trace, "source_workspace", trace.root.parent.parent)
+        ).resolve(strict=False)
+        fallback_path: Path | None = None
+        fallback_error: Exception | None = None
+        try:
+            fallback_path = Path(
+                tempfile.mkdtemp(prefix="failure-artifact-fallback-", dir=source_workspace)
+            )
+            os.chmod(fallback_path, 0o700)
+            _write_failure_bundle(trace, fallback_path, error, statements)
+        except Exception as error_while_falling_back:
+            fallback_error = error_while_falling_back
+        if fallback_error is None and fallback_path is not None:
+            detail = f"fallback evidence preserved at {fallback_path / 'failure-artifacts'}"
+        else:
+            detail = f"fallback evidence preservation also failed: {fallback_error}"
+        raise FailureArtifactError(
             f"original failure {type(error).__name__}: {error}; "
-            f"private evidence preservation failed at {artifact_dir}: {artifact_error}"
-        )
-    return artifact_dir / "failure-artifacts"
+            f"configured failure-artifact destination failed: {artifact_error}; {detail}; "
+            f"source workspace retained at {source_workspace}",
+            source_workspace,
+        ) from artifact_error
 
 
 def _expect_rejected(label: str, callback: Any) -> None:
@@ -517,14 +592,21 @@ def run_negative_controls(statements: tuple[Any, ...]) -> None:
         HISTORY.run_negative_controls()
     except HISTORY.CheckError as error:
         fail(f"merged history response controls failed: {error}")
-    target = target_publication_query(statements)
-    if statements[target - 1].action != "commit":
-        fail("negative-control setup did not find COMMIT at publication four")
-    if _acknowledged_final_commit("after_marker_sync", target - 1, len(statements)):
-        fail("undelivered target COMMIT was incorrectly classified as acknowledged")
+    target, prior_target_acks = selected_commit_context("after_marker_sync", statements)
+    final_query, prior_final_acks = selected_commit_context("after_reply", statements)
+    if target != target_publication_query(statements) or prior_target_acks != 2:
+        fail("negative-control setup did not identify query 36 after two acknowledged COMMITs")
+    if final_query != len(statements) or prior_final_acks != 8:
+        fail("negative-control setup did not identify the ninth COMMIT at the final query")
+    if _selected_commit_acknowledged("after_marker_sync", target - 1, target, len(statements)):
+        fail("undelivered selected COMMIT was incorrectly classified as acknowledged")
     _expect_rejected(
-        "missing final response",
-        lambda: _acknowledged_final_commit("after_reply", len(statements) - 1, len(statements)),
+        "missing selected response",
+        lambda: _selected_commit_acknowledged("after_reply", final_query - 1, final_query, len(statements)),
+    )
+    _expect_rejected(
+        "truncated selected prefix",
+        lambda: _selected_commit_acknowledged("after_marker_write", target - 2, target, len(statements)),
     )
     _expect_rejected(
         "truncated full SQL response",
@@ -562,8 +644,10 @@ def main(argv: list[str] | None = None) -> int:
         f"final COMMIT reply {final_commit_query(statements)}"
     )
 
-    with tempfile.TemporaryDirectory(prefix="bloodpg-linux-history-interrupt-") as temporary:
-        private_parent = Path(temporary).resolve(strict=True)
+    private_parent = Path(tempfile.mkdtemp(prefix="bloodpg-linux-history-interrupt-")).resolve(strict=True)
+    os.chmod(private_parent, 0o700)
+    retain_workspace = False
+    try:
         baseline_trace = _new_trace("clean-baseline", private_parent)
         try:
             stdout = supervision._run_clean_child(
@@ -583,6 +667,8 @@ def main(argv: list[str] | None = None) -> int:
             baseline_snapshot = _record_snapshot(baseline_trace, "clean-baseline")
             if len(baseline_snapshot.wal) > check_linux.MAX_WAL_BYTES:
                 fail(f"clean baseline WAL exceeds {check_linux.MAX_WAL_BYTES} bytes")
+        except FailureArtifactError:
+            raise
         except Exception as error:
             artifact = preserve_failure(baseline_trace, error, statements)
             fail(f"clean baseline: {error}; private evidence preserved at {artifact}")
@@ -600,11 +686,19 @@ def main(argv: list[str] | None = None) -> int:
                     final_model,
                 )
             )
+    except FailureArtifactError as error:
+        retain_workspace = True
+        fail(str(error))
+    finally:
+        if not retain_workspace:
+            shutil.rmtree(private_parent)
 
     print(
         "linux history interrupt check passed: "
         + "; ".join(
-            f"{item['event']} replies={item['replies']} ack={str(item['commit_acknowledged']).lower()} "
+            f"{item['event']} replies={item['replies']} selected-query={item['selected_query']} "
+            f"prior-commit-acks={item['prior_commit_acks']} "
+            f"selected-commit-acknowledged={str(item['selected_commit_acknowledged']).lower()} "
             f"state={item['recovered_state']} repair-stops={item['repair_interruptions']}"
             for item in results
         )
