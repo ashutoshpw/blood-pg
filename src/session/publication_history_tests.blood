@@ -8,6 +8,31 @@ fn publication_history_copy_rows(
     copy
 }
 
+fn publication_history_copy_transaction_ids(ids: [i32]) -> Vec<i32> {
+    let copy: Vec<i32> = []
+    for id in ids { copy.push(id) }
+    copy
+}
+
+fn publication_history_expected_acknowledgments(seed: i32) -> Vec<i32> {
+    let expected: Vec<i32> = []
+    expected.push(1001)
+    expected.push(1002)
+    expected.push(1003)
+    expected.push(1004)
+    expected.push(0)
+    expected.push(4)
+    if seed == 3 {
+        // The transaction-5 rollback seed deliberately has no ID 5 acknowledgment.
+    } else {
+        assert seed == 13 || seed == 29 || seed == 47 || seed == 61 ||
+            seed == 73 || seed == 89
+        expected.push(5)
+    }
+    expected.push(6)
+    expected
+}
+
 fn publication_history_set_amount(
     rows: [storage.int4_heap.Row],
     id: i32,
@@ -69,7 +94,7 @@ fn run_publication_history(seed: i32) {
 
     let current: Vec<storage.int4_heap.Row> = []
     let acknowledged: Vec<storage.int4_heap.Row> = []
-    let acknowledged_commits: u64 = 0
+    let acknowledged_transaction_ids: Vec<i32> = []
     let id: i32 = 1
     while id <= 4 {
         let amount = seed * 100 + id
@@ -81,7 +106,7 @@ fn run_publication_history(seed: i32) {
         let row = storage.int4_heap.Row { first: id, second: amount }
         current.push(row)
         acknowledged.push(row)
-        acknowledged_commits += 1
+        acknowledged_transaction_ids.push(1000 + id)
         id += 1
     }
 
@@ -114,7 +139,8 @@ fn run_publication_history(seed: i32) {
 
         if transaction == 1 || transaction == 3 {
             let old_acknowledged = publication_history_copy_rows(acknowledged)
-            let old_acknowledged_commits = acknowledged_commits
+            let old_acknowledged_transaction_ids =
+                publication_history_copy_transaction_ids(acknowledged_transaction_ids)
             let hooks = storage.wal_publish.FaultHooks.clean()
             let marker_offset = storage.wal_control.CONTROL_HEADER_BYTES +
                 7 * storage.wal_control.CONTROL_SLOT_BYTES - 1
@@ -130,7 +156,7 @@ fn run_publication_history(seed: i32) {
                 session.step_with_hooks(commit, move hooks) else { assert false }
 
             assert acknowledged == old_acknowledged
-            assert acknowledged_commits == old_acknowledged_commits
+            assert acknowledged_transaction_ids == old_acknowledged_transaction_ids
             if transaction == 3 {
                 current = publication_history_copy_rows(staged_rows)
                 let .Err(.Repair { error: .WriteFailed { .. } }) = session.restart(
@@ -162,7 +188,7 @@ fn run_publication_history(seed: i32) {
             )
             current = publication_history_copy_rows(staged_rows)
             acknowledged = publication_history_copy_rows(current)
-            acknowledged_commits += 1
+            acknowledged_transaction_ids.push(transaction)
         }
 
         let .Ok(_) = session.restart([], .Complete) else { assert false }
@@ -179,8 +205,8 @@ fn run_publication_history(seed: i32) {
     )
     current = publication_history_set_amount(current, follow_id, follow_amount)
     acknowledged = publication_history_copy_rows(current)
-    acknowledged_commits += 1
-    assert acknowledged_commits >= 7
+    acknowledged_transaction_ids.push(6)
+    assert acknowledged_transaction_ids == publication_history_expected_acknowledgments(seed)
 
     let .Ok(_) = session.restart([], .Complete) else { assert false }
     publication_history_check_rows(mut session, acknowledged, .Idle)
@@ -188,6 +214,10 @@ fn run_publication_history(seed: i32) {
 
 test "publication SQL history replays seed 13" {
     run_publication_history(13)
+}
+
+test "publication SQL history replays seed 3 with transaction 5 rollback" {
+    run_publication_history(3)
 }
 
 test "publication SQL history replays seed 29" {

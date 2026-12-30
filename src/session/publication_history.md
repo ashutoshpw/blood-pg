@@ -1,31 +1,57 @@
 # Seeded SQL publication histories
 
-`publication_history_tests.blood` replays six bounded histories through the public
-`publication.Session` frame API. The fixed replay seeds are 13, 29, 47, 61, 73,
-and 89. Each seed creates one `items(id, amount)` table with four rows, then runs
-six explicit transactions and a final autocommit update. The generated updates
-target only those four IDs, so the independent model keeps insertion order while
-replacing amounts.
+`publication_history_tests.blood` replays seven bounded histories through the
+public `publication.Session` frame API. The fixed replay seeds are 3, 13, 29,
+47, 61, 73, and 89. Each seed creates one `items(id, amount)` table with four
+rows, then runs six explicit transactions and a final autocommit update. The
+generated updates target only those four IDs, so the independent model keeps
+insertion order while replacing amounts.
 
 For seed `s`, transaction `t`, and statement `o`, the history uses
 `(s * 31 + t * 17 + o * 13 + 7) mod 101` to select the row ID and
-`s * 1000 + t * 20 + o + 1` for the assigned amount. Each transaction has one or
-two updates, then reads `SELECT * FROM items` while staged. The model calculates
-the expected rows from those SQL inputs and visible statement outcomes. It does
-not inspect WAL, control slots, redo images, or publication counters.
+`s * 1000 + t * 20 + o + 1` for the assigned amount. Map the token to the row
+with `id = 1 + token mod 4`, yielding IDs 1 through 4 in initial insert order.
+Each transaction has `1 + ((s + 7 * t + 3) mod 2)` updates, then reads
+`SELECT * FROM items` while staged. The model calculates expected rows from
+those SQL inputs and visible statement outcomes. It does not inspect WAL,
+control slots, redo images, or publication counters.
 
 Transactions 0 and 4 and the final autocommit update receive successful visible
-replies and advance the acknowledgment model. Transaction 2 rolls back. The
+replies and advance the acknowledgment model. Transaction 2 always rolls back.
+Transaction 5 rolls back for seed 3 and commits for the other six seeds. The
 commit in transaction 1 fails marker sync without persisting the marker, so the
 recovered rows follow the previous model state. The commit in transaction 3
 fails marker sync after persisting the marker. It receives no commit reply, but
-the selected schedule makes its new rows recoverable. The acknowledgment model
-does not advance for either uncertain commit. The tests restart after every
-transaction and compare the actual `SELECT` response bytes with the independent
-row model. Transaction 3 first interrupts redo after an 11-byte short write and
-an EIO, checks that the session remains fenced, then retries recovery and checks
-the rows. Later acknowledged writes run after that recovery, and a final restart
+the selected schedule makes its new rows recoverable. Neither uncertain commit
+advances the acknowledgment model. The tests restart after every transaction
+and compare actual `SELECT` response bytes with the independent row model.
+Transaction 3 first interrupts redo after an 11-byte short write and an EIO,
+checks that the session remains fenced, then retries recovery and checks the
+rows. Later acknowledged writes run after that recovery, and a final restart
 checks the resulting visible bytes.
+
+## Acknowledgment ledger
+
+The ledger stores test-level logical DML transaction IDs. Setup inserts use IDs
+1001 through 1004, derived as 1000 plus the inserted row ID. Explicit generated
+transactions use their index 0 through 5, and the final autocommit update uses
+ID 6. The test appends an ID only after checking the corresponding successful
+client reply: setup insert, successful COMMIT, or final autocommit UPDATE. It
+excludes uncertain transactions 1 and 3 and rollback transaction 2. Seed 3 also
+excludes rollback transaction 5. The ledger does not use storage transaction IDs
+or publication state.
+
+The expected sequences are specified separately from the history execution:
+
+| Seed | Acknowledged DML IDs in order |
+|---:|:---|
+| 3 | `1001, 1002, 1003, 1004, 0, 4, 6` |
+| 13 | `1001, 1002, 1003, 1004, 0, 4, 5, 6` |
+| 29 | `1001, 1002, 1003, 1004, 0, 4, 5, 6` |
+| 47 | `1001, 1002, 1003, 1004, 0, 4, 5, 6` |
+| 61 | `1001, 1002, 1003, 1004, 0, 4, 5, 6` |
+| 73 | `1001, 1002, 1003, 1004, 0, 4, 5, 6` |
+| 89 | `1001, 1002, 1003, 1004, 0, 4, 5, 6` |
 
 The fault hook uses the ADR marker byte at the slot selected by this fixed event
 sequence. That address only chooses what the simulator persists. The expected
