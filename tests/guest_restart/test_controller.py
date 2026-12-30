@@ -30,7 +30,104 @@ def committed_seed_replies() -> bytes:
     return b"".join(command_reply(command, status) for command, status in responses)
 
 
+def interrupted_seed_prefix() -> bytes:
+    return committed_seed_replies()[: -len(command_reply("COMMIT", "I"))]
+
+
+def commit_stop_line(event: str, prefix: bytes | None = None) -> bytes:
+    response_prefix = interrupted_seed_prefix() if prefix is None else prefix
+    marker_size = len(f"STOP {event}\n".encode("ascii"))
+    return (
+        f"BPG:COMMIT-STOPPED:{event}:pid=42:state=T:stdout={len(response_prefix)}:"
+        f"stderr={marker_size}\n"
+    ).encode("ascii")
+
+
 class GuestRestartControllerTests(unittest.TestCase):
+    def test_commit_interrupt_accepts_exact_pre_marker_and_post_sync_stops(self) -> None:
+        for event in guest_restart.COMMIT_INTERRUPT_EVENTS:
+            with self.subTest(event=event):
+                operations, stopped = guest_restart.validate_commit_interrupt_stop(
+                    interrupted_seed_prefix(), commit_stop_line(event), event
+                )
+                self.assertEqual(len(operations), 7)
+                self.assertEqual(tuple(item.operation for item in operations[:6]), guest_restart.ledger.OPERATION_PREFIX)
+                self.assertEqual(operations[-1].raw, b"")
+                self.assertTrue(operations[-1].disconnected_after)
+                self.assertEqual(stopped["event"], event)
+                self.assertEqual(stopped["state"], "T")
+                self.assertEqual(stopped["response_count"], 6)
+
+    def test_commit_interrupt_rejects_wrong_event_state_and_capture_length(self) -> None:
+        event = "before_marker_write"
+        prefix = interrupted_seed_prefix()
+        valid = commit_stop_line(event, prefix)
+        marker_size = len(f"STOP {event}\n".encode("ascii"))
+        for invalid_line in (
+            valid.replace(b"before_marker_write", b"after_marker_sync"),
+            valid.replace(b"state=T", b"state=R"),
+            valid.replace(f"stdout={len(prefix)}".encode(), b"stdout=1"),
+            valid.replace(f"stderr={marker_size}".encode(), b"stderr=0"),
+        ):
+            with self.subTest(invalid_line=invalid_line), self.assertRaises(
+                guest_restart.GuestRestartError
+            ):
+                guest_restart.validate_commit_interrupt_stop(prefix, invalid_line, event)
+        with self.assertRaisesRegex(guest_restart.GuestRestartError, "stop status is not ASCII"):
+            guest_restart.validate_commit_interrupt_stop(prefix, b"\xff\n", event)
+
+    def test_commit_interrupt_rejects_missing_extra_and_partial_commit_responses(self) -> None:
+        event = "after_marker_sync"
+        prefix = interrupted_seed_prefix()
+        missing = prefix[: -len(command_reply("INSERT 0 1", "T"))]
+        with self.assertRaisesRegex(guest_restart.GuestRestartError, "expected 6 ReadyForQuery"):
+            guest_restart.validate_commit_interrupt_stop(
+                missing, commit_stop_line(event, missing), event
+            )
+        for extra in (command_reply("COMMIT", "I"), b"C\x00\x00"):
+            extended = prefix + extra
+            with self.subTest(extra=extra), self.assertRaisesRegex(
+                guest_restart.GuestRestartError, "exactly six valid SQL responses with no COMMIT bytes"
+            ):
+                guest_restart.validate_commit_interrupt_stop(
+                    extended, commit_stop_line(event, extended), event
+                )
+
+    def test_commit_interrupt_kills_only_after_stop_and_prefix_validation(self) -> None:
+        class FakeGuest:
+            killed = False
+
+            def kill_direct_child(self, *, require_live: bool) -> int:
+                self.killed = True
+                self.assert_require_live = require_live
+                return -9
+
+        event = "before_marker_write"
+        guest = FakeGuest()
+        operations, stopped, status = guest_restart.validate_and_stop_during_commit(
+            guest, interrupted_seed_prefix(), commit_stop_line(event), event
+        )
+        self.assertTrue(guest.killed)
+        self.assertTrue(guest.assert_require_live)
+        self.assertEqual(status, -9)
+        self.assertEqual(stopped["state"], "T")
+        self.assertEqual(operations[-1].raw, b"")
+
+        invalid_guest = FakeGuest()
+        with self.assertRaises(guest_restart.GuestRestartError):
+            guest_restart.validate_and_stop_during_commit(
+                invalid_guest, interrupted_seed_prefix(), commit_stop_line(event).replace(b"state=T", b"state=R"), event
+            )
+        self.assertFalse(invalid_guest.killed)
+
+    def test_commit_interrupt_stage_rejects_serial_bytes_after_stop_report(self) -> None:
+        source = Path(guest_restart.__file__).read_text(encoding="utf-8")
+        stop_line = source.index("stop_line = bytes(seed.serial[stop_start:stop_end])")
+        trailing_check = source.index("if seed.serial[stop_end:]:", stop_line)
+        kill = source.index("validate_and_stop_during_commit(", trailing_check)
+        self.assertLess(stop_line, trailing_check)
+        self.assertLess(trailing_check, kill)
+
     def test_extract_phase_preserves_binary_reply_and_skips_earlier_newline(self) -> None:
         reply = b"\x00Z\n\xff\x00"
         serial = b"kernel\nBPG:SQL-BEGIN:reopen1\n" + reply + b"BPG:SQL-END:reopen1:0\n"
@@ -262,6 +359,33 @@ class GuestRestartControllerTests(unittest.TestCase):
             "guest_stage=interrupt guest_schedule=recovery-write-interrupt",
             interrupted[interrupted.index("-append") + 1],
         )
+        commit_interrupted = guest_restart.qemu_command(
+            Path("/usr/bin/qemu-system-x86_64"),
+            Path("/tmp/kernel"),
+            Path("/tmp/interrupt-initramfs"),
+            Path("/tmp/private-ext4.img"),
+            Path("/tmp/bpg/seed.sock"),
+            "seed",
+            275,
+            guest_restart.COMMIT_INTERRUPT_SCHEDULE,
+            "before_marker_write",
+        )
+        self.assertIn(
+            "guest_stage=seed guest_schedule=commit-interrupt guest_input_bytes=275 "
+            "guest_event=before_marker_write",
+            commit_interrupted[commit_interrupted.index("-append") + 1],
+        )
+        with self.assertRaisesRegex(guest_restart.GuestRestartError, "requires a supported marker event"):
+            guest_restart.qemu_command(
+                Path("/usr/bin/qemu-system-x86_64"),
+                Path("/tmp/kernel"),
+                Path("/tmp/interrupt-initramfs"),
+                Path("/tmp/private-ext4.img"),
+                Path("/tmp/bpg/seed.sock"),
+                "seed",
+                275,
+                guest_restart.COMMIT_INTERRUPT_SCHEDULE,
+            )
         with self.assertRaisesRegex(guest_restart.GuestRestartError, "only valid"):
             guest_restart.qemu_command(
                 Path("/usr/bin/qemu-system-x86_64"),
@@ -306,6 +430,20 @@ class GuestRestartControllerTests(unittest.TestCase):
         )
         self.assertEqual(interrupted.schedule, guest_restart.RECOVERY_WRITE_INTERRUPT_SCHEDULE)
         self.assertEqual(interrupted.interrupt_probe, Path("/tmp/probe-interrupt"))
+        commit_interrupted = guest_restart._arguments(
+            [
+                *required,
+                "--schedule",
+                "commit-interrupt",
+                "--commit-event",
+                "after_marker_sync",
+                "--interrupt-probe",
+                "/tmp/probe-interrupt",
+            ]
+        )
+        self.assertEqual(commit_interrupted.schedule, guest_restart.COMMIT_INTERRUPT_SCHEDULE)
+        self.assertEqual(commit_interrupted.commit_event, "after_marker_sync")
+        self.assertEqual(commit_interrupted.interrupt_probe, Path("/tmp/probe-interrupt"))
 
     def test_guest_init_keeps_default_dirty_sync_and_has_no_commit_stop_disk_work(self) -> None:
         init = Path(__file__).with_name("guest_init.sh").read_text(encoding="utf-8")
@@ -327,6 +465,30 @@ class GuestRestartControllerTests(unittest.TestCase):
         self.assertIn("run_probe seed fresh yes", immediate_seed)
         for forbidden in ("/dev/zero", "sync", "measure_data", "BPG:DATA:"):
             self.assertNotIn(forbidden, immediate_seed)
+
+        commit_interrupted_seed = branch("seed:commit-interrupt")
+        self.assertIn('run_commit_interrupt "$event"', commit_interrupted_seed)
+        for forbidden in ("/dev/zero", "sync", "measure_data", "BPG:DATA:"):
+            self.assertNotIn(forbidden, commit_interrupted_seed)
+        commit_interrupted_verify = branch("verify:commit-interrupt")
+        self.assertLess(
+            commit_interrupted_verify.index("measure_data before"),
+            commit_interrupted_verify.index("run_probe reopen1"),
+        )
+        self.assertLess(
+            commit_interrupted_verify.index("run_probe reopen1"),
+            commit_interrupted_verify.index("run_probe reopen2"),
+        )
+        self.assertNotIn("sync", commit_interrupted_verify)
+        commit_function = init.split("run_commit_interrupt() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("/proc/$probe_pid/status", commit_function)
+        self.assertIn('[ "$state" = T ]', commit_function)
+        self.assertIn("/tmp/probe-output", commit_function)
+        self.assertIn("/tmp/probe-stderr", commit_function)
+        self.assertLess(
+            commit_function.rindex('[ "$state" = T ]'),
+            commit_function.index("cat /tmp/probe-output"),
+        )
         run_probe = init.split("run_probe() {", 1)[1].split("\n}\n", 1)[0]
         self.assertIn('if [ "$keep_input" = no ]; then', run_probe)
         self.assertIn("rm -f /tmp/probe-input", run_probe)

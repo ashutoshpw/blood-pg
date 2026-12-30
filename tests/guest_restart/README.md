@@ -1,11 +1,12 @@
 # QEMU guest restart check
 
-Status: the default synced dirty-repair, explicit commit-stop, and
-`recovery-write-interrupt` schedules passed bounded guest-to-guest SQL restarts
-with Blood 0.0.26 built for `BLOOD_CPU=generic`, QEMU 6.2 TCG, Ubuntu's
-5.15.0-198 guest kernel, and private 64 MiB ext4 images. The interrupt schedule
-used three guests and a hash-pinned staged probe. The earlier default-build
-failure remains recorded below; these results do not identify its cause.
+Status: the default synced dirty-repair, explicit commit-stop,
+`recovery-write-interrupt`, and paired `commit-interrupt` schedules passed
+bounded guest-to-guest SQL restarts with Blood 0.0.26 built for
+`BLOOD_CPU=generic`, QEMU 6.2 TCG, Ubuntu's 5.15.0-198 guest kernel, and private
+64 MiB ext4 images. The interrupt schedules used the hash-pinned staged probe.
+The earlier default-build failure remains recorded below; these results do
+not identify its cause.
 
 This is an opt-in Linux test. The controller runs a hash-pinned build of the
 existing, unmodified `tests/int4/linux.blood` probe, extracts hash-pinned
@@ -74,6 +75,25 @@ writeback changes that image before measurement, the controller reports the
 repeat-repair witness as unavailable; that result alone is not a database
 correctness failure.
 
+`--schedule commit-interrupt --commit-event before_marker_write` and
+`--schedule commit-interrupt --commit-event after_marker_sync` are paired
+full-system cases. Each controller invocation formats a fresh private ext4
+image, boots the staged generic probe for its seed, and boots one clean generic
+probe for recovery. The staged probe stops the third publication at the
+selected event while the COMMIT query is still in flight. Guest init captures
+stdout and stderr, confirms the exact event marker and target PID in `/proc`
+state `T`, and copies only the captured response prefix to serial. The host
+requires six exact operation responses, rejects any COMMIT bytes, validates
+the stopped-process report, and only then SIGKILLs the direct QEMU child.
+
+The seed path does not zero or intentionally dirty the data file and runs no
+extra guest `sync`. The recovery guest records its measured data image before
+the first SQL reopen without assuming it is zero or that a repair occurred.
+Two separate ordinary reopen processes must return actual SQL responses that
+the process ledger classifies as wholly unpublished before marker write or
+published after marker sync, while each final derived image must match the
+appropriate pinned native clean reference below.
+
 ## Result
 
 The seed guest mounted the private ext4 image itself at `/mnt/db`, created the
@@ -139,7 +159,34 @@ Both post-reopen images matched the same exact digest. This establishes that
 the new guest repaired the dirty input again and that the observed SQL rows
 alone were not used to infer byte repair.
 
-## Clean native repair reference
+Both `commit-interrupt` cases passed on separate fresh private images. At
+`before_marker_write`, the staged PID was confirmed in state `T`; its captured
+prefix contained the six exact expected operation responses and no COMMIT
+response. Its stop report recorded `pid=127`, `state=T`, `stdout_bytes=129`,
+and `stderr_bytes=25`. The controller then killed only the direct QEMU child,
+which exited with status `-9`. The recovery guest measured
+`de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31` before
+reopen. Two independent SQL processes returned `items=(7,70)` and the exact
+missing-relation response for `created`. The ledger classified
+`outcome=pre_marker`, `commit_acknowledged=false`, and
+`recovered_state=unpublished`. Both final data images matched the pinned
+unpublished native reference
+`a65ea7a1542f4404591259940b3ba25014ce24a45f62f30eda3a9ef5fef96f21`.
+
+At `after_marker_sync`, the staged PID was also confirmed in state `T` with the
+same six-response prefix and no COMMIT response. Its stop report recorded
+`pid=127`, `state=T`, `stdout_bytes=129`, and `stderr_bytes=23` before the
+direct QEMU child was killed with status `-9`. The recovery guest measured the
+same before-state digest shown above. Two separate SQL processes returned
+`items=(7,80)` and `created=(9,90)`. The ledger classified
+`outcome=marker_synced_reply_lost`, `commit_acknowledged=false`, and
+`recovered_state=published`. Both final data images matched the pinned
+published native reference
+`0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`.
+The initial measurement is recorded evidence only; these runs make no repair
+or host-cache survival claim.
+
+## Clean native references
 
 The expected repaired-data SHA-256 is
 `0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`. This
@@ -151,6 +198,63 @@ a clean content reference for this fixed schedule, not a filesystem crash or
 durability claim.
 The same digest is the exact expected post-reopen image for `commit-stop`; that
 mode does not infer a repair from its first measurement.
+
+The in-flight COMMIT cases use two clean native references from the same
+hash-pinned generic probe. Each reference starts in a fresh private host
+directory, runs the six fixed operations plus either `ROLLBACK` or `COMMIT`,
+then performs two separate ordinary reopens. Raw SQL responses are checked by
+the process ledger and the data file is hashed after each reopen; no data file
+is zeroed or otherwise intentionally dirtied.
+
+| Native terminal | Ledger state | Expected data SHA-256 |
+| --- | --- | --- |
+| `ROLLBACK` | unpublished | `a65ea7a1542f4404591259940b3ba25014ce24a45f62f30eda3a9ef5fef96f21` |
+| `COMMIT` | published | `0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce` |
+
+Reproduce both hashes with the local process ledger and the hash-pinned
+generic probe. This creates only private native process roots under
+`$scratch/native-commit-references`:
+
+~~~bash
+PYTHONDONTWRITEBYTECODE=1 python3 - "$scratch/probe-generic" "$scratch/native-commit-references" <<'PY'
+from pathlib import Path
+import hashlib
+import sys
+
+sys.path.insert(0, "tests/process_ledger")
+import check_linux
+import ledger
+
+probe = Path(sys.argv[1]).resolve(strict=True)
+parent = Path(sys.argv[2]).resolve()
+parent.mkdir(mode=0o700)
+expected = {
+    "ROLLBACK": (ledger.Outcome.ROLLED_BACK, ledger.RecoveryState.UNPUBLISHED,
+                 "a65ea7a1542f4404591259940b3ba25014ce24a45f62f30eda3a9ef5fef96f21"),
+    "COMMIT": (ledger.Outcome.CLEAN, ledger.RecoveryState.PUBLISHED,
+               "0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce"),
+}
+for terminal, (outcome, state, digest) in expected.items():
+    root = parent / terminal.lower()
+    root.mkdir(mode=0o700)
+    raw = check_linux.run_child(probe, "fresh", root, check_linux.QUERY_PREFIX + (terminal,))
+    replies = check_linux.split_at_ready(raw, 7, f"native {terminal} seed")
+    names = (*check_linux.OPERATION_PREFIX, terminal.lower())
+    operations = tuple(ledger.OperationResponse(name, reply) for name, reply in zip(names, replies, strict=True))
+    observations = []
+    image_hashes = []
+    data = root / "database" / "data"
+    for number in (1, 2):
+        raw = check_linux.run_child(probe, "reopen", root, check_linux.RECOVERY_QUERIES)
+        recovery = check_linux.split_at_ready(raw, 2, f"native {terminal} reopen {number}")
+        observations.append(ledger.RecoveryObservation(recovery[0], recovery[1]))
+        image_hashes.append(hashlib.sha256(data.read_bytes()).hexdigest())
+    report = ledger.evaluate_process_run(ledger.ProcessRun(outcome, operations, tuple(observations)))
+    if report.recovered_state is not state or image_hashes != [digest, digest]:
+        raise SystemExit(f"native {terminal} reference mismatch: {report}, {image_hashes}")
+    print(f"{terminal}: {report}; reopen data SHA-256 {image_hashes[0]} -> {image_hashes[1]}")
+PY
+~~~
 
 Run from the repository root after building `$scratch/probe-generic` as shown
 below:
@@ -356,7 +460,8 @@ Build the clean and staged probes in the same private scratch directory, then
 run the opt-in controller from the repository root. Replace `$scratch` with
 the same private directory used for the package downloads and build. The first
 command preserves the original default schedule; the second selects immediate
-stop; the third runs the new recovery-write interruption:
+stop; the third runs the recovery-write interruption; the final loop runs both
+in-flight COMMIT events, with a new private ext4 image for each invocation:
 
 ~~~bash
 PYTHONDONTWRITEBYTECODE=1 python3 tests/guest_restart/check.py \
@@ -385,6 +490,18 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/guest_restart/check.py \
   --interrupt-probe "$scratch/probe-interrupt" \
   --busybox /usr/bin/busybox \
   --qemu /usr/bin/qemu-system-x86_64
+
+for event in before_marker_write after_marker_sync; do
+  PYTHONDONTWRITEBYTECODE=1 python3 tests/guest_restart/check.py \
+    --schedule commit-interrupt \
+    --commit-event "$event" \
+    --kernel-image-deb "$scratch/pkgs/linux-image-5.15.0-198-generic_5.15.0-198.208_amd64.deb" \
+    --kernel-modules-deb "$scratch/pkgs/linux-modules-5.15.0-198-generic_5.15.0-198.208_amd64.deb" \
+    --probe "$scratch/probe-generic" \
+    --interrupt-probe "$scratch/probe-interrupt" \
+    --busybox /usr/bin/busybox \
+    --qemu /usr/bin/qemu-system-x86_64
+done
 ~~~
 
 Remove the scratch files after the comparison and guest run:
@@ -399,9 +516,11 @@ the guest's sole block device. It uses no KVM, host mount, host device, guest
 network, external service, elevation, or host reset. All schedules send
 SIGKILL only to the direct QEMU child. The default and recovery-write
 interruption wait for their guest phases; `commit-stop` kills immediately
-after validating the complete COMMIT and probe-exit status. Cleanup also
-targets only that direct child. The interrupt guest polls the probe's `/proc`
-state for at most 30 seconds; the existing 90-second whole-guest timeout and
+after validating the complete COMMIT and probe-exit status. `commit-interrupt`
+waits for the selected marker event, checks the stopped PID and exact
+six-response capture, then kills the direct QEMU child. Cleanup also targets
+only that direct child. Both interrupt schedules poll the probe's `/proc` state
+for at most 30 seconds; the existing 90-second whole-guest timeout and
 serial/stderr caps still apply.
 
 When a run fails after workspace creation, the controller leaves the private
@@ -519,24 +638,29 @@ license is asserted here because this checkout has no project `LICENSE`,
   `0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`.
 - The controller rejected a controlled stable-but-wrong repair digest and
   retained its private disk, stage, ledger, serial, and stderr evidence.
-- Sixteen focused `tests/guest_restart/test_controller.py` tests passed,
+- Twenty-one focused `tests/guest_restart/test_controller.py` tests passed,
   including invalid or incomplete COMMIT, wrong recovery images, dirty and
   intermediate image controls, malformed or output-bearing stop reports,
+  exact pre-marker and post-sync stop controls, six-response negative controls,
   stage evidence, and schedule-specific init-script controls.
 - `BLOOD=$HOME/.blood/blood BLOOD_NO_VERDICT_CACHE=1 scripts/check` passed on
   the task branch. Blood passed 222/222, the process-ledger suite passed 44/44,
   offline oracle checks passed 12 fixtures, 3 extended exchanges, 20
   transaction queries and 44 protocol regressions, and benchmark contracts
-  passed 31/31. `PG_BIN` was unset, so live PostgreSQL checks did not run.
+  passed 31/31. The guest-restart suite passed 21/21. Linux interruption
+  smoke passed all 18 staged stops. `PG_BIN` was unset, so live PostgreSQL
+  checks did not run.
 
 The default schedule deliberately zeros the derived data file and syncs before
 QEMU stop; its first reopen repairs that test input. The commit-stop schedule
 does not dirty or measure the derived image before the stop and does not claim
 that it repaired data. It stops after the probe has exited with a validated
 COMMIT reply, so it is distinct from interrupting a transaction in flight.
-All three schedules leave the host kernel and its page cache running. They do
-not test a host reset, loss of host page cache, a power cut, storage-cache loss,
-device ordering, or storage-device behavior, and they imply no durability or
-cache guarantee. `recovery-write-interrupt` interrupts the actual repair path;
-it does not stop a transaction while it is publishing. The default-build
+The `commit-interrupt` schedule stops while COMMIT is in flight at the two
+selected marker boundaries; it records the recovery guest's pre-reopen data
+image without treating it as a repair witness. All schedules leave the host
+kernel and its page cache running. They do not test a host reset, loss of host
+page cache, a power cut, storage-cache loss, device ordering, or storage-device
+behavior, and they imply no power-loss durability guarantee.
+`recovery-write-interrupt` interrupts the actual repair path. The default-build
 stat/ISA failure also remains unexplained.

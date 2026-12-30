@@ -23,11 +23,13 @@ done
 stage=
 schedule=
 input_bytes=
+event=
 for word in $(/bin/busybox cat /proc/cmdline); do
     case "$word" in
         guest_stage=*) stage=${word#guest_stage=} ;;
         guest_schedule=*) schedule=${word#guest_schedule=} ;;
         guest_input_bytes=*) input_bytes=${word#guest_input_bytes=} ;;
+        guest_event=*) event=${word#guest_event=} ;;
     esac
 done
 case "$input_bytes" in ''|*[!0-9]*) fail invalid-input-length ;; esac
@@ -86,6 +88,44 @@ run_repair_interrupt() {
         "$probe_pid" "$state" "$stdout_bytes" "$stderr_bytes"
 }
 
+run_commit_interrupt() {
+    event=$1
+    case "$event" in
+        before_marker_write|after_marker_sync) ;;
+        *) fail invalid-commit-event ;;
+    esac
+    printf 'BPG:COMMIT-INTERRUPT-BEGIN:%s\n' "$event"
+    /bin/busybox dd if=/dev/console of=/tmp/probe-input bs=1 count="$input_bytes" 2>/dev/null || fail commit-serial-input
+    : > /tmp/probe-output || fail commit-output-file
+    : > /tmp/probe-stderr || fail commit-stderr-file
+    /probe fresh /mnt/db/runtime "$event" \
+        < /tmp/probe-input > /tmp/probe-output 2> /tmp/probe-stderr &
+    probe_pid=$!
+    attempt=0
+    state=
+    while [ "$attempt" -lt 30 ]; do
+        [ -r "/proc/$probe_pid/status" ] || fail commit-probe-exited-before-stop
+        state=$(/bin/busybox awk '/^State:/ { print $2; exit }' "/proc/$probe_pid/status") || fail commit-probe-state
+        [ "$state" = T ] && break
+        /bin/busybox sleep 1 || fail commit-probe-wait
+        attempt=$((attempt + 1))
+    done
+    [ "$state" = T ] || fail commit-probe-did-not-stop
+    /bin/busybox kill -0 "$probe_pid" || fail commit-probe-not-live
+
+    state=$(/bin/busybox awk '/^State:/ { print $2; exit }' "/proc/$probe_pid/status") || fail commit-probe-final-state
+    [ "$state" = T ] || fail commit-probe-resumed
+    stdout_bytes=$(/bin/busybox wc -c < /tmp/probe-output | /bin/busybox tr -d '[:space:]') || fail commit-stdout-size
+    [ "$stdout_bytes" -le 393216 ] || fail commit-output-exceeds-six-response-bound
+    stderr_bytes=$(/bin/busybox wc -c < /tmp/probe-stderr | /bin/busybox tr -d '[:space:]') || fail commit-stderr-size
+    expected_stop="STOP $event"
+    stop_text=$(/bin/busybox cat /tmp/probe-stderr) || fail commit-stop-marker-read
+    [ "$stop_text" = "$expected_stop" ] || fail commit-stop-marker-mismatch
+    /bin/busybox cat /tmp/probe-output || fail commit-prefix-copy
+    printf 'BPG:COMMIT-STOPPED:%s:pid=%s:state=%s:stdout=%s:stderr=%s\n' \
+        "$event" "$probe_pid" "$state" "$stdout_bytes" "$stderr_bytes"
+}
+
 measure_data() {
     tag=$1
     data_hash=$(/bin/busybox sha256sum /mnt/db/runtime/database/data)
@@ -109,6 +149,11 @@ case "$stage:$schedule" in
         /bin/busybox mkdir -m 0700 /mnt/db/runtime || fail make-root
         run_probe seed fresh yes
         ;;
+    seed:commit-interrupt)
+        [ ! -e /mnt/db/runtime ] || fail seed-root-exists
+        /bin/busybox mkdir -m 0700 /mnt/db/runtime || fail make-root
+        run_commit_interrupt "$event"
+        ;;
     verify:synced-dirty-repair|verify:recovery-write-interrupt)
         [ -d /mnt/db/runtime/database ] || fail missing-recovery-root
         measure_data before
@@ -120,6 +165,15 @@ case "$stage:$schedule" in
         ;;
     verify:commit-stop)
         [ -d /mnt/db/runtime/database ] || fail missing-recovery-root
+        run_probe reopen1 reopen
+        measure_data after1
+        run_probe reopen2 reopen
+        measure_data after2
+        printf 'BPG:PHASE-COMPLETE:verify\n'
+        ;;
+    verify:commit-interrupt)
+        [ -d /mnt/db/runtime/database ] || fail missing-recovery-root
+        measure_data before
         run_probe reopen1 reopen
         measure_data after1
         run_probe reopen2 reopen

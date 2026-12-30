@@ -58,12 +58,21 @@ QEMU_CONNECT_TIMEOUT_SECONDS = 10
 QEMU_KILL_WAIT_SECONDS = 5
 ZERO_DATA_SHA256 = hashlib.sha256(bytes(DATA_BYTES)).hexdigest()
 EXPECTED_REOPEN_DATA_SHA256 = "0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce"
+EXPECTED_UNPUBLISHED_DATA_SHA256 = "a65ea7a1542f4404591259940b3ba25014ce24a45f62f30eda3a9ef5fef96f21"
 DEFAULT_SCHEDULE = "synced-dirty-repair"
 COMMIT_STOP_SCHEDULE = "commit-stop"
 RECOVERY_WRITE_INTERRUPT_SCHEDULE = "recovery-write-interrupt"
-SCHEDULES = (DEFAULT_SCHEDULE, COMMIT_STOP_SCHEDULE, RECOVERY_WRITE_INTERRUPT_SCHEDULE)
+COMMIT_INTERRUPT_SCHEDULE = "commit-interrupt"
+SCHEDULES = (
+    DEFAULT_SCHEDULE,
+    COMMIT_STOP_SCHEDULE,
+    RECOVERY_WRITE_INTERRUPT_SCHEDULE,
+    COMMIT_INTERRUPT_SCHEDULE,
+)
 INTERRUPT_EVENT = "after_repair_write"
 INTERRUPT_STOP_STDERR = b"STOP after_repair_write\n"
+COMMIT_INTERRUPT_EVENTS = ("before_marker_write", "after_marker_sync")
+COMMIT_INTERRUPT_STOP_PREFIX = b"BPG:COMMIT-STOPPED:"
 
 
 class GuestRestartError(RuntimeError):
@@ -418,6 +427,7 @@ def qemu_command(
     stage: str,
     input_bytes: int,
     schedule: str = DEFAULT_SCHEDULE,
+    commit_event: str | None = None,
 ) -> list[str]:
     if stage not in {"seed", "interrupt", "verify"}:
         raise GuestRestartError(f"unsupported guest stage {stage!r}")
@@ -425,6 +435,11 @@ def qemu_command(
         raise GuestRestartError(f"unsupported guest schedule {schedule!r}")
     if stage == "interrupt" and schedule != RECOVERY_WRITE_INTERRUPT_SCHEDULE:
         raise GuestRestartError("the interrupt guest stage is only valid for the recovery-write-interrupt schedule")
+    if schedule == COMMIT_INTERRUPT_SCHEDULE and stage == "seed":
+        if commit_event not in COMMIT_INTERRUPT_EVENTS:
+            raise GuestRestartError("commit-interrupt seed stage requires a supported marker event")
+    elif commit_event is not None:
+        raise GuestRestartError("commit event is only valid for the commit-interrupt seed stage")
     if not 0 < input_bytes <= MAX_INPUT_BYTES:
         raise GuestRestartError(f"guest input length {input_bytes} exceeds 1..{MAX_INPUT_BYTES} bytes")
     if len(os.fsencode(str(serial_socket))) > 100:
@@ -433,6 +448,8 @@ def qemu_command(
         "console=ttyS0,115200n8 quiet loglevel=0 panic=1 rdinit=/init "
         f"guest_stage={stage} guest_schedule={schedule} guest_input_bytes={input_bytes}"
     )
+    if commit_event is not None:
+        append += f" guest_event={commit_event}"
     return [
         str(qemu),
         "-no-user-config",
@@ -599,6 +616,71 @@ def validate_seed_acknowledgment(raw: bytes) -> tuple[ledger.OperationResponse, 
     except (check_linux.CheckError, ledger.LedgerMismatch) as error:
         raise GuestRestartError(f"seed SQL acknowledgment validation failed: {error}") from error
     return operations
+
+
+def validate_commit_interrupt_stop(
+    response_prefix: bytes,
+    stop_line: bytes,
+    expected_event: str,
+) -> tuple[tuple[ledger.OperationResponse, ...], dict[str, int | str]]:
+    if expected_event not in COMMIT_INTERRUPT_EVENTS:
+        raise GuestRestartError(f"unsupported in-flight COMMIT event {expected_event!r}")
+    try:
+        rendered = stop_line.decode("ascii")
+    except UnicodeDecodeError as error:
+        raise GuestRestartError("COMMIT interrupt stop status is not ASCII") from error
+    match = re.fullmatch(
+        rf"BPG:COMMIT-STOPPED:{re.escape(expected_event)}:pid=([1-9][0-9]{{0,6}}):"
+        r"state=T:stdout=([0-9]{1,6}):stderr=([0-9]{1,3})\n",
+        rendered,
+    )
+    if match is None:
+        raise GuestRestartError(
+            f"guest did not report the exact stopped COMMIT event {expected_event}: {rendered!r}"
+        )
+    pid_text, stdout_text, stderr_text = match.groups()
+    stdout_bytes = int(stdout_text)
+    stderr_bytes = int(stderr_text)
+    expected_stderr_bytes = len(f"STOP {expected_event}\n".encode("ascii"))
+    if stdout_bytes != len(response_prefix):
+        raise GuestRestartError(
+            f"guest captured {stdout_bytes} SQL stdout bytes, controller received {len(response_prefix)}"
+        )
+    if stderr_bytes != expected_stderr_bytes:
+        raise GuestRestartError(
+            f"guest captured {stderr_bytes} stop-marker bytes, expected {expected_stderr_bytes}"
+        )
+    try:
+        replies = check_linux.split_at_ready(response_prefix, 6, "in-flight COMMIT response prefix")
+        operations = tuple(
+            ledger.OperationResponse(name, reply)
+            for name, reply in zip(ledger.OPERATION_PREFIX, replies, strict=True)
+        ) + (ledger.OperationResponse("commit", b"", disconnected_after=True),)
+        ledger._validate_operation_prefix(operations)
+    except (check_linux.CheckError, ledger.LedgerMismatch) as error:
+        raise GuestRestartError(
+            f"in-flight COMMIT did not stop after exactly six valid SQL responses with no COMMIT bytes: {error}"
+        ) from error
+    return operations, {
+        "event": expected_event,
+        "pid": int(pid_text),
+        "state": "T",
+        "stdout_bytes": stdout_bytes,
+        "stderr_bytes": stderr_bytes,
+        "response_count": len(replies),
+    }
+
+
+def validate_and_stop_during_commit(
+    seed: QemuGuest,
+    response_prefix: bytes,
+    stop_line: bytes,
+    expected_event: str,
+) -> tuple[tuple[ledger.OperationResponse, ...], dict[str, int | str], int]:
+    operations, stopped = validate_commit_interrupt_stop(
+        response_prefix, stop_line, expected_event
+    )
+    return operations, stopped, seed.kill_direct_child(require_live=True)
 
 
 class QemuGuest:
@@ -867,10 +949,19 @@ def _run_guest_stage(
     stage: str,
     input_bytes: int,
     schedule: str = DEFAULT_SCHEDULE,
+    commit_event: str | None = None,
 ) -> QemuGuest:
     serial_socket = workspace / f"{stage}.serial.sock"
     command = qemu_command(
-        qemu, kernel, initramfs, image, serial_socket, stage, input_bytes, schedule
+        qemu,
+        kernel,
+        initramfs,
+        image,
+        serial_socket,
+        stage,
+        input_bytes,
+        schedule,
+        commit_event,
     )
     return QemuGuest(command, serial_socket, workspace, stage)
 
@@ -888,6 +979,7 @@ def run_guest_restart(
     schedule: str = DEFAULT_SCHEDULE,
     expected_reopen_data_sha256: str = EXPECTED_REOPEN_DATA_SHA256,
     interrupt_probe: Path | None = None,
+    commit_event: str | None = None,
 ) -> None:
     if schedule not in SCHEDULES:
         raise GuestRestartError(f"unsupported guest schedule {schedule!r}")
@@ -904,10 +996,10 @@ def run_guest_restart(
     )
     probe = _resolve_file(probe, "Blood Linux probe", executable=True)
     _checked_hash(probe, "Blood Linux probe", PROBE_SHA256, 32 * 1024 * 1024)
-    if schedule == RECOVERY_WRITE_INTERRUPT_SCHEDULE:
+    if schedule in {RECOVERY_WRITE_INTERRUPT_SCHEDULE, COMMIT_INTERRUPT_SCHEDULE}:
         if interrupt_probe is None:
             raise GuestRestartError(
-                "the recovery-write-interrupt schedule requires the staged tests/linux_interrupt/build.py probe"
+                f"the {schedule} schedule requires the staged tests/linux_interrupt/build.py probe"
             )
         interrupt_probe = _resolve_file(interrupt_probe, "staged Linux interrupt probe", executable=True)
         _checked_hash(
@@ -917,7 +1009,16 @@ def run_guest_restart(
             32 * 1024 * 1024,
         )
     elif interrupt_probe is not None:
-        raise GuestRestartError("--interrupt-probe is valid only for the recovery-write-interrupt schedule")
+        raise GuestRestartError(
+            "--interrupt-probe is valid only for recovery-write-interrupt or commit-interrupt"
+        )
+    if schedule == COMMIT_INTERRUPT_SCHEDULE:
+        if commit_event not in COMMIT_INTERRUPT_EVENTS:
+            raise GuestRestartError(
+                "the commit-interrupt schedule requires --commit-event before_marker_write or after_marker_sync"
+            )
+    elif commit_event is not None:
+        raise GuestRestartError("--commit-event is valid only for the commit-interrupt schedule")
     busybox = _resolve_file(busybox, "static BusyBox", executable=True)
     _checked_hash(busybox, "static BusyBox", BUSYBOX_SHA256, 8 * 1024 * 1024)
     qemu = _resolve_file(qemu, "QEMU system emulator", executable=True)
@@ -948,6 +1049,15 @@ def run_guest_restart(
     if schedule == RECOVERY_WRITE_INTERRUPT_SCHEDULE:
         evidence["interrupt_probe_sha256"] = INTERRUPT_PROBE_SHA256
         evidence["interrupt_event"] = INTERRUPT_EVENT
+    elif schedule == COMMIT_INTERRUPT_SCHEDULE:
+        evidence["interrupt_probe_sha256"] = INTERRUPT_PROBE_SHA256
+        evidence["commit_interrupt_event"] = commit_event
+        expected_reopen_data_sha256 = (
+            EXPECTED_UNPUBLISHED_DATA_SHA256
+            if commit_event == "before_marker_write"
+            else EXPECTED_REOPEN_DATA_SHA256
+        )
+        evidence["expected_recovery_data_sha256"] = expected_reopen_data_sha256
 
     def set_stage(stage: str) -> None:
         nonlocal current_stage
@@ -997,7 +1107,7 @@ def run_guest_restart(
             cpio=cpio,
         )
         interrupt_initramfs: Path | None = None
-        if schedule == RECOVERY_WRITE_INTERRUPT_SCHEDULE:
+        if schedule in {RECOVERY_WRITE_INTERRUPT_SCHEDULE, COMMIT_INTERRUPT_SCHEDULE}:
             if interrupt_probe is None:
                 raise GuestRestartError("staged interrupt probe was not retained after validation")
             interrupt_initramfs = _create_initramfs(
@@ -1006,7 +1116,7 @@ def run_guest_restart(
                 busybox=busybox,
                 module=module,
                 cpio=cpio,
-                name="interrupt",
+                name=("commit-interrupt" if schedule == COMMIT_INTERRUPT_SCHEDULE else "interrupt"),
             )
         set_stage("format-private-ext4-image")
         image = _create_ext4_image(workspace, mkfs)
@@ -1026,18 +1136,62 @@ def run_guest_restart(
         seed = _run_guest_stage(
             qemu=qemu,
             kernel=kernel,
-            initramfs=initramfs,
+            initramfs=(interrupt_initramfs if schedule == COMMIT_INTERRUPT_SCHEDULE else initramfs),
             image=image,
             workspace=workspace,
             stage="seed",
             input_bytes=len(seed_input),
             schedule=schedule,
+            commit_event=commit_event,
         )
         seed_operations: tuple[ledger.OperationResponse, ...] | None = None
         try:
             set_stage("seed-sql-exchange")
-            seed_raw = seed.exchange("seed", seed_input)
-            if schedule == COMMIT_STOP_SCHEDULE:
+            if schedule == COMMIT_INTERRUPT_SCHEDULE:
+                if commit_event not in COMMIT_INTERRUPT_EVENTS:
+                    raise GuestRestartError("commit-interrupt event was not retained after validation")
+                begin_marker = f"BPG:COMMIT-INTERRUPT-BEGIN:{commit_event}\n".encode("ascii")
+                begin_end = seed.wait_for(begin_marker) + len(begin_marker)
+                seed.send(seed_input)
+                stop_start = seed.wait_for(COMMIT_INTERRUPT_STOP_PREFIX, start=begin_end)
+                stop_end = seed.wait_for(b"\n", start=stop_start) + 1
+                response_prefix = bytes(seed.serial[begin_end:stop_start])
+                stop_line = bytes(seed.serial[stop_start:stop_end])
+                if seed.serial[stop_end:]:
+                    raise GuestRestartError(
+                        "guest emitted serial bytes after reporting the stopped COMMIT event"
+                    )
+                set_stage("seed-commit-interrupt-prefix-captured")
+                seed_operations, stopped, seed_return_code = validate_and_stop_during_commit(
+                    seed, response_prefix, stop_line, commit_event
+                )
+                evidence["seed_response_prefix_hex"] = response_prefix.hex()
+                evidence["seed_operations"] = [
+                    {
+                        "operation": operation.operation,
+                        "raw_hex": operation.raw.hex(),
+                        "disconnected_after": operation.disconnected_after,
+                    }
+                    for operation in seed_operations
+                ]
+                evidence["seed_interrupt_stop"] = stopped
+                evidence["seed_stop"] = {
+                    "direct_qemu_return_code": seed_return_code,
+                    "point": f"after exact {commit_event} stop and six-response prefix validation",
+                }
+                set_stage("seed-commit-interrupt-child-killed")
+                print(
+                    "seed stop: "
+                    f"event={stopped['event']} pid={stopped['pid']} state={stopped['state']} "
+                    f"stdout_bytes={stopped['stdout_bytes']} stderr_bytes={stopped['stderr_bytes']} "
+                    f"direct_qemu_return_code={seed_return_code}"
+                )
+                print(
+                    f"seed guest: process stopped at {commit_event}; six SQL responses validated, "
+                    "COMMIT response empty; direct QEMU child received SIGKILL (-9)"
+                )
+            elif schedule == COMMIT_STOP_SCHEDULE:
+                seed_raw = seed.exchange("seed", seed_input)
                 # The guest has emitted its clean probe-exit marker. Kill QEMU
                 # immediately after validating COMMIT, before ledger/stage I/O.
                 seed_operations, seed_return_code = validate_and_stop_after_commit(seed, seed_raw)
@@ -1056,6 +1210,7 @@ def run_guest_restart(
                     "direct QEMU child received SIGKILL (-9)"
                 )
             else:
+                seed_raw = seed.exchange("seed", seed_input)
                 seed_operations = validate_seed_acknowledgment(seed_raw)
                 evidence["seed_response_hex"] = seed_raw.hex()
                 set_stage("seed-acknowledgment-validation")
@@ -1177,7 +1332,11 @@ def run_guest_restart(
         )
         try:
             before: DataMeasurement | None = None
-            if schedule in {DEFAULT_SCHEDULE, RECOVERY_WRITE_INTERRUPT_SCHEDULE}:
+            if schedule in {
+                DEFAULT_SCHEDULE,
+                RECOVERY_WRITE_INTERRUPT_SCHEDULE,
+                COMMIT_INTERRUPT_SCHEDULE,
+            }:
                 set_stage("recovery-before-measurement")
                 before = verify.measurement("before")
                 evidence["recovery_data_before_sha256"] = before.sha256
@@ -1213,9 +1372,16 @@ def run_guest_restart(
             second_replies = check_linux.split_at_ready(second_raw, 2, "guest recovery process 2")
             if seed_operations is None:
                 raise GuestRestartError("seed acknowledgment evidence was not retained")
+            process_outcome = ledger.Outcome.CLEAN
+            if schedule == COMMIT_INTERRUPT_SCHEDULE:
+                process_outcome = (
+                    ledger.Outcome.PRE_MARKER
+                    if commit_event == "before_marker_write"
+                    else ledger.Outcome.MARKER_SYNCED_REPLY_LOST
+                )
             report = ledger.evaluate_process_run(
                 ledger.ProcessRun(
-                    ledger.Outcome.CLEAN,
+                    process_outcome,
                     seed_operations,
                     (
                         ledger.RecoveryObservation(first_replies[0], first_replies[1]),
@@ -1230,11 +1396,17 @@ def run_guest_restart(
                 "recovery_pass_count": report.recovery_pass_count,
                 "terminal_acknowledged": report.terminal_acknowledged,
             }
+            expected_state = (
+                ledger.RecoveryState.UNPUBLISHED
+                if schedule == COMMIT_INTERRUPT_SCHEDULE and commit_event == "before_marker_write"
+                else ledger.RecoveryState.PUBLISHED
+            )
+            expected_acknowledgment = schedule != COMMIT_INTERRUPT_SCHEDULE
             if (
-                report.outcome is not ledger.Outcome.CLEAN
-                or report.recovered_state is not ledger.RecoveryState.PUBLISHED
-                or not report.commit_acknowledged
-                or not report.terminal_acknowledged
+                report.outcome is not process_outcome
+                or report.recovered_state is not expected_state
+                or report.commit_acknowledged != expected_acknowledgment
+                or report.terminal_acknowledged != expected_acknowledgment
                 or report.recovery_pass_count != 2
             ):
                 raise GuestRestartError(f"independent process ledger rejected the recovered outcome: {report}")
@@ -1261,6 +1433,25 @@ def run_guest_restart(
                 print(
                     f"committed data image: {after1.sha256} -> {after2.sha256} "
                     "(both match the pinned reference)"
+                )
+            elif schedule == COMMIT_INTERRUPT_SCHEDULE:
+                set_stage("commit-interrupt-image-validation")
+                validate_recovery_image(after1, after2, expected_reopen_data_sha256)
+                evidence["recovery_image_validation"] = {
+                    "expected_sha256": expected_reopen_data_sha256,
+                    "matched_reopen_count": 2,
+                    "measured_before_sha256": before.sha256 if before is not None else None,
+                    "state": expected_state.value,
+                }
+                set_stage("commit-interrupt-image-validated")
+                print(
+                    f"recovery guest: two separate SQL reopens returned {expected_state.value} "
+                    f"after {commit_event}; no COMMIT response was acknowledged"
+                )
+                print(
+                    f"measured data image: {before.sha256 if before is not None else 'missing'} -> "
+                    f"{after1.sha256} -> {after2.sha256} "
+                    "(both final images match the pinned native clean reference)"
                 )
             else:
                 if before is None:
@@ -1332,6 +1523,7 @@ def _arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--probe", required=True, type=Path)
     parser.add_argument("--interrupt-probe", type=Path)
     parser.add_argument("--schedule", choices=SCHEDULES, default=DEFAULT_SCHEDULE)
+    parser.add_argument("--commit-event", choices=COMMIT_INTERRUPT_EVENTS)
     parser.add_argument("--busybox", type=Path, default=Path("/usr/bin/busybox"))
     parser.add_argument("--qemu", type=Path, default=Path("/usr/bin/qemu-system-x86_64"))
     parser.add_argument("--mkfs", type=Path, default=Path(shutil.which("mkfs.ext4") or "/usr/sbin/mkfs.ext4"))
@@ -1355,6 +1547,7 @@ def main(argv: list[str] | None = None) -> int:
             dpkg_deb=arguments.dpkg_deb,
             schedule=arguments.schedule,
             interrupt_probe=arguments.interrupt_probe,
+            commit_event=arguments.commit_event,
         )
     except (
         GuestRestartError,
