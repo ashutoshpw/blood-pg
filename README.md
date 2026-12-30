@@ -2,7 +2,7 @@
 
 An original database in Blood targeting PostgreSQL 18.6 behavior. The first question is whether many small OLTP databases can share affordable hardware with lower memory use and good tail latency while retaining durable commits.
 
-**Research scaffold.** There is no runnable database yet. No compatibility, durability, footprint or speed result is claimed. Use only disposable synthetic data.
+**Research prototype.** A private test peer handles a bounded set of int4 reads and syntax errors. There is no standalone database yet. Durability, footprint and speed remain unverified. Use only disposable synthetic data.
 
 On Linux x86-64 with Bash, Git, Python 3.10+, curl, tar, sha256sum and a native linker, run from a clean checkout
 

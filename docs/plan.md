@@ -6,8 +6,8 @@ Integration snapshot on 2026-12-30. Each gate requires a dated commit, commands,
 |---|---|---|
 | M0 foundations | complete | pins verified, clean scaffold check, remote main and hosted CI verified before integration |
 | M1 independent contracts | complete | five reviewed slices below with negative cases and reproducible tests |
-| M2 vertical read | in progress | private socket, actual libpq and Blood client startup, SELECT literals, typed rows, failures, recovery to next query, simple and extended transcripts |
-| M3 durable single writer | needs M2 and storage | VFS, heap, DDL, transactional catalogs, insert/read/update/delete, rollback, restart, torn writes and crash during recovery, zero lost acknowledgments |
+| M2 vertical read | complete for bounded int4 | private socket, actual libpq and Blood client startup, SELECT literals, typed rows, failures, recovery to next query, simple and extended transcripts |
+| M3 durable single writer | groundwork | VFS, heap, DDL, transactional catalogs, insert/read/update/delete, rollback, restart, torn writes and crash during recovery, zero lost acknowledgments |
 | M4 concurrent OLTP | needs M3 | indexes, uniqueness, lock waits, isolation schedules, vacuum, bounded resource soak, pgbench correctness |
 | M5 workload decision | needs M4 and baseline | InstantDB subset including UUID, JSONB, functions, conflict handling and RETURNING, three-engine measurements and go/change decision |
 | M6 broader parity | per capability | regression and isolation suites, driver/ORM matrix, operational recovery drills, security review, remaining SQL, replication and extension decisions |
@@ -46,7 +46,7 @@ PG_BIN="${PG_BIN:?set the PostgreSQL 18.6 bin directory}" BLOOD_NO_VERDICT_CACHE
 
 All 27 Blood tests, 6 oracle regressions, 3 live PostgreSQL fixtures and 31 benchmark tests passed. Hosted CI runs the offline checks. The live checks exercise PostgreSQL only.
 
-## M2 integration in progress
+## M2 integration evidence
 
 On 2026-12-30 the integrated base at `426cf23` passed 40 Blood tests, 12 offline oracle regressions, 12 live PostgreSQL fixtures and 31 benchmark tests. This includes #8 response encoders, #7 reference transcripts, #9 workspace and single-query probe, #11 frontend decoder and #10 incomplete-sign diagnostics.
 
@@ -62,4 +62,37 @@ The shared driver gate now runs the Blood client directly against the synthetic 
 
 On 2026-12-30, [#22](https://github.com/ashutoshpw/blood-pg/pull/22) added the extended session at `41ed0d4`, [#21](https://github.com/ashutoshpw/blood-pg/pull/21) integrated the paired Blood clients at `529c8d2`, [#24](https://github.com/ashutoshpw/blood-pg/pull/24) accepted one explicit text result format at `e71b3b7` and [#23](https://github.com/ashutoshpw/blood-pg/pull/23) integrated raw extended replay at `8cda58cec08c7e86604311573a6a763c5fe0e24a`.
 
-At that last commit, the uncached command above with Blood 0.0.26 and PostgreSQL 18.6 passed 72/72 Blood tests, 34 oracle tests, 12 live simple fixtures, 3 live extended exchanges, both nine-query libpq sessions, both Blood client smokes, 11 client peer cases and 31 benchmark contract checks. The private Blood peer matched all three raw extended exchanges and switched between protocols in both directions. [Hosted offline checks](https://github.com/ashutoshpw/blood-pg/actions/runs/52706155977) passed. M2 remains open for repeatable live libpq extended replay on both peers. No filesystem durability or performance trial ran.
+At that last commit, the uncached command above with Blood 0.0.26 and PostgreSQL 18.6 passed 72/72 Blood tests, 34 oracle tests, 12 live simple fixtures, 3 live extended exchanges, both nine-query libpq sessions, both Blood client smokes, 11 client peer cases and 31 benchmark contract checks. The private Blood peer matched all three raw extended exchanges and switched between protocols in both directions. [Hosted offline checks](https://github.com/ashutoshpw/blood-pg/actions/runs/52706155977) passed. At this point repeatable live libpq extended replay on both peers was still pending. No filesystem durability or performance trial ran.
+
+### M2 exit on 2026-12-30
+
+[#25](https://github.com/ashutoshpw/blood-pg/pull/25) added reference driver replay at `dd8dbf6`.
+[#26](https://github.com/ashutoshpw/blood-pg/pull/26) recorded the earlier evidence at `0ce23c9`.
+[#27](https://github.com/ashutoshpw/blood-pg/pull/27) connected the Blood peer at
+`5281e11d585b622fe7d27ba48df6f49571265479`. Reproduce with the uncached command above
+using Blood 0.0.26 and PostgreSQL 18.6. All 72 Blood tests, 35 oracle regressions,
+12 live simple fixtures, 3 raw extended exchanges, 11 client peer regressions and
+31 benchmark checks passed. Both Blood client smokes passed. On each peer libpq
+completed 9 simple and 3 extended cases on one connection. The extended sequence
+returned 42, then SQLSTATE 42601 at position 9, then 42. Each result left the
+connection idle. The [comparison limits](testing.md#m2-private-socket-check) apply.
+
+This closes only the private int4 read gate. No standalone database, persistence,
+transaction support or performance result follows from these checks.
+
+## M3 initial ownership and dependencies
+
+Each row starts from the M2 exit commit in its own worktree. No row consumes another
+open branch. The integration owner reviews the byte contracts before connecting them.
+
+| Owner | Scope | Acceptance |
+|---|---|---|
+| WAL codec | `src/storage/wal_codec*` | Bounded versioned page image, commit and abort records, checksum and corruption tests. Truncation alone never authorizes discard. |
+| Fault device | `src/storage/fault_file*` | Pure byte model, short writes, stable and volatile state, failed sync, crash and repeated reopen. No host durability inference. |
+| Reference | `tests/oracle/` | PostgreSQL 18.6 transaction trace with DDL, DML, rollback, error state and recovery. Preserve raw evidence and detect drift. |
+
+Next combine the codec and device with a durable boundary and independent acknowledgment
+ledger. Test incomplete tails, repeated recovery and failure during replay before adding
+real filesystem I/O. Use the reference trace to constrain parser, catalog and heap work.
+M3 requires both paths to converge on a single writer that passes the failure gates
+in [testing](testing.md#failure-gates).
