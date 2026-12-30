@@ -1,0 +1,211 @@
+namespace bloodpg.session
+
+fn publication_history_copy_rows(
+    rows: [storage.int4_heap.Row],
+) -> Vec<storage.int4_heap.Row> {
+    let copy: Vec<storage.int4_heap.Row> = []
+    for row in rows { copy.push(row) }
+    copy
+}
+
+fn publication_history_set_amount(
+    rows: [storage.int4_heap.Row],
+    id: i32,
+    amount: i32,
+) -> Vec<storage.int4_heap.Row> {
+    let output: Vec<storage.int4_heap.Row> = []
+    let found = false
+    for row in rows {
+        if row.first == id {
+            output.push(storage.int4_heap.Row { first: id, second: amount })
+            found = true
+        } else {
+            output.push(row)
+        }
+    }
+    assert found
+    output
+}
+
+fn publication_history_insert_sql(id: i32, amount: i32) -> str {
+    let query: str = "INSERT INTO items (id, amount) VALUES ("
+    std.text.push_i64(mut query, id.to_i64())
+    query.push(", ")
+    std.text.push_i64(mut query, amount.to_i64())
+    query.push(")")
+    query
+}
+
+fn publication_history_update_sql(id: i32, amount: i32) -> str {
+    let query: str = "UPDATE items SET amount = "
+    std.text.push_i64(mut query, amount.to_i64())
+    query.push(" WHERE id = ")
+    std.text.push_i64(mut query, id.to_i64())
+    query
+}
+
+fn publication_history_check_rows(
+    mut session: bloodpg.session.publication.Session,
+    rows: [storage.int4_heap.Row],
+    status: bloodpg.wire.TransactionStatus,
+) {
+    published_reply(mut session, "SELECT * FROM items", select_response(
+        "id", "amount", 1, 2, rows, status,
+    ))
+}
+
+fn publication_history_check_fenced(mut session: bloodpg.session.publication.Session) {
+    let .Err(.Fenced) = session.step(query_frame(b"SELECT * FROM items")) else { assert false }
+}
+
+fn run_publication_history(seed: i32) {
+    let .Ok(session) = bloodpg.session.publication.Session.new() else { assert false }
+
+    published_reply(
+        mut session,
+        "CREATE TABLE items (id int4, amount int4)",
+        command_response(.CreateTable, .Idle),
+    )
+
+    let current: Vec<storage.int4_heap.Row> = []
+    let acknowledged: Vec<storage.int4_heap.Row> = []
+    let acknowledged_commits: u64 = 0
+    let id: i32 = 1
+    while id <= 4 {
+        let amount = seed * 100 + id
+        published_reply(
+            mut session,
+            publication_history_insert_sql(id, amount),
+            command_response(.Insert { rows: 1 }, .Idle),
+        )
+        let row = storage.int4_heap.Row { first: id, second: amount }
+        current.push(row)
+        acknowledged.push(row)
+        acknowledged_commits += 1
+        id += 1
+    }
+
+    let transaction: i32 = 0
+    while transaction < 6 {
+        published_reply(
+            mut session,
+            "BEGIN",
+            command_response(.Begin, .InTransaction),
+        )
+
+        let staged = publication_history_copy_rows(current)
+        let operation_count = 1 + ((seed + transaction * 7 + 3) % 2)
+        let operation: i32 = 0
+        let staged_rows = staged
+        while operation < operation_count {
+            let token = (seed * 31 + transaction * 17 + operation * 13 + 7) % 101
+            let changed_id = 1 + (token % 4)
+            let amount = seed * 1000 + transaction * 20 + operation + 1
+            published_reply(
+                mut session,
+                publication_history_update_sql(changed_id, amount),
+                command_response(.Update { rows: 1 }, .InTransaction),
+            )
+            staged_rows = publication_history_set_amount(staged_rows, changed_id, amount)
+            operation += 1
+        }
+
+        publication_history_check_rows(mut session, staged_rows, .InTransaction)
+
+        if transaction == 1 || transaction == 3 {
+            let old_acknowledged = publication_history_copy_rows(acknowledged)
+            let old_acknowledged_commits = acknowledged_commits
+            let hooks = storage.wal_publish.FaultHooks.clean()
+            let marker_offset = storage.wal_control.CONTROL_HEADER_BYTES +
+                7 * storage.wal_control.CONTROL_SLOT_BYTES - 1
+            if transaction == 1 {
+                hooks.marker_sync = .Fail { persisted: [] }
+            } else {
+                hooks.marker_sync = .Fail {
+                    persisted: [storage.fault_file.ByteRange { offset: marker_offset, length: 1 }],
+                }
+            }
+            let commit = query_frame(b"COMMIT")
+            let .Err(.Uncertain { phase: .MarkerSync, .. }) =
+                session.step_with_hooks(commit, move hooks) else { assert false }
+
+            assert acknowledged == old_acknowledged
+            assert acknowledged_commits == old_acknowledged_commits
+            if transaction == 3 {
+                current = publication_history_copy_rows(staged_rows)
+                let .Err(.Repair { error: .WriteFailed { .. } }) = session.restart(
+                    [
+                        .Short { max_bytes: 11 },
+                        .FailEio,
+                    ],
+                    .Complete,
+                ) else { assert false }
+                publication_history_check_fenced(mut session)
+            }
+        } else if transaction == 2 {
+            published_reply(
+                mut session,
+                "ROLLBACK",
+                command_response(.Rollback, .Idle),
+            )
+        } else if transaction == 5 && ((seed * 31 + transaction * 17 + 7) % 101) % 3 == 0 {
+            published_reply(
+                mut session,
+                "ROLLBACK",
+                command_response(.Rollback, .Idle),
+            )
+        } else {
+            published_reply(
+                mut session,
+                "COMMIT",
+                command_response(.Commit, .Idle),
+            )
+            current = publication_history_copy_rows(staged_rows)
+            acknowledged = publication_history_copy_rows(current)
+            acknowledged_commits += 1
+        }
+
+        let .Ok(_) = session.restart([], .Complete) else { assert false }
+        publication_history_check_rows(mut session, current, .Idle)
+        transaction += 1
+    }
+
+    let follow_id = 1 + (seed % 4)
+    let follow_amount = seed * 2000 + 999
+    published_reply(
+        mut session,
+        publication_history_update_sql(follow_id, follow_amount),
+        command_response(.Update { rows: 1 }, .Idle),
+    )
+    current = publication_history_set_amount(current, follow_id, follow_amount)
+    acknowledged = publication_history_copy_rows(current)
+    acknowledged_commits += 1
+    assert acknowledged_commits >= 7
+
+    let .Ok(_) = session.restart([], .Complete) else { assert false }
+    publication_history_check_rows(mut session, acknowledged, .Idle)
+}
+
+test "publication SQL history replays seed 13" {
+    run_publication_history(13)
+}
+
+test "publication SQL history replays seed 29" {
+    run_publication_history(29)
+}
+
+test "publication SQL history replays seed 47" {
+    run_publication_history(47)
+}
+
+test "publication SQL history replays seed 61" {
+    run_publication_history(61)
+}
+
+test "publication SQL history replays seed 73" {
+    run_publication_history(73)
+}
+
+test "publication SQL history replays seed 89" {
+    run_publication_history(89)
+}
