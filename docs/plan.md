@@ -48,6 +48,8 @@ All 27 Blood tests, 6 oracle regressions, 3 live PostgreSQL fixtures and 31 benc
 
 ## M2 integration in progress
 
-The [test adapter](../tests/int4/main.blood) connects the signed int4 parser to the text response encoders. The [comparison](../tests/int4/check.py) reads the nine M2 cases from the validated PostgreSQL oracle. Seven successful queries must reproduce all four frames exactly. The other two must report syntax errors at the expected positions. Each invocation has fresh state. Only the PostgreSQL reference runs the recovery sequence on one connection.
+On 2026-12-30 the integrated base at `426cf23` passed 40 Blood tests, 12 offline oracle regressions, 12 live PostgreSQL fixtures and 31 benchmark tests. This includes #8 response encoders, #7 reference transcripts, #9 workspace and single-query probe, #11 frontend decoder and #10 incomplete-sign diagnostics.
 
-The next steps are incoming Query and Terminate decoding, structured SQL diagnostics, and a session loop that keeps a connection usable after an error. Startup responses, private socket tests with real drivers, and extended protocol remain pending.
+The [session step](../src/session/session.blood) now connects these components. The [test adapter](../tests/int4/main.blood) replays nine Query messages and Terminate through one process. Its [comparison](../tests/int4/check.py) covers seven successes and two errors, each followed immediately by a success. See [the comparison limits](testing.md#m2-post-startup-replay).
+
+Startup responses and a private libpq reference replay can proceed independently. The next integration needs both, a private socket adapter, and driver tests against BloodPG. The Blood client and extended protocol are still pending.

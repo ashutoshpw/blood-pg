@@ -1,0 +1,8 @@
+Package {
+    name: "bloodpg.session"
+    caps: []
+    deps: [
+        Dep { name: "sql", source: .Path { path: "../sql" } }
+        Dep { name: "bloodpg.wire", source: .Path { path: "../wire" } }
+    ]
+}
