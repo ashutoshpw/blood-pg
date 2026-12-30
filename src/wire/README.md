@@ -273,8 +273,9 @@ after it can be passed back to the decoder. `finish_extended_frontend` turns onl
 The supported protocol 3.0 forms are:
 
 - Parse (`P`): empty statement name, raw query bytes, and zero parameter type OIDs.
-- Bind (`B`): empty portal and statement names, and zero parameter-format, parameter-value, and
-  result-format counts. The zero format counts select PostgreSQL's default text formats.
+- Bind (`B`): empty portal and statement names, zero parameter-format and parameter-value counts,
+  and either zero result-format codes or one explicit text result-format code (`0`). Both forms
+  select text results.
 - Describe (`D`): target kind `P` and an empty portal name.
 - Execute (`E`): empty portal name and maximum row count zero, which means no limit.
 - Sync (`S`): exactly the empty five-byte frame.
@@ -305,7 +306,12 @@ Bind, BindComplete, Describe, Execute, and Sync; `src/backend/tcop/postgres.c` m
 also follows protocol 3.0 framing: the four-byte length includes itself and not the type byte.
 For Bind, the source rejects a parameter-format count greater than one unless it equals the
 parameter-value count; the decoder reports that relation as a typed malformed layout before
-classifying otherwise unsupported formats.
+classifying otherwise unsupported formats. In PostgreSQL 18.6,
+`PQexecParams` delegates through `PQsendQueryParams` to `PQsendQueryGuts` in
+`src/interfaces/libpq/fe-exec.c`; lines 1883-1884 write a result-format count of one and then the
+requested format, including text (`0`). The decoder therefore treats one explicit text code as
+equivalent to no result-format codes. One binary code (`1`) and every multiple-code form remain
+valid but unsupported. Invalid codes and count-to-payload mismatches remain malformed.
 PostgreSQL is distributed under the PostgreSQL License. These sources were consulted as behavior
 references only. No PostgreSQL or pgrust source, fixtures, tests, or generated translations were
 copied. Decoder logic and literal vectors are original BloodPG code.
@@ -337,6 +343,23 @@ concatenated frames, raw non-UTF-8 query preservation, and acceptance of the exa
 declared cap.
 
 This local one-megabyte cap is intentionally smaller than PostgreSQL's general protocol limits.
-The checks cover the existing simple-protocol live fixtures, not a live socket or libpq extended
-exchange. The next integration dependency is a reviewed session adapter that owns prepared
-statements, portals, execution, error recovery through Sync, and response ordering.
+The live libpq replay covers nine simple queries; it does not send this Bind form through libpq.
+The next integration dependency is a reviewed session adapter that owns prepared statements,
+portals, execution, error recovery through Sync, and response ordering.
+
+The explicit text result-format compatibility vectors were added from that `PQexecParams` source
+observation. Exact positive vectors verify that both the default and explicit-text layouts decode
+to the same `.Bind` variant; negative vectors preserve unsupported binary and multiple result
+formats, plus malformed truncated result-format bytes and invalid codes. Every split point and
+concatenation behavior are covered for the explicit-text form. These tests exercise only bounded
+frame decoding, with no libpq replay or session behavior claim.
+
+Evidence collected on 2026-12-30 with Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`):
+
+- `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" check` passed in `src/wire`.
+- `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test` and the same command with `--release`
+  each passed all 72 tests (72 executed, 0 failed, 0 skipped, 0 refused).
+- `BLOOD="$HOME/.blood/blood" PG_BIN=/tmp/bpg-ref/pg/bin BLOOD_NO_VERDICT_CACHE=1 scripts/check`
+  passed: 72 Blood tests, 34 oracle tests, 12 live PostgreSQL 18.6 fixtures, the nine-query simple
+  libpq replay, the three-exchange extended oracle checks, and 31 benchmark tests. The private
+  reference cluster was stopped and removed. No live libpq extended Bind exchange is claimed.
