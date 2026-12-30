@@ -1,0 +1,252 @@
+namespace sql
+
+@derive(Copy)
+pub enum RejectKind {
+    Syntax,
+    Unsupported,
+}
+
+pub struct ParseError {
+    pub kind: RejectKind,
+    // PostgreSQL-style one-based character position, not a byte offset.
+    pub position: u64,
+}
+
+pub struct ColumnDescriptor {
+    pub name: str,
+    pub table_oid: u32,
+    pub attribute_number: i16,
+    pub type_oid: u32,
+    pub type_length: i16,
+    pub type_modifier: i32,
+    pub format_code: i16,
+}
+
+pub struct SelectInt4 {
+    pub value: i32,
+    pub descriptor: ColumnDescriptor,
+}
+
+pub fn int4_descriptor() -> ColumnDescriptor {
+    ColumnDescriptor {
+        name: "?column?",
+        table_oid: 0,
+        attribute_number: 0,
+        type_oid: 23,
+        type_length: 4,
+        type_modifier: -1,
+        format_code: 0,
+    }
+}
+
+fn is_space(byte: u8) -> bool {
+    byte == 32 || byte == 9 || byte == 10 || byte == 13 || byte == 11 || byte == 12
+}
+
+fn is_digit(byte: u8) -> bool {
+    byte >= 48 && byte <= 57
+}
+
+fn lower_ascii(byte: u8) -> u8 {
+    if byte >= 65 && byte <= 90 { byte + 32 } else { byte }
+}
+
+fn is_word_byte(byte: u8) -> bool {
+    (byte >= 65 && byte <= 90) ||
+        (byte >= 97 && byte <= 122) ||
+        is_digit(byte) || byte == 95 || byte == 36 || byte >= 128
+}
+
+fn skip_space(query: str, at: u64) -> u64 {
+    loop (position: u64 = at) {
+        if position < query.len() && is_space(query.byte(position)) {
+            continue(position + 1)
+        } else {
+            break position
+        }
+    }
+}
+
+fn character_position(query: str, byte_offset: u64) -> u64 {
+    let position: u64 = 1
+    for _ in query[0..byte_offset].chars() {
+        position = position + 1
+    }
+    position
+}
+
+fn reject(query: str, kind: RejectKind, byte_offset: u64) -> ParseError {
+    ParseError { kind, position: character_position(query, byte_offset) }
+}
+
+fn matches_select(query: str) -> bool {
+    if query.len() < 6 { return false }
+    let keyword = "select"
+    for at in 0..6 {
+        if lower_ascii(query.byte(at)) != keyword.byte(at) { return false }
+    }
+    if query.len() > 6 && is_word_byte(query.byte(6)) { return false }
+    true
+}
+
+// Parses one SELECT of one signed decimal int4 literal, with an optional final
+// semicolon. All other expressions, clauses, and statement shapes are rejected.
+pub fn parse_int4_select(query: str) -> Result<SelectInt4, ParseError> {
+    let at = skip_space(query, 0)
+    if at == query.len() {
+        return .Err(reject(query, RejectKind.Unsupported, at))
+    }
+    if !matches_select(query[at..query.len()]) {
+        return .Err(reject(query, RejectKind.Unsupported, at))
+    }
+    at = at + 6
+    at = skip_space(query, at)
+    if at == query.len() {
+        return .Err(reject(query, RejectKind.Unsupported, at))
+    }
+
+    let expression_start = at
+    if query.byte(at) == 59 {
+        return .Err(reject(query, RejectKind.Unsupported, at))
+    }
+    let negative = false
+    let first = query.byte(at)
+    if first == 45 || first == 43 {
+        negative = first == 45
+        at = skip_space(query, at + 1)
+        if at == query.len() {
+            return .Err(reject(query, RejectKind.Syntax, at))
+        }
+        if query.byte(at) == 59 {
+            return .Err(reject(query, RejectKind.Syntax, at))
+        }
+    }
+
+    if !is_digit(query.byte(at)) {
+        return .Err(reject(query, RejectKind.Unsupported, expression_start))
+    }
+
+    let limit: i64 = if negative { 2147483648 } else { 2147483647 }
+    let magnitude: i64 = 0
+    while at < query.len() && is_digit(query.byte(at)) {
+        let digit = (query.byte(at) - 48).to_i64()
+        if magnitude > (limit - digit) / 10 {
+            return .Err(reject(query, RejectKind.Unsupported, expression_start))
+        }
+        magnitude = magnitude * 10 + digit
+        at = at + 1
+    }
+
+    // PostgreSQL treats decimals, exponents, and numeric-token junk as tokens
+    // other than the int4 literal subset implemented here.
+    if at < query.len() {
+        let next = query.byte(at)
+        if next == 46 || next == 101 || next == 69 || next == 95 || next == 36 ||
+            (next >= 65 && next <= 90) || (next >= 97 && next <= 122) || next >= 128 {
+            return .Err(reject(query, RejectKind.Unsupported, expression_start))
+        }
+    }
+
+    let signed_value: i64 = if negative { -magnitude } else { magnitude }
+    let value = signed_value.to_i32()
+
+    at = skip_space(query, at)
+    if at < query.len() && query.byte(at) == 59 {
+        at = skip_space(query, at + 1)
+    }
+    if at < query.len() {
+        return .Err(reject(query, RejectKind.Unsupported, at))
+    }
+
+    .Ok(SelectInt4 { value, descriptor: int4_descriptor() })
+}
+
+fn expect_unsupported(query: str, position: u64) {
+    match parse_int4_select(query) {
+        .Err(error) => {
+            assert error.position == position
+            assert match error.kind {
+                RejectKind.Unsupported => true,
+                RejectKind.Syntax => false,
+            }
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+fn expect_syntax(query: str, position: u64) {
+    match parse_int4_select(query) {
+        .Err(error) => {
+            assert error.position == position
+            assert match error.kind {
+                RejectKind.Syntax => true,
+                RejectKind.Unsupported => false,
+            }
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "int4 signed boundaries and descriptor" {
+    let minimum = parse_int4_select("SELECT -2147483648")?
+    assert minimum.value == -2147483648
+    assert minimum.descriptor.name == "?column?"
+    assert minimum.descriptor.table_oid == 0
+    assert minimum.descriptor.attribute_number == 0
+    assert minimum.descriptor.type_oid == 23
+    assert minimum.descriptor.type_length == 4
+    assert minimum.descriptor.type_modifier == -1
+    assert minimum.descriptor.format_code == 0
+
+    let maximum = parse_int4_select("select 2147483647;")?
+    assert maximum.value == 2147483647
+    assert parse_int4_select("SELECT -2147483647")?.value == -2147483647
+    assert parse_int4_select("SELECT - 2147483648")?.value == -2147483648
+    assert parse_int4_select("SELECT +2147483647")?.value == 2147483647
+    assert parse_int4_select("SELECT 0")?.value == 0
+}
+
+test "space, case, and optional sign whitespace" {
+    let parsed = parse_int4_select(" \n\tselect  -  42 ; \r\n")?
+    assert parsed.value == -42
+}
+
+test "larger PostgreSQL integer types are outside the subset" {
+    expect_unsupported("SELECT 2147483648", 8)
+    expect_unsupported("SELECT -2147483649", 8)
+}
+
+test "other expressions and statement tails are rejected with positions" {
+    expect_unsupported("VALUES (1)", 1)
+    expect_unsupported("INSERT INTO t VALUES (1)", 1)
+    expect_unsupported("SELECT1", 1)
+    expect_unsupported("SELECT 'x'", 8)
+    expect_unsupported("SELECT NULL", 8)
+    expect_unsupported("SELECT 1.5", 8)
+    expect_unsupported("SELECT 1::int4", 9)
+    expect_unsupported("SELECT 1 + 2", 10)
+    expect_unsupported("SELECT 1, 2", 9)
+    expect_unsupported("SELECT 1 FROM thing", 10)
+    expect_unsupported("SELECT 1; SELECT 2", 11)
+    expect_unsupported("SELECT é", 8)
+}
+
+test "empty and zero-column statements are outside the int4 subset" {
+    expect_unsupported("", 1)
+    expect_unsupported("  ", 3)
+    expect_unsupported(" \t ", 4)
+    expect_unsupported("SELECT", 7)
+    expect_unsupported("SELECT   ", 10)
+    expect_unsupported("SELECT;", 7)
+    expect_unsupported("SELECT ;", 8)
+}
+
+test "incomplete unary signs are syntax errors at the unexpected token" {
+    expect_syntax("SELECT +", 9)
+    expect_syntax("SELECT -", 9)
+    expect_syntax("SELECT +   ", 12)
+    expect_syntax("SELECT +;", 9)
+    expect_syntax("SELECT -;", 9)
+    expect_syntax("SELECT + ;", 10)
+    expect_syntax("SELECT -  ;", 11)
+}
