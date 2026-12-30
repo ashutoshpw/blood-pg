@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from dataclasses import dataclass
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -47,6 +48,15 @@ class DifferentialMismatch(RuntimeError):
 
 def fail(message: str) -> None:
     raise DifferentialMismatch(message)
+
+
+@dataclass(frozen=True)
+class ProbeExecution:
+    raw_output: bytes
+    returncode: int | None
+    stderr: bytes
+    execution_error: str | None
+    timed_out: bool = False
 
 
 def _load_module(name: str, path: Path) -> ModuleType:
@@ -625,30 +635,171 @@ def _write_session_evidence(
     mode: str,
     statements: tuple[Any, ...],
     postgres_responses: tuple[bytes, ...],
-    probe_responses: tuple[bytes, ...],
+    probe_execution: ProbeExecution,
+    probe_responses: tuple[bytes, ...] | None,
+    validation_error: str | None = None,
 ) -> Path:
-    if len(statements) != len(postgres_responses) or len(statements) != len(probe_responses):
-        fail(f"seed {seed} {name}: cannot preserve unequal response counts")
+    if len(statements) != len(postgres_responses):
+        fail(
+            f"seed {seed} {name}: cannot preserve {len(statements)} statements and "
+            f"{len(postgres_responses)} PostgreSQL replies"
+        )
+    if probe_responses is not None and len(statements) != len(probe_responses):
+        fail(
+            f"seed {seed} {name}: cannot preserve {len(statements)} statements and "
+            f"{len(probe_responses)} probe replies"
+        )
+
+    stdout_limit = max(1, len(statements)) * MAX_RESPONSE_BYTES
+    stderr_limit = 4_096
+    bounded_stdout = probe_execution.raw_output[:stdout_limit]
+    bounded_stderr = probe_execution.stderr[:stderr_limit]
     payload = {
         "seed": seed,
         "session": name,
         "mode": mode,
         "query_count": len(statements),
+        "probe": {
+            "returncode": probe_execution.returncode,
+            "timed_out": probe_execution.timed_out,
+            "execution_error": probe_execution.execution_error,
+            "validation_error": validation_error,
+            "reply_count": None if probe_responses is None else len(probe_responses),
+            "raw_stdout_hex": bounded_stdout.hex(),
+            "raw_stdout_total_bytes": len(probe_execution.raw_output),
+            "raw_stdout_limit_bytes": stdout_limit,
+            "raw_stdout_truncated": len(probe_execution.raw_output) > stdout_limit,
+            "stderr_hex": bounded_stderr.hex(),
+            "stderr_total_bytes": len(probe_execution.stderr),
+            "stderr_limit_bytes": stderr_limit,
+            "stderr_truncated": len(probe_execution.stderr) > stderr_limit,
+        },
         "statements": [
             {
                 "label": statement.label,
                 "sql": statement.sql,
                 "postgres_raw_reply_hex": postgres_raw.hex(),
-                "linux_probe_raw_reply_hex": probe_raw.hex(),
+                "linux_probe_raw_reply_hex": (
+                    None if probe_responses is None else probe_responses[index].hex()
+                ),
             }
-            for statement, postgres_raw, probe_raw in zip(
-                statements, postgres_responses, probe_responses, strict=True
+            for index, (statement, postgres_raw) in enumerate(
+                zip(statements, postgres_responses, strict=True)
             )
         ],
     }
     path = evidence_dir / f"seed-{seed}-{name}.json"
     write_private_json(path, payload)
     return path
+
+
+def _bytes_or_empty(value: Any) -> bytes:
+    if isinstance(value, bytes):
+        return value
+    if isinstance(value, str):
+        return value.encode("utf-8", errors="replace")
+    return b""
+
+
+def capture_probe_execution(
+    executable: Path,
+    mode: str,
+    root: Path,
+    queries: tuple[str, ...],
+) -> ProbeExecution:
+    completed: dict[str, Any] = {}
+
+    def spawn(command: list[str], **kwargs: Any) -> Any:
+        try:
+            result = subprocess.run(command, **kwargs)
+        except subprocess.TimeoutExpired as error:
+            completed["stdout"] = _bytes_or_empty(error.stdout)
+            completed["stderr"] = _bytes_or_empty(error.stderr)
+            completed["timed_out"] = True
+            raise
+        except OSError as error:
+            completed["launch_error"] = str(error)
+            raise
+        completed["stdout"] = _bytes_or_empty(result.stdout)
+        completed["stderr"] = _bytes_or_empty(result.stderr)
+        completed["returncode"] = result.returncode
+        completed["timed_out"] = False
+        return result
+
+    try:
+        stdout = process_ledger_linux.run_child(executable, mode, root, queries, spawn=spawn)
+    except process_ledger_linux.CheckError as error:
+        return ProbeExecution(
+            raw_output=completed.get("stdout", b""),
+            returncode=completed.get("returncode"),
+            stderr=completed.get("stderr", b""),
+            execution_error=str(error),
+            timed_out=bool(completed.get("timed_out", False)),
+        )
+    return ProbeExecution(
+        raw_output=stdout,
+        returncode=completed.get("returncode", 0),
+        stderr=completed.get("stderr", b""),
+        execution_error=None,
+        timed_out=False,
+    )
+
+
+def split_probe_session_and_preserve(
+    executable: Path,
+    mode: str,
+    root: Path,
+    queries: tuple[str, ...],
+    *,
+    evidence_dir: Path,
+    seed: int,
+    name: str,
+    statements: tuple[Any, ...],
+    postgres_responses: tuple[bytes, ...],
+) -> tuple[bytes, ...]:
+    probe_execution = capture_probe_execution(executable, mode, root, queries)
+    validation_error = probe_execution.execution_error
+    probe_responses: tuple[bytes, ...] | None = None
+    if validation_error is None:
+        try:
+            probe_responses = process_ledger_linux.split_at_ready(
+                probe_execution.raw_output,
+                len(queries),
+                f"seed {seed} {name} Linux probe",
+            )
+        except process_ledger_linux.CheckError as error:
+            validation_error = str(error)
+
+    if validation_error is not None:
+        path = _write_session_evidence(
+            evidence_dir,
+            seed=seed,
+            name=name,
+            mode=mode,
+            statements=statements,
+            postgres_responses=postgres_responses,
+            probe_execution=probe_execution,
+            probe_responses=None,
+            validation_error=validation_error,
+        )
+        fail(
+            f"seed {seed} {name}: {validation_error}; raw probe output and PostgreSQL replies "
+            f"preserved at {path}"
+        )
+
+    if probe_responses is None:
+        fail(f"seed {seed} {name}: response splitter returned no replies and no error")
+    _write_session_evidence(
+        evidence_dir,
+        seed=seed,
+        name=name,
+        mode=mode,
+        statements=statements,
+        postgres_responses=postgres_responses,
+        probe_execution=probe_execution,
+        probe_responses=probe_responses,
+    )
+    return probe_responses
 
 
 def _compare_session(
@@ -702,21 +853,16 @@ def _replay_seed(
     for session in history_schedule.sessions:
         queries = _statement_queries(session)
         postgres_responses = replay_pg_session(socket_path, user, database, queries)
-        try:
-            probe_raw = process_ledger_linux.run_child(executable, session.mode, root, queries)
-            probe_responses = process_ledger_linux.split_at_ready(
-                probe_raw, len(queries), f"seed {seed} {session.name} Linux probe"
-            )
-        except process_ledger_linux.CheckError as error:
-            fail(f"seed {seed} {session.name}: {error}")
-        _write_session_evidence(
-            evidence_dir,
+        probe_responses = split_probe_session_and_preserve(
+            executable,
+            session.mode,
+            root,
+            queries,
+            evidence_dir=evidence_dir,
             seed=seed,
             name=session.name,
-            mode=session.mode,
             statements=session.statements,
             postgres_responses=postgres_responses,
-            probe_responses=probe_responses,
         )
         _compare_session(
             seed=seed,
@@ -737,21 +883,19 @@ def _replay_seed(
         session_name = f"final-read-{pass_number}"
         try:
             process_ledger_linux.seed_dirty_data(root)
-            probe_raw = process_ledger_linux.run_child(executable, "reopen", root, FINAL_READ_QUERIES)
-            probe_responses = process_ledger_linux.split_at_ready(
-                probe_raw, len(FINAL_READ_QUERIES), f"seed {seed} {session_name} Linux probe"
-            )
         except process_ledger_linux.CheckError as error:
             fail(f"seed {seed} {session_name}: {error}")
         postgres_responses = replay_pg_session(socket_path, user, database, FINAL_READ_QUERIES)
-        _write_session_evidence(
-            evidence_dir,
+        probe_responses = split_probe_session_and_preserve(
+            executable,
+            "reopen",
+            root,
+            FINAL_READ_QUERIES,
+            evidence_dir=evidence_dir,
             seed=seed,
             name=session_name,
-            mode="reopen",
             statements=final_read_statement,
             postgres_responses=postgres_responses,
-            probe_responses=probe_responses,
         )
         _compare_session(
             seed=seed,

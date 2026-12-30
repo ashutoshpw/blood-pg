@@ -68,13 +68,20 @@ normalizations.
 
 ## Private evidence
 
-Successful and failed runs save each seed's schedule plus both raw reply streams
-in a unique directory under `tests/linux_history_oracle/evidence/`. The parent
-and run directories are mode `0700`; transcript and summary files are mode
-`0600`. The evidence directory is ignored by Git. Set
+Successful and failed runs save evidence in a unique directory under
+`tests/linux_history_oracle/evidence/`. The parent and run directories are
+mode `0700`; transcript and summary files are mode `0600`. The evidence
+directory is ignored by Git. Set
 `BLOOD_HISTORY_ORACLE_EVIDENCE_DIR` to use another absolute private directory;
-an existing parent must not grant group or other access. Evidence records the
-probe hash, source commit, reference version, OIDs, query counts, and raw bytes.
+an existing parent must not grant group or other access. Successful transcripts
+record each seed's SQL schedule and both raw reply streams. If probe execution
+fails or reply splitting detects malformed, truncated, or count-mismatched
+output, the session artifact is written before the check fails. It retains the
+schedule, every completed PostgreSQL reply, the bounded raw probe stdout and
+stderr, truncation counts, and the original probe or splitter error. Probe
+stdout is capped at the expected query count times 64 KiB; stderr is capped at
+4 KiB. Evidence also records the probe hash, source commit, reference version,
+OIDs, and query counts.
 
 ## Provenance and limits
 
@@ -92,20 +99,22 @@ compatibility or production durability.
 
 ## Local results
 
-On 2026-12-30, the focused run used Blood 0.0.26 to build the unmodified probe
-from source commit `a81532a8af05809136fdbcfbe906999b26b0f6bc`, then ran the live
-check with `PG_BIN=/tmp/bpg-ref/pg/bin`. It passed on Linux
+On 2026-12-30, the focused run used Blood 0.0.26 to build the unmodified Linux
+probe from this branch's existing `tests/int4` source, then ran the live check
+with `PG_BIN=/tmp/bpg-ref/pg/bin`. It passed on Linux
 `5.15.0-198-generic` x86_64 with Python 3.14.5. All 18 sessions and 119 query
 replies matched. Each seed used three writer sessions and three final-read
 sessions; the per-seed reply counts were 42, 38, and 39. The PostgreSQL/probe
 relation OIDs were 16385/16384 for seed 3, 16389/16384 for seed 13, and
 16393/16384 for seed 29. Both accepted normalization controls and all eight
-drift controls passed.
+drift controls passed. All six offline tests passed, including failure evidence
+checks for a truncated writer response, a missing final-read response, and
+probe output beyond the evidence cap.
 
 The probe SHA-256 was
 `78f10a07d523805e6ed7660b3a25ed8a3ebceff505f935a6252d438bc0f5b024`. The
 private raw transcript bundle is
-`tests/linux_history_oracle/evidence/run-ynywy830` with mode `0700`; its JSON
+`tests/linux_history_oracle/evidence/run-bvwve50s` with mode `0700`; its JSON
 files have mode `0600`. The directory is ignored by Git and can be inspected
 locally without publishing the raw transcripts.
 
@@ -115,4 +124,9 @@ also exited successfully on this branch: 222/222 Blood tests, 44 oracle
 regressions, the existing Linux process/history/interruption checks, private
 PostgreSQL 18.6 checks, and 31 benchmark contract checks passed. The owner-slice
 live differential above ran separately; `scripts/check` and shared CI remain
-integration-owner scope. The three offline tests in this directory passed.
+integration-owner scope. A deliberate `PG_BIN=/tmp/bpg-ref/pg/bin python3
+tests/linux_history_oracle/check.py /usr/bin/true` failure reproduced the
+zero-of-13-replies case. It preserved all 13 completed PostgreSQL replies and
+the full fresh-writer schedule, plus the original count error and bounded probe
+output, in `tests/linux_history_oracle/evidence/run-y556vgu4`. Its run directory
+is mode `0700` and both JSON files are mode `0600`.
