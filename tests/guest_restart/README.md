@@ -1,9 +1,10 @@
 # QEMU guest restart check
 
-Status: passed one bounded guest-to-guest SQL restart with Blood 0.0.26 built
-for `BLOOD_CPU=generic`, QEMU 6.2 TCG, Ubuntu's 5.15.0-198 guest kernel, and a
-private 64 MiB ext4 image. The earlier default-build failure remains recorded
-below; this result does not identify its cause.
+Status: both the default synced dirty-repair schedule and the explicit
+commit-stop schedule passed bounded guest-to-guest SQL restarts with Blood
+0.0.26 built for `BLOOD_CPU=generic`, QEMU 6.2 TCG, Ubuntu's 5.15.0-198 guest
+kernel, and private 64 MiB ext4 images. The earlier default-build failure
+remains recorded below; these results do not identify its cause.
 
 This is an opt-in Linux test. The controller runs a hash-pinned build of the
 existing, unmodified `tests/int4/linux.blood` probe, extracts hash-pinned
@@ -13,6 +14,32 @@ image, no network, and no host mount or device. QEMU uses TCG, one vCPU, 256
 MiB RAM, no display or monitor, and a private local Unix serial socket. Each
 guest has a 90-second limit; the controller caps serial output at 2 MiB and
 QEMU stderr at 256 KiB.
+
+## Schedules
+
+`--schedule synced-dirty-repair` is the default and preserves the original
+schedule described below: after the seed probe exits, the guest zeros only the
+derived `data` file, runs guest-wide `sync`, measures it, and then waits for
+the controller to kill QEMU after it has validated the COMMIT acknowledgment.
+
+`--schedule commit-stop` selects a distinct immediate-stop schedule. The seed
+guest runs the same seven SQL operations and exits the probe with status zero.
+The external controller validates the actual complete `COMMIT` response as
+`CommandComplete(COMMIT)` plus `ReadyForQuery(I)`, then SIGKILLs the direct QEMU
+child before recording the validated response or stage update to the host
+workspace. The guest init script keeps the probe input in its initramfs and
+does no derived-data write, `sync`, data measurement, or other guest disk work
+after the probe exits. Its SQL end marker carries the probe exit status to the
+controller.
+
+The commit-stop recovery guest does not require an all-zero data file and does
+not report a dirty-input repair. It opens the database through two separate
+`reopen` probe processes, checks each response with the same independent
+process ledger, and checks the exact pinned expected data-image SHA-256 after
+each reopen. The evidence records the selected schedule, ordered stage history,
+validated seed replies, direct QEMU exit status, both recovery replies, both
+data hashes, and the ledger classification. Successful runs print the ordered
+stage history before removing their private workspace; failed runs retain it.
 
 ## Result
 
@@ -28,9 +55,9 @@ file with 65,536 zero bytes, ran guest-wide `sync`, and measured its SHA-256 as
 `de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31`.
 Only after that phase completed did the controller SIGKILL the direct QEMU
 child; it exited with status `-9`. The guest-wide `sync` can flush earlier
-filesystem writes, including the acknowledged transaction. This test therefore
-does not establish that the transaction survives an immediate stop after its
-acknowledgment. An immediate-stop schedule needs separate evidence.
+filesystem writes, including the acknowledged transaction. This default
+schedule alone does not establish survival after an immediate stop following
+acknowledgment; the separate schedule below tests that boundary.
 
 The controller booted a new guest with the same disk image. Its first separate
 reopen returned `items=(7,80)` and `created=(9,90)`, and changed the derived
@@ -40,6 +67,22 @@ The second separate reopen returned both rows again and left the data image
 unchanged. Both data hashes matched the independent clean native reference
 below. The full raw-response ledger classified the acknowledged COMMIT as
 published after both reopens.
+
+The `commit-stop` schedule also passed using a fresh private ext4 image and the
+same generic probe. The controller received the seed probe's zero exit marker,
+validated all seven responses including the complete COMMIT `C` and `Z` frames
+with `ReadyForQuery(I)`, and killed the direct QEMU child with status `-9`.
+There was no seed data-file zeroing, guest-wide sync, data measurement, or
+host evidence-file update between COMMIT validation and the kill. The printed
+stage sequence places `seed-commit-stop-child-killed` immediately after
+`seed-sql-exchange`.
+
+Two separate reopens in the new guest returned `items=(7,80)` and
+`created=(9,90)`. The process ledger reported `outcome=clean`,
+`commit_acknowledged=true`, `recovered_state=published`, and two recovery
+passes. Both post-reopen data images matched
+`0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`. This
+schedule makes no dirty-input repair claim.
 
 ## Clean native repair reference
 
@@ -51,6 +94,8 @@ derived data file with zero bytes, then runs two separate recovery processes
 and checks their raw responses with the independent process ledger. It supplies
 a clean content reference for this fixed schedule, not a filesystem crash or
 durability claim.
+The same digest is the exact expected post-reopen image for `commit-stop`; that
+mode does not infer a repair from its first measurement.
 
 Run from the repository root after building `$scratch/probe-generic` as shown
 below:
@@ -254,10 +299,20 @@ apt-get download \
 
 Build the probe as shown above, then run the opt-in controller from the
 repository root. Replace `$scratch` with the same private directory used for
-the package downloads and build:
+the package downloads and build. The first command preserves the original
+default schedule; run the second command on a fresh controller invocation to
+select immediate stop:
 
 ~~~bash
 PYTHONDONTWRITEBYTECODE=1 python3 tests/guest_restart/check.py \
+  --kernel-image-deb "$scratch/pkgs/linux-image-5.15.0-198-generic_5.15.0-198.208_amd64.deb" \
+  --kernel-modules-deb "$scratch/pkgs/linux-modules-5.15.0-198-generic_5.15.0-198.208_amd64.deb" \
+  --probe "$scratch/probe-generic" \
+  --busybox /usr/bin/busybox \
+  --qemu /usr/bin/qemu-system-x86_64
+
+PYTHONDONTWRITEBYTECODE=1 python3 tests/guest_restart/check.py \
+  --schedule commit-stop \
   --kernel-image-deb "$scratch/pkgs/linux-image-5.15.0-198-generic_5.15.0-198.208_amd64.deb" \
   --kernel-modules-deb "$scratch/pkgs/linux-modules-5.15.0-198-generic_5.15.0-198.208_amd64.deb" \
   --probe "$scratch/probe-generic" \
@@ -274,10 +329,11 @@ rm -rf "$scratch"
 The controller extracts both packages only under its own mode-0700 temporary
 directory. It creates a mode-0600 64 MiB raw ext4 image there and passes it as
 the guest's sole block device. It uses no KVM, host mount, host device, guest
-network, external service, elevation, or host reset. It sends SIGKILL only to
-the direct QEMU child after validating the seed COMMIT response and waiting for
-the guest init script's zero-and-sync phase. Cleanup also targets only that
-direct child.
+network, external service, elevation, or host reset. Both schedules send
+SIGKILL only to the direct QEMU child. The default waits for the guest
+zero-and-sync phase; `commit-stop` kills immediately after validating the
+complete COMMIT and probe-exit status. Cleanup also targets only that direct
+child.
 
 When a run fails after workspace creation, the controller leaves the private
 mode-0700 workspace in place and prints its path. It retains the private ext4
@@ -356,19 +412,28 @@ license is asserted here because this checkout has no project `LICENSE`,
   with `-cpu max`, returning offsets `9/11/13` and `lstat=ok` in both runs.
 - `tests/process_ledger/check_linux.py` passed through qemu-user for both
   COMMIT and ROLLBACK, with two separate reopen processes per outcome.
-- The opt-in full-system controller passed with QEMU 6.2 TCG. It verified the
-  COMMIT acknowledgment, then the seed probe exited and guest init zeroed the
-  derived data file and ran guest-wide `sync` before the direct QEMU child was
-  killed. A new guest on the same private ext4 image returned the committed
-  rows on two reopens. Both repair hashes matched the clean native reference.
+- The opt-in full-system controller passed with QEMU 6.2 TCG. The seed probe
+  exited, guest init zeroed the derived data file and ran guest-wide `sync`,
+  and the direct QEMU child was killed after the controller validated the
+  COMMIT acknowledgment. A new guest on the same private ext4 image returned
+  the committed rows on two reopens. Both repair hashes matched the clean
+  native reference.
+- The explicit `commit-stop` full-system run passed on a fresh image. After
+  probe exit and complete COMMIT C+Z validation, the direct QEMU child exited
+  from SIGKILL with status `-9`. Two new-guest SQL reopens returned both
+  committed rows; the ledger reported a clean acknowledged COMMIT and two
+  published recovery passes. Both data hashes matched the pinned expected
+  image. The printed stage history placed the kill immediately after the seed
+  SQL exchange.
 - The clean native reference command above passed twice with the hash-pinned
   generic probe; both reopen hashes were
   `0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`.
 - The controller rejected a controlled stable-but-wrong repair digest and
   retained its private disk, stage, ledger, serial, and stderr evidence.
-- Eight focused `tests/guest_restart/test_controller.py` tests passed,
-  including the stable-but-wrong digest negative control.
-- `BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 scripts/check`
+- Thirteen focused `tests/guest_restart/test_controller.py` tests passed,
+  including invalid or incomplete COMMIT, wrong first or second reopen image,
+  stage evidence, and schedule-specific init-script controls.
+- `BLOOD=/home/ashutosh/.blood/blood BLOOD_OBJ_CACHE=0 BLOOD_NO_VERDICT_CACHE=1 scripts/check`
   exited zero. Blood tests passed 222/222; the process-ledger unit suite
   passed 44/44; offline oracle checks passed 12 fixtures, 3 extended exchanges,
   20 transaction queries, and 44 protocol regressions; benchmark contracts
@@ -376,14 +441,14 @@ license is asserted here because this checkout has no project `LICENSE`,
   capacity, socket, and client preflights passed. `PG_BIN` was unset, so live
   PostgreSQL reference checks were not run.
 
-This checks one acknowledged transaction followed by a guest-wide `sync`, an
-abrupt test QEMU process stop, and two clean reopens in a new guest. Because
-that `sync` can flush the earlier transaction writes, this does not establish
-survival immediately after acknowledgment. It does not exercise a transaction
-interrupted inside the guest, a host reset, loss of host page cache, a power
-cut, storage-cache loss, device ordering, or storage-device behavior. The
-guest deliberately zeros the derived data file before restart; the first
-reopen repairs that test input. No durability or cache guarantee follows from
-this run. The next dependencies are an independent diagnosis of the
+The default schedule deliberately zeros the derived data file and syncs before
+QEMU stop; its first reopen repairs that test input. The commit-stop schedule
+does not dirty or measure the derived image before the stop and does not claim
+that it repaired data. It stops after the probe has exited with a validated
+COMMIT reply, so it is distinct from interrupting a transaction in flight.
+Both runs leave the host kernel and its page cache running. They do not test a
+host reset, loss of host page cache, a power cut, storage-cache loss, device
+ordering, or storage-device behavior, and neither implies a durability or
+cache guarantee. The next dependencies are an independent diagnosis of the
 default-build stat/ISA failure and, if the M3 gate requires it, a separate
 bounded schedule that interrupts a transaction inside the guest.

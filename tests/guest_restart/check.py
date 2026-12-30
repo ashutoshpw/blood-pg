@@ -56,7 +56,10 @@ QEMU_TIMEOUT_SECONDS = 90
 QEMU_CONNECT_TIMEOUT_SECONDS = 10
 QEMU_KILL_WAIT_SECONDS = 5
 ZERO_DATA_SHA256 = hashlib.sha256(bytes(DATA_BYTES)).hexdigest()
-EXPECTED_REPAIRED_DATA_SHA256 = "0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce"
+EXPECTED_REOPEN_DATA_SHA256 = "0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce"
+DEFAULT_SCHEDULE = "synced-dirty-repair"
+COMMIT_STOP_SCHEDULE = "commit-stop"
+SCHEDULES = (DEFAULT_SCHEDULE, COMMIT_STOP_SCHEDULE)
 
 
 class GuestRestartError(RuntimeError):
@@ -357,6 +360,16 @@ def _write_private_json(path: Path, value: dict[str, object]) -> None:
     _write_private_file(path, data)
 
 
+def _record_stage(workspace: Path, evidence: dict[str, object], stage: str) -> None:
+    history = evidence.setdefault("stage_history", [])
+    if not isinstance(history, list):
+        raise GuestRestartError("stage history evidence is not a list")
+    history.append(stage)
+    evidence["stage"] = stage
+    _write_private_text(workspace / "stage.txt", f"{stage}\n")
+    _write_private_json(workspace / "ledger.json", evidence)
+
+
 def _open_private_log(path: Path):
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
     flags |= getattr(os, "O_NOFOLLOW", 0)
@@ -397,16 +410,19 @@ def qemu_command(
     serial_socket: Path,
     stage: str,
     input_bytes: int,
+    schedule: str = DEFAULT_SCHEDULE,
 ) -> list[str]:
     if stage not in {"seed", "verify"}:
         raise GuestRestartError(f"unsupported guest stage {stage!r}")
+    if schedule not in SCHEDULES:
+        raise GuestRestartError(f"unsupported guest schedule {schedule!r}")
     if not 0 < input_bytes <= MAX_INPUT_BYTES:
         raise GuestRestartError(f"guest input length {input_bytes} exceeds 1..{MAX_INPUT_BYTES} bytes")
     if len(os.fsencode(str(serial_socket))) > 100:
         raise GuestRestartError(f"private Unix serial socket path is too long: {serial_socket}")
     append = (
         "console=ttyS0,115200n8 quiet loglevel=0 panic=1 rdinit=/init "
-        f"guest_stage={stage} guest_input_bytes={input_bytes}"
+        f"guest_stage={stage} guest_schedule={schedule} guest_input_bytes={input_bytes}"
     )
     return [
         str(qemu),
@@ -479,17 +495,36 @@ def validate_repair(
     before: DataMeasurement,
     after1: DataMeasurement,
     after2: DataMeasurement,
-    expected_repaired_sha256: str = EXPECTED_REPAIRED_DATA_SHA256,
+    expected_repaired_sha256: str = EXPECTED_REOPEN_DATA_SHA256,
 ) -> None:
     if before.sha256 != ZERO_DATA_SHA256:
         raise GuestRestartError("recovery guest did not observe the staged all-zero derived data image")
-    if not re.fullmatch(r"[0-9a-f]{64}", expected_repaired_sha256):
-        raise GuestRestartError("expected clean repair reference is not a lowercase SHA-256 digest")
-    for measurement, label in ((after1, "first"), (after2, "second")):
-        if measurement.sha256 != expected_repaired_sha256:
+    validate_recovery_image(after1, after2, expected_repaired_sha256)
+
+
+def validate_recovery_image(
+    after1: DataMeasurement,
+    after2: DataMeasurement,
+    expected_sha256: str = EXPECTED_REOPEN_DATA_SHA256,
+) -> None:
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise GuestRestartError("expected recovery image is not a lowercase SHA-256 digest")
+    for measurement, label, expected_tag in (
+        (after1, "first", "after1"),
+        (after2, "second", "after2"),
+    ):
+        if measurement.tag != expected_tag:
+            raise GuestRestartError(
+                f"{label} recovery reopen measurement is tagged {measurement.tag!r}, expected {expected_tag!r}"
+            )
+        if measurement.size != DATA_BYTES:
+            raise GuestRestartError(
+                f"{label} recovery reopen data has {measurement.size} bytes, expected {DATA_BYTES}"
+            )
+        if measurement.sha256 != expected_sha256:
             raise GuestRestartError(
                 f"{label} recovery reopen data SHA-256 {measurement.sha256} does not match "
-                f"the independent clean reference {expected_repaired_sha256}"
+                f"the independent clean reference {expected_sha256}"
             )
 
 
@@ -761,6 +796,13 @@ class QemuGuest:
         return tuple(errors)
 
 
+def validate_and_stop_after_commit(
+    seed: QemuGuest, seed_raw: bytes
+) -> tuple[tuple[ledger.OperationResponse, ...], int]:
+    operations = validate_seed_acknowledgment(seed_raw)
+    return operations, seed.kill_direct_child(require_live=True)
+
+
 def _run_guest_stage(
     *,
     qemu: Path,
@@ -770,9 +812,12 @@ def _run_guest_stage(
     workspace: Path,
     stage: str,
     input_bytes: int,
+    schedule: str = DEFAULT_SCHEDULE,
 ) -> QemuGuest:
     serial_socket = workspace / f"{stage}.serial.sock"
-    command = qemu_command(qemu, kernel, initramfs, image, serial_socket, stage, input_bytes)
+    command = qemu_command(
+        qemu, kernel, initramfs, image, serial_socket, stage, input_bytes, schedule
+    )
     return QemuGuest(command, serial_socket, workspace, stage)
 
 
@@ -786,8 +831,11 @@ def run_guest_restart(
     mkfs: Path,
     cpio: Path,
     dpkg_deb: Path,
-    expected_repaired_data_sha256: str = EXPECTED_REPAIRED_DATA_SHA256,
+    schedule: str = DEFAULT_SCHEDULE,
+    expected_reopen_data_sha256: str = EXPECTED_REOPEN_DATA_SHA256,
 ) -> None:
+    if schedule not in SCHEDULES:
+        raise GuestRestartError(f"unsupported guest schedule {schedule!r}")
     if not sys.platform.startswith("linux") or os.uname().machine != "x86_64":
         raise GuestRestartError("the opt-in guest restart check requires an x86-64 Linux host")
     if os.geteuid() == 0:
@@ -822,17 +870,17 @@ def run_guest_restart(
     current_stage = "workspace-created"
     cleanup_errors: list[str] = []
     evidence: dict[str, object] = {
-        "expected_clean_repair_sha256": expected_repaired_data_sha256,
+        "expected_recovery_data_sha256": expected_reopen_data_sha256,
         "probe_sha256": PROBE_SHA256,
+        "schedule": schedule,
         "stage": current_stage,
+        "stage_history": [current_stage],
     }
 
     def set_stage(stage: str) -> None:
         nonlocal current_stage
         current_stage = stage
-        evidence["stage"] = stage
-        _write_private_text(workspace / "stage.txt", f"{stage}\n")
-        _write_private_json(workspace / "ledger.json", evidence)
+        _record_stage(workspace, evidence, stage)
 
     try:
         info = workspace.stat()
@@ -899,31 +947,56 @@ def run_guest_restart(
             workspace=workspace,
             stage="seed",
             input_bytes=len(seed_input),
+            schedule=schedule,
         )
         seed_operations: tuple[ledger.OperationResponse, ...] | None = None
         try:
             set_stage("seed-sql-exchange")
             seed_raw = seed.exchange("seed", seed_input)
-            evidence["seed_response_hex"] = seed_raw.hex()
-            set_stage("seed-acknowledgment-validation")
-            seed_operations = validate_seed_acknowledgment(seed_raw)
-            evidence["seed_operations"] = [
-                {"operation": operation.operation, "raw_hex": operation.raw.hex()}
-                for operation in seed_operations
-            ]
-            _write_private_json(workspace / "ledger.json", evidence)
-            print("seed guest: seven SQL responses matched; COMMIT C+Z acknowledgment verified")
-            set_stage("seed-derived-data-zero-and-sync")
-            dirty = seed.measurement("dirty")
-            if dirty.sha256 != ZERO_DATA_SHA256:
-                raise GuestRestartError("seed guest did not leave the expected all-zero derived data image")
-            evidence["seed_dirty_data_sha256"] = dirty.sha256
-            _write_private_json(workspace / "ledger.json", evidence)
-            seed.complete("seed")
-            set_stage("seed-sync-complete-before-qemu-kill")
-            print(f"seed guest: derived data SHA-256 after guest-wide sync {dirty.sha256}")
-            seed.kill_direct_child(require_live=True)
-            print("seed guest: direct QEMU child received SIGKILL and exited with status -9")
+            if schedule == COMMIT_STOP_SCHEDULE:
+                # The guest has emitted its clean probe-exit marker. Kill QEMU
+                # immediately after validating COMMIT, before ledger/stage I/O.
+                seed_operations, seed_return_code = validate_and_stop_after_commit(seed, seed_raw)
+                evidence["seed_response_hex"] = seed_raw.hex()
+                evidence["seed_operations"] = [
+                    {"operation": operation.operation, "raw_hex": operation.raw.hex()}
+                    for operation in seed_operations
+                ]
+                evidence["seed_stop"] = {
+                    "direct_qemu_return_code": seed_return_code,
+                    "point": "after probe exit and complete COMMIT C+Z validation",
+                }
+                set_stage("seed-commit-stop-child-killed")
+                print(
+                    "seed guest: complete COMMIT C+Z validated after probe exit; "
+                    "direct QEMU child received SIGKILL (-9)"
+                )
+            else:
+                seed_operations = validate_seed_acknowledgment(seed_raw)
+                evidence["seed_response_hex"] = seed_raw.hex()
+                set_stage("seed-acknowledgment-validation")
+                evidence["seed_operations"] = [
+                    {"operation": operation.operation, "raw_hex": operation.raw.hex()}
+                    for operation in seed_operations
+                ]
+                _write_private_json(workspace / "ledger.json", evidence)
+                print("seed guest: seven SQL responses matched; COMMIT C+Z acknowledgment verified")
+                set_stage("seed-derived-data-zero-and-sync")
+                dirty = seed.measurement("dirty")
+                if dirty.sha256 != ZERO_DATA_SHA256:
+                    raise GuestRestartError("seed guest did not leave the expected all-zero derived data image")
+                evidence["seed_dirty_data_sha256"] = dirty.sha256
+                _write_private_json(workspace / "ledger.json", evidence)
+                seed.complete("seed")
+                set_stage("seed-sync-complete-before-qemu-kill")
+                print(f"seed guest: derived data SHA-256 after guest-wide sync {dirty.sha256}")
+                seed_return_code = seed.kill_direct_child(require_live=True)
+                evidence["seed_stop"] = {
+                    "direct_qemu_return_code": seed_return_code,
+                    "point": "after guest dirty-data sync",
+                }
+                set_stage("seed-synced-repair-child-killed")
+                print("seed guest: direct QEMU child received SIGKILL and exited with status -9")
         finally:
             cleanup_errors.extend(f"seed guest: {error}" for error in seed.cleanup())
         if cleanup_errors:
@@ -938,12 +1011,15 @@ def run_guest_restart(
             workspace=workspace,
             stage="verify",
             input_bytes=len(recovery_input),
+            schedule=schedule,
         )
         try:
-            set_stage("recovery-before-measurement")
-            before = verify.measurement("before")
-            evidence["recovery_data_before_sha256"] = before.sha256
-            _write_private_json(workspace / "ledger.json", evidence)
+            before: DataMeasurement | None = None
+            if schedule == DEFAULT_SCHEDULE:
+                set_stage("recovery-before-measurement")
+                before = verify.measurement("before")
+                evidence["recovery_data_before_sha256"] = before.sha256
+                _write_private_json(workspace / "ledger.json", evidence)
             set_stage("recovery-reopen1")
             first_raw = verify.exchange("reopen1", recovery_input)
             after1 = verify.measurement("after1")
@@ -983,13 +1059,46 @@ def run_guest_restart(
                 "recovery_pass_count": report.recovery_pass_count,
                 "terminal_acknowledged": report.terminal_acknowledged,
             }
-            set_stage("independent-process-ledger-validated")
-            if report.recovered_state is not ledger.RecoveryState.PUBLISHED or not report.commit_acknowledged:
+            if (
+                report.outcome is not ledger.Outcome.CLEAN
+                or report.recovered_state is not ledger.RecoveryState.PUBLISHED
+                or not report.commit_acknowledged
+                or not report.terminal_acknowledged
+                or report.recovery_pass_count != 2
+            ):
                 raise GuestRestartError(f"independent process ledger rejected the recovered outcome: {report}")
-            set_stage("clean-reference-repair-validation")
-            validate_repair(before, after1, after2, expected_repaired_data_sha256)
-            print("recovery guest: two separate SQL reopens returned the published rows in both tables")
-            print(f"repair evidence: {before.sha256} -> {after1.sha256} -> {after2.sha256}")
+            set_stage("independent-process-ledger-validated")
+            print(
+                "ledger: "
+                f"outcome={report.outcome.value} "
+                f"commit_acknowledged={str(report.commit_acknowledged).lower()} "
+                f"recovered_state={report.recovered_state.value} "
+                f"recovery_passes={report.recovery_pass_count}"
+            )
+            if schedule == COMMIT_STOP_SCHEDULE:
+                set_stage("committed-image-validation")
+                validate_recovery_image(after1, after2, expected_reopen_data_sha256)
+                evidence["recovery_image_validation"] = {
+                    "expected_sha256": expected_reopen_data_sha256,
+                    "matched_reopen_count": 2,
+                }
+                set_stage("committed-image-validated")
+                print(
+                    "recovery guest: independent ledger confirmed published COMMIT "
+                    "across two separate SQL reopens"
+                )
+                print(
+                    f"committed data image: {after1.sha256} -> {after2.sha256} "
+                    "(both match the pinned reference)"
+                )
+            else:
+                if before is None:
+                    raise GuestRestartError("dirty-repair schedule is missing its pre-reopen measurement")
+                set_stage("clean-reference-repair-validation")
+                validate_repair(before, after1, after2, expected_reopen_data_sha256)
+                set_stage("clean-reference-repair-validated")
+                print("recovery guest: two separate SQL reopens returned the published rows in both tables")
+                print(f"repair evidence: {before.sha256} -> {after1.sha256} -> {after2.sha256}")
             verify.kill_direct_child(require_live=True)
             print("recovery guest: direct QEMU child received SIGKILL and exited with status -9")
         finally:
@@ -998,6 +1107,9 @@ def run_guest_restart(
             raise GuestRestartError("QEMU cleanup failed: " + "; ".join(cleanup_errors))
 
         set_stage("completed")
+        history = evidence.get("stage_history", [])
+        if isinstance(history, list):
+            print(f"stage evidence ({schedule}): " + " -> ".join(str(stage) for stage in history))
     except BaseException as error:
         failure_text = f"stage: {current_stage}\n{type(error).__name__}: {error}\n"
         if cleanup_errors:
@@ -1031,7 +1143,10 @@ def run_guest_restart(
             raise GuestRestartError(
                 f"guest restart check passed, but private workspace cleanup failed at {workspace}: {error}"
             ) from error
-        print("guest-to-guest SQL restart check passed; no power-loss or storage-cache claim")
+        print(
+            f"guest-to-guest SQL restart check passed (schedule: {schedule}); "
+            "no host-cache or power-loss claim"
+        )
 
 
 def _arguments(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1044,6 +1159,7 @@ def _arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--kernel-image-deb", required=True, type=Path)
     parser.add_argument("--kernel-modules-deb", required=True, type=Path)
     parser.add_argument("--probe", required=True, type=Path)
+    parser.add_argument("--schedule", choices=SCHEDULES, default=DEFAULT_SCHEDULE)
     parser.add_argument("--busybox", type=Path, default=Path("/usr/bin/busybox"))
     parser.add_argument("--qemu", type=Path, default=Path("/usr/bin/qemu-system-x86_64"))
     parser.add_argument("--mkfs", type=Path, default=Path(shutil.which("mkfs.ext4") or "/usr/sbin/mkfs.ext4"))
@@ -1065,6 +1181,7 @@ def main(argv: list[str] | None = None) -> int:
             mkfs=arguments.mkfs,
             cpio=arguments.cpio,
             dpkg_deb=arguments.dpkg_deb,
+            schedule=arguments.schedule,
         )
     except (
         GuestRestartError,

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 import struct
+import tempfile
 import unittest
 
 import check as guest_restart
@@ -50,7 +52,7 @@ class GuestRestartControllerTests(unittest.TestCase):
 
     def test_repair_reopens_match_clean_reference_and_reject_wrong_digest(self) -> None:
         before = guest_restart.DataMeasurement("before", guest_restart.ZERO_DATA_SHA256, guest_restart.DATA_BYTES)
-        repaired = guest_restart.EXPECTED_REPAIRED_DATA_SHA256
+        repaired = guest_restart.EXPECTED_REOPEN_DATA_SHA256
         after1 = guest_restart.DataMeasurement("after1", repaired, guest_restart.DATA_BYTES)
         after2 = guest_restart.DataMeasurement("after2", repaired, guest_restart.DATA_BYTES)
         guest_restart.validate_repair(before, after1, after2)
@@ -70,6 +72,24 @@ class GuestRestartControllerTests(unittest.TestCase):
                 guest_restart.DataMeasurement("after2", wrong_but_stable, guest_restart.DATA_BYTES),
             )
 
+    def test_commit_stop_image_requires_the_exact_reference_on_both_reopens(self) -> None:
+        expected = guest_restart.EXPECTED_REOPEN_DATA_SHA256
+        first = guest_restart.DataMeasurement("after1", expected, guest_restart.DATA_BYTES)
+        second = guest_restart.DataMeasurement("after2", expected, guest_restart.DATA_BYTES)
+        guest_restart.validate_recovery_image(first, second)
+
+        wrong = "e37eafd44176c1d18f558d2bef47d6a75b183faf0e71aa9835902414f5254f2c"
+        with self.assertRaisesRegex(guest_restart.GuestRestartError, "first recovery reopen"):
+            guest_restart.validate_recovery_image(
+                guest_restart.DataMeasurement("after1", wrong, guest_restart.DATA_BYTES), second
+            )
+        with self.assertRaisesRegex(guest_restart.GuestRestartError, "second recovery reopen"):
+            guest_restart.validate_recovery_image(
+                first, guest_restart.DataMeasurement("after2", wrong, guest_restart.DATA_BYTES)
+            )
+        with self.assertRaisesRegex(guest_restart.GuestRestartError, "lowercase SHA-256"):
+            guest_restart.validate_recovery_image(first, second, "not-a-digest")
+
     def test_seed_acknowledgment_is_parsed_before_guest_kill(self) -> None:
         operations = guest_restart.validate_seed_acknowledgment(committed_seed_replies())
         self.assertEqual(len(operations), 7)
@@ -78,6 +98,49 @@ class GuestRestartControllerTests(unittest.TestCase):
             guest_restart.validate_seed_acknowledgment(
                 committed_seed_replies()[:-len(command_reply("COMMIT", "I"))]
                 + command_reply("ROLLBACK", "I")
+            )
+        with self.assertRaisesRegex(guest_restart.GuestRestartError, "acknowledgment validation failed"):
+            guest_restart.validate_seed_acknowledgment(
+                committed_seed_replies()[:-len(command_reply("COMMIT", "I"))]
+                + command_reply("COMMIT", "T")
+            )
+
+    def test_commit_stop_kills_only_after_complete_idle_commit_validation(self) -> None:
+        class FakeGuest:
+            killed = False
+
+            def kill_direct_child(self, *, require_live: bool) -> int:
+                self.killed = True
+                self.assert_require_live = require_live
+                return -9
+
+        guest = FakeGuest()
+        operations, status = guest_restart.validate_and_stop_after_commit(guest, committed_seed_replies())
+        self.assertTrue(guest.killed)
+        self.assertTrue(guest.assert_require_live)
+        self.assertEqual(status, -9)
+        self.assertEqual(operations[-1].operation, "commit")
+
+        invalid_guest = FakeGuest()
+        with self.assertRaisesRegex(guest_restart.GuestRestartError, "acknowledgment validation failed"):
+            guest_restart.validate_and_stop_after_commit(invalid_guest, committed_seed_replies()[:-1])
+        self.assertFalse(invalid_guest.killed)
+
+    def test_stage_evidence_records_schedule_and_ordered_stages(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            evidence: dict[str, object] = {
+                "schedule": guest_restart.COMMIT_STOP_SCHEDULE,
+                "stage_history": ["workspace-created"],
+            }
+            guest_restart._record_stage(workspace, evidence, "seed-commit-stop-child-killed")
+            guest_restart._record_stage(workspace, evidence, "completed")
+            self.assertEqual((workspace / "stage.txt").read_text(), "completed\n")
+            ledger = json.loads((workspace / "ledger.json").read_text())
+            self.assertEqual(ledger["schedule"], guest_restart.COMMIT_STOP_SCHEDULE)
+            self.assertEqual(
+                ledger["stage_history"],
+                ["workspace-created", "seed-commit-stop-child-killed", "completed"],
             )
 
     def test_console_archive_contains_serial_console_character_device(self) -> None:
@@ -110,6 +173,19 @@ class GuestRestartControllerTests(unittest.TestCase):
         self.assertNotIn("-enable-kvm", command)
         self.assertNotIn("-netdev", command)
         self.assertNotIn("-net", command)
+        append = command[command.index("-append") + 1]
+        self.assertIn("guest_schedule=synced-dirty-repair", append)
+        immediate = guest_restart.qemu_command(
+            Path("/usr/bin/qemu-system-x86_64"),
+            Path("/tmp/kernel"),
+            Path("/tmp/initramfs"),
+            Path("/tmp/private-ext4.img"),
+            Path("/tmp/bpg/seed.sock"),
+            "seed",
+            275,
+            guest_restart.COMMIT_STOP_SCHEDULE,
+        )
+        self.assertIn("guest_schedule=commit-stop", immediate[immediate.index("-append") + 1])
         with self.assertRaisesRegex(guest_restart.GuestRestartError, "input length"):
             guest_restart.qemu_command(
                 Path("/usr/bin/qemu-system-x86_64"),
@@ -120,6 +196,48 @@ class GuestRestartControllerTests(unittest.TestCase):
                 "seed",
                 guest_restart.MAX_INPUT_BYTES + 1,
             )
+
+    def test_schedule_flag_keeps_synced_repair_default_and_allows_commit_stop(self) -> None:
+        required = [
+            "--kernel-image-deb", "/tmp/image.deb",
+            "--kernel-modules-deb", "/tmp/modules.deb",
+            "--probe", "/tmp/probe",
+        ]
+        self.assertEqual(guest_restart._arguments(required).schedule, guest_restart.DEFAULT_SCHEDULE)
+        self.assertEqual(
+            guest_restart._arguments([*required, "--schedule", "commit-stop"]).schedule,
+            guest_restart.COMMIT_STOP_SCHEDULE,
+        )
+
+    def test_guest_init_keeps_default_dirty_sync_and_has_no_commit_stop_disk_work(self) -> None:
+        init = Path(__file__).with_name("guest_init.sh").read_text(encoding="utf-8")
+
+        def branch(name: str) -> str:
+            start = init.index(f"    {name})")
+            end = init.index("\n        ;;", start)
+            return init[start:end]
+
+        immediate_seed = branch("seed:commit-stop")
+        self.assertIn("run_probe seed fresh yes", immediate_seed)
+        for forbidden in ("/dev/zero", "sync", "measure_data", "BPG:DATA:"):
+            self.assertNotIn(forbidden, immediate_seed)
+        run_probe = init.split("run_probe() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn('if [ "$keep_input" = no ]; then', run_probe)
+        self.assertIn("rm -f /tmp/probe-input", run_probe)
+        self.assertLess(
+            run_probe.index('if [ "$keep_input" = no ]; then'),
+            run_probe.index("printf 'BPG:SQL-END:"),
+        )
+
+        default_seed = branch("seed:synced-dirty-repair")
+        self.assertLess(default_seed.index("run_probe seed fresh"), default_seed.index("/dev/zero"))
+        self.assertLess(default_seed.index("/dev/zero"), default_seed.index("/bin/busybox sync"))
+        self.assertLess(default_seed.index("/bin/busybox sync"), default_seed.index("measure_data dirty"))
+
+        immediate_verify = branch("verify:commit-stop")
+        self.assertNotIn("measure_data before", immediate_verify)
+        self.assertLess(immediate_verify.index("run_probe reopen1"), immediate_verify.index("measure_data after1"))
+        self.assertLess(immediate_verify.index("run_probe reopen2"), immediate_verify.index("measure_data after2"))
 
     def test_guest_materializes_serial_input_to_a_regular_file_for_eof(self) -> None:
         init = Path(__file__).with_name("guest_init.sh").read_text(encoding="utf-8")
