@@ -3,6 +3,8 @@ namespace int4_probe.socket
 enum TransportError {
     UnexpectedEof
     InputLimit
+    MixedCycle
+    Extended { error: bloodpg.session.ExtendedSessionError }
 }
 
 fn serve(fd: std.os.Fd) needs { std.os.Libc } fails {
@@ -12,6 +14,7 @@ fn serve(fd: std.os.Fd) needs { std.os.Libc } fails {
     let input = std.bytes.Bytes.new()
     let stage: bloodpg.session.TestStartupStage = .Initial
     let ready = false
+    let session = bloodpg.session.new_extended_session()
     let budget: u64 = 4096
     loop {
         if !ready {
@@ -32,7 +35,24 @@ fn serve(fd: std.os.Fd) needs { std.os.Libc } fails {
                     continue
                 },
             }
+        } else if input.len() > 0 && input.view_of()[0] != 'Q' && input.view_of()[0] != 'X' {
+            match bloodpg.session.step_extended(session, input.view_of()) {
+                .NeedMore { minimum, .. } => {
+                    if minimum > budget + input.len() { fail .InputLimit }
+                },
+                .Reply { consumed, bytes, session: next } => {
+                    if !bytes.is_empty() { std.os.send_all(fd, bytes)? }
+                    session = next
+                    input.consume(consumed)
+                    continue
+                },
+                .Failure { error, .. } => fail .Extended { error },
+            }
         } else {
+            // Terminate is always allowed. Query requires a completed extended cycle.
+            if input.len() > 0 && input.view_of()[0] == 'Q' && !(session is .Idle) {
+                fail .MixedCycle
+            }
             match bloodpg.session.step(input.view_of())? {
                 .NeedMore { minimum } => {
                     if minimum > budget + input.len() { fail .InputLimit }

@@ -35,3 +35,12 @@ all paths -> structured errors, metrics, tracing, test fault points
 6. On startup choose a valid checkpoint, verify contiguous WAL and replay idempotently by page LSN. Restore transaction outcomes, treat unfinished transactions as aborted, rebuild free space, then allow clients. Only discard a provably incomplete uncommitted tail. Fail closed on ambiguous corruption, missing required WAL or incompatible formats. Keep recovery independent of parser, network and live catalogs.
 
 The harness talks to public protocol and test-only VFS/scheduler adapters. Benchmark clients depend on the protocol and verified semantics only. Metrics include active sessions, queue depth, allocation, pins, lock waits, deadlocks, WAL written/flushed, sync latency, checkpoint, vacuum and replay progress. Never log query data by default.
+
+## M2 test transport
+
+At `41ed0d4`, the extended step and the PostgreSQL 18.6 reference transcripts were
+merged. The [private socket replay](../tests/int4/README.md) connects that step to the
+same inherited descriptor used for simple queries. A single connection owns its input
+buffer, startup stage, extended state and cumulative byte budget. The transport consumes
+only the length returned by the active decoder. Sync clears the bounded session state.
+This test policy does not preserve PostgreSQL unnamed statement lifetime across Sync.

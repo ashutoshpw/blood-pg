@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from check import frame, replay_vectors
+from check import frame, reference, replay_vectors
 
 ORACLE = Path(__file__).resolve().parents[1] / "oracle"
 sys.path.insert(0, str(ORACLE))
@@ -29,7 +29,21 @@ END = frame(b"X", b"")
 READY = frame(b"Z", b"I")
 
 
-def exchange(probe: Path, chunks: list[bytes], failure: bytes = b"", *, send_eof: bool = False) -> bytes:
+def expect_bytes(client: socket.socket, expected: bytes, index: int) -> None:
+    received = bytearray()
+    while len(received) < len(expected):
+        part = client.recv(len(expected) - len(received))
+        if not part:
+            break
+        received.extend(part)
+    if received != expected:
+        raise AssertionError(f"exchange {index}: expected {expected.hex()}, got {received.hex()}")
+
+
+def exchange(
+    probe: Path, chunks: list[bytes], failure: bytes = b"", *,
+    send_eof: bool = False, replies: list[bytes] | None = None,
+) -> bytes:
     client, server = socket.socketpair()
     with client, server, subprocess.Popen([probe], stdin=server, stderr=subprocess.PIPE) as child:
         server.close()
@@ -37,7 +51,9 @@ def exchange(probe: Path, chunks: list[bytes], failure: bytes = b"", *, send_eof
         try:
             for index, chunk in enumerate(chunks):
                 client.sendall(chunk)
-                if index == 0 and chunk == SSL and client.recv(1) != b"N":
+                if replies is not None:
+                    expect_bytes(client, replies[index], index)
+                elif index == 0 and chunk == SSL and client.recv(1) != b"N":
                     raise AssertionError("expected SSL refusal")
             if send_eof:
                 client.shutdown(socket.SHUT_WR)
@@ -58,6 +74,29 @@ def exchange(probe: Path, chunks: list[bytes], failure: bytes = b"", *, send_eof
         return bytes(output)
 
 
+def extended_check(probe: Path, welcome: bytes, simple: bytes, expected: bytes) -> None:
+    fixtures = json.loads((ORACLE / "extended_query_fixtures.json").read_text(encoding="utf-8"))
+    requests = [startup()]
+    replies = [welcome]
+    for case in fixtures["cases"]:
+        requests.append(bytes.fromhex("".join(case["frontend_raw_frames"])))
+        replies.append(b"".join(reference(raw) for raw in case["expected"]["raw_backend_frames"]))
+    # Wait for each Sync reply before the next cycle, then switch to simple queries.
+    if exchange(probe, requests + [simple, END], replies=replies + [expected, b""]):
+        raise AssertionError("extra bytes after the last simple query")
+    # Send the reverse transition and all three extended cycles in one write.
+    pipeline = startup() + simple + b"".join(requests[1:]) + END
+    if exchange(probe, [pipeline]) != welcome + expected + b"".join(replies[1:]):
+        raise AssertionError("pipelined simple and extended responses differ")
+
+    parse, bind, _, _, _ = map(bytes.fromhex, fixtures["cases"][0]["frontend_raw_frames"])
+    parse_ok = bytes.fromhex(fixtures["cases"][0]["expected"]["raw_backend_frames"][0])
+    exchange(probe, [startup(), bind], b"int4_probe.socket.TransportError", replies=[welcome, b""])
+    exchange(probe, [startup(), parse, frame(b"Q", b"SELECT 42\0")],
+             b"int4_probe.socket.TransportError", replies=[welcome, parse_ok, b""])
+    print("extended socket replay passed: success, syntax failure, Sync recovery and protocol switches")
+
+
 def raw_check(probe: Path, fixtures: dict) -> None:
     stream, expected = replay_vectors(fixtures)
     welcome = frame(b"R", bytes(4))
@@ -65,6 +104,7 @@ def raw_check(probe: Path, fixtures: dict) -> None:
                         ("client_encoding", "UTF8"), ("DateStyle", "ISO, MDY"), ("TimeZone", "UTC")):
         welcome += frame(b"S", f"{name}\0{value}\0".encode())
     welcome += READY
+    extended_check(probe, welcome, stream, expected)
     for chunks in ([startup() + stream + END], [SSL, startup()[:4], startup()[4:], stream, END]):
         if exchange(probe, chunks) != welcome + expected:
             raise AssertionError("startup or query response differs from expected bytes")
