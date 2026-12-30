@@ -1,0 +1,607 @@
+namespace storage.int4_delta_tests
+
+fn relation(
+    name: str,
+    first_column: str,
+    second_column: str,
+    relation_oid: u32,
+    heap_page_id: u64,
+) -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: name.clone(),
+        first_column: first_column.clone(),
+        second_column: second_column.clone(),
+        relation_oid,
+        heap_page_id,
+    }
+}
+
+fn one_relation_catalog() -> storage.int4_catalog.Catalog {
+    let .Ok(catalog) = storage.int4_catalog.create(
+        storage.int4_catalog.empty(),
+        relation("things", "id", "value", 16_384, 1),
+    ) else { assert false }
+    catalog
+}
+
+fn two_relation_catalog() -> storage.int4_catalog.Catalog {
+    let .Ok(first) = storage.int4_catalog.create(
+        storage.int4_catalog.empty(),
+        relation("things", "id", "value", 16_384, 1),
+    ) else { assert false }
+    let .Ok(second) = storage.int4_catalog.create(
+        first,
+        relation("other", "key", "amount", 16_385, 2),
+    ) else { assert false }
+    second
+}
+
+fn heap_with_row(relation_oid: u32, first: i32, second: i32) -> storage.int4_heap.Heap {
+    let .Ok(empty) = storage.int4_heap.new(relation_oid) else { assert false }
+    let .Ok(heap) = storage.int4_heap.insert(empty, storage.int4_heap.Row { first, second }) else {
+        assert false
+    }
+    heap
+}
+
+fn empty_heap(relation_oid: u32) -> storage.int4_heap.Heap {
+    let .Ok(heap) = storage.int4_heap.new(relation_oid) else { assert false }
+    heap
+}
+
+fn catalog_with_relation(value: storage.int4_catalog.Relation) -> storage.int4_catalog.Catalog {
+    let .Ok(catalog) = storage.int4_catalog.create(storage.int4_catalog.empty(), value) else {
+        assert false
+    }
+    catalog
+}
+
+fn new_simulator() -> storage.wal_publish.Simulator {
+    let .Ok(simulator) = storage.wal_publish.Simulator.new() else { assert false }
+    simulator
+}
+
+fn stable_snapshot(simulator: storage.wal_publish.Simulator) -> storage.wal_publish.Snapshot {
+    let .Ok(snapshot) = simulator.stable_snapshot() else { assert false }
+    snapshot
+}
+
+fn publish_result(
+    mut simulator: storage.wal_publish.Simulator,
+    result: storage.int4_delta.BuildResult,
+) {
+    let .Changed { transaction_bytes, .. } = result else { assert false }
+    match storage.wal_publish.Simulator.publish(
+        mut simulator,
+        transaction_bytes,
+        storage.wal_publish.FaultHooks.clean(),
+    ) {
+        .Ok(.CommitEligible { .. }) => (),
+        _ => assert false,
+    }
+}
+
+fn decode_records(input: [u8]) -> Vec<storage.wal_codec.Record> {
+    let records: Vec<storage.wal_codec.Record> = []
+    let offset = 0u64
+    while offset < input.len() {
+        let decoded = match storage.wal_codec.decode_one(input[offset..]) {
+            .Ok(value) => value,
+            .Err(_) => { assert false; storage.wal_codec.DecodeResult.NeedMore { minimum: 0 } },
+        }
+        let .Record { consumed, record } = decoded else { assert false }
+        records.push(record)
+        offset += consumed
+    }
+    records
+}
+
+fn assert_image_record(
+    record: storage.wal_codec.Record,
+    expected_page_id: u64,
+    expected_lsn: u64,
+) {
+    assert record.lsn == expected_lsn
+    match record.kind {
+        .PageImage { page_id, image } => {
+            assert page_id == expected_page_id
+            let .Ok(page) = storage.page_codec.decode_wal_image(image, expected_page_id, expected_lsn) else {
+                assert false
+            }
+            assert page.page_lsn == record.lsn
+        },
+        _ => assert false,
+    }
+}
+
+fn assert_commit_record(record: storage.wal_codec.Record, transaction_id: u64, lsn: u64) {
+    assert record.transaction_id == transaction_id
+    assert record.lsn == lsn
+    assert record.kind == .Commit
+}
+
+fn assert_recovered_rows(
+    state: storage.wal_publish.RecoveryState,
+    expected_page_ids: [u64],
+    page_id: u64,
+    expected_rows: [storage.int4_heap.Row],
+) {
+    assert state.plan.images.len() == expected_page_ids.len()
+    let index = 0u64
+    while index < expected_page_ids.len() {
+        assert state.plan.images[index].page_id == expected_page_ids[index]
+        index += 1
+    }
+    let found = false
+    for planned in state.plan.images {
+        if planned.page_id == page_id {
+            let .Ok(page) = storage.page_codec.decode(planned.image, page_id) else { assert false }
+            let .Ok(heap) = storage.int4_heap.decode(page.payload, 16_384) else { assert false }
+            assert storage.int4_heap.read_all(heap) == expected_rows
+            found = true
+        }
+    }
+    assert found
+}
+
+fn push_record(mut bytes: std.bytes.Bytes, move record: storage.wal_codec.Record) {
+    let .Ok(encoded) = storage.wal_codec.encode(move record) else { assert false }
+    bytes.push_bytes(encoded)
+}
+
+fn image_for_heap(page_id: u64, lsn: u64, heap: storage.int4_heap.Heap) -> Vec<u8> {
+    let .Ok(image) = storage.page_codec.encode(storage.page_codec.Page {
+        kind: .Heap,
+        page_id,
+        page_lsn: lsn,
+        payload: storage.int4_heap.encode(heap),
+    }) else { assert false }
+    image
+}
+
+fn image_for_catalog(lsn: u64, catalog: storage.int4_catalog.Catalog) -> Vec<u8> {
+    let .Ok(image) = storage.int4_catalog.encode_page(catalog, lsn) else { assert false }
+    image
+}
+
+fn initial_transaction_with_id(
+    transaction_id: u64,
+    catalog: storage.int4_catalog.Catalog,
+    heap: storage.int4_heap.Heap,
+) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    push_record(mut bytes, storage.wal_codec.Record {
+        lsn: 1,
+        transaction_id,
+        kind: .PageImage { page_id: 0, image: image_for_catalog(1, catalog) },
+    })
+    push_record(mut bytes, storage.wal_codec.Record {
+        lsn: 2,
+        transaction_id,
+        kind: .PageImage { page_id: 1, image: image_for_heap(1, 2, heap) },
+    })
+    push_record(mut bytes, storage.wal_codec.Record {
+        lsn: 3,
+        transaction_id,
+        kind: .Commit,
+    })
+    bytes.into_vec()
+}
+
+fn abort_transaction(
+    transaction_id: u64,
+    first_lsn: u64,
+    heap: storage.int4_heap.Heap,
+) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    push_record(mut bytes, storage.wal_codec.Record {
+        lsn: first_lsn,
+        transaction_id,
+        kind: .PageImage {
+            page_id: 1,
+            image: image_for_heap(1, first_lsn, heap),
+        },
+    })
+    push_record(mut bytes, storage.wal_codec.Record {
+        lsn: first_lsn + 1,
+        transaction_id,
+        kind: .Abort,
+    })
+    bytes.into_vec()
+}
+
+fn append_bytes(left: [u8], right: [u8]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(left.len() + right.len())
+    bytes.push_bytes(left)
+    bytes.push_bytes(right)
+    bytes.into_vec()
+}
+
+test "initial delta publishes sorted catalog and heap images and reopens" {
+    let simulator = new_simulator()
+    let catalog = one_relation_catalog()
+    let heap = empty_heap(16_384)
+    let before = stable_snapshot(simulator)
+    let result = storage.int4_delta.build(before.control, before.wal, catalog.clone(), [heap.clone()])
+    let .Ok(.Changed {
+        transaction_id: 1,
+        first_lsn: 1,
+        terminal_lsn: 3,
+        wal_end,
+        transaction_bytes,
+    }) = result else { assert false }
+
+    let records = decode_records(transaction_bytes.clone())
+    assert records.len() == 3
+    assert_image_record(records[0].clone(), 0, 1)
+    assert_image_record(records[1].clone(), 1, 2)
+    assert_commit_record(records[2].clone(), 1, 3)
+    assert wal_end == transaction_bytes.len()
+
+    publish_result(mut simulator, .Changed {
+        transaction_id: 1,
+        first_lsn: 1,
+        terminal_lsn: 3,
+        wal_end,
+        transaction_bytes,
+    })
+    let reopened = match storage.wal_publish.Simulator.power_loss_reopen(mut simulator) {
+        .Ok(state) => state,
+        .Err(_) => { assert false; storage.wal_publish.RecoveryState {
+            certified_end: 0,
+            published_slot_count: 0,
+            plan: storage.redo_plan.Plan { images: [] },
+        } },
+    }
+    assert reopened.certified_end == wal_end
+    assert reopened.published_slot_count == 1
+    assert_recovered_rows(reopened, [0, 1], 1, [])
+}
+
+test "payload-equivalent proposal is explicitly unchanged despite newer page LSNs" {
+    let simulator = new_simulator()
+    let catalog = one_relation_catalog()
+    let heap = heap_with_row(16_384, 10, 11)
+    let before = stable_snapshot(simulator)
+    publish_result(mut simulator, match storage.int4_delta.build(
+        before.control,
+        before.wal,
+        catalog.clone(),
+        [heap.clone()],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; storage.int4_delta.BuildResult.Unchanged },
+    })
+    let committed = stable_snapshot(simulator)
+
+    assert storage.int4_delta.build(
+        committed.control.clone(),
+        committed.wal.clone(),
+        catalog,
+        [heap],
+    ) == .Ok(.Unchanged)
+    assert stable_snapshot(simulator) == committed
+}
+
+test "appending a relation writes only its catalog and new empty heap in page order" {
+    let simulator = new_simulator()
+    let first_catalog = one_relation_catalog()
+    let first_heap = heap_with_row(16_384, 1, 10)
+    let before = stable_snapshot(simulator)
+    publish_result(mut simulator, match storage.int4_delta.build(
+        before.control,
+        before.wal,
+        first_catalog.clone(),
+        [first_heap.clone()],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; storage.int4_delta.BuildResult.Unchanged },
+    })
+
+    let committed = stable_snapshot(simulator)
+    let proposed_catalog = two_relation_catalog()
+    let empty_second_heap = empty_heap(16_385)
+    let result = storage.int4_delta.build(
+        committed.control,
+        committed.wal,
+        proposed_catalog.clone(),
+        [first_heap.clone(), empty_second_heap.clone()],
+    )
+    let .Ok(.Changed { transaction_id: 2, first_lsn: 4, terminal_lsn: 6, transaction_bytes, .. }) = result else {
+        assert false
+    }
+    let records = decode_records(transaction_bytes.clone())
+    assert records.len() == 3
+    assert_image_record(records[0].clone(), 0, 4)
+    assert_image_record(records[1].clone(), 2, 5)
+    assert_commit_record(records[2].clone(), 2, 6)
+    let .PageImage { image, .. } = records[1].kind else { assert false }
+    let .Ok(page) = storage.page_codec.decode(image, 2) else { assert false }
+    let .Ok(decoded_heap) = storage.int4_heap.decode(page.payload, 16_385) else { assert false }
+    assert storage.int4_heap.row_count(decoded_heap) == 0
+
+    publish_result(mut simulator, .Changed {
+        transaction_id: 2,
+        first_lsn: 4,
+        terminal_lsn: 6,
+        wal_end: committed.wal.len() + transaction_bytes.len(),
+        transaction_bytes,
+    })
+    let reopened = match storage.wal_publish.Simulator.power_loss_reopen(mut simulator) {
+        .Ok(state) => state,
+        .Err(_) => { assert false; storage.wal_publish.RecoveryState {
+            certified_end: 0,
+            published_slot_count: 0,
+            plan: storage.redo_plan.Plan { images: [] },
+        } },
+    }
+    assert reopened.published_slot_count == 2
+    assert reopened.plan.images.len() == 3
+    assert reopened.plan.images[0].page_id == 0
+    assert reopened.plan.images[1].page_id == 1
+    assert reopened.plan.images[2].page_id == 2
+}
+
+test "heap update emits one changed image without rewriting the catalog" {
+    let simulator = new_simulator()
+    let catalog = one_relation_catalog()
+    let heap = heap_with_row(16_384, 1, 10)
+    let before = stable_snapshot(simulator)
+    publish_result(mut simulator, match storage.int4_delta.build(
+        before.control,
+        before.wal,
+        catalog.clone(),
+        [heap.clone()],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; storage.int4_delta.BuildResult.Unchanged },
+    })
+
+    let mutation = storage.int4_heap.update_equal(heap, .First, 1, .Second, 20)
+    let committed = stable_snapshot(simulator)
+    let .Ok(.Changed { transaction_id: 2, first_lsn: 4, terminal_lsn: 5, transaction_bytes, .. }) =
+        storage.int4_delta.build(committed.control, committed.wal, catalog, [mutation.heap.clone()]) else {
+            assert false
+        }
+    let records = decode_records(transaction_bytes.clone())
+    assert records.len() == 2
+    assert_image_record(records[0].clone(), 1, 4)
+    assert_commit_record(records[1].clone(), 2, 5)
+    publish_result(mut simulator, .Changed {
+        transaction_id: 2,
+        first_lsn: 4,
+        terminal_lsn: 5,
+        wal_end: committed.wal.len() + transaction_bytes.len(),
+        transaction_bytes,
+    })
+    let reopened = match storage.wal_publish.Simulator.power_loss_reopen(mut simulator) {
+        .Ok(state) => state,
+        .Err(_) => { assert false; storage.wal_publish.RecoveryState {
+            certified_end: 0,
+            published_slot_count: 0,
+            plan: storage.redo_plan.Plan { images: [] },
+        } },
+    }
+    assert_recovered_rows(
+        reopened,
+        [0, 1],
+        1,
+        [storage.int4_heap.Row { first: 1, second: 20 }],
+    )
+}
+
+test "drops alterations reassignments and invalid heap sets are rejected" {
+    let simulator = new_simulator()
+    let catalog = one_relation_catalog()
+    let heap = heap_with_row(16_384, 1, 10)
+    let before = stable_snapshot(simulator)
+    publish_result(mut simulator, match storage.int4_delta.build(
+        before.control,
+        before.wal,
+        catalog.clone(),
+        [heap.clone()],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; storage.int4_delta.BuildResult.Unchanged },
+    })
+    let committed = stable_snapshot(simulator)
+
+    assert match storage.int4_delta.build(
+        committed.control.clone(), committed.wal.clone(), storage.int4_catalog.empty(), [],
+    ) {
+        .Err(.CatalogDropped { relation_index: 0 }) => true,
+        _ => false,
+    }
+
+    let altered = catalog_with_relation(relation("things", "id", "changed", 16_384, 1))
+    assert match storage.int4_delta.build(
+        committed.control.clone(), committed.wal.clone(), altered, [heap.clone()],
+    ) {
+        .Err(.CatalogAltered { relation_index: 0 }) => true,
+        _ => false,
+    }
+
+    let reassigned = catalog_with_relation(relation("things", "id", "value", 16_385, 2))
+    let reassigned_heap = empty_heap(16_385)
+    assert match storage.int4_delta.build(
+        committed.control.clone(), committed.wal.clone(), reassigned, [reassigned_heap],
+    ) {
+        .Err(.RelationReassigned { relation_index: 0 }) => true,
+        _ => false,
+    }
+
+    assert match storage.int4_delta.build(
+        committed.control.clone(), committed.wal.clone(), catalog.clone(), [],
+    ) {
+        .Err(.MissingProposedHeap { relation_index: 0, page_id: 1 }) => true,
+        _ => false,
+    }
+
+    let extra_heap = empty_heap(16_385)
+    assert match storage.int4_delta.build(
+        committed.control.clone(), committed.wal.clone(), catalog.clone(), [heap.clone(), extra_heap],
+    ) {
+        .Err(.OrphanProposedHeap { heap_index: 1, relation_oid: 16_385 }) => true,
+        _ => false,
+    }
+
+    let wrong_heap = empty_heap(16_385)
+    assert match storage.int4_delta.build(
+        committed.control, committed.wal, catalog, [wrong_heap],
+    ) {
+        .Err(.HeapOrderMismatch {
+            relation_index: 0,
+            page_id: 1,
+            expected_relation_oid: 16_384,
+            found_relation_oid: 16_385,
+        }) => true,
+        _ => false,
+    }
+    assert !simulator.is_fenced()
+}
+
+test "certified abort reserves transaction ID and LSN before the next delta" {
+    let simulator = new_simulator()
+    let catalog = one_relation_catalog()
+    let heap = heap_with_row(16_384, 1, 10)
+    let initial = stable_snapshot(simulator)
+    publish_result(mut simulator, match storage.int4_delta.build(
+        initial.control,
+        initial.wal,
+        catalog.clone(),
+        [heap.clone()],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; storage.int4_delta.BuildResult.Unchanged },
+    })
+
+    let aborted_bytes = abort_transaction(2, 4, heap_with_row(16_384, 99, 99))
+    assert match simulator.publish(aborted_bytes, storage.wal_publish.FaultHooks.clean()) {
+        .Ok(.Aborted { transaction_id: 2, terminal_lsn: 5, .. }) => true,
+        _ => false,
+    }
+    let after_abort = stable_snapshot(simulator)
+    let changed_heap = heap_with_row(16_384, 1, 20)
+    let .Ok(.Changed {
+        transaction_id: 3,
+        first_lsn: 6,
+        terminal_lsn: 7,
+        transaction_bytes,
+        ..
+    }) = storage.int4_delta.build(
+        after_abort.control,
+        after_abort.wal,
+        catalog,
+        [changed_heap],
+    ) else { assert false }
+    let records = decode_records(transaction_bytes)
+    assert records.len() == 2
+    assert_image_record(records[0].clone(), 1, 6)
+    assert_commit_record(records[1].clone(), 3, 7)
+}
+
+test "no-op survives transaction ID exhaustion and changed state fails closed" {
+    let simulator = new_simulator()
+    let catalog = one_relation_catalog()
+    let heap = heap_with_row(16_384, 1, 10)
+    let transaction = initial_transaction_with_id(std.u64.MAX, catalog.clone(), heap.clone())
+    assert match simulator.publish(transaction, storage.wal_publish.FaultHooks.clean()) {
+        .Ok(.CommitEligible { transaction_id, terminal_lsn: 3, .. }) => transaction_id == std.u64.MAX,
+        _ => false,
+    }
+    let committed = stable_snapshot(simulator)
+    assert storage.int4_delta.build(
+        committed.control.clone(), committed.wal.clone(), catalog.clone(), [heap.clone()],
+    ) == .Ok(.Unchanged)
+
+    let changed_heap = heap_with_row(16_384, 1, 20)
+    assert match storage.int4_delta.build(
+        committed.control, committed.wal, catalog, [changed_heap],
+    ) {
+        .Err(.TransactionIdExhausted) => true,
+        _ => false,
+    }
+}
+
+test "stale suffix is ignored for IDs LSNs capacity and reopen boundary" {
+    let initial_simulator = new_simulator()
+    let catalog = one_relation_catalog()
+    let first_heap = heap_with_row(16_384, 1, 10)
+    let empty_snapshot = stable_snapshot(initial_simulator)
+    publish_result(mut initial_simulator, match storage.int4_delta.build(
+        empty_snapshot.control,
+        empty_snapshot.wal,
+        catalog.clone(),
+        [first_heap.clone()],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; storage.int4_delta.BuildResult.Unchanged },
+    })
+
+    let published = stable_snapshot(initial_simulator)
+    let stale_suffix = Vec.filled<u8>(8_000, 0xee)
+    let stale_snapshot = storage.wal_publish.Snapshot {
+        wal: append_bytes(published.wal.clone(), stale_suffix),
+        control: published.control.clone(),
+    }
+    let simulator = match storage.wal_publish.Simulator.from_snapshot(stale_snapshot.clone()) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; new_simulator() },
+    }
+    let updated_heap = heap_with_row(16_384, 1, 20)
+    let .Ok(.Changed {
+        transaction_id: 2,
+        first_lsn: 4,
+        terminal_lsn: 5,
+        wal_end,
+        transaction_bytes,
+    }) = storage.int4_delta.build(
+        stale_snapshot.control,
+        stale_snapshot.wal.clone(),
+        catalog.clone(),
+        [updated_heap.clone()],
+    ) else { assert false }
+    assert wal_end == published.wal.len() + transaction_bytes.len()
+    assert transaction_bytes.len() == storage.wal_codec.PAGE_IMAGE_RECORD_BYTES.to_u64() +
+        storage.wal_codec.TERMINAL_RECORD_BYTES.to_u64()
+
+    publish_result(mut simulator, .Changed {
+        transaction_id: 2,
+        first_lsn: 4,
+        terminal_lsn: 5,
+        wal_end,
+        transaction_bytes: transaction_bytes.clone(),
+    })
+    let after_publish = stable_snapshot(simulator)
+    assert after_publish.wal.len() == stale_snapshot.wal.len()
+    assert after_publish.wal[published.wal.len()..wal_end] == transaction_bytes
+    assert after_publish.wal[wal_end..] == stale_snapshot.wal[wal_end..]
+
+    let reopened = match storage.wal_publish.Simulator.power_loss_reopen(mut simulator) {
+        .Ok(state) => state,
+        .Err(_) => { assert false; storage.wal_publish.RecoveryState {
+            certified_end: 0,
+            published_slot_count: 0,
+            plan: storage.redo_plan.Plan { images: [] },
+        } },
+    }
+    assert reopened.certified_end == wal_end
+    assert reopened.published_slot_count == 2
+    assert_recovered_rows(
+        reopened,
+        [0, 1],
+        1,
+        [storage.int4_heap.Row { first: 1, second: 20 }],
+    )
+
+    let next = storage.int4_delta.build(
+        after_publish.control,
+        after_publish.wal,
+        catalog,
+        [heap_with_row(16_384, 1, 30)],
+    )
+    assert match next {
+        .Ok(.Changed { transaction_id: 3, first_lsn: 6, terminal_lsn: 7, .. }) => true,
+        _ => false,
+    }
+}
