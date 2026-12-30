@@ -1,0 +1,332 @@
+namespace storage.wal_codec_tests
+
+fn image_bytes(value: u8) -> Vec<u8> {
+    let image: Vec<u8> = []
+    for _ in 0..storage.wal_codec.PAGE_IMAGE_BYTES {
+        image.push(value)
+    }
+    image
+}
+
+fn bytes_equal(left: [u8], right: [u8]) -> bool {
+    std.bytes.cmp(left, right) == std.Ordering.Equal
+}
+
+fn replace_u8(input: [u8], at: u64, value: u8) -> Vec<u8> {
+    let output = std.bytes.Bytes.with_capacity(input.len())
+    output.push_bytes(input[..at])
+    output.push_byte(value)
+    output.push_bytes(input[at + 1..])
+    output.into_vec()
+}
+
+fn replace_u16_be(input: [u8], at: u64, value: u16) -> Vec<u8> {
+    let output = std.bytes.Bytes.with_capacity(input.len())
+    output.push_bytes(input[..at])
+    output.push_u16_be(value)
+    output.push_bytes(input[at + 2..])
+    output.into_vec()
+}
+
+fn replace_u32_be(input: [u8], at: u64, value: u32) -> Vec<u8> {
+    let output = std.bytes.Bytes.with_capacity(input.len())
+    output.push_bytes(input[..at])
+    output.push_u32_be(value)
+    output.push_bytes(input[at + 4..])
+    output.into_vec()
+}
+
+fn replace_u64_be(input: [u8], at: u64, value: u64) -> Vec<u8> {
+    let output = std.bytes.Bytes.with_capacity(input.len())
+    output.push_bytes(input[..at])
+    output.push_u64_be(value)
+    output.push_bytes(input[at + 8..])
+    output.into_vec()
+}
+
+fn join(left: [u8], right: [u8]) -> Vec<u8> {
+    let output = std.bytes.Bytes.with_capacity(left.len() + right.len())
+    output.push_bytes(left)
+    output.push_bytes(right)
+    output.into_vec()
+}
+
+fn expect_round_trip(record: storage.wal_codec.Record) -> bool {
+    let .Ok(encoded) = storage.wal_codec.encode(record.clone()) else { return false }
+    match storage.wal_codec.decode_one(encoded) {
+        .Ok(.Record { consumed, record: decoded }) => consumed == encoded.len() && decoded == record
+        _ => false,
+    }
+}
+
+fn all_prefixes_need_more(encoded: [u8]) -> bool {
+    for split in 0..encoded.len() {
+        match storage.wal_codec.decode_one(encoded[..split]) {
+            .Ok(.NeedMore { minimum }) => {
+                if minimum <= split || minimum > encoded.len() { return false }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn need_more_is(input: [u8], expected: u64) -> bool {
+    match storage.wal_codec.decode_one(input) {
+        .Ok(.NeedMore { minimum }) => minimum == expected
+        _ => false,
+    }
+}
+
+test "CRC-32C uses the standard check vector" {
+    assert storage.wal_codec.crc32c(b"123456789") == 0xe306_9283
+}
+
+test "commit and abort encoding matches independent golden bytes" {
+    let commit = storage.wal_codec.Record { lsn: 1, transaction_id: 2, kind: .Commit }
+    let abort = storage.wal_codec.Record { lsn: 1, transaction_id: 2, kind: .Abort }
+    let .Ok(commit_bytes) = storage.wal_codec.encode(commit) else { assert false }
+    let .Ok(abort_bytes) = storage.wal_codec.encode(abort) else { assert false }
+
+    let expected_commit: [u8; 32] = b"\x42\x50\x47\x57\x01\x02\x00\x1c\x00\x00\x00\x20\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x02\x89\xef\xb8\xd0"
+    let expected_abort: [u8; 32] = b"\x42\x50\x47\x57\x01\x03\x00\x1c\x00\x00\x00\x20\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x02\xfc\x3c\x48\xe8"
+    assert bytes_equal(commit_bytes, expected_commit)
+    assert bytes_equal(abort_bytes, expected_abort)
+}
+
+test "page image encoding matches the fixed header and checksum golden bytes" {
+    let page_id = 0x0102_0304_0506_0708u64
+    let .Ok(encoded) = storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn: 1,
+        transaction_id: 2,
+        kind: .PageImage { page_id, image: image_bytes(0xa5) },
+    }) else { assert false }
+    let expected_prefix: [u8; 36] = b"\x42\x50\x47\x57\x01\x01\x00\x1c\x00\x00\x10\x28\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x02\x01\x02\x03\x04\x05\x06\x07\x08"
+    let expected_checksum: [u8; 4] = b"\x6e\xf5\x90\xab"
+    assert encoded.len() == storage.wal_codec.PAGE_IMAGE_RECORD_BYTES.to_u64()
+    assert bytes_equal(encoded[..36], expected_prefix)
+    assert bytes_equal(encoded[36..4_132], image_bytes(0xa5))
+    assert bytes_equal(encoded[4_132..], expected_checksum)
+}
+
+test "all record kinds round trip and every proper prefix is incomplete" {
+    let records = [
+        storage.wal_codec.Record { lsn: 1, transaction_id: 2, kind: .Commit },
+        storage.wal_codec.Record { lsn: 3, transaction_id: 4, kind: .Abort },
+        storage.wal_codec.Record {
+            lsn: 5,
+            transaction_id: 6,
+            kind: .PageImage { page_id: 7, image: image_bytes(0x5a) },
+        },
+    ]
+    for record in records {
+        assert expect_round_trip(record)
+        let .Ok(encoded) = storage.wal_codec.encode(record.clone()) else { assert false }
+        assert all_prefixes_need_more(encoded)
+    }
+}
+
+test "decode consumes one concatenated record at a time" {
+    let first = storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn: 9, transaction_id: 10, kind: .Commit,
+    })
+    let second = storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn: 11, transaction_id: 12, kind: .Abort,
+    })
+    let .Ok(first_bytes) = first else { assert false }
+    let .Ok(second_bytes) = second else { assert false }
+    let joined = join(first_bytes, second_bytes)
+
+    assert match storage.wal_codec.decode_one(joined) {
+        .Ok(.Record { consumed, record }) => consumed == first_bytes.len() && record.lsn == 9
+        _ => false,
+    }
+    assert match storage.wal_codec.decode_one(joined[first_bytes.len()..]) {
+        .Ok(.Record { consumed, record }) => consumed == second_bytes.len() && record.lsn == 11
+        _ => false,
+    }
+}
+
+test "rejects malformed length, header length, version, kind, and magic" {
+    let .Ok(encoded) = storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn: 1, transaction_id: 2, kind: .Commit,
+    }) else { assert false }
+    let short = replace_u32_be(encoded, 8, 31)
+    let huge = replace_u32_be(encoded, 8, 0xffff_ffff)
+    let bad_header = replace_u16_be(encoded, 6, 27)
+    let bad_version = replace_u8(encoded, 4, 2)
+    let bad_kind = replace_u8(encoded, 5, 9)
+    let bad_magic = replace_u8(encoded, 0, 'X')
+
+    assert match storage.wal_codec.decode_one(short) {
+        .Err(.InvalidRecordLength { declared: 31, expected: 32 }) => true
+        _ => false,
+    }
+    assert match storage.wal_codec.decode_one(huge) {
+        .Err(.InvalidRecordLength { declared: 0xffff_ffff, expected: 32 }) => true
+        _ => false,
+    }
+    assert match storage.wal_codec.decode_one(bad_header) {
+        .Err(.InvalidHeaderLength { declared: 27 }) => true
+        _ => false,
+    }
+    assert match storage.wal_codec.decode_one(bad_version) {
+        .Err(.UnsupportedVersion { version: 2 }) => true
+        _ => false,
+    }
+    assert match storage.wal_codec.decode_one(bad_kind) {
+        .Err(.UnsupportedKind { kind: 9 }) => true
+        _ => false,
+    }
+    assert match storage.wal_codec.decode_one(bad_magic) {
+        .Err(.InvalidMagic { offset: 0 }) => true
+        _ => false,
+    }
+}
+
+test "rejects zero sequence and transaction IDs and checksum corruption" {
+    let .Ok(encoded) = storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn: 1, transaction_id: 2, kind: .Commit,
+    }) else { assert false }
+    let zero_lsn = replace_u64_be(encoded, 12, 0)
+    let zero_txid = replace_u64_be(encoded, 20, 0)
+    let corrupted_checksum = replace_u32_be(encoded, 28, 0)
+    let .Ok(page) = storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn: 3,
+        transaction_id: 4,
+        kind: .PageImage { page_id: 5, image: image_bytes(0x33) },
+    }) else { assert false }
+    let corrupted_image = replace_u8(page, 36, 0x34)
+
+    assert match storage.wal_codec.decode_one(zero_lsn) {
+        .Err(.ZeroLsn) => true
+        _ => false,
+    }
+    assert match storage.wal_codec.decode_one(zero_txid) {
+        .Err(.ZeroTransactionId) => true
+        _ => false,
+    }
+    assert match storage.wal_codec.decode_one(corrupted_checksum) {
+        .Err(.ChecksumMismatch { .. }) => true
+        _ => false,
+    }
+    assert match storage.wal_codec.decode_one(corrupted_image) {
+        .Err(.ChecksumMismatch { .. }) => true
+        _ => false,
+    }
+    assert storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn: 0, transaction_id: 1, kind: .Commit,
+    }).is_err()
+    assert storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn: 1, transaction_id: 0, kind: .Abort,
+    }).is_err()
+}
+
+test "rejects impossible partial fields, zero LSN, and checksum prefixes" {
+    let .Ok(encoded) = storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn: 1, transaction_id: 2, kind: .Commit,
+    }) else { assert false }
+    let bad_header_prefix = replace_u8(encoded, 6, 1)
+    let bad_length_prefix = replace_u8(encoded, 8, 1)
+    let zero_lsn = replace_u64_be(encoded, 12, 0)
+    let bad_checksum_prefix = replace_u8(encoded, 28, 0)
+
+    assert match storage.wal_codec.decode_one(bad_header_prefix[..7]) {
+        .Err(.InvalidHeaderLengthPrefix { offset: 6, found: 1, expected: 0 }) => true
+        _ => false,
+    }
+    assert match storage.wal_codec.decode_one(bad_header_prefix[..8]) {
+        .Err(.InvalidHeaderLength { declared: 284 }) => true
+        _ => false,
+    }
+    assert match storage.wal_codec.decode_one(bad_header_prefix) {
+        .Err(.InvalidHeaderLength { declared: 284 }) => true
+        _ => false,
+    }
+    assert match storage.wal_codec.decode_one(bad_length_prefix[..9]) {
+        .Err(.InvalidRecordLengthPrefix { offset: 8, found: 1, expected: 0 }) => true
+        _ => false,
+    }
+    assert match storage.wal_codec.decode_one(zero_lsn[..20]) {
+        .Err(.ZeroLsn) => true
+        _ => false,
+    }
+    assert match storage.wal_codec.decode_one(bad_checksum_prefix[..29]) {
+        .Err(.ChecksumPrefixMismatch { offset: 28, found: 0, expected: 0x89 }) => true
+        _ => false,
+    }
+}
+
+test "NeedMore minimum advances to the next validation boundary" {
+    let .Ok(commit) = storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn: 1, transaction_id: 2, kind: .Commit,
+    }) else { assert false }
+    assert need_more_is(commit[..0], 4)
+    assert need_more_is(commit[..4], 5)
+    assert need_more_is(commit[..5], 6)
+    assert need_more_is(commit[..6], 7)
+    assert need_more_is(commit[..7], 8)
+    assert need_more_is(commit[..8], 9)
+    assert need_more_is(commit[..9], 10)
+    assert need_more_is(commit[..10], 11)
+    assert need_more_is(commit[..11], 12)
+    assert need_more_is(commit[..12], 20)
+    assert need_more_is(commit[..19], 20)
+    assert need_more_is(commit[..20], 28)
+    assert need_more_is(commit[..27], 28)
+    assert need_more_is(commit[..28], 29)
+    assert need_more_is(commit[..29], 30)
+    assert need_more_is(commit[..30], 31)
+    assert need_more_is(commit[..31], 32)
+
+    let .Ok(page) = storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn: 1,
+        transaction_id: 2,
+        kind: .PageImage { page_id: 3, image: image_bytes(0xa5) },
+    }) else { assert false }
+    assert need_more_is(page[..28], 4_132)
+    assert need_more_is(page[..4_132], 4_133)
+    assert need_more_is(page[..4_133], 4_134)
+    assert need_more_is(page[..4_135], 4_136)
+}
+
+test "rejects a page image with any length other than 4096" {
+    let short = Vec.filled<u8>(4_095, 0)
+    let long = Vec.filled<u8>(4_097, 0)
+    assert match storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn: 1,
+        transaction_id: 2,
+        kind: .PageImage { page_id: 3, image: short },
+    }) {
+        .Err(.InvalidPageImageLength { length: 4_095 }) => true
+        _ => false,
+    }
+    assert match storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn: 1,
+        transaction_id: 2,
+        kind: .PageImage { page_id: 3, image: long },
+    }) {
+        .Err(.InvalidPageImageLength { length: 4_097 }) => true
+        _ => false,
+    }
+}
+
+test "round trips maximum unsigned IDs and page identity" {
+    let .Ok(encoded) = storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn: u64.MAX,
+        transaction_id: u64.MAX,
+        kind: .PageImage { page_id: u64.MAX, image: image_bytes(0) },
+    }) else { assert false }
+    assert match storage.wal_codec.decode_one(encoded) {
+        .Ok(.Record { record, consumed }) => match record.kind {
+            .PageImage { page_id, image } =>
+                consumed == encoded.len()
+                    && record.lsn == u64.MAX
+                    && record.transaction_id == u64.MAX
+                    && page_id == u64.MAX
+                    && image.len() == storage.wal_codec.PAGE_IMAGE_BYTES,
+            _ => false,
+        },
+        _ => false,
+    }
+}
