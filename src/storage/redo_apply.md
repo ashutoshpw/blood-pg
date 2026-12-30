@@ -25,12 +25,13 @@ storage.redo_apply.recover(
 ```
 
 `PreparedRepair` contains a 65,536-byte image, the certified WAL end, the
-published slot count and the number of occupied pages repaired. The image is
-available as an immutable slice through `PreparedRepair.data_image()`. Only
-`prepare` can construct the type; callers cannot supply or replace image bytes.
-It performs no file operation and returns no completion receipt. `recover`
-returns `Recovery` only after all image bytes are written and `File.sync`
-succeeds.
+published slot count and the number of occupied pages repaired. All four
+fields are `priv`; callers read them through immutable accessors
+`PreparedRepair.data_image()`, `certified_end()`, `published_slot_count()` and
+`repaired_page_count()`. Only code in `storage.redo_apply` can construct the
+type, so callers cannot supply an image or change validated metadata. It
+performs no file operation and returns no completion receipt. `recover` returns
+`Recovery` only after all image bytes are written and `File.sync` succeeds.
 
 The caller supplies control and WAL bytes read from the stable contents after
 reopening those files. The derived data file must have exactly 65,536 bytes of
@@ -70,6 +71,16 @@ LSN to exclude the aborted and unpublished tail images and checks every unused
 page byte is zero. It also checks malformed control/WAL prefixes and invalid
 required page images fail preparation. Applied recovery decodes the resulting
 catalog and heap and checks the recovered row.
+
+Compiler-boundary probes ran in disposable copies of the repository, with
+probe code added only to `storage.redo_apply_tests`. A struct-literal forgery
+was rejected with `privacy_violation`. Writes to each metadata field and the
+image field were rejected with `sealed_field_write`; writes through the
+returned image slice were rejected with `cannot_mutate_immutable_borrow` (an
+assignment directly to the accessor call was rejected with `invalid_place`).
+An initial probe with omitted visibility compiled, confirming Blood's default
+package access; the fields use explicit `priv` as a result. The temporary
+copies were removed and no negative probe source is retained in the repository.
 
 The tests cover short writes, zero progress, EIO, ENOSPC, partial failed-sync
 persistence, complete persistence reported as failed, repeated crash/reopen

@@ -32,16 +32,30 @@ pub enum Error {
 @derive(Eq)
 pub struct PreparedRepair {
     /// Canonical full 65,536-byte image built only from the validated prefix.
-    data_image: Vec<u8>
-    pub certified_end: u64
-    pub published_slot_count: u64
-    pub repaired_page_count: u64
+    priv data_image: Vec<u8>
+    priv certified_end: u64
+    priv published_slot_count: u64
+    priv repaired_page_count: u64
 }
 
-/// Read the immutable bytes built by `prepare` without exposing a constructor
-/// or mutable image input to future recovery callers.
+/// Read the immutable bytes built by `prepare`.
 pub fn PreparedRepair.data_image(repair: PreparedRepair) -> [u8] {
     repair.data_image.view_of()
+}
+
+/// Return the certified boundary without exposing mutable repair metadata.
+pub fn PreparedRepair.certified_end(repair: PreparedRepair) -> u64 {
+    repair.certified_end
+}
+
+/// Return the number of published control slots validated by `prepare`.
+pub fn PreparedRepair.published_slot_count(repair: PreparedRepair) -> u64 {
+    repair.published_slot_count
+}
+
+/// Return the number of occupied pages present in the prepared image.
+pub fn PreparedRepair.repaired_page_count(repair: PreparedRepair) -> u64 {
+    repair.repaired_page_count
 }
 
 @derive(Eq)

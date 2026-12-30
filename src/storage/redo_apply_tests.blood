@@ -242,9 +242,9 @@ test "prepare image exactly matches applied recovery" {
         assert false
     }
     assert prepared.data_image().len() == storage.redo_apply.DATA_FILE_BYTES
-    assert prepared.certified_end == fixture.certified_end
-    assert prepared.published_slot_count == 3
-    assert prepared.repaired_page_count == 2
+    assert prepared.certified_end() == fixture.certified_end
+    assert prepared.published_slot_count() == 3
+    assert prepared.repaired_page_count() == 2
     assert std.bytes.eq(prepared.data_image(), fixture.expected)
     assert std.bytes.eq(volatile_bytes(data), before_volatile)
     assert std.bytes.eq(stable_bytes(data), before_stable)
@@ -256,9 +256,9 @@ test "prepare image exactly matches applied recovery" {
         [],
         .Complete,
     ) else { assert false }
-    assert recovery.certified_end == prepared.certified_end
-    assert recovery.published_slot_count == prepared.published_slot_count
-    assert recovery.repaired_page_count == prepared.repaired_page_count
+    assert recovery.certified_end == prepared.certified_end()
+    assert recovery.published_slot_count == prepared.published_slot_count()
+    assert recovery.repaired_page_count == prepared.repaired_page_count()
     assert data.power_loss_reopen().is_ok()
     assert std.bytes.eq(stable_bytes(data), prepared.data_image())
 }
