@@ -1,0 +1,305 @@
+namespace int4_probe.linux_socket
+
+const MAX_INPUT_BYTES: u64 = 8192
+const MAX_OUTPUT_BYTES: u64 = 1_048_576
+
+@derive(Show)
+pub enum Error {
+    WrongArgumentCount { count: u64 }
+    UnknownMode { mode: str }
+    RelativeRoot
+    FreshRootNotEmpty { entries: u64 }
+    UnexpectedEof
+    InputLimit
+    TrailingInput
+    InvalidProgress { consumed: u64, available: u64 }
+    OutputTooLarge { maximum: u64 }
+}
+
+fn join(root: str, leaf: str) -> str {
+    std.path.join(root, leaf)
+}
+
+fn validate_root(root: str) -> () needs { std.sys.Fs } fails {
+    Error,
+    std.sys.IoError,
+    storage.linux_files.Error,
+} {
+    if !root.starts_with("/") { fail .RelativeRoot }
+    storage.linux_files.validate_directory(root)?
+}
+
+fn send_bounded(
+    fd: std.os.Fd,
+    bytes: [u8],
+    sent: u64,
+) -> u64 needs { std.os.Libc } fails { std.os.Errno, Error } {
+    if bytes.len() > MAX_OUTPUT_BYTES - sent {
+        fail .OutputTooLarge { maximum: MAX_OUTPUT_BYTES }
+    }
+    std.os.send_all(fd, bytes)?
+    sent + bytes.len()
+}
+
+fn serve(
+    fd: std.os.Fd,
+    mut engine: bloodpg.session.TransactionEngine,
+    database: str,
+    lock_fd: std.os.Fd,
+    control_fd: std.os.Fd,
+    wal_fd: std.os.Fd,
+    data_fd: std.os.Fd,
+) needs { std.os.Libc, std.sys.Fs } fails {
+    std.os.Errno,
+    std.Malformed,
+    std.sys.IoError,
+    bloodpg.session.TestStartupError,
+    bloodpg.session.TransactionError,
+    storage.linux_files.Error,
+    storage.int4_delta.Error,
+    storage.linux_publish.PublishError,
+    int4_probe.linux.Error,
+    Error,
+} {
+    let input = std.bytes.Bytes.new()
+    let stage: bloodpg.session.TestStartupStage = .Initial
+    let startup_complete = false
+    let input_budget = MAX_INPUT_BYTES
+    let sent = 0u64
+
+    loop {
+        if !startup_complete {
+            match bloodpg.session.test_startup_step(
+                input.view_of(),
+                b"synthetic-user",
+                true,
+                stage,
+            )? {
+                .NeedMore { minimum } => {
+                    if minimum > input_budget + input.len() { fail .InputLimit }
+                },
+                .SslRefused { consumed, bytes } => {
+                    sent = send_bounded(fd, bytes, sent)?
+                    input.consume(consumed)
+                    stage = .AfterSslRefusal
+                    continue
+                },
+                .StartupComplete { consumed, bytes } => {
+                    sent = send_bounded(fd, bytes, sent)?
+                    input.consume(consumed)
+                    startup_complete = true
+                    continue
+                },
+            }
+        } else {
+            match bloodpg.session.step_transaction(engine.clone(), input.view_of()) {
+                .NeedMore { minimum, .. } => {
+                    if minimum > input_budget + input.len() { fail .InputLimit }
+                },
+                .Terminate { consumed, .. } => {
+                    if consumed != input.len() { fail Error.TrailingInput }
+                    return
+                },
+                .Rejected { error, .. } => fail error,
+                .Reply { consumed, bytes, engine: proposed } => {
+                    if consumed == 0 || consumed > input.len() {
+                        fail Error.InvalidProgress { consumed, available: input.len() }
+                    }
+                    if bytes.len() > MAX_OUTPUT_BYTES - sent {
+                        fail Error.OutputTooLarge { maximum: MAX_OUTPUT_BYTES }
+                    }
+
+                    let snapshot = bloodpg.session.committed_snapshot(proposed.clone())?
+                    let files = storage.linux_files.read_reopen_locked(
+                        database,
+                        lock_fd,
+                        control_fd,
+                        wal_fd,
+                        data_fd,
+                    )?
+                    match storage.int4_delta.build(
+                        files.control,
+                        files.wal,
+                        snapshot.catalog,
+                        snapshot.heaps,
+                    )? {
+                        .Unchanged => (),
+                        .Changed { transaction_id, terminal_lsn, wal_end, transaction_bytes, .. } => {
+                            let outcome = storage.linux_publish.publish(
+                                control_fd,
+                                wal_fd,
+                                transaction_bytes,
+                            )?
+                            int4_probe.linux.require_receipt(
+                                transaction_id,
+                                terminal_lsn,
+                                wal_end,
+                                outcome,
+                            )?
+                        },
+                    }
+
+                    engine = proposed
+                    input.consume(consumed)
+                    sent = send_bounded(fd, bytes, sent)?
+                    continue
+                },
+            }
+        }
+
+        if input_budget == 0 { fail .InputLimit }
+        let count = input.read_from_fd_upto(fd, input_budget)?
+        if count == 0 { fail .UnexpectedEof }
+        input_budget -= count
+    }
+}
+
+fn run(
+    fd: std.os.Fd,
+    root: str,
+    is_fresh: bool,
+) needs { std.os.Libc, std.sys.Fs } fails {
+    std.os.Errno,
+    std.Malformed,
+    std.sys.IoError,
+    storage.linux_files.Error,
+    storage.redo_apply.Error,
+    storage.linux_repair.Error,
+    storage.linux_publish.PublishError,
+    storage.int4_delta.Error,
+    bloodpg.session.TransactionError,
+    bloodpg.session.TestStartupError,
+    int4_probe.linux.Error,
+    bloodpg.session.transaction_state.RestoreError,
+    Error,
+} {
+    validate_root(root)?
+    let database = join(root, storage.linux_files.DATABASE_DIR_NAME)
+    if is_fresh {
+        let entries = std.sys.Fs.list(root)?
+        if !entries.is_empty() {
+            fail Error.FreshRootNotEmpty { entries: entries.len() }
+        }
+        std.sys.Fs.create_dir_mode_os(
+            std.path.OsPath.from_str(database),
+            storage.linux_files.DIRECTORY_MODE.to_u32(),
+        )?
+        storage.linux_files.sync_directory(root)?
+    } else {
+        storage.linux_files.validate_directory(database)?
+    }
+
+    let lock_path = join(database, storage.linux_files.LOCK_FILE_NAME)
+    let lock_fd = if is_fresh {
+        std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(lock_path),
+            .ReadWriteCreateNew,
+            storage.linux_files.FILE_MODE.to_u32(),
+        )?
+    } else {
+        std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(lock_path),
+            .ReadWriteNoFollow,
+            0,
+        )?
+    }
+    defer std.sys.Fs.close(move lock_fd)?
+    storage.linux_files.validate_lock_fd(lock_fd)?
+    std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)?
+
+    let control_path = join(database, storage.linux_files.CONTROL_FILE_NAME)
+    let control_fd = if is_fresh {
+        std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(control_path),
+            .ReadWriteCreateNew,
+            storage.linux_files.FILE_MODE.to_u32(),
+        )?
+    } else {
+        std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(control_path),
+            .ReadWriteNoFollow,
+            0,
+        )?
+    }
+    defer std.sys.Fs.close(move control_fd)?
+
+    let wal_path = join(database, storage.linux_files.WAL_FILE_NAME)
+    let wal_fd = if is_fresh {
+        std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(wal_path),
+            .ReadWriteCreateNew,
+            storage.linux_files.FILE_MODE.to_u32(),
+        )?
+    } else {
+        std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(wal_path),
+            .ReadWriteNoFollow,
+            0,
+        )?
+    }
+    defer std.sys.Fs.close(move wal_fd)?
+
+    let data_path = join(database, storage.linux_files.DATA_FILE_NAME)
+    let data_fd = if is_fresh {
+        std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(data_path),
+            .ReadWriteCreateNew,
+            storage.linux_files.FILE_MODE.to_u32(),
+        )?
+    } else {
+        std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(data_path),
+            .ReadWriteNoFollow,
+            0,
+        )?
+    }
+    defer std.sys.Fs.close(move data_fd)?
+
+    if is_fresh {
+        storage.linux_files.initialize_fresh_locked(
+            database,
+            lock_fd,
+            control_fd,
+            wal_fd,
+            data_fd,
+        )?
+    }
+    let engine = int4_probe.linux.admit(database, lock_fd, control_fd, wal_fd, data_fd)?
+    serve(fd, mut engine, database, lock_fd, control_fd, wal_fd, data_fd)?
+}
+
+// Test-only entry: fd 0 must be one already-connected private Unix socket.
+pub fn main() needs { std.os.Libc } fails {
+    std.os.Errno,
+    std.Malformed,
+    std.sys.IoError,
+    storage.linux_files.Error,
+    storage.redo_apply.Error,
+    storage.linux_repair.Error,
+    storage.linux_publish.PublishError,
+    storage.int4_delta.Error,
+    bloodpg.session.TransactionError,
+    bloodpg.session.TestStartupError,
+    int4_probe.linux.Error,
+    bloodpg.session.transaction_state.RestoreError,
+    Error,
+} {
+    provide { std.sys.Host } {
+        let arguments = std.os.args()
+        if arguments.len() != 2 {
+            fail Error.WrongArgumentCount { count: arguments.len() }
+        }
+        let mode = arguments[0].clone()
+        let root = arguments[1].clone()
+        let is_fresh = if mode == "fresh" {
+            true
+        } else if mode == "reopen" {
+            false
+        } else {
+            fail Error.UnknownMode { mode }
+        }
+        let fd = std.os.from_raw(0)
+        defer std.os.close_quiet(fd)
+        run(fd, root, is_fresh)?
+    }
+}
