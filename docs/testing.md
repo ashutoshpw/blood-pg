@@ -269,3 +269,21 @@ permission to trace newly launched test children. Run separately with
 `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 python3 tests/linux_io_errors/check.py`.
 Inspect the printed private evidence directory. Keep failed database roots
 quarantined. Never reopen them to try to clear an I/O failure.
+
+## Linux recovery with corrupt files or a full WAL
+
+On Linux, `scripts/check` reuses the unmodified Linux probe for both
+controllers. Each guide includes a standalone command. Keep failed private
+workspaces for diagnosis.
+
+* [Corruption](../tests/linux_corruption/README.md) runs three checks on
+  the failure diagnostic and five damaged database cases. Each damaged
+  copy gets one reopen attempt. Two separate recoverable cases verify
+  the earlier commit by SQL twice, including when a later transaction's
+  WAL bytes exist without a published control slot.
+* [Capacity](../tests/linux_capacity/README.md) fills the WAL until one
+  more changed row cannot fit. Only a normal exit of 1, empty stdout and
+  the exact expected diagnostic allow the controller to proceed to the
+  file comparisons and clean SQL reopen. An unexpected I/O failure or
+  signal ends the run. The buffered probe cannot show whether it evaluated
+  the trailing SELECT in the failed process.

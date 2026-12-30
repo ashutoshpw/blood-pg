@@ -29,6 +29,9 @@ if [[ $(uname -s) == Linux ]]; then
   "$blood" build int4_probe.linux.main -o "$tmp/linux-probe"
   python3 tests/process_ledger/check_linux.py "$tmp/linux-probe"
   python3 tests/linux_history/check.py "$tmp/linux-probe"
+  python3 -m unittest discover -s tests/linux_corruption
+  python3 tests/linux_corruption/check.py "$tmp/linux-probe"
+  python3 tests/linux_capacity/check.py "$tmp/linux-probe"
   python3 -m unittest discover -s tests/linux_interrupt
   BLOOD="$blood" python3 tests/linux_interrupt/build.py "$tmp/interrupt-probe"
   python3 tests/linux_interrupt/check.py "$tmp/interrupt-probe"

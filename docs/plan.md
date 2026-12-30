@@ -373,3 +373,25 @@ listed merge.
 
 M3 remains open for capacity and corruption checks. None of these runs
 demonstrates power-loss durability.
+
+### M3 Linux corruption and WAL capacity
+
+On 2026-12-30 with pinned Blood 0.0.26 on Linux, the focused
+[recovery and capacity checks](testing.md#linux-recovery-with-corrupt-files-or-a-full-wal)
+passed on their respective merged trees. Both now run in `scripts/check`.
+
+* [#79](https://github.com/ashutoshpw/blood-pg/pull/79) at `482ee4f`
+  merged as `a81532a`. Five corrupt inputs failed without changing file
+  bytes or identities. Two positive controls retained the acknowledged
+  state across two SQL reopens each. The extra row was visible on the
+  published source and absent from the copy with only the WAL suffix.
+* [#81](https://github.com/ashutoshpw/blood-pg/pull/81) at `a7a902d`
+  merged as `16d6228`. CREATE, INSERT and 248 changed updates used
+  250 of 251 slots and 1,046,136 of 1,048,576 WAL bytes. The next update
+  needed 4,168 bytes with 2,440 left. Rejection preserved the files and a
+  fresh process read amount 248. The diagnostic names the error module.
+  The specific capacity error is inferred from the source and byte counts.
+
+M3 remains open. Next compare actual seeded transaction responses with
+PostgreSQL 18.6 and test interactive acknowledgments before disconnect
+and restart. These process tests keep the kernel running throughout.

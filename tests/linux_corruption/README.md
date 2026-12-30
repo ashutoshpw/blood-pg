@@ -52,15 +52,14 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
   -s tests/linux_corruption -v
 ```
 
-The requested uncached shared check remains:
+Run the full suite without cached verdicts from the repository root:
 
 ```sh
 BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check
 ```
 
-The shared script does not invoke this new directory yet because its integration
-is outside the assigned path. Run the focused controller separately as shown
-above.
+On Linux, the shared script runs the unit controls and this controller
+using the same unmodified probe as the WAL capacity check.
 
 ## Evidence and limits
 
