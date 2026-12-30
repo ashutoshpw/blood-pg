@@ -1,0 +1,60 @@
+namespace bloodpg.session
+
+pub enum Step {
+    NeedMore { minimum: u64 }
+    Reply { consumed: u64, bytes: Vec<u8> }
+    Terminate { consumed: u64 }
+}
+
+pub enum SessionError {
+    Protocol { error: bloodpg.wire.FrontendDecodeError }
+    Unsupported { position: u64 }
+    InvalidDiagnostic
+    Encoding { error: bloodpg.wire.EncodeError }
+}
+
+fn respond(query: str) -> Vec<u8> fails { SessionError } {
+    let output = std.bytes.Bytes.new()
+    match sql.parse_int4_select(query) {
+        .Ok(parsed) => {
+            let name = std.bytes.of_str(parsed.descriptor.name)
+            match bloodpg.wire.encode_int4_row_description(name) {
+                .Ok(frame) => output.push_bytes(frame),
+                .Err(error) => fail .Encoding { error },
+            }
+            output.push_bytes(bloodpg.wire.encode_int4_data_row(parsed.value))
+            output.push_bytes(bloodpg.wire.encode_single_row_select_complete())
+        },
+        .Err(error) => {
+            if error.kind is .Unsupported {
+                fail .Unsupported { position: error.position }
+            }
+            let .Some(diagnostic) = error.diagnostic else { fail .InvalidDiagnostic }
+            if diagnostic.sqlstate != "42601" { fail .InvalidDiagnostic }
+            // The decoder bounds the query length well below u32::MAX.
+            let syntax = bloodpg.wire.SyntaxError {
+                message: std.bytes.of_str(diagnostic.message),
+                position: .Some(diagnostic.position.to_u32()),
+            }
+            match bloodpg.wire.encode_syntax_error(syntax) {
+                .Ok(frame) => output.push_bytes(frame),
+                .Err(error) => fail .Encoding { error },
+            }
+        },
+    }
+    output.push_bytes(bloodpg.wire.encode_ready_for_query(.Idle))
+    output.into_vec()
+}
+
+/// One post-startup frame in the idle UTF-8 subset. Retain the full buffer
+/// on NeedMore. Stop on Terminate or failure. Syntax errors are normal replies.
+pub fn step(input: [u8]) -> Step fails { SessionError, std.Malformed } {
+    match bloodpg.wire.decode_frontend(input) {
+        .NeedMore { minimum } => .NeedMore { minimum },
+        .Error { error } => fail .Protocol { error },
+        .Message { consumed, message } => match message {
+            .Query { query } => .Reply { consumed, bytes: respond(query.to_str()?)? },
+            .Terminate => .Terminate { consumed },
+        },
+    }
+}

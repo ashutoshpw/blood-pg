@@ -1,0 +1,27 @@
+namespace bloodpg.session_tests
+
+test "a partial query consumes nothing until its final byte" {
+    let query: [u8; 14] = b"Q\x00\x00\x00\x0dSELECT 1\x00"
+    for split in 0..query.len() {
+        assert match bloodpg.session.step(query[..split])? {
+            .NeedMore { minimum } => minimum > split && minimum <= query.len(),
+            _ => false,
+        }
+    }
+}
+
+test "syntax reply leaves the next complete frame for the caller" {
+    let input = b"Q\x00\x00\x00\x0dSELECT -\x00Q\x00\x00\x00\x0dSELECT 1\x00X\x00\x00\x00\x04"
+    assert match bloodpg.session.step(input)? {
+        .Reply { consumed, bytes } => consumed == 14 && bytes[0] == 'E' && bytes[bytes.len() - 1] == 'I',
+        _ => false,
+    }
+    assert match bloodpg.session.step(input[14..])? {
+        .Reply { consumed, bytes } => consumed == 14 && bytes[0] == 'T' && bytes[bytes.len() - 1] == 'I',
+        _ => false,
+    }
+    assert match bloodpg.session.step(input[28..])? {
+        .Terminate { consumed } => consumed == 5,
+        _ => false,
+    }
+}

@@ -3,7 +3,6 @@ Package {
     entry: "int4_probe.main"
     caps: [.Stdio]
     deps: [
-        Dep { name: "sql", source: .Path { path: "../../src/sql" } }
-        Dep { name: "bloodpg.wire", source: .Path { path: "../../src/wire" } }
+        Dep { name: "bloodpg.session", source: .Path { path: "../../src/session" } }
     ]
 }

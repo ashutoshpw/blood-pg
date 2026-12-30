@@ -35,8 +35,10 @@ Model process death separately from power loss. Kill the real process before and
 
 Enumerate short schedules exhaustively, then seeded longer interleavings. Crash again during redo. Acknowledged durable transactions must survive every restart, aborted transactions must be absent, and a disconnected in-flight transaction may be wholly present or absent. Verify index/heap agreement, catalog integrity and repeatable recovery. Reject ambiguous corruption and fence writers after uncertain flush failure. A fake device cannot establish hardware durability. Require real filesystem restart and controlled power-loss evidence before operational claims.
 
-## M2 parser and encoder check
+## M2 post-startup replay
 
 Blood 0.0.26 requires local path dependencies to be workspace members and the compiler pin to live at the workspace root. Run `scripts/check` from the root to check and test all members, validate the oracle, build the test adapter in a temporary directory, compare its outputs and run the benchmark contract suite. Set `PG_BIN` as above for fresh reference captures. Hosted CI uses checked-in fixtures.
 
-The adapter accepts at most 4,096 bytes of synthetic SQL on standard input. For successful queries it writes the complete text response for an idle session. For unsupported inputs and syntax errors it emits local test markers. No marker is a wire error. The probe does not test server state, a listener, or the generation of error messages. Its source is original BloodPG code using the existing SQL and wire packages.
+The original BloodPG adapter reads at most 4,096 bytes of synthetic protocol 3.0 frames from stdin. It assumes UTF-8 and an idle session after startup. It requires a final Terminate without trailing input. Invalid frames, invalid UTF-8, incomplete input and unsupported SQL fail locally. Only incomplete unary signs produce recoverable SQL errors. The test checks these failure boundaries separately.
+
+Compare the complete output stream byte for byte with the nine PostgreSQL 18.6 cases. For each ErrorResponse only, require the captured S/V/C/M/P/F/L/R layout and remove PostgreSQL's C file, line and routine (F/L/R) from the expected bytes, recomputing the length. Those fields describe PostgreSQL's scanner implementation. Keep the original captures unchanged. All severities, SQLSTATE, messages, positions, ReadyForQuery bytes and successful responses remain exact. This checks sequential dispatch and recovery within one process. It does not exercise startup, transport, transaction state or driver behavior.

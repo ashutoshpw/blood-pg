@@ -2,6 +2,8 @@
 
 At M1, only the protocol 3.0 startup decoder (12/12 package tests) and signed int4 SELECT parser and descriptor (6/6 shared package tests) have L1 evidence. See [the recorded exclusions](plan.md#m1-integration-evidence). All other capabilities remain L0 (unsupported). L1 means isolated fixtures pass, L2 means differential server tests pass for a named subset, L3 means upstream suites and named clients pass with published exclusions, L4 adds sustained operations and failure testing for that scope. Record numerator, denominator, skips, versions and known deviations separately per row. No aggregate parity percentage.
 
+M2 adds L1 [post-startup replay](testing.md#m2-post-startup-replay) for 9/9 signed int4 and incomplete-sign cases with two source-location exclusions (one per error). No server gate has passed.
+
 ## Planned server checks
 
 Every server check below is pending at M1. The live oracle records PostgreSQL 18.6 responses only. BloodPG can decode an SSLRequest in isolation. It has no listener to refuse SSL, execute queries or send responses to a client.
