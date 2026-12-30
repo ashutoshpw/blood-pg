@@ -8,6 +8,10 @@ the transaction use the staged set. `COMMIT` publishes it; `ROLLBACK` drops it. 
 error in a transaction switches the session to failed state until `ROLLBACK` or `COMMIT`
 (which returns the PostgreSQL `ROLLBACK` tag) clears it.
 
+Consumed Query text that is not valid UTF-8 also marks an active transaction failed before
+returning a typed rejection. `COMMIT` and `ROLLBACK` while idle are typed rejections because
+PostgreSQL emits a `WARNING` with those command tags, and this slice does not encode that notice.
+
 The engine dispatches on the typed parsed statement. It does not match SQL strings or fixture
 IDs. Relation and column names come from parsed identifiers and catalog descriptors. Int4
 values come from parsed literals. Insert column order and select projection order are mapped
@@ -61,14 +65,16 @@ Environment: Linux x86-64, Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`)
 private PostgreSQL 18.6 reference binaries at `/tmp/bpg-ref/pg/bin`.
 
 - `blood check` from `src/session` passed.
-- Uncached normal and release `blood test` from `src/session` each passed all 167 tests,
+- Uncached normal and release `blood test` from `src/session` each passed all 171 tests,
   including transaction rollback, changed identifiers and values, reversed insert/projection
-  columns, duplicate rows, aborted state, and unsupported SQL rejection.
+  columns, duplicate rows, all six system column names in both positions, idle COMMIT/ROLLBACK
+  rejection, failed COMMIT rollback, malformed-query abort, and unsupported SQL rejection.
 - The explicit transaction entry built successfully at `/tmp/bpg-transaction-candidate`.
 - `python3 tests/transaction/run_candidate.py /tmp/bpg-transaction-candidate` passed all 20
   actual response streams, reporting 496 input bytes and mapped relation OID 16384.
+- Runner guard checks rejected missing, extra, truncated, and failed-process output.
 - `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 PG_BIN=/tmp/bpg-ref/pg/bin scripts/check`
-  passed: 167 Blood tests, 44 oracle tests, 3 extended-query exchanges, 9 libpq simple cases,
+  passed: 171 Blood tests, 44 oracle tests, 3 extended-query exchanges, 9 libpq simple cases,
   3 libpq extended parameter cases, 12 live simple fixtures, all 20 live transaction queries,
   13 comparator tests, both existing socket/client replays, and 31 benchmark contract tests.
   The private PostgreSQL cluster was stopped and removed. No performance trial ran.
@@ -86,7 +92,9 @@ extended-query execution, parameter binding, or binary results. It supports the 
 one statement per Query subset: BEGIN/COMMIT/ROLLBACK, two-int4 CREATE TABLE, one-row INSERT,
 two-column or star SELECT FROM, int4 literal SELECT, single-column equality UPDATE, and
 single-column equality DELETE. A 15-relation catalog and the merged heap's page capacity bound
-storage. Unsupported operations return a typed failure rather than a PostgreSQL parity claim.
+storage. CREATE TABLE rejects `ctid`, `xmin`, `cmin`, `xmax`, `cmax`, and `tableoid` as user
+columns; `oid` remains valid. Idle COMMIT/ROLLBACK and unsupported operations return typed
+failures rather than a PostgreSQL parity claim.
 
 The behavioral target is the project's PostgreSQL 18.6 transaction capture and its unchanged
 offline parser/comparator. The transaction state machine and test adapter are original BloodPG
