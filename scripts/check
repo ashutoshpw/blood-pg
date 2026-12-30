@@ -14,6 +14,7 @@ done
 "$blood" check
 "$blood" test
 tests/oracle/check
+python3 -m unittest discover -s tests/transaction
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 "$blood" build int4_probe.main -o "$tmp/int4-probe"
