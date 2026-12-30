@@ -193,7 +193,7 @@ def main() -> None:
 
     if root.exists():
         fail(f"temporary workspace was not removed: {root}")
-    print("linux_publish preflight passed: simulator bytes and receipts, abort, stale suffix, rejected candidate, and read-only write error")
+    print("linux_publish preflight passed: descriptor identity rejection, simulator bytes and receipts, abort, stale suffix, rejected candidate, and read-only write error")
 
 
 if __name__ == "__main__":

@@ -6,6 +6,9 @@ pub const WAL_CAPACITY: u64 = storage.wal_publish.WAL_CAPACITY
 /// The operation whose failure must be reported to the caller for quarantine.
 @derive(Copy, Eq)
 pub enum Phase {
+    ControlStat,
+    WalStat,
+    DescriptorIdentity,
     ControlSize,
     ControlRead,
     WalSize,
@@ -17,6 +20,12 @@ pub enum Phase {
     ControlBodySync,
     MarkerWrite,
     MarkerSync,
+}
+
+@derive(Copy, Eq)
+pub enum DescriptorRole {
+    Control,
+    Wal,
 }
 
 /// Receipt fields taken only from the candidate validated by `wal_publish.prepare`.
@@ -37,6 +46,8 @@ pub enum Outcome {
 /// Any error requires the caller to fence and quarantine the current run.
 pub enum PublishError {
     Io { phase: Phase, error: std.sys.IoError },
+    FileIdentityUnavailable { phase: Phase, descriptor: DescriptorRole },
+    AliasedFileIdentity { phase: Phase },
     InvalidControlLength { phase: Phase, actual: u64 },
     WalTooLarge { phase: Phase, actual: u64, maximum: u64 },
     PreparationRejected { phase: Phase, error: storage.wal_publish.RejectError },
@@ -57,6 +68,35 @@ pub fn publish(
     wal_fd: std.os.Fd,
     transaction_bytes: [u8],
 ) -> Result<Outcome, PublishError> needs { std.sys.Fs } {
+    let control_stat_result = try { std.sys.Fs.stat_fd(control_fd)? }
+    let control_stat = match control_stat_result {
+        .Ok(stat) => stat,
+        .Err(error) => return .Err(.Io { phase: .ControlStat, error }),
+    }
+    let control_file_id = match control_stat.file_id() {
+        .Some(file_id) => file_id,
+        .None => return .Err(.FileIdentityUnavailable {
+            phase: .DescriptorIdentity,
+            descriptor: .Control,
+        }),
+    }
+
+    let wal_stat_result = try { std.sys.Fs.stat_fd(wal_fd)? }
+    let wal_stat = match wal_stat_result {
+        .Ok(stat) => stat,
+        .Err(error) => return .Err(.Io { phase: .WalStat, error }),
+    }
+    let wal_file_id = match wal_stat.file_id() {
+        .Some(file_id) => file_id,
+        .None => return .Err(.FileIdentityUnavailable {
+            phase: .DescriptorIdentity,
+            descriptor: .Wal,
+        }),
+    }
+    if control_file_id == wal_file_id {
+        return .Err(.AliasedFileIdentity { phase: .DescriptorIdentity })
+    }
+
     let control_size_result = try { std.sys.Fs.size(control_fd)? }
     let control_size = match control_size_result {
         .Ok(size) => size,

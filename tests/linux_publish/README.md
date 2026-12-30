@@ -20,17 +20,20 @@ longer complete but unpublished transaction as a stale WAL suffix. It then
 checks a shorter commit and a shorter abort. For each, the driver rejects a
 truncated candidate before mutation and compares exact final control and WAL
 bytes and receipt fields with `storage.wal_publish.Simulator`. The preserved
-tail remains beyond the certified WAL end. A third case opens the WAL
-read-only, verifies a real WAL-write failure phase, and compares bytes before
-and after. The Python controller independently checks file kinds, modes,
-lengths, publication markers and the certified end.
+tail remains beyond the certified WAL end. Before those cases, it proves that
+with a fresh `BPGCTL01` control image and certified end zero, passing the same
+descriptor twice and passing two opens of the same inode both return the typed
+alias error without changing either file. A third case opens the WAL read-only,
+verifies a real WAL-write failure phase, and compares bytes before and after.
+The Python controller independently checks file kinds, modes, lengths,
+publication markers and the certified end.
 
 The check establishes behavior for these calls on the current Linux host. It
-does not inject short writes, zero progress, sync failures, process crashes,
-power loss, corrupted metadata, lock conflicts, concurrent writers, directory
-sync, recovery, data repair or SQL integration. A successful `Stable` return
-is only the observed barrier event. The harness proves no production
-durability or crash-recovery property.
+does not inject short writes, zero progress, stat or sync failures, process
+crashes, power loss, corrupted metadata, lock conflicts, concurrent writers,
+directory sync, recovery, data repair or SQL integration. A successful
+`Stable` return is only the observed barrier event. The harness proves no
+production durability or crash-recovery property.
 
 The test driver and adapter are original BloodPG code. Their fixtures call the
 local WAL, page, heap and catalog encoders; no pgrust source, external fixture,

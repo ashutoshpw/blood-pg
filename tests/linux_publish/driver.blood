@@ -13,6 +13,11 @@ enum ProbeFailure {
     ReceiptMismatch
     SnapshotMismatch
     StaleSuffixNotPreserved
+    SameDescriptorAccepted
+    SameDescriptorWrongError
+    SameInodeAccepted
+    SameInodeWrongError
+    AliasedIdentityMutatedFiles
     WriteErrorAccepted
     WrongWriteErrorPhase
     WriteErrorMutatedFiles
@@ -113,6 +118,12 @@ fn initial_snapshot() -> storage.wal_publish.Snapshot {
     storage.wal_publish.Snapshot { wal: wal.into_vec(), control: base.control.clone() }
 }
 
+fn empty_snapshot() -> storage.wal_publish.Snapshot {
+    let .Ok(simulator) = storage.wal_publish.Simulator.new() else { assert false }
+    let .Ok(snapshot) = simulator.stable_snapshot() else { assert false }
+    snapshot
+}
+
 fn seed_files(
     control_path: str,
     wal_path: str,
@@ -192,6 +203,45 @@ fn receipt_end(outcome: storage.linux_publish.Outcome) -> u64 {
     match outcome {
         .Committed { receipt } => receipt.wal_end,
         .Aborted { receipt } => receipt.wal_end,
+    }
+}
+
+fn run_alias_case(
+    control_path: str,
+    wal_path: str,
+) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ProbeFailure } {
+    let empty = empty_snapshot()
+    seed_files(control_path, wal_path, clone_snapshot(empty))?
+
+    let control_fd = std.sys.Fs.open(control_path, .ReadWrite)?
+    defer std.sys.Fs.close(move control_fd)?
+    let wal_fd = std.sys.Fs.open(wal_path, .ReadWrite)?
+    defer std.sys.Fs.close(move wal_fd)?
+    let before = read_snapshot(control_fd, wal_fd)?
+    let candidate = create_transaction()
+
+    let same_descriptor_result = storage.linux_publish.publish(control_fd, control_fd, candidate)
+    let after_same_descriptor = read_snapshot(control_fd, wal_fd)?
+    if !same_snapshot(before, after_same_descriptor) {
+        fail_probe("same-descriptor rejection changed a file", .AliasedIdentityMutatedFiles)?
+    }
+    match same_descriptor_result {
+        .Err(.AliasedFileIdentity { phase: .DescriptorIdentity }) => (),
+        .Err(_) => fail_probe("same descriptor was rejected in the wrong phase", .SameDescriptorWrongError)?,
+        .Ok(_) => fail_probe("same descriptor was accepted", .SameDescriptorAccepted)?,
+    }
+
+    let same_inode_fd = std.sys.Fs.open(control_path, .ReadWrite)?
+    defer std.sys.Fs.close(move same_inode_fd)?
+    let same_inode_result = storage.linux_publish.publish(control_fd, same_inode_fd, candidate)
+    let after_same_inode = read_snapshot(control_fd, wal_fd)?
+    if !same_snapshot(before, after_same_inode) {
+        fail_probe("same-inode rejection changed a file", .AliasedIdentityMutatedFiles)?
+    }
+    match same_inode_result {
+        .Err(.AliasedFileIdentity { phase: .DescriptorIdentity }) => (),
+        .Err(_) => fail_probe("separate opens of one inode were rejected in the wrong phase", .SameInodeWrongError)?,
+        .Ok(_) => fail_probe("separate opens of one inode were accepted", .SameInodeAccepted)?,
     }
 }
 
@@ -286,6 +336,7 @@ pub fn main() fails { std.sys.IoError, ProbeFailure } {
         let lock_fd = std.sys.Fs.open(args[3], .ReadWrite)?
         defer std.sys.Fs.close(move lock_fd)?
         std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)?
+        run_alias_case(args[1], args[2])?
         run_case(scenario, args[1], args[2])?
         std.sys.Stdio.write_out("linux_publish ${scenario} passed\n")?
     }
