@@ -14,6 +14,12 @@ fn bytes_equal(left: [u8], right: [u8]) -> bool {
     std.bytes.cmp(left, right) == std.Ordering.Equal
 }
 
+fn byte_vec(input: [u8]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(input.len())
+    bytes.push_bytes(input)
+    bytes.into_vec()
+}
+
 test "decodes protocol 3.0 parameter vectors as raw bytes" {
     let packet = raw_packet(
         bloodpg.wire.PROTOCOL_3_0,
@@ -252,6 +258,185 @@ test "consumed length leaves a following frame to the caller" {
     joined.push_bytes(startup)
     assert match bloodpg.wire.decode(joined) {
         .Message { consumed, message: .SslRequest } => consumed == 8
+        _ => false,
+    }
+}
+
+test "encodes independent int4 text RowDescription vectors" {
+    let result = bloodpg.wire.encode_int4_row_description(b"?column?")
+    let expected: [u8; 34] =
+        b"\x54\x00\x00\x00\x21\x00\x01?column?\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00"
+    assert match result {
+        .Ok(actual) => bytes_equal(actual, expected)
+        _ => false,
+    }
+
+    let utf8_name = bloodpg.wire.encode_int4_row_description(b"\xc3\xa9")
+    let utf8_expected: [u8; 28] =
+        b"\x54\x00\x00\x00\x1b\x00\x01\xc3\xa9\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00"
+    assert match utf8_name {
+        .Ok(actual) => bytes_equal(actual, utf8_expected)
+        _ => false,
+    }
+}
+
+test "encodes the int4 minimum and maximum as text DataRows" {
+    let minimum = bloodpg.wire.encode_int4_data_row(-2_147_483_648)
+    let minimum_expected: [u8; 22] =
+        b"\x44\x00\x00\x00\x15\x00\x01\x00\x00\x00\x0b-2147483648"
+    assert bytes_equal(minimum, minimum_expected)
+
+    let maximum = bloodpg.wire.encode_int4_data_row(2_147_483_647)
+    let maximum_expected: [u8; 21] =
+        b"\x44\x00\x00\x00\x14\x00\x01\x00\x00\x00\x0a2147483647"
+    assert bytes_equal(maximum, maximum_expected)
+}
+
+test "encodes SELECT completion and each ReadyForQuery status" {
+    let complete = bloodpg.wire.encode_single_row_select_complete()
+    let complete_expected: [u8; 14] = b"\x43\x00\x00\x00\x0dSELECT 1\x00"
+    assert bytes_equal(complete, complete_expected)
+
+    assert bytes_equal(
+        bloodpg.wire.encode_ready_for_query(.Idle),
+        b"\x5a\x00\x00\x00\x05\x49",
+    )
+    assert bytes_equal(
+        bloodpg.wire.encode_ready_for_query(.InTransaction),
+        b"\x5a\x00\x00\x00\x05\x54",
+    )
+    assert bytes_equal(
+        bloodpg.wire.encode_ready_for_query(.Failed),
+        b"\x5a\x00\x00\x00\x05\x45",
+    )
+}
+
+test "encodes required structured syntax error fields and character positions" {
+    let syntax = bloodpg.wire.encode_syntax_error(bloodpg.wire.SyntaxError {
+        message: byte_vec(b"syntax error at end of input"),
+        position: .Some(9),
+    })
+    let syntax_expected: [u8; 60] =
+        b"\x45\x00\x00\x00\x3bSERROR\x00VERROR\x00C42601\x00Msyntax error at end of input\x00P9\x00\x00"
+    assert match syntax {
+        .Ok(actual) => bytes_equal(actual, syntax_expected)
+        _ => false,
+    }
+
+    let unicode = bloodpg.wire.encode_syntax_error(bloodpg.wire.SyntaxError {
+        message: byte_vec(b"expected \xc3\xa9"),
+        position: .Some(3),
+    })
+    let unicode_expected: [u8; 43] =
+        b"\x45\x00\x00\x00\x2aSERROR\x00VERROR\x00C42601\x00Mexpected \xc3\xa9\x00P3\x00\x00"
+    assert match unicode {
+        .Ok(actual) => bytes_equal(actual, unicode_expected)
+        _ => false,
+    }
+
+    let max_position = bloodpg.wire.encode_syntax_error(bloodpg.wire.SyntaxError {
+        message: byte_vec(b"x"),
+        position: .Some(4_294_967_295),
+    })
+    let max_position_expected: [u8; 42] =
+        b"\x45\x00\x00\x00\x29SERROR\x00VERROR\x00C42601\x00Mx\x00P4294967295\x00\x00"
+    assert match max_position {
+        .Ok(actual) => bytes_equal(actual, max_position_expected)
+        _ => false,
+    }
+
+    let without_position = bloodpg.wire.encode_syntax_error(bloodpg.wire.SyntaxError {
+        message: byte_vec(b"bad"),
+        position: .None,
+    })
+    assert match without_position {
+        .Ok(actual) => bytes_equal(actual, b"\x45\x00\x00\x00\x1fSERROR\x00VERROR\x00C42601\x00Mbad\x00\x00")
+        _ => false,
+    }
+}
+
+test "accepts maximum bounded response inputs and rejects invalid fields" {
+    let max_name = std.bytes.Bytes.with_capacity(bloodpg.wire.MAX_INT4_COLUMN_NAME_BYTES)
+    for _ in 0..bloodpg.wire.MAX_INT4_COLUMN_NAME_BYTES {
+        max_name.push_byte('x')
+    }
+    let max_name_result = bloodpg.wire.encode_int4_row_description(max_name)
+    assert match max_name_result {
+        .Ok(actual) => actual.len() == 89 && std.bytes.load_u32_be(actual, 1) == 88
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_int4_row_description(b"") {
+        .Err(.EmptyColumnName) => true
+        _ => false,
+    }
+
+    let too_long_name = std.bytes.Bytes.with_capacity(64)
+    for _ in 0..64 {
+        too_long_name.push_byte('x')
+    }
+    assert match bloodpg.wire.encode_int4_row_description(too_long_name) {
+        .Err(.ColumnNameTooLong { length }) => length == 64
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_int4_row_description(b"a\x00b") {
+        .Err(.ColumnNameContainsNul) => true
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_int4_row_description(b"\xc3\x28") {
+        .Err(.InvalidColumnNameUtf8) => true
+        _ => false,
+    }
+
+    let max_message = std.bytes.Bytes.with_capacity(bloodpg.wire.MAX_SYNTAX_ERROR_MESSAGE_BYTES)
+    for _ in 0..bloodpg.wire.MAX_SYNTAX_ERROR_MESSAGE_BYTES {
+        max_message.push_byte('x')
+    }
+    let max_message_result = bloodpg.wire.encode_syntax_error(bloodpg.wire.SyntaxError {
+        message: max_message.into_vec(),
+        position: .None,
+    })
+    assert match max_message_result {
+        .Ok(actual) => actual.len() == 1_053 && std.bytes.load_u32_be(actual, 1) == 1_052
+        _ => false,
+    }
+
+    let too_long_message = std.bytes.Bytes.with_capacity(1_025)
+    for _ in 0..1_025 {
+        too_long_message.push_byte('x')
+    }
+    assert match bloodpg.wire.encode_syntax_error(bloodpg.wire.SyntaxError {
+        message: too_long_message.into_vec(),
+        position: .None,
+    }) {
+        .Err(.SyntaxMessageTooLong { length }) => length == 1_025
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_syntax_error(bloodpg.wire.SyntaxError {
+        message: byte_vec(b""),
+        position: .None,
+    }) {
+        .Err(.EmptySyntaxMessage) => true
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_syntax_error(bloodpg.wire.SyntaxError {
+        message: byte_vec(b"a\x00b"),
+        position: .None,
+    }) {
+        .Err(.SyntaxMessageContainsNul) => true
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_syntax_error(bloodpg.wire.SyntaxError {
+        message: byte_vec(b"\xc3\x28"),
+        position: .None,
+    }) {
+        .Err(.InvalidSyntaxMessageUtf8) => true
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_syntax_error(bloodpg.wire.SyntaxError {
+        message: byte_vec(b"bad"),
+        position: .Some(0),
+    }) {
+        .Err(.ZeroErrorPosition) => true
         _ => false,
     }
 }
