@@ -21,18 +21,98 @@ private database root, and ran the existing `int4_probe.linux.main` probe. It
 returned all seven expected operation responses. The controller parsed the
 actual final `COMMIT` response as `CommandComplete(COMMIT)` followed by
 `ReadyForQuery(I)` through the existing independent process ledger before it
-sent SIGKILL to the direct QEMU child. That child exited with status `-9`.
+sent SIGKILL to the direct QEMU child. The probe had exited cleanly by then.
 
-The init script then replaced only the derived `data` file with 65,536 zero
-bytes and measured its SHA-256 as
+After the probe exited, the guest init script replaced only the derived `data`
+file with 65,536 zero bytes, ran guest-wide `sync`, and measured its SHA-256 as
 `de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31`.
+Only after that phase completed did the controller SIGKILL the direct QEMU
+child; it exited with status `-9`. The guest-wide `sync` can flush earlier
+filesystem writes, including the acknowledged transaction. This test therefore
+does not establish that the transaction survives an immediate stop after its
+acknowledgment. An immediate-stop schedule needs separate evidence.
+
 The controller booted a new guest with the same disk image. Its first separate
 reopen returned `items=(7,80)` and `created=(9,90)`, and changed the derived
 data image to
 `0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`.
 The second separate reopen returned both rows again and left the data image
-unchanged. The full raw-response ledger classified the acknowledged COMMIT as
+unchanged. Both data hashes matched the independent clean native reference
+below. The full raw-response ledger classified the acknowledged COMMIT as
 published after both reopens.
+
+## Clean native repair reference
+
+The expected repaired-data SHA-256 is
+`0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`. This
+reference uses the hash-pinned generic probe on a fresh private host directory:
+it runs the six setup operations and acknowledged COMMIT, replaces only the
+derived data file with zero bytes, then runs two separate recovery processes
+and checks their raw responses with the independent process ledger. It supplies
+a clean content reference for this fixed schedule, not a filesystem crash or
+durability claim.
+
+Run from the repository root after building `$scratch/probe-generic` as shown
+below:
+
+~~~bash
+PYTHONDONTWRITEBYTECODE=1 python3 - "$scratch/probe-generic" "$scratch/native-reference" <<'PY'
+from pathlib import Path
+import hashlib
+import sys
+
+sys.path.insert(0, "tests/process_ledger")
+import check_linux
+import ledger
+
+probe = Path(sys.argv[1]).resolve(strict=True)
+if hashlib.sha256(probe.read_bytes()).hexdigest() != (
+    "be181405b0e37adbcfa0d735e8b2468053732d6b209ebcc7a6cefe68bb602401"
+):
+    raise SystemExit("generic probe hash mismatch")
+root = Path(sys.argv[2]).resolve()
+root.mkdir(mode=0o700)
+seed = check_linux.run_child(
+    probe, "fresh", root, check_linux.QUERY_PREFIX + ("COMMIT",)
+)
+seed_replies = check_linux.split_at_ready(seed, 7, "native seed")
+data_path = root / "database" / "data"
+data_path.write_bytes(bytes(check_linux.DATA_BYTES))
+if data_path.read_bytes() != bytes(check_linux.DATA_BYTES):
+    raise SystemExit("failed to stage the zero data image")
+observations = []
+for number in (1, 2):
+    raw = check_linux.run_child(
+        probe, "reopen", root, check_linux.RECOVERY_QUERIES
+    )
+    replies = check_linux.split_at_ready(raw, 2, f"native reopen {number}")
+    observations.append(ledger.RecoveryObservation(replies[0], replies[1]))
+    digest = hashlib.sha256(data_path.read_bytes()).hexdigest()
+    print(f"reopen{number} data SHA-256 {digest}")
+    if digest != "0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce":
+        raise SystemExit("clean native repair reference mismatch")
+operations = tuple(
+    ledger.OperationResponse(name, reply)
+    for name, reply in zip(
+        (*check_linux.OPERATION_PREFIX, "commit"), seed_replies, strict=True
+    )
+)
+report = ledger.evaluate_process_run(
+    ledger.ProcessRun(ledger.Outcome.CLEAN, operations, tuple(observations))
+)
+if (
+    report.recovered_state is not ledger.RecoveryState.PUBLISHED
+    or not report.commit_acknowledged
+):
+    raise SystemExit(f"native process ledger mismatch: {report}")
+print(f"native process ledger: {report}")
+PY
+~~~
+
+Flipping only byte 65535 of the clean 65,536-byte reference image produces
+`e37eafd44176c1d18f558d2bef47d6a75b183faf0e71aa9835902414f5254f2c`. The
+focused negative control supplies this stable wrong digest for both recovery
+measurements and requires the validator to reject it.
 
 The probe reads stdin until EOF. A serial connection stays open between guest
 phases, so the guest init script reads the controller's known, bounded request
@@ -195,8 +275,17 @@ The controller extracts both packages only under its own mode-0700 temporary
 directory. It creates a mode-0600 64 MiB raw ext4 image there and passes it as
 the guest's sole block device. It uses no KVM, host mount, host device, guest
 network, external service, elevation, or host reset. It sends SIGKILL only to
-the direct QEMU child after validating the seed COMMIT response; cleanup also
-targets only that direct child. The private directory is removed at exit.
+the direct QEMU child after validating the seed COMMIT response and waiting for
+the guest init script's zero-and-sync phase. Cleanup also targets only that
+direct child.
+
+When a run fails after workspace creation, the controller leaves the private
+mode-0700 workspace in place and prints its path. It retains the private ext4
+image, current stage, `ledger.json` with raw SQL response bytes and ledger
+result when available, and separate `seed.serial`, `seed.stderr`,
+`verify.serial`, and `verify.stderr` logs. The original failure and any QEMU or
+workspace cleanup errors are reported. Successful runs remove their workspace;
+a cleanup error is reported with the remaining path.
 
 ## Environment and provenance
 
@@ -268,10 +357,17 @@ license is asserted here because this checkout has no project `LICENSE`,
 - `tests/process_ledger/check_linux.py` passed through qemu-user for both
   COMMIT and ROLLBACK, with two separate reopen processes per outcome.
 - The opt-in full-system controller passed with QEMU 6.2 TCG. It verified the
-  COMMIT acknowledgment before directly killing the first QEMU child, then
-  verified two SQL reopens and applied-repair evidence in a new guest using
-  the same private ext4 image.
-- Eight focused `tests/guest_restart/test_controller.py` tests passed.
+  COMMIT acknowledgment, then the seed probe exited and guest init zeroed the
+  derived data file and ran guest-wide `sync` before the direct QEMU child was
+  killed. A new guest on the same private ext4 image returned the committed
+  rows on two reopens. Both repair hashes matched the clean native reference.
+- The clean native reference command above passed twice with the hash-pinned
+  generic probe; both reopen hashes were
+  `0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`.
+- The controller rejected a controlled stable-but-wrong repair digest and
+  retained its private disk, stage, ledger, serial, and stderr evidence.
+- Eight focused `tests/guest_restart/test_controller.py` tests passed,
+  including the stable-but-wrong digest negative control.
 - `BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 scripts/check`
   exited zero. Blood tests passed 222/222; the process-ledger unit suite
   passed 44/44; offline oracle checks passed 12 fixtures, 3 extended exchanges,
@@ -280,12 +376,14 @@ license is asserted here because this checkout has no project `LICENSE`,
   capacity, socket, and client preflights passed. `PG_BIN` was unset, so live
   PostgreSQL reference checks were not run.
 
-This checks one acknowledged transaction and two clean reopen processes after
-an abrupt test QEMU process stop. It does not exercise a transaction
+This checks one acknowledged transaction followed by a guest-wide `sync`, an
+abrupt test QEMU process stop, and two clean reopens in a new guest. Because
+that `sync` can flush the earlier transaction writes, this does not establish
+survival immediately after acknowledgment. It does not exercise a transaction
 interrupted inside the guest, a host reset, loss of host page cache, a power
 cut, storage-cache loss, device ordering, or storage-device behavior. The
-guest itself deliberately zeros the derived data file before restart; the
-first reopen repairs that test input. No durability or cache guarantee follows
-from this run. The next dependencies are an independent diagnosis of the
+guest deliberately zeros the derived data file before restart; the first
+reopen repairs that test input. No durability or cache guarantee follows from
+this run. The next dependencies are an independent diagnosis of the
 default-build stat/ISA failure and, if the M3 gate requires it, a separate
 bounded schedule that interrupts a transaction inside the guest.

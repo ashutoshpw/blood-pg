@@ -48,17 +48,26 @@ class GuestRestartControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(guest_restart.GuestRestartError, "expected 65536"):
             guest_restart.parse_data_measurement(f"BPG:DATA:before:{digest}:65535".encode(), "before")
 
-    def test_repair_requires_dirty_change_then_second_reopen_stability(self) -> None:
+    def test_repair_reopens_match_clean_reference_and_reject_wrong_digest(self) -> None:
         before = guest_restart.DataMeasurement("before", guest_restart.ZERO_DATA_SHA256, guest_restart.DATA_BYTES)
-        repaired = hashlib.sha256(b"repaired data image").hexdigest()
+        repaired = guest_restart.EXPECTED_REPAIRED_DATA_SHA256
         after1 = guest_restart.DataMeasurement("after1", repaired, guest_restart.DATA_BYTES)
         after2 = guest_restart.DataMeasurement("after2", repaired, guest_restart.DATA_BYTES)
         guest_restart.validate_repair(before, after1, after2)
-        with self.assertRaisesRegex(guest_restart.GuestRestartError, "second separate"):
+
+        wrong_but_stable = "e37eafd44176c1d18f558d2bef47d6a75b183faf0e71aa9835902414f5254f2c"
+        self.assertNotEqual(wrong_but_stable, repaired)
+        with self.assertRaisesRegex(guest_restart.GuestRestartError, "independent clean reference"):
+            guest_restart.validate_repair(
+                before,
+                guest_restart.DataMeasurement("after1", wrong_but_stable, guest_restart.DATA_BYTES),
+                guest_restart.DataMeasurement("after2", wrong_but_stable, guest_restart.DATA_BYTES),
+            )
+        with self.assertRaisesRegex(guest_restart.GuestRestartError, "second recovery reopen"):
             guest_restart.validate_repair(
                 before,
                 after1,
-                guest_restart.DataMeasurement("after2", guest_restart.ZERO_DATA_SHA256, guest_restart.DATA_BYTES),
+                guest_restart.DataMeasurement("after2", wrong_but_stable, guest_restart.DATA_BYTES),
             )
 
     def test_seed_acknowledgment_is_parsed_before_guest_kill(self) -> None:

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -55,6 +56,7 @@ QEMU_TIMEOUT_SECONDS = 90
 QEMU_CONNECT_TIMEOUT_SECONDS = 10
 QEMU_KILL_WAIT_SECONDS = 5
 ZERO_DATA_SHA256 = hashlib.sha256(bytes(DATA_BYTES)).hexdigest()
+EXPECTED_REPAIRED_DATA_SHA256 = "0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce"
 
 
 class GuestRestartError(RuntimeError):
@@ -324,6 +326,69 @@ def _create_ext4_image(workspace: Path, mkfs: Path) -> Path:
     return image
 
 
+def _write_private_file(path: Path, data: bytes) -> None:
+    flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags, 0o600)
+        try:
+            os.fchmod(descriptor, 0o600)
+            view = memoryview(data)
+            while view:
+                written = os.write(descriptor, view)
+                if written <= 0:
+                    raise OSError("write made no progress")
+                view = view[written:]
+        finally:
+            os.close(descriptor)
+    except OSError as error:
+        raise GuestRestartError(f"cannot record private failure evidence at {path}: {error}") from error
+
+
+def _write_private_text(path: Path, text: str) -> None:
+    _write_private_file(path, text.encode("utf-8"))
+
+
+def _write_private_json(path: Path, value: dict[str, object]) -> None:
+    try:
+        data = json.dumps(value, indent=2, sort_keys=True).encode("utf-8") + b"\n"
+    except (TypeError, ValueError) as error:
+        raise GuestRestartError(f"cannot encode private ledger evidence: {error}") from error
+    _write_private_file(path, data)
+
+
+def _open_private_log(path: Path):
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(path, flags, 0o600)
+        os.fchmod(descriptor, 0o600)
+        handle = os.fdopen(descriptor, "wb", buffering=0)
+        descriptor = None
+        return handle
+    except (OSError, ValueError) as error:
+        cleanup_error = None
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError as close_error:
+                cleanup_error = f"; file descriptor cleanup failed: {close_error}"
+        raise GuestRestartError(f"cannot create private QEMU log {path}: {error}{cleanup_error or ''}") from error
+
+
+def _append_private_log(handle, path: Path, data: bytes) -> None:
+    view = memoryview(data)
+    try:
+        while view:
+            written = handle.write(view)
+            if written is None or written <= 0:
+                raise OSError("write made no progress")
+            view = view[written:]
+    except OSError as error:
+        raise GuestRestartError(f"cannot append private QEMU log {path}: {error}") from error
+
+
 def qemu_command(
     qemu: Path,
     kernel: Path,
@@ -410,13 +475,22 @@ def parse_data_measurement(line: bytes, tag: str) -> DataMeasurement:
     return DataMeasurement(tag, digest, int(size))
 
 
-def validate_repair(before: DataMeasurement, after1: DataMeasurement, after2: DataMeasurement) -> None:
+def validate_repair(
+    before: DataMeasurement,
+    after1: DataMeasurement,
+    after2: DataMeasurement,
+    expected_repaired_sha256: str = EXPECTED_REPAIRED_DATA_SHA256,
+) -> None:
     if before.sha256 != ZERO_DATA_SHA256:
         raise GuestRestartError("recovery guest did not observe the staged all-zero derived data image")
-    if after1.sha256 == before.sha256:
-        raise GuestRestartError("first recovery reopen did not replace the staged derived data image")
-    if after2.sha256 != after1.sha256:
-        raise GuestRestartError("derived data image changed across the second separate recovery reopen")
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_repaired_sha256):
+        raise GuestRestartError("expected clean repair reference is not a lowercase SHA-256 digest")
+    for measurement, label in ((after1, "first"), (after2, "second")):
+        if measurement.sha256 != expected_repaired_sha256:
+            raise GuestRestartError(
+                f"{label} recovery reopen data SHA-256 {measurement.sha256} does not match "
+                f"the independent clean reference {expected_repaired_sha256}"
+            )
 
 
 def validate_seed_acknowledgment(raw: bytes) -> tuple[ledger.OperationResponse, ...]:
@@ -439,15 +513,34 @@ def validate_seed_acknowledgment(raw: bytes) -> tuple[ledger.OperationResponse, 
 
 
 class QemuGuest:
-    def __init__(self, command: list[str], socket_path: Path, workspace: Path):
+    def __init__(self, command: list[str], socket_path: Path, workspace: Path, stage: str):
         self.command = command
         self.socket_path = socket_path
+        self.stage = stage
+        self.serial_path = workspace / f"{stage}.serial"
+        self.stderr_path = workspace / f"{stage}.stderr"
         self.serial = bytearray()
         self.stderr = bytearray()
         self.deadline = time.monotonic() + QEMU_TIMEOUT_SECONDS
         self.socket_open = False
         self.stderr_open = True
-        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.process: subprocess.Popen[bytes] | None = None
+        self.socket: socket.socket | None = None
+        self.serial_log = None
+        self.stderr_log = None
+        self.resources_closed = False
+
+        try:
+            self.serial_log = _open_private_log(self.serial_path)
+            self.stderr_log = _open_private_log(self.stderr_path)
+            self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        except BaseException as error:
+            cleanup_errors = self._close_resources()
+            if cleanup_errors:
+                rendered = "; ".join(cleanup_errors)
+                raise GuestRestartError(f"{error}; QEMU setup cleanup failed: {rendered}") from error
+            raise
+
         environment = {
             "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
             "HOME": str(workspace),
@@ -466,8 +559,9 @@ class QemuGuest:
                 env=environment,
             )
         except OSError as error:
-            self.socket.close()
-            raise GuestRestartError(f"could not start direct QEMU child: {error}") from error
+            cleanup_errors = self._close_resources()
+            suffix = f"; cleanup errors: {'; '.join(cleanup_errors)}" if cleanup_errors else ""
+            raise GuestRestartError(f"could not start direct QEMU child: {error}{suffix}") from error
 
         connect_deadline = time.monotonic() + QEMU_CONNECT_TIMEOUT_SECONDS
         try:
@@ -477,6 +571,7 @@ class QemuGuest:
                         f"QEMU exited before connecting its local serial socket, status {self.process.returncode}"
                     )
                 try:
+                    assert self.socket is not None
                     self.socket.connect(str(socket_path))
                     self.socket_open = True
                     break
@@ -486,11 +581,26 @@ class QemuGuest:
                             f"QEMU did not open its local serial socket within {QEMU_CONNECT_TIMEOUT_SECONDS}s"
                         )
                     time.sleep(0.01)
-        except BaseException:
-            self.cleanup()
+        except BaseException as error:
+            cleanup_errors = self.cleanup()
+            if cleanup_errors:
+                rendered = "; ".join(cleanup_errors)
+                raise GuestRestartError(f"{error}; QEMU cleanup failed: {rendered}") from error
             raise
 
+    def _append_serial(self, data: bytes) -> None:
+        self.serial.extend(data)
+        assert self.serial_log is not None
+        _append_private_log(self.serial_log, self.serial_path, data)
+
+    def _append_stderr(self, data: bytes) -> None:
+        self.stderr.extend(data)
+        assert self.stderr_log is not None
+        _append_private_log(self.stderr_log, self.stderr_path, data)
+
     def _read_more(self) -> None:
+        if self.process is None:
+            raise GuestRestartError("QEMU process was not started")
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise GuestRestartError(
@@ -498,7 +608,7 @@ class QemuGuest:
                 f"serial tail={bytes(self.serial[-1024:])!r}; stderr tail={bytes(self.stderr[-1024:])!r}"
             )
         streams: list[object] = []
-        if self.socket_open:
+        if self.socket_open and self.socket is not None:
             streams.append(self.socket)
         if self.stderr_open and self.process.stderr is not None:
             streams.append(self.process.stderr)
@@ -517,11 +627,12 @@ class QemuGuest:
             return
         for stream in ready:
             if stream is self.socket:
+                assert self.socket is not None
                 data = self.socket.recv(65_536)
                 if not data:
                     self.socket_open = False
                     continue
-                self.serial.extend(data)
+                self._append_serial(data)
                 if len(self.serial) > MAX_SERIAL_BYTES:
                     raise GuestRestartError(f"QEMU serial output exceeded {MAX_SERIAL_BYTES} bytes")
             else:
@@ -530,7 +641,7 @@ class QemuGuest:
                 if not data:
                     self.stderr_open = False
                     continue
-                self.stderr.extend(data)
+                self._append_stderr(data)
                 if len(self.stderr) > MAX_QEMU_STDERR_BYTES:
                     raise GuestRestartError(f"QEMU stderr exceeded {MAX_QEMU_STDERR_BYTES} bytes")
 
@@ -552,6 +663,8 @@ class QemuGuest:
     def send(self, data: bytes) -> None:
         if not data or len(data) > MAX_INPUT_BYTES:
             raise GuestRestartError(f"serial request length {len(data)} exceeds 1..{MAX_INPUT_BYTES} bytes")
+        if self.socket is None:
+            raise GuestRestartError("QEMU serial socket is not open")
         try:
             self.socket.sendall(data)
         except OSError as error:
@@ -580,6 +693,8 @@ class QemuGuest:
         self.wait_for(f"BPG:PHASE-COMPLETE:{stage}\n".encode("ascii"))
 
     def kill_direct_child(self, *, require_live: bool) -> int:
+        if self.process is None:
+            raise GuestRestartError("QEMU process was not started")
         running = self.process.poll() is None
         if require_live and not running:
             raise GuestRestartError(
@@ -602,31 +717,48 @@ class QemuGuest:
         return return_code
 
     def _drain_after_exit(self) -> None:
-        if self.process.stderr is not None:
-            while True:
-                try:
-                    data = os.read(self.process.stderr.fileno(), 65_536)
-                except OSError:
-                    break
-                if not data:
-                    break
-                self.stderr.extend(data)
-                if len(self.stderr) > MAX_QEMU_STDERR_BYTES:
-                    raise GuestRestartError(f"QEMU stderr exceeded {MAX_QEMU_STDERR_BYTES} bytes during cleanup")
+        if self.process is None or self.process.stderr is None:
+            return
+        while True:
+            try:
+                data = os.read(self.process.stderr.fileno(), 65_536)
+            except OSError as error:
+                raise GuestRestartError(f"cannot drain QEMU stderr during cleanup: {error}") from error
+            if not data:
+                break
+            self._append_stderr(data)
+            if len(self.stderr) > MAX_QEMU_STDERR_BYTES:
+                raise GuestRestartError(f"QEMU stderr exceeded {MAX_QEMU_STDERR_BYTES} bytes during cleanup")
 
-    def close(self) -> None:
-        try:
-            self.socket.close()
-        except OSError:
-            pass
-        if self.process.stderr is not None:
-            self.process.stderr.close()
+    def _close_resources(self) -> tuple[str, ...]:
+        if self.resources_closed:
+            return ()
+        self.resources_closed = True
+        errors: list[str] = []
+        resources = (
+            ("serial socket", self.socket),
+            ("QEMU stderr pipe", self.process.stderr if self.process is not None else None),
+            ("serial log", self.serial_log),
+            ("stderr log", self.stderr_log),
+        )
+        for label, resource in resources:
+            if resource is None:
+                continue
+            try:
+                resource.close()
+            except Exception as error:
+                errors.append(f"cannot close {label}: {error}")
+        return tuple(errors)
 
-    def cleanup(self) -> None:
-        try:
-            self.kill_direct_child(require_live=False)
-        finally:
-            self.close()
+    def cleanup(self) -> tuple[str, ...]:
+        errors: list[str] = []
+        if self.process is not None:
+            try:
+                self.kill_direct_child(require_live=False)
+            except (GuestRestartError, OSError) as error:
+                errors.append(str(error))
+        errors.extend(self._close_resources())
+        return tuple(errors)
 
 
 def _run_guest_stage(
@@ -641,7 +773,7 @@ def _run_guest_stage(
 ) -> QemuGuest:
     serial_socket = workspace / f"{stage}.serial.sock"
     command = qemu_command(qemu, kernel, initramfs, image, serial_socket, stage, input_bytes)
-    return QemuGuest(command, serial_socket, workspace)
+    return QemuGuest(command, serial_socket, workspace, stage)
 
 
 def run_guest_restart(
@@ -654,6 +786,7 @@ def run_guest_restart(
     mkfs: Path,
     cpio: Path,
     dpkg_deb: Path,
+    expected_repaired_data_sha256: str = EXPECTED_REPAIRED_DATA_SHA256,
 ) -> None:
     if not sys.platform.startswith("linux") or os.uname().machine != "x86_64":
         raise GuestRestartError("the opt-in guest restart check requires an x86-64 Linux host")
@@ -684,11 +817,28 @@ def run_guest_restart(
     mkfs_version = _capture_version([str(mkfs), "-V"], "read mkfs.ext4 version")
     cpio_version = _capture_version([str(cpio), "--version"], "read cpio version")
 
-    with tempfile.TemporaryDirectory(prefix="bpg-guest-restart-", dir="/tmp") as temporary:
-        workspace = Path(temporary).resolve(strict=True)
+    temporary = tempfile.mkdtemp(prefix="bpg-guest-restart-", dir="/tmp")
+    workspace = Path(temporary).resolve(strict=True)
+    current_stage = "workspace-created"
+    cleanup_errors: list[str] = []
+    evidence: dict[str, object] = {
+        "expected_clean_repair_sha256": expected_repaired_data_sha256,
+        "probe_sha256": PROBE_SHA256,
+        "stage": current_stage,
+    }
+
+    def set_stage(stage: str) -> None:
+        nonlocal current_stage
+        current_stage = stage
+        evidence["stage"] = stage
+        _write_private_text(workspace / "stage.txt", f"{stage}\n")
+        _write_private_json(workspace / "ledger.json", evidence)
+
+    try:
         info = workspace.stat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
             raise GuestRestartError(f"temporary workspace is not an owned mode-0700 directory: {workspace}")
+        set_stage("extract-pinned-kernel-packages")
         image_extract = workspace / "kernel-image"
         modules_extract = workspace / "kernel-modules"
         image_extract.mkdir(mode=0o700)
@@ -718,6 +868,7 @@ def run_guest_restart(
         )
         _checked_hash(kernel, "extracted guest kernel", KERNEL_IMAGE_SHA256, 16 * 1024 * 1024)
         _checked_hash(module, "extracted virtio_blk module", VIRTIO_BLK_MODULE_SHA256, 2 * 1024 * 1024)
+        set_stage("build-private-initramfs")
         initramfs = _create_initramfs(
             workspace,
             probe=probe,
@@ -725,6 +876,7 @@ def run_guest_restart(
             module=module,
             cpio=cpio,
         )
+        set_stage("format-private-ext4-image")
         image = _create_ext4_image(workspace, mkfs)
 
         print(f"QEMU: {qemu_version.splitlines()[0]}")
@@ -738,6 +890,7 @@ def run_guest_restart(
         if len(seed_input) > MAX_INPUT_BYTES or len(recovery_input) > MAX_INPUT_BYTES:
             raise GuestRestartError("fixed SQL stream exceeds the guest's 8 KiB input bound")
 
+        set_stage("seed-guest-boot")
         seed = _run_guest_stage(
             qemu=qemu,
             kernel=kernel,
@@ -749,19 +902,34 @@ def run_guest_restart(
         )
         seed_operations: tuple[ledger.OperationResponse, ...] | None = None
         try:
+            set_stage("seed-sql-exchange")
             seed_raw = seed.exchange("seed", seed_input)
+            evidence["seed_response_hex"] = seed_raw.hex()
+            set_stage("seed-acknowledgment-validation")
             seed_operations = validate_seed_acknowledgment(seed_raw)
+            evidence["seed_operations"] = [
+                {"operation": operation.operation, "raw_hex": operation.raw.hex()}
+                for operation in seed_operations
+            ]
+            _write_private_json(workspace / "ledger.json", evidence)
             print("seed guest: seven SQL responses matched; COMMIT C+Z acknowledgment verified")
+            set_stage("seed-derived-data-zero-and-sync")
             dirty = seed.measurement("dirty")
             if dirty.sha256 != ZERO_DATA_SHA256:
                 raise GuestRestartError("seed guest did not leave the expected all-zero derived data image")
+            evidence["seed_dirty_data_sha256"] = dirty.sha256
+            _write_private_json(workspace / "ledger.json", evidence)
             seed.complete("seed")
-            print(f"seed guest: staged derived data SHA-256 {dirty.sha256}")
+            set_stage("seed-sync-complete-before-qemu-kill")
+            print(f"seed guest: derived data SHA-256 after guest-wide sync {dirty.sha256}")
             seed.kill_direct_child(require_live=True)
             print("seed guest: direct QEMU child received SIGKILL and exited with status -9")
         finally:
-            seed.cleanup()
+            cleanup_errors.extend(f"seed guest: {error}" for error in seed.cleanup())
+        if cleanup_errors:
+            raise GuestRestartError("QEMU cleanup failed: " + "; ".join(cleanup_errors))
 
+        set_stage("recovery-guest-boot")
         verify = _run_guest_stage(
             qemu=qemu,
             kernel=kernel,
@@ -772,13 +940,27 @@ def run_guest_restart(
             input_bytes=len(recovery_input),
         )
         try:
+            set_stage("recovery-before-measurement")
             before = verify.measurement("before")
+            evidence["recovery_data_before_sha256"] = before.sha256
+            _write_private_json(workspace / "ledger.json", evidence)
+            set_stage("recovery-reopen1")
             first_raw = verify.exchange("reopen1", recovery_input)
             after1 = verify.measurement("after1")
+            evidence["recovery_reopen1"] = {
+                "response_hex": first_raw.hex(),
+                "data_sha256": after1.sha256,
+            }
+            _write_private_json(workspace / "ledger.json", evidence)
+            set_stage("recovery-reopen2")
             second_raw = verify.exchange("reopen2", recovery_input)
             after2 = verify.measurement("after2")
+            evidence["recovery_reopen2"] = {
+                "response_hex": second_raw.hex(),
+                "data_sha256": after2.sha256,
+            }
+            _write_private_json(workspace / "ledger.json", evidence)
             verify.complete("verify")
-            validate_repair(before, after1, after2)
 
             first_replies = check_linux.split_at_ready(first_raw, 2, "guest recovery process 1")
             second_replies = check_linux.split_at_ready(second_raw, 2, "guest recovery process 2")
@@ -794,16 +976,62 @@ def run_guest_restart(
                     ),
                 )
             )
+            evidence["ledger_report"] = {
+                "commit_acknowledged": report.commit_acknowledged,
+                "outcome": report.outcome.value,
+                "recovered_state": report.recovered_state.value,
+                "recovery_pass_count": report.recovery_pass_count,
+                "terminal_acknowledged": report.terminal_acknowledged,
+            }
+            set_stage("independent-process-ledger-validated")
             if report.recovered_state is not ledger.RecoveryState.PUBLISHED or not report.commit_acknowledged:
                 raise GuestRestartError(f"independent process ledger rejected the recovered outcome: {report}")
+            set_stage("clean-reference-repair-validation")
+            validate_repair(before, after1, after2, expected_repaired_data_sha256)
             print("recovery guest: two separate SQL reopens returned the published rows in both tables")
             print(f"repair evidence: {before.sha256} -> {after1.sha256} -> {after2.sha256}")
             verify.kill_direct_child(require_live=True)
             print("recovery guest: direct QEMU child received SIGKILL and exited with status -9")
         finally:
-            verify.cleanup()
+            cleanup_errors.extend(f"recovery guest: {error}" for error in verify.cleanup())
+        if cleanup_errors:
+            raise GuestRestartError("QEMU cleanup failed: " + "; ".join(cleanup_errors))
 
-    print("guest-to-guest SQL restart check passed; no power-loss or storage-cache claim")
+        set_stage("completed")
+    except BaseException as error:
+        failure_text = f"stage: {current_stage}\n{type(error).__name__}: {error}\n"
+        if cleanup_errors:
+            failure_text += "cleanup errors:\n" + "\n".join(cleanup_errors) + "\n"
+        evidence["failure"] = f"{type(error).__name__}: {error}"
+        evidence["cleanup_errors"] = cleanup_errors
+        evidence["stage"] = current_stage
+        evidence_errors: list[str] = []
+        for path, data in (
+            (workspace / "stage.txt", f"{current_stage}\n".encode("utf-8")),
+            (workspace / "ledger.json", (json.dumps(evidence, indent=2, sort_keys=True) + "\n").encode("utf-8")),
+            (workspace / "failure.txt", failure_text.encode("utf-8", "replace")),
+        ):
+            try:
+                _write_private_file(path, data)
+            except GuestRestartError as evidence_error:
+                evidence_errors.append(str(evidence_error))
+        message = f"failure at stage {current_stage}; private evidence retained at {workspace}: {error}"
+        if cleanup_errors:
+            message += "; cleanup errors: " + "; ".join(cleanup_errors)
+        if evidence_errors:
+            message += "; evidence recording errors: " + "; ".join(evidence_errors)
+        if isinstance(error, Exception):
+            raise GuestRestartError(message) from error
+        print(f"guest restart check interrupted: {message}", file=sys.stderr)
+        raise
+    else:
+        try:
+            shutil.rmtree(workspace)
+        except OSError as error:
+            raise GuestRestartError(
+                f"guest restart check passed, but private workspace cleanup failed at {workspace}: {error}"
+            ) from error
+        print("guest-to-guest SQL restart check passed; no power-loss or storage-cache claim")
 
 
 def _arguments(argv: list[str] | None = None) -> argparse.Namespace:
