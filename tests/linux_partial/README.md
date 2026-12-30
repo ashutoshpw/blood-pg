@@ -71,8 +71,8 @@ observed control bytes.
 This constrains caller request slices. It does not cause or characterize
 spontaneous short syscalls, filesystem reordering, a machine crash, power loss,
 or media failure. Successful local `fsync` calls and direct post-kill file
-contents make no durability claim. This check is intentionally standalone and
-does not modify the shared gate or CI configuration.
+contents make no durability claim. The Linux path in `scripts/check` runs the five unit tests, staged builds
+and process check. The commands above reproduce them independently.
 
 On a failed check, the private fixture root is retained and its path is printed
 to stderr. A failed build also retains and reports its staged source directory.

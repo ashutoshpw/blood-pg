@@ -83,7 +83,6 @@ Blood 0.0.26 (`#9278c48e`, store `#33f2e756`), and PostgreSQL 18.6.
 - A `mktemp -d` build from `tests/int4`, followed by `python3 tests/linux_history/check.py "$history_tmpdir/probe"`, passed six negative controls, the adjacent-high-ID and reversed-row-order positive controls, both failure-artifact permission controls, and all three seeds. It ran 18 processes, including nine dirty-data repair reopens, and observed a maximum 20,808-byte WAL against the 1 MiB cap.
 - `BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 PG_BIN=/tmp/bpg-ref/pg/bin scripts/check` passed 222/222 Blood tests, 44 oracle checks, 13 transaction comparator checks, 44 process-ledger tests, 31 benchmark contract checks, the Linux preflights, and the PostgreSQL 18.6 live checks (12 simple fixtures, 20 transaction queries, and 3 extended exchanges).
 
-The shared `scripts/check` command does not invoke this new directory's
-controller; the focused command above is a separate real-process gate. The
-checks ran against clean child exits and dirty-data repairs only. Interrupted
+The shared Linux gate now runs this controller using the same unmodified
+probe as the clean restart checks. The recorded checks ran against clean child exits and dirty-data repairs only. Interrupted
 publication/repair, kernel crash, and power-loss behavior remain unverified.

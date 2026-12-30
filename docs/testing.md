@@ -227,3 +227,24 @@ checks actual SQL replies on two uninstrumented reopens and compares file
 images. A failed schedule prints the private evidence directory. Keep that
 directory for diagnosis. Neither test interrupts an individual write midway
 or resets the kernel. See the [recorded outcomes](plan.md#m3-linux-process-interruptions).
+
+## Linux histories and bounded writes
+
+The Linux path in `scripts/check` runs both checks below. Use the focused
+commands in each linked guide to reproduce them separately.
+
+* [Seeded histories](../tests/linux_history/README.md) use the unmodified
+  Linux probe. Before new writes, each reopened writer reads the last
+  committed rows. The controller checks response bytes against a Python
+  model and compares unordered rows with multiplicity. A failed seed saves
+  its schedule in a private child of `BLOOD_HISTORY_FAILURE_DIR` or the
+  default failures directory.
+* [Bounded writes](../tests/linux_partial/README.md) use two staged probes.
+  Only one caps the write requests. Compare the completed files and SQL
+  replies after publication and after each repair reopen. The supervisor
+  also kills stopped children between writes and checks the resulting
+  prefixes before recovery. Keep the printed private workspace on failure.
+
+The second check limits the number of bytes requested from Linux. It
+cannot establish that the kernel returned fewer bytes than requested.
+Neither check resets the kernel or storage device.
