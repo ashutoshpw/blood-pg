@@ -67,6 +67,7 @@ pub struct Model {
     pages: Vec<Page>,
     stable_pages: Vec<PageImage>,
     acked: Vec<u64>,
+    recovered_aborted: Vec<u64>,
     fenced: bool
 }
 
@@ -88,6 +89,7 @@ pub fn Model.new(page_count: u64) -> Result<Model, StorageError> {
         pages,
         stable_pages,
         acked: [],
+        recovered_aborted: [],
         fenced: false
     })
 }
@@ -96,7 +98,7 @@ pub fn Model.append_write(mut m: Model, tx: u64, page_id: u64, value: i64) -> Re
     if m.fenced { return .Err(.Fenced) }
     if tx == 0 { return .Err(.InvalidTransaction) }
     if page_id >= m.pages.len() { return .Err(.InvalidPage) }
-    if tx_finished(m.wal, tx) { return .Err(.AlreadyFinished) }
+    if tx_finished(m.wal, tx) || m.recovered_aborted.contains(tx) { return .Err(.AlreadyFinished) }
 
     let page = m.pages[page_id]
     if page.dirty && page.owner_tx != tx { return .Err(.PageBusy) }
@@ -111,7 +113,7 @@ pub fn Model.append_commit(mut m: Model, tx: u64) -> Result<u64, StorageError> {
     if m.fenced { return .Err(.Fenced) }
     if tx == 0 { return .Err(.InvalidTransaction) }
     if !has_write(m.wal, tx) { return .Err(.UnknownTransaction) }
-    if tx_finished(m.wal, tx) { return .Err(.AlreadyFinished) }
+    if tx_finished(m.wal, tx) || m.recovered_aborted.contains(tx) { return .Err(.AlreadyFinished) }
 
     let lsn = m.wal.len() + 1
     m.wal.push(WalRecord { lsn, tx, kind: .Commit })
@@ -122,7 +124,7 @@ pub fn Model.append_abort(mut m: Model, tx: u64) -> Result<u64, StorageError> {
     if m.fenced { return .Err(.Fenced) }
     if tx == 0 { return .Err(.InvalidTransaction) }
     if !has_write(m.wal, tx) { return .Err(.UnknownTransaction) }
-    if tx_finished(m.wal, tx) { return .Err(.AlreadyFinished) }
+    if tx_finished(m.wal, tx) || m.recovered_aborted.contains(tx) { return .Err(.AlreadyFinished) }
 
     let lsn = m.wal.len() + 1
     m.wal.push(WalRecord { lsn, tx, kind: .Abort })
@@ -160,6 +162,9 @@ pub fn Model.acknowledge(mut m: Model, tx: u64) -> Result<(), StorageError> {
     if m.fenced { return .Err(.Fenced) }
     if tx == 0 { return .Err(.InvalidTransaction) }
     if m.acked.contains(tx) { return .Err(.AlreadyAcknowledged) }
+    if m.recovered_aborted.contains(tx) || has_abort(m.wal, tx) {
+        return .Err(.AlreadyFinished)
+    }
     if !has_write(m.stable_wal, tx) || !has_commit(m.stable_wal, tx) {
         return .Err(.CommitNotDurable)
     }
@@ -228,6 +233,16 @@ pub fn Model.crash_reopen(mut m: Model) -> Result<(), StorageError> {
         m.pages.push(Page { id: image.id, value: image.value, lsn: image.lsn, dirty: false, owner_tx: 0 })
     }
 
+    // A stable write without a terminal record belongs to a transaction that
+    // was still in flight at process death. Treat it as aborted on every reopen
+    // and reserve the ID so callers cannot complete or extend the orphan later.
+    m.recovered_aborted = []
+    for record in m.wal {
+        if record.kind is .Write && !has_terminal(m.wal, record.tx) && !m.recovered_aborted.contains(record.tx) {
+            m.recovered_aborted.push(record.tx)
+        }
+    }
+
     let recovery_wal = m.wal.clone()
     for record in recovery_wal {
         match record.kind {
@@ -276,6 +291,7 @@ pub fn Model.stable_page_lsn(m: Model, page_id: u64) -> Option<u64> {
 pub fn Model.stable_wal_len(m: Model) -> u64 { m.stable_wal.len() }
 pub fn Model.volatile_wal_len(m: Model) -> u64 { m.wal.len() }
 pub fn Model.is_acknowledged(m: Model, tx: u64) -> bool { m.acked.contains(tx) }
+pub fn Model.is_aborted(m: Model, tx: u64) -> bool { m.recovered_aborted.contains(tx) || has_abort(m.wal, tx) }
 pub fn Model.is_fenced(m: Model) -> bool { m.fenced }
 
 // This checker is part of the executable model, not an external durability
@@ -336,6 +352,9 @@ pub fn Model.invariants_hold(m: Model) -> bool {
             }
         }
     }
+    for tx in m.recovered_aborted {
+        if !has_write(m.wal, tx) || has_terminal(m.wal, tx) { return false }
+    }
     true
 }
 
@@ -349,6 +368,20 @@ fn has_write(records: [WalRecord], tx: u64) -> bool {
 fn has_commit(records: [WalRecord], tx: u64) -> bool {
     for record in records {
         if record.tx == tx && record.kind is .Commit { return true }
+    }
+    false
+}
+
+fn has_abort(records: [WalRecord], tx: u64) -> bool {
+    for record in records {
+        if record.tx == tx && record.kind is .Abort { return true }
+    }
+    false
+}
+
+fn has_terminal(records: [WalRecord], tx: u64) -> bool {
+    for record in records {
+        if record.tx == tx && (record.kind is .Commit | .Abort) { return true }
     }
     false
 }
@@ -520,6 +553,7 @@ test "abort is absent and multi-page redo is repeatable" {
     assert aborted.flush_wal().is_ok()
     assert aborted.crash_reopen().is_ok()
     assert aborted.page_value(0) == .Some(0)
+    assert aborted.is_aborted(1)
     assert !aborted.is_acknowledged(1)
     assert aborted.invariants_hold()
 
@@ -541,6 +575,58 @@ test "abort is absent and multi-page redo is repeatable" {
     assert committed.invariants_hold()
 }
 
+test "reopen aborts stable incomplete work and blocks transaction ID reuse" {
+    let .Ok(m) = Model.new(2) else { assert false }
+    assert m.append_write(7, 0, 91).is_ok()
+    assert m.flush_wal().is_ok()
+    assert m.crash_reopen().is_ok()
+    assert m.is_aborted(7)
+    assert m.page_value(0) == .Some(0)
+    assert m.invariants_hold()
+
+    assert m.append_write(7, 1, 92).is_err()
+    assert m.append_commit(7).is_err()
+    assert m.acknowledge(7).is_err()
+    assert m.stable_wal_len() == 1
+    assert m.crash_reopen().is_ok()
+    assert m.is_aborted(7)
+    assert m.page_value(0) == .Some(0)
+    assert m.page_value(1) == .Some(0)
+    assert m.append_commit(7).is_err()
+    assert m.stable_wal_len() == 1
+
+    assert m.append_write(8, 1, 92).is_ok()
+    assert m.append_commit(8).is_ok()
+    assert m.flush_wal().is_ok()
+    assert m.acknowledge(8).is_ok()
+    assert m.crash_reopen().is_ok()
+    assert m.is_aborted(7)
+    assert !m.is_aborted(8)
+    assert m.page_value(0) == .Some(0)
+    assert m.page_value(1) == .Some(92)
+    assert m.invariants_hold()
+}
+
+test "failed WAL sync with a stable write only becomes an unreusable loser" {
+    let .Ok(m) = Model.new(2) else { assert false }
+    assert m.append_write(7, 0, 91).is_ok()
+    assert m.fail_wal_flush(1).is_err()
+    assert m.is_fenced()
+    assert m.crash_reopen().is_ok()
+    assert m.is_aborted(7)
+    assert m.page_value(0) == .Some(0)
+    assert m.append_write(7, 1, 92).is_err()
+    assert m.append_commit(7).is_err()
+    assert m.acknowledge(7).is_err()
+    assert m.stable_wal_len() == 1
+    assert m.crash_reopen().is_ok()
+    assert m.is_aborted(7)
+    assert m.page_value(0) == .Some(0)
+    assert m.page_value(1) == .Some(0)
+    assert m.stable_wal_len() == 1
+    assert m.invariants_hold()
+}
+
 test "transaction and page preconditions reject unsupported operations" {
     assert Model.new(0).is_err()
     let .Ok(m) = Model.new(1) else { assert false }
@@ -551,6 +637,7 @@ test "transaction and page preconditions reject unsupported operations" {
     assert m.append_write(1, 0, 1).is_ok()
     assert m.append_write(2, 0, 2).is_err()
     assert m.append_abort(1).is_ok()
+    assert m.acknowledge(1).is_err()
     assert m.append_commit(1).is_err()
     assert m.invariants_hold()
 }

@@ -9,7 +9,8 @@ From this directory:
 
 ```sh
 "$HOME/.blood/blood" check
-"$HOME/.blood/blood" test --show-output --slowest 10
+BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --show-output --slowest 10
+BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --release --show-output --slowest 10
 ```
 
 From the repository root, run the complete local gate with the pinned compiler:
@@ -29,7 +30,10 @@ BLOOD="$HOME/.blood/blood" scripts/check
 - Reopen starts from stable pages and replays committed writes whose record LSN
   is newer than the page LSN. The same replay can run again before page flush.
   The `acked` vector is an external test ledger preserved across simulated
-  restarts so acknowledgment invariants can be checked.
+  restarts so acknowledgment invariants can be checked. On every reopen, a
+  stable transaction with writes but no commit or abort is classified as
+  aborted. Its ID stays reserved from commit, acknowledgment, and write reuse;
+  new transaction IDs remain usable.
 - The bounded trace test enumerates every action sequence of lengths 0 through
   5 over 10 actions: 111,111 traces, including invalid orderings. It checks the
   WAL prefix, page LSN, commit, and acknowledgment invariants after each step.
@@ -39,13 +43,15 @@ BLOOD="$HOME/.blood/blood" scripts/check
   is absent unless its commit record is in the stable prefix.
 - Page-sync failures cover unchanged, complete despite reported failure, and a
   torn page. Reopen redoes the first two from WAL and rejects the torn page.
-  Additional cases cover abort, multiple pages, repeated recovery, unsupported
+  Regressions cover stable incomplete transactions, same-ID writes to another
+  page, failed WAL sync with a write-only prefix, stable-prefix preservation,
+  fresh transaction IDs, abort, multiple pages, repeated recovery, unsupported
   operations, and WAL-before-page gating.
 
-Latest local evidence on 2026-12-30: Blood 0.0.26 `check` passed; `blood test
---show-output --slowest 10` executed 7 tests, all passed. From the repository
-root, `BLOOD="$HOME/.blood/blood" scripts/check` passed and reported 7 storage
-tests passed; the other M1 packages remain marked planned only in this base.
+Latest local evidence on 2026-12-30: Blood 0.0.26 `check` passed. Both uncached
+commands above executed 9 tests, all passed. From the repository root,
+`BLOOD="$HOME/.blood/blood" scripts/check` passed and reported 9 storage tests
+passed; the other M1 packages remain marked planned only in this base.
 
 ## Limits and open contracts
 
