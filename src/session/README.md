@@ -52,7 +52,7 @@ binary directory:
 BLOOD="$HOME/.blood/blood" PG_BIN=/tmp/bpg-ref/pg/bin scripts/check
 ```
 
-## Evidence
+## Historical startup evidence at `eb8c190`
 
 Environment: Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`) and PostgreSQL 18.6 reference
 binaries under `/tmp/bpg-ref/pg/bin`.
@@ -67,8 +67,8 @@ binaries under `/tmp/bpg-ref/pg/bin`.
   seven int4 response comparisons, and 31 benchmark tests. The private oracle cluster was stopped
   and removed.
 
-Evidence is local and synthetic. No listener or live libpq startup exchange is exercised here.
-Parent-owned transport and driver integration remains the next dependency.
+These startup tests are local and synthetic; they do not exercise transport. The private simple
+socket integration is recorded in [PR #17](https://github.com/ashutoshpw/blood-pg/pull/17).
 
 ## Extended-query session step
 
@@ -79,7 +79,7 @@ buffer size; callers retain the entire input. `Reply.consumed` covers only that 
 when more frames follow in the same buffer. A `Reply` can contain an empty byte vector while a
 failed cycle discards queued messages.
 
-The supported successful cycle is deliberately narrow:
+The tested successful transcript is deliberately narrow:
 
 1. Unnamed Parse of one signed decimal int4 `SELECT` with zero declared parameter types emits
    ParseComplete and stores the parsed value in that session.
@@ -90,10 +90,12 @@ The supported successful cycle is deliberately narrow:
    CommandComplete.
 5. Sync emits idle ReadyForQuery and resets the session.
 
-The step enforces this message order. Parse is accepted only while idle, Bind only after Parse,
-and portal Describe or Execute only after Bind. Execute can complete once per cycle. An unexpected
-supported message returns a typed failure and puts the session into `Failed`, so queued supported
-messages cannot reuse an old statement. Sync resets every state to `Idle`. Each caller owns its
+The list above is the fixture sequence. Parse is accepted only while idle, and Bind only after
+Parse. Portal Describe is optional and may repeat after Bind while the portal is bound, before
+Execute. Execute can complete once per cycle. Sync is accepted from every state, emits idle
+ReadyForQuery, and drops all session state, including the unnamed statement. Reuse across Sync is
+outside this subset. An unexpected supported message returns a typed failure and puts the session
+into `Failed`, so queued supported messages cannot reuse an old statement. Each caller owns its
 own value, so statements and portals do not cross sessions.
 
 The parser's supported syntax diagnostic emits ErrorResponse with SQLSTATE `42601` and no
@@ -124,8 +126,9 @@ transcript, exact response bytes and ordering, signed int4 minimum/maximum/zero,
 recovery through Sync, unsupported query and state errors, and isolation between fresh sessions.
 These are offline unit tests; they do not prove a live PostgreSQL driver exchange.
 
-Latest local evidence on 2026-12-30, Linux x86-64, Blood 0.0.26
-(`#9278c48e`, store vintage `#33f2e756`):
+Historical implementation evidence for source commit
+`8caeb7cf8b822867936a06ba7f15b9a950d1937d`, captured on 2026-12-30 on Linux x86-64 with Blood
+0.0.26 (`#9278c48e`, store vintage `#33f2e756`):
 
 - From `src/session`, uncached `blood check` passed.
 - From `src/session`, uncached normal and release `blood test` each passed all 71 workspace tests
