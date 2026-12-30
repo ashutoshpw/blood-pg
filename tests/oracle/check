@@ -17,31 +17,19 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+from libpq_live import (
+    ERROR_FIELD_NAMES,
+    LibpqCheckError,
+    LibpqRegressionTests,
+    pinned_library_path,
+    run_live_driver_check,
+)
+
 
 EXPECTED_VERSION = "18.6"
 EXPECTED_SERVER_VERSION_NUM = "180006"
 FIXTURE_PATH = Path(__file__).with_name("fixtures.json")
 MAX_MESSAGE_SIZE = 64 * 1024 * 1024
-ERROR_FIELD_NAMES = {
-    "S": "severity",
-    "V": "severity_nonlocalized",
-    "C": "sqlstate",
-    "M": "message",
-    "D": "detail",
-    "H": "hint",
-    "P": "position",
-    "p": "internal_position",
-    "q": "internal_query",
-    "W": "where",
-    "s": "schema_name",
-    "t": "table_name",
-    "c": "column_name",
-    "d": "data_type_name",
-    "n": "constraint_name",
-    "F": "file",
-    "L": "line",
-    "R": "routine",
-}
 BOUNDED_SESSION_ID = "simple-query-int4-and-syntax-recovery"
 BOUNDED_SESSION_CASE_IDS = [
     "int4-minimum",
@@ -203,7 +191,7 @@ def read_fixtures() -> dict[str, Any]:
 
 
 def parse_tool_version(output: str) -> str | None:
-    match = re.search(r"\(PostgreSQL\)\s+([0-9]+(?:\.[0-9]+)+)(?:\s|$)", output)
+    match = re.search(r"(?:\(PostgreSQL\)|PostgreSQL)\s+([0-9]+(?:\.[0-9]+)+)(?:\s|$)", output)
     return match.group(1) if match else None
 
 
@@ -691,7 +679,10 @@ class ProtocolRegressionTests(unittest.TestCase):
 
 def run_offline_regression_tests(fixtures: dict[str, Any]) -> int:
     ProtocolRegressionTests.fixtures = fixtures
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(ProtocolRegressionTests)
+    LibpqRegressionTests.fixtures = fixtures
+    suite = unittest.TestSuite()
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ProtocolRegressionTests))
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(LibpqRegressionTests))
     result = unittest.TextTestRunner(stream=sys.stderr, verbosity=0).run(suite)
     if not result.wasSuccessful():
         fail(f"offline protocol regression tests failed: {len(result.failures)} failures, {len(result.errors)} errors")
@@ -760,7 +751,7 @@ class PgConnection:
 
 def live_check(fixtures: dict[str, Any], pg_bin: Path) -> None:
     environment = clean_environment()
-    tool_names = ("postgres", "initdb", "pg_ctl")
+    tool_names = ("postgres", "initdb", "pg_ctl", "pg_config")
     tool_paths = {name: pg_bin / name for name in tool_names}
     for name, path in tool_paths.items():
         if not path.is_file() or not os.access(path, os.X_OK):
@@ -806,6 +797,7 @@ def live_check(fixtures: dict[str, Any], pg_bin: Path) -> None:
         )
         log_path = root / "postgres.log"
         started = False
+        driver_report: dict[str, Any] | None = None
         try:
             run_tool(
                 [str(tool_paths["pg_ctl"]), "--pgdata", str(data), "--log", str(log_path), "--options", options, "--wait", "start"],
@@ -835,6 +827,21 @@ def live_check(fixtures: dict[str, Any], pg_bin: Path) -> None:
                         )
             finally:
                 connection.close()
+
+            lib_dir_text = run_tool([str(tool_paths["pg_config"]), "--libdir"], environment)
+            lib_dir = Path(lib_dir_text).expanduser().resolve()
+            library_path = pinned_library_path(pg_bin.parent, lib_dir)
+            try:
+                driver_report = run_live_driver_check(
+                    fixtures,
+                    library_path,
+                    sockets,
+                    port,
+                    current_user,
+                    root / "disabled.pgpass",
+                )
+            except LibpqCheckError as error:
+                fail(str(error))
         finally:
             if started:
                 run_tool(
@@ -842,6 +849,14 @@ def live_check(fixtures: dict[str, Any], pg_bin: Path) -> None:
                     environment,
                     timeout=60,
                 )
+        if driver_report is None:
+            fail("libpq driver check did not run against the private PostgreSQL cluster")
+        print(
+            "oracle libpq checks passed: "
+            f"libpq=18.6 ({driver_report['libpq_version']}) protocol={driver_report['protocol']} "
+            f"bounded_cases={driver_report['cases']} connections={driver_report['connection_count']} "
+            f"idle_after_each_case={driver_report['idle_after_each_case']}"
+        )
 
 
 def main() -> int:
