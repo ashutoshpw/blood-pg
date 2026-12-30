@@ -64,9 +64,13 @@ visible as amount `81` after two more clean reopens. An unlocked missing-table
 query is a negative control: it returns SQLSTATE `42P01` with no file changes,
 which distinguishes a SQL error response from the lock refusal.
 
-`test_check.py` has deterministic refusal controls. A signalled `-9` exit,
-unexpected stdout, a different process status, or a different diagnostic must
-all fail the locked-refusal predicate.
+`test_check.py` has deterministic refusal, failure-artifact, and import-mode
+controls. A signalled `-9` exit, unexpected stdout, a different process
+status, or a different diagnostic must fail the locked-refusal predicate. The
+suite also requires the merged `linux_interrupt.check` parser to load when this
+controller is imported as top-level `check`. Additional cases require both the
+original and trace-write errors to be reported, and require the private
+workspace path to be reported when reference setup fails.
 
 Failed runs preserve a mode-0700 private directory below `/tmp`, including the
 root, child captures, and a trace manifest. Successful runs remove their
@@ -80,8 +84,9 @@ The focused check passed on Linux 5.15.0-198-generic x86-64, ext4
 contender; ledger recovery was unpublished for the pre-marker stop and
 published for the acknowledged-commit and repair stops. Each unlocked update
 and invalid-SQL control passed, and the update survived two independent clean
-reopens. The five refusal-predicate unit controls passed, including the
-signalled-exit and unexpected-output/status cases.
+reopens. All eight deterministic unit controls passed, including signalled
+exit, unexpected stdout/status, trace-write failure, reference-setup path, and
+top-level import-mode cases.
 
 On 2026-12-30, the requested uncached root command passed with `PG_BIN` unset:
 222/222 Blood checks; the Linux lock, I/O, file, publication, and repair
@@ -89,7 +94,8 @@ preflights; 44 offline Oracle regressions; 13 transaction tests; 44
 process-ledger tests; both clean Linux process-ledger cases; all 18 staged
 interruption schedules; 31 benchmark contract tests; the Blood client and
 socket checks. No live PostgreSQL reference was run. The root script does not
-invoke the five new refusal-predicate tests or this owned contention check;
+invoke the eight new refusal, failure-artifact, and import-mode controls or
+this owned contention check;
 both are run with the focused command above.
 
 The test demonstrates process exclusion while a second BloodPG process tries

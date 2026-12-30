@@ -21,8 +21,8 @@ import time
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TESTS_ROOT = REPO_ROOT / "tests"
-sys.path.insert(0, str(TESTS_ROOT / "linux_interrupt"))
-import check as interrupt_check  # noqa: E402
+sys.path.insert(0, str(TESTS_ROOT))
+from linux_interrupt import check as interrupt_check  # noqa: E402
 
 sys.path.insert(0, str(TESTS_ROOT / "process_ledger"))
 import check_linux  # noqa: E402
