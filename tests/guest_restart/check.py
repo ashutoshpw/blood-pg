@@ -1,0 +1,856 @@
+#!/usr/bin/env python3
+"""Opt-in full-system QEMU TCG restart check for the real Linux probe."""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PROCESS_LEDGER_DIR = REPO_ROOT / "tests" / "process_ledger"
+if str(PROCESS_LEDGER_DIR) not in sys.path:
+    sys.path.insert(0, str(PROCESS_LEDGER_DIR))
+
+import check_linux  # noqa: E402
+import ledger  # noqa: E402
+
+
+KERNEL_VERSION = "5.15.0-198-generic"
+KERNEL_PACKAGE = ("linux-image-5.15.0-198-generic", "5.15.0-198.208", 11_587_434)
+KERNEL_PACKAGE_SHA256 = "f92ba2f6e717891165a1288a0c0350d0791176b19c41c180b272b305c9704cb0"
+MODULES_PACKAGE = ("linux-modules-5.15.0-198-generic", "5.15.0-198.208", 22_783_104)
+MODULES_PACKAGE_SHA256 = "c56ec2803fb39d34365e2874cbebd2b9bcaaa1f9adb87f22c77e93277d494bef"
+KERNEL_IMAGE_SHA256 = "e674dce98d3b3f3bca3ffaca1d2a22ed50c36fa2ff530a74c0908867363cd001"
+VIRTIO_BLK_MODULE_SHA256 = "93d3e27adf5e303dec7c96a8a6162989a712ba35c1c05b6465d02a7bf1d2af84"
+PROBE_SHA256 = "be181405b0e37adbcfa0d735e8b2468053732d6b209ebcc7a6cefe68bb602401"
+BUSYBOX_SHA256 = "b3c1009e1b5c927e537487c80639cdf404f69e3eb49371d9be5d841672be3ff9"
+QEMU_SHA256 = "55862c768c21fa7d3e72ca1b24797d8ab5b406eb5ef4c9ab9c2280f4e0b8f330"
+MKFS_EXT4_SHA256 = "a7c9ea9ecd5c143f911ff4d52e5770fb18288e14e902480782ea30b6b2f99689"
+CPIO_SHA256 = "bc7bb1dfe7a262acb015bb2da29f29d9899214717da7d5efa3f10daeffe9c0d1"
+HOST_LIBC_SHA256 = "c7d1c3f3650a75cfca10e5dc4878552620ee1d7599b6d6b3746845a655769ac5"
+HOST_LOADER_SHA256 = "51ef4809d4bef7f5f3a521c2c5af682cd777554a52c3ddd7b1be3f492eca0ad1"
+
+DISK_BYTES = 64 * 1024 * 1024
+DATA_BYTES = 65_536
+MAX_INPUT_BYTES = 8_192
+MAX_SERIAL_BYTES = 2 * 1024 * 1024
+MAX_QEMU_STDERR_BYTES = 256 * 1024
+MAX_INITRAMFS_BYTES = 32 * 1024 * 1024
+QEMU_TIMEOUT_SECONDS = 90
+QEMU_CONNECT_TIMEOUT_SECONDS = 10
+QEMU_KILL_WAIT_SECONDS = 5
+ZERO_DATA_SHA256 = hashlib.sha256(bytes(DATA_BYTES)).hexdigest()
+
+
+class GuestRestartError(RuntimeError):
+    """A bounded guest setup, supervision, or evidence failure."""
+
+
+@dataclass(frozen=True)
+class DataMeasurement:
+    tag: str
+    sha256: str
+    size: int
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _resolve_file(value: Path, label: str, *, executable: bool = False) -> Path:
+    supplied = value.expanduser()
+    try:
+        resolved = supplied.resolve(strict=True)
+        info = resolved.stat()
+    except OSError as error:
+        raise GuestRestartError(f"{label} is unavailable at {supplied}: {error}") from error
+    if not stat.S_ISREG(info.st_mode):
+        raise GuestRestartError(f"{label} must resolve to a regular file: {resolved}")
+    if executable and not os.access(resolved, os.X_OK):
+        raise GuestRestartError(f"{label} is not executable: {resolved}")
+    return resolved
+
+
+def _checked_hash(path: Path, label: str, expected: str, maximum_bytes: int) -> None:
+    info = path.stat()
+    if not 0 < info.st_size <= maximum_bytes:
+        raise GuestRestartError(f"{label} size {info.st_size} is outside 1..{maximum_bytes} bytes")
+    observed = sha256_file(path)
+    if observed != expected:
+        raise GuestRestartError(f"{label} SHA-256 mismatch: expected {expected}, found {observed}")
+
+
+def _run_tool(
+    command: list[str],
+    *,
+    label: str,
+    timeout: float,
+    cwd: Path | None = None,
+    input_bytes: bytes | None = None,
+    environment: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    tool_environment = {
+        "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": "/tmp",
+        "TMPDIR": "/tmp",
+        "LC_ALL": "C",
+        "LANG": "C",
+        "TZ": "UTC",
+    }
+    if environment is not None:
+        tool_environment.update(environment)
+    try:
+        result = subprocess.run(
+            command,
+            cwd=cwd,
+            input=input_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=timeout,
+            env=tool_environment,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise GuestRestartError(f"{label} exceeded its {timeout:g}s limit") from error
+    except OSError as error:
+        raise GuestRestartError(f"could not start {label}: {error}") from error
+    if result.returncode != 0:
+        output = (result.stdout + result.stderr)[:1024]
+        raise GuestRestartError(f"{label} exited {result.returncode}: {output!r}")
+    return result
+
+
+def _tool_path(name: str) -> Path:
+    found = shutil.which(name)
+    if found is None:
+        raise GuestRestartError(f"required local tool {name!r} is not on PATH")
+    return Path(found).resolve(strict=True)
+
+
+def _package_fields(dpkg_deb: Path, package: Path) -> dict[str, str]:
+    result = _run_tool(
+        [str(dpkg_deb), "-f", str(package), "Package", "Version", "Architecture"],
+        label=f"inspect {package.name}",
+        timeout=10,
+    )
+    fields: dict[str, str] = {}
+    for line in result.stdout.decode("utf-8", "replace").splitlines():
+        key, separator, value = line.partition(":")
+        if separator:
+            fields[key.strip()] = value.strip()
+    return fields
+
+
+def _verify_package(
+    dpkg_deb: Path,
+    package_value: Path,
+    expected: tuple[str, str, int],
+    expected_sha256: str,
+) -> Path:
+    package = _resolve_file(package_value, expected[0])
+    _checked_hash(package, expected[0], expected_sha256, expected[2])
+    if package.stat().st_size != expected[2]:
+        raise GuestRestartError(f"{expected[0]} package size does not match signed index metadata")
+    fields = _package_fields(dpkg_deb, package)
+    wanted = {"Package": expected[0], "Version": expected[1], "Architecture": "amd64"}
+    if any(fields.get(key) != value for key, value in wanted.items()):
+        raise GuestRestartError(f"{package}: package fields differ: expected {wanted}, found {fields}")
+    return package
+
+
+def _capture_version(command: list[str], label: str) -> str:
+    result = _run_tool(command, label=label, timeout=5)
+    return (result.stdout + result.stderr).decode("utf-8", "replace").strip()
+
+
+def _probe_runtime_libraries(probe: Path) -> tuple[Path, Path]:
+    ldd = _tool_path("ldd")
+    result = _run_tool([str(ldd), str(probe)], label="inspect probe runtime libraries", timeout=5)
+    text = (result.stdout + result.stderr).decode("utf-8", "replace")
+    if "not found" in text or "not a dynamic executable" in text:
+        raise GuestRestartError(f"probe runtime closure is not the expected dynamic glibc closure: {text.strip()}")
+
+    libraries: dict[str, Path] = {}
+    loader: Path | None = None
+    for line in text.splitlines():
+        match = re.match(r"\s*([^\s]+)\s+=>\s+(\S+)", line)
+        if match:
+            name, value = match.groups()
+            if name != "libc.so.6":
+                raise GuestRestartError(f"unexpected probe runtime library {name!r}")
+            libraries[name] = Path(value)
+            continue
+        match = re.match(r"\s*(/[^\s]+)\s+\(0x[0-9a-fA-F]+\)", line)
+        if match:
+            loader = Path(match.group(1))
+    if set(libraries) != {"libc.so.6"} or loader is None:
+        raise GuestRestartError(f"could not identify the probe libc and ELF loader from ldd output: {text.strip()}")
+    for label, path in (("probe libc", libraries["libc.so.6"]), ("probe ELF loader", loader)):
+        try:
+            if not path.is_file():
+                raise OSError("not a regular file")
+        except OSError as error:
+            raise GuestRestartError(f"{label} is unavailable at {path}: {error}") from error
+    _checked_hash(libraries["libc.so.6"], "host glibc", HOST_LIBC_SHA256, 16 * 1024 * 1024)
+    _checked_hash(loader, "host ELF loader", HOST_LOADER_SHA256, 4 * 1024 * 1024)
+    return libraries["libc.so.6"], loader
+
+
+def _copy_file(source: Path, target: Path, mode: int) -> None:
+    try:
+        shutil.copyfile(source, target, follow_symlinks=True)
+        target.chmod(mode)
+    except OSError as error:
+        raise GuestRestartError(f"cannot copy {source} into private initramfs at {target}: {error}") from error
+
+
+def _newc_record(
+    name: bytes,
+    mode: int,
+    *,
+    ino: int,
+    rdevmajor: int = 0,
+    rdevminor: int = 0,
+) -> bytes:
+    namez = name + b"\0"
+    fields = (ino, mode, 0, 0, 1, 0, 0, 0, 0, rdevmajor, rdevminor, len(namez), 0)
+    header = b"070701" + b"".join(f"{value:08x}".encode("ascii") for value in fields)
+    content = header + namez
+    content += b"\0" * (-len(content) % 4)
+    return content
+
+
+def _console_device_archive() -> bytes:
+    device = _newc_record(b"dev/console", stat.S_IFCHR | 0o600, ino=0xB09, rdevmajor=5, rdevminor=1)
+    trailer = _newc_record(b"TRAILER!!!", 0, ino=0xB0A)
+    return device + trailer
+
+
+def _create_initramfs(
+    workspace: Path,
+    *,
+    probe: Path,
+    busybox: Path,
+    module: Path,
+    cpio: Path,
+) -> Path:
+    root = workspace / "initramfs-root"
+    root.mkdir(mode=0o700)
+    paths = (
+        "bin",
+        "dev",
+        "lib64",
+        "lib/x86_64-linux-gnu",
+        f"lib/modules/{KERNEL_VERSION}/kernel/drivers/block",
+        "mnt/db",
+        "proc",
+        "sys",
+        "tmp",
+    )
+    for relative in paths:
+        (root / relative).mkdir(mode=0o755, parents=True, exist_ok=True)
+    (root / "tmp").chmod(0o1777)
+
+    libc, loader = _probe_runtime_libraries(probe)
+    _copy_file(busybox, root / "bin/busybox", 0o755)
+    _copy_file(probe, root / "probe", 0o755)
+    _copy_file(libc, root / "lib/x86_64-linux-gnu/libc.so.6", 0o755)
+    _copy_file(loader, root / "lib64/ld-linux-x86-64.so.2", 0o755)
+    module_target = root / f"lib/modules/{KERNEL_VERSION}/kernel/drivers/block/virtio_blk.ko"
+    _copy_file(module, module_target, 0o644)
+    init_target = root / "init"
+    _copy_file(Path(__file__).with_name("guest_init.sh"), init_target, 0o755)
+
+    entries = [Path(".")]
+    entries.extend(sorted((path.relative_to(root) for path in root.rglob("*")), key=lambda item: item.as_posix()))
+    names = b"\0".join(os.fsencode(str(entry)) for entry in entries) + b"\0"
+    archive = _run_tool(
+        [str(cpio), "--null", "--owner=0:0", "--reproducible", "-o", "-H", "newc"],
+        label="build initramfs cpio",
+        timeout=30,
+        cwd=root,
+        input_bytes=names,
+        environment={"HOME": str(workspace), "TMPDIR": str(workspace)},
+    ).stdout
+    archive += _console_device_archive()
+    initramfs_bytes = gzip.compress(archive, compresslevel=9, mtime=0)
+    if not 0 < len(initramfs_bytes) <= MAX_INITRAMFS_BYTES:
+        raise GuestRestartError(
+            f"compressed initramfs size {len(initramfs_bytes)} is outside 1..{MAX_INITRAMFS_BYTES} bytes"
+        )
+    target = workspace / "initramfs.cpio.gz"
+    target.write_bytes(initramfs_bytes)
+    target.chmod(0o600)
+    return target
+
+
+def _create_ext4_image(workspace: Path, mkfs: Path) -> Path:
+    image = workspace / "guest-ext4.img"
+    try:
+        descriptor = os.open(image, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        try:
+            os.ftruncate(descriptor, DISK_BYTES)
+        finally:
+            os.close(descriptor)
+    except OSError as error:
+        raise GuestRestartError(f"cannot create private ext4 image {image}: {error}") from error
+    _run_tool(
+        [str(mkfs), "-F", "-q", "-L", "BPG-TEST", str(image)],
+        label="format private ext4 image",
+        timeout=30,
+    )
+    info = image.stat()
+    if info.st_size != DISK_BYTES or stat.S_IMODE(info.st_mode) != 0o600:
+        raise GuestRestartError("private ext4 image size or mode changed during formatting")
+    return image
+
+
+def qemu_command(
+    qemu: Path,
+    kernel: Path,
+    initramfs: Path,
+    image: Path,
+    serial_socket: Path,
+    stage: str,
+    input_bytes: int,
+) -> list[str]:
+    if stage not in {"seed", "verify"}:
+        raise GuestRestartError(f"unsupported guest stage {stage!r}")
+    if not 0 < input_bytes <= MAX_INPUT_BYTES:
+        raise GuestRestartError(f"guest input length {input_bytes} exceeds 1..{MAX_INPUT_BYTES} bytes")
+    if len(os.fsencode(str(serial_socket))) > 100:
+        raise GuestRestartError(f"private Unix serial socket path is too long: {serial_socket}")
+    append = (
+        "console=ttyS0,115200n8 quiet loglevel=0 panic=1 rdinit=/init "
+        f"guest_stage={stage} guest_input_bytes={input_bytes}"
+    )
+    return [
+        str(qemu),
+        "-no-user-config",
+        "-nodefaults",
+        "-machine",
+        "pc,accel=tcg",
+        "-m",
+        "256M",
+        "-smp",
+        "1",
+        "-cpu",
+        "max",
+        "-kernel",
+        str(kernel),
+        "-initrd",
+        str(initramfs),
+        "-append",
+        append,
+        "-drive",
+        f"if=none,id=guestdisk,file={image},format=raw,cache=writeback",
+        "-device",
+        "virtio-blk-pci,drive=guestdisk",
+        "-nic",
+        "none",
+        "-display",
+        "none",
+        "-serial",
+        f"unix:{serial_socket},server=on,wait=on",
+        "-monitor",
+        "none",
+        "-no-reboot",
+    ]
+
+
+def extract_phase(serial: bytes, name: str) -> bytes:
+    begin_marker = f"BPG:SQL-BEGIN:{name}\n".encode("ascii")
+    end_prefix = f"BPG:SQL-END:{name}:".encode("ascii")
+    begin = serial.find(begin_marker)
+    if begin < 0:
+        raise GuestRestartError(f"serial stream is missing SQL begin marker for {name}")
+    raw_start = begin + len(begin_marker)
+    end = serial.find(end_prefix, raw_start)
+    if end < 0:
+        raise GuestRestartError(f"serial stream is missing SQL end marker for {name}")
+    line_end = serial.find(b"\n", end + len(end_prefix))
+    if line_end < 0:
+        raise GuestRestartError(f"serial stream has an incomplete SQL end marker for {name}")
+    status = serial[end + len(end_prefix) : line_end]
+    if status != b"0":
+        raise GuestRestartError(f"guest probe phase {name} exited with status {status!r}")
+    return serial[raw_start:end]
+
+
+def parse_data_measurement(line: bytes, tag: str) -> DataMeasurement:
+    try:
+        rendered = line.decode("ascii")
+    except UnicodeDecodeError as error:
+        raise GuestRestartError(f"data measurement {tag} is not ASCII") from error
+    match = re.fullmatch(rf"BPG:DATA:{re.escape(tag)}:([0-9a-f]{{64}}):([0-9]+)", rendered)
+    if match is None:
+        raise GuestRestartError(f"malformed data measurement for {tag}: {rendered!r}")
+    digest, size = match.groups()
+    if int(size) != DATA_BYTES:
+        raise GuestRestartError(f"data file after {tag} has {size} bytes, expected {DATA_BYTES}")
+    return DataMeasurement(tag, digest, int(size))
+
+
+def validate_repair(before: DataMeasurement, after1: DataMeasurement, after2: DataMeasurement) -> None:
+    if before.sha256 != ZERO_DATA_SHA256:
+        raise GuestRestartError("recovery guest did not observe the staged all-zero derived data image")
+    if after1.sha256 == before.sha256:
+        raise GuestRestartError("first recovery reopen did not replace the staged derived data image")
+    if after2.sha256 != after1.sha256:
+        raise GuestRestartError("derived data image changed across the second separate recovery reopen")
+
+
+def validate_seed_acknowledgment(raw: bytes) -> tuple[ledger.OperationResponse, ...]:
+    try:
+        replies = check_linux.split_at_ready(raw, 7, "guest seed process")
+        names = (*check_linux.OPERATION_PREFIX, "commit")
+        operations = tuple(
+            ledger.OperationResponse(name, reply)
+            for name, reply in zip(names, replies, strict=True)
+        )
+        ledger._validate_operation_prefix(operations)
+        ledger._expect_response(
+            operations[-1].raw,
+            "guest COMMIT acknowledgment before QEMU kill",
+            ledger._expected_success("COMMIT", "I"),
+        )
+    except (check_linux.CheckError, ledger.LedgerMismatch) as error:
+        raise GuestRestartError(f"seed SQL acknowledgment validation failed: {error}") from error
+    return operations
+
+
+class QemuGuest:
+    def __init__(self, command: list[str], socket_path: Path, workspace: Path):
+        self.command = command
+        self.socket_path = socket_path
+        self.serial = bytearray()
+        self.stderr = bytearray()
+        self.deadline = time.monotonic() + QEMU_TIMEOUT_SECONDS
+        self.socket_open = False
+        self.stderr_open = True
+        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        environment = {
+            "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOME": str(workspace),
+            "TMPDIR": str(workspace),
+            "LC_ALL": "C",
+            "LANG": "C",
+            "TZ": "UTC",
+        }
+        try:
+            self.process = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                close_fds=True,
+                env=environment,
+            )
+        except OSError as error:
+            self.socket.close()
+            raise GuestRestartError(f"could not start direct QEMU child: {error}") from error
+
+        connect_deadline = time.monotonic() + QEMU_CONNECT_TIMEOUT_SECONDS
+        try:
+            while True:
+                if self.process.poll() is not None:
+                    raise GuestRestartError(
+                        f"QEMU exited before connecting its local serial socket, status {self.process.returncode}"
+                    )
+                try:
+                    self.socket.connect(str(socket_path))
+                    self.socket_open = True
+                    break
+                except (FileNotFoundError, ConnectionRefusedError):
+                    if time.monotonic() >= connect_deadline:
+                        raise GuestRestartError(
+                            f"QEMU did not open its local serial socket within {QEMU_CONNECT_TIMEOUT_SECONDS}s"
+                        )
+                    time.sleep(0.01)
+        except BaseException:
+            self.cleanup()
+            raise
+
+    def _read_more(self) -> None:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise GuestRestartError(
+                f"QEMU guest exceeded {QEMU_TIMEOUT_SECONDS}s; "
+                f"serial tail={bytes(self.serial[-1024:])!r}; stderr tail={bytes(self.stderr[-1024:])!r}"
+            )
+        streams: list[object] = []
+        if self.socket_open:
+            streams.append(self.socket)
+        if self.stderr_open and self.process.stderr is not None:
+            streams.append(self.process.stderr)
+        if not streams:
+            raise GuestRestartError("QEMU closed both serial and stderr before the expected guest marker")
+        try:
+            ready, _, _ = select.select(streams, [], [], min(remaining, 1.0))
+        except OSError as error:
+            raise GuestRestartError(f"cannot read supervised QEMU output: {error}") from error
+        if not ready:
+            if self.process.poll() is not None:
+                raise GuestRestartError(
+                    f"QEMU exited with status {self.process.returncode}; "
+                    f"serial tail={bytes(self.serial[-1024:])!r}; stderr tail={bytes(self.stderr[-1024:])!r}"
+                )
+            return
+        for stream in ready:
+            if stream is self.socket:
+                data = self.socket.recv(65_536)
+                if not data:
+                    self.socket_open = False
+                    continue
+                self.serial.extend(data)
+                if len(self.serial) > MAX_SERIAL_BYTES:
+                    raise GuestRestartError(f"QEMU serial output exceeded {MAX_SERIAL_BYTES} bytes")
+            else:
+                assert self.process.stderr is not None
+                data = os.read(self.process.stderr.fileno(), 65_536)
+                if not data:
+                    self.stderr_open = False
+                    continue
+                self.stderr.extend(data)
+                if len(self.stderr) > MAX_QEMU_STDERR_BYTES:
+                    raise GuestRestartError(f"QEMU stderr exceeded {MAX_QEMU_STDERR_BYTES} bytes")
+
+    def wait_for(self, marker: bytes, *, start: int = 0) -> int:
+        while True:
+            found = self.serial.find(marker, start)
+            if found >= 0:
+                return found
+            failure = self.serial.find(b"BPG:FAIL:")
+            if failure >= 0:
+                end = self.serial.find(b"\n", failure)
+                if end >= 0:
+                    rendered = self.serial[failure:end].decode("ascii", "replace")
+                else:
+                    rendered = repr(bytes(self.serial[failure:failure + 256]))
+                raise GuestRestartError(f"guest init reported {rendered}")
+            self._read_more()
+
+    def send(self, data: bytes) -> None:
+        if not data or len(data) > MAX_INPUT_BYTES:
+            raise GuestRestartError(f"serial request length {len(data)} exceeds 1..{MAX_INPUT_BYTES} bytes")
+        try:
+            self.socket.sendall(data)
+        except OSError as error:
+            raise GuestRestartError(f"could not send bounded request over private serial socket: {error}") from error
+
+    def exchange(self, name: str, payload: bytes) -> bytes:
+        begin = f"BPG:SQL-BEGIN:{name}\n".encode("ascii")
+        end_prefix = f"BPG:SQL-END:{name}:".encode("ascii")
+        begin_index = self.wait_for(begin) + len(begin)
+        self.send(payload)
+        end_index = self.wait_for(end_prefix, start=begin_index)
+        line_end = self.wait_for(b"\n", start=end_index + len(end_prefix))
+        raw = extract_phase(bytes(self.serial), name)
+        if line_end < end_index:
+            raise GuestRestartError(f"guest phase {name} ended before its status line")
+        return raw
+
+    def measurement(self, tag: str) -> DataMeasurement:
+        marker = f"BPG:DATA:{tag}:".encode("ascii")
+        start = self.wait_for(marker) + len(marker)
+        line_end = self.wait_for(b"\n", start=start)
+        line = b"BPG:DATA:" + tag.encode("ascii") + b":" + bytes(self.serial[start:line_end])
+        return parse_data_measurement(line, tag)
+
+    def complete(self, stage: str) -> None:
+        self.wait_for(f"BPG:PHASE-COMPLETE:{stage}\n".encode("ascii"))
+
+    def kill_direct_child(self, *, require_live: bool) -> int:
+        running = self.process.poll() is None
+        if require_live and not running:
+            raise GuestRestartError(
+                f"QEMU child exited before the controller's direct SIGKILL, status {self.process.returncode}"
+            )
+        if running:
+            try:
+                os.kill(self.process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        try:
+            return_code = self.process.wait(timeout=QEMU_KILL_WAIT_SECONDS)
+        except subprocess.TimeoutExpired as error:
+            raise GuestRestartError(
+                f"direct QEMU child did not exit within {QEMU_KILL_WAIT_SECONDS}s after SIGKILL"
+            ) from error
+        if require_live and return_code != -signal.SIGKILL:
+            raise GuestRestartError(f"direct QEMU child returned {return_code}, expected SIGKILL")
+        self._drain_after_exit()
+        return return_code
+
+    def _drain_after_exit(self) -> None:
+        if self.process.stderr is not None:
+            while True:
+                try:
+                    data = os.read(self.process.stderr.fileno(), 65_536)
+                except OSError:
+                    break
+                if not data:
+                    break
+                self.stderr.extend(data)
+                if len(self.stderr) > MAX_QEMU_STDERR_BYTES:
+                    raise GuestRestartError(f"QEMU stderr exceeded {MAX_QEMU_STDERR_BYTES} bytes during cleanup")
+
+    def close(self) -> None:
+        try:
+            self.socket.close()
+        except OSError:
+            pass
+        if self.process.stderr is not None:
+            self.process.stderr.close()
+
+    def cleanup(self) -> None:
+        try:
+            self.kill_direct_child(require_live=False)
+        finally:
+            self.close()
+
+
+def _run_guest_stage(
+    *,
+    qemu: Path,
+    kernel: Path,
+    initramfs: Path,
+    image: Path,
+    workspace: Path,
+    stage: str,
+    input_bytes: int,
+) -> QemuGuest:
+    serial_socket = workspace / f"{stage}.serial.sock"
+    command = qemu_command(qemu, kernel, initramfs, image, serial_socket, stage, input_bytes)
+    return QemuGuest(command, serial_socket, workspace)
+
+
+def run_guest_restart(
+    *,
+    kernel_image_package: Path,
+    modules_package: Path,
+    probe: Path,
+    busybox: Path,
+    qemu: Path,
+    mkfs: Path,
+    cpio: Path,
+    dpkg_deb: Path,
+) -> None:
+    if not sys.platform.startswith("linux") or os.uname().machine != "x86_64":
+        raise GuestRestartError("the opt-in guest restart check requires an x86-64 Linux host")
+    if os.geteuid() == 0:
+        raise GuestRestartError("run this check as an unprivileged user, not root")
+
+    kernel_package = _verify_package(
+        dpkg_deb, kernel_image_package, KERNEL_PACKAGE, KERNEL_PACKAGE_SHA256
+    )
+    module_package = _verify_package(
+        dpkg_deb, modules_package, MODULES_PACKAGE, MODULES_PACKAGE_SHA256
+    )
+    probe = _resolve_file(probe, "Blood Linux probe", executable=True)
+    _checked_hash(probe, "Blood Linux probe", PROBE_SHA256, 32 * 1024 * 1024)
+    busybox = _resolve_file(busybox, "static BusyBox", executable=True)
+    _checked_hash(busybox, "static BusyBox", BUSYBOX_SHA256, 8 * 1024 * 1024)
+    qemu = _resolve_file(qemu, "QEMU system emulator", executable=True)
+    _checked_hash(qemu, "QEMU system emulator", QEMU_SHA256, 64 * 1024 * 1024)
+    qemu_version = _capture_version([str(qemu), "--version"], "read QEMU version")
+    if re.search(r"QEMU emulator version 6\.2(?:\.|\s)", qemu_version) is None:
+        raise GuestRestartError(f"QEMU 6.2 is required, found {qemu_version!r}")
+
+    mkfs = _resolve_file(mkfs, "mkfs.ext4", executable=True)
+    cpio = _resolve_file(cpio, "GNU cpio", executable=True)
+    dpkg_deb = _resolve_file(dpkg_deb, "dpkg-deb", executable=True)
+    _checked_hash(mkfs, "mkfs.ext4", MKFS_EXT4_SHA256, 64 * 1024 * 1024)
+    _checked_hash(cpio, "GNU cpio", CPIO_SHA256, 32 * 1024 * 1024)
+    mkfs_version = _capture_version([str(mkfs), "-V"], "read mkfs.ext4 version")
+    cpio_version = _capture_version([str(cpio), "--version"], "read cpio version")
+
+    with tempfile.TemporaryDirectory(prefix="bpg-guest-restart-", dir="/tmp") as temporary:
+        workspace = Path(temporary).resolve(strict=True)
+        info = workspace.stat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise GuestRestartError(f"temporary workspace is not an owned mode-0700 directory: {workspace}")
+        image_extract = workspace / "kernel-image"
+        modules_extract = workspace / "kernel-modules"
+        image_extract.mkdir(mode=0o700)
+        modules_extract.mkdir(mode=0o700)
+        _run_tool(
+            [str(dpkg_deb), "-x", str(kernel_package), str(image_extract)],
+            label="extract pinned kernel image package",
+            timeout=30,
+            environment={"HOME": str(workspace), "TMPDIR": str(workspace)},
+        )
+        _run_tool(
+            [str(dpkg_deb), "-x", str(module_package), str(modules_extract)],
+            label="extract pinned kernel modules package",
+            timeout=30,
+            environment={"HOME": str(workspace), "TMPDIR": str(workspace)},
+        )
+        kernel = image_extract / "boot" / f"vmlinuz-{KERNEL_VERSION}"
+        module = (
+            modules_extract
+            / "lib"
+            / "modules"
+            / KERNEL_VERSION
+            / "kernel"
+            / "drivers"
+            / "block"
+            / "virtio_blk.ko"
+        )
+        _checked_hash(kernel, "extracted guest kernel", KERNEL_IMAGE_SHA256, 16 * 1024 * 1024)
+        _checked_hash(module, "extracted virtio_blk module", VIRTIO_BLK_MODULE_SHA256, 2 * 1024 * 1024)
+        initramfs = _create_initramfs(
+            workspace,
+            probe=probe,
+            busybox=busybox,
+            module=module,
+            cpio=cpio,
+        )
+        image = _create_ext4_image(workspace, mkfs)
+
+        print(f"QEMU: {qemu_version.splitlines()[0]}")
+        print(f"mkfs.ext4: {mkfs_version.splitlines()[0]}")
+        print(f"cpio: {cpio_version.splitlines()[0]}")
+        print(f"private workspace: {workspace} (mode 0700, uid {os.geteuid()})")
+        print(f"private ext4 image: {image} ({DISK_BYTES} bytes, mode 0600)")
+
+        seed_input = check_linux.query_stream(check_linux.QUERY_PREFIX + ("COMMIT",))
+        recovery_input = check_linux.query_stream(check_linux.RECOVERY_QUERIES)
+        if len(seed_input) > MAX_INPUT_BYTES or len(recovery_input) > MAX_INPUT_BYTES:
+            raise GuestRestartError("fixed SQL stream exceeds the guest's 8 KiB input bound")
+
+        seed = _run_guest_stage(
+            qemu=qemu,
+            kernel=kernel,
+            initramfs=initramfs,
+            image=image,
+            workspace=workspace,
+            stage="seed",
+            input_bytes=len(seed_input),
+        )
+        seed_operations: tuple[ledger.OperationResponse, ...] | None = None
+        try:
+            seed_raw = seed.exchange("seed", seed_input)
+            seed_operations = validate_seed_acknowledgment(seed_raw)
+            print("seed guest: seven SQL responses matched; COMMIT C+Z acknowledgment verified")
+            dirty = seed.measurement("dirty")
+            if dirty.sha256 != ZERO_DATA_SHA256:
+                raise GuestRestartError("seed guest did not leave the expected all-zero derived data image")
+            seed.complete("seed")
+            print(f"seed guest: staged derived data SHA-256 {dirty.sha256}")
+            seed.kill_direct_child(require_live=True)
+            print("seed guest: direct QEMU child received SIGKILL and exited with status -9")
+        finally:
+            seed.cleanup()
+
+        verify = _run_guest_stage(
+            qemu=qemu,
+            kernel=kernel,
+            initramfs=initramfs,
+            image=image,
+            workspace=workspace,
+            stage="verify",
+            input_bytes=len(recovery_input),
+        )
+        try:
+            before = verify.measurement("before")
+            first_raw = verify.exchange("reopen1", recovery_input)
+            after1 = verify.measurement("after1")
+            second_raw = verify.exchange("reopen2", recovery_input)
+            after2 = verify.measurement("after2")
+            verify.complete("verify")
+            validate_repair(before, after1, after2)
+
+            first_replies = check_linux.split_at_ready(first_raw, 2, "guest recovery process 1")
+            second_replies = check_linux.split_at_ready(second_raw, 2, "guest recovery process 2")
+            if seed_operations is None:
+                raise GuestRestartError("seed acknowledgment evidence was not retained")
+            report = ledger.evaluate_process_run(
+                ledger.ProcessRun(
+                    ledger.Outcome.CLEAN,
+                    seed_operations,
+                    (
+                        ledger.RecoveryObservation(first_replies[0], first_replies[1]),
+                        ledger.RecoveryObservation(second_replies[0], second_replies[1]),
+                    ),
+                )
+            )
+            if report.recovered_state is not ledger.RecoveryState.PUBLISHED or not report.commit_acknowledged:
+                raise GuestRestartError(f"independent process ledger rejected the recovered outcome: {report}")
+            print("recovery guest: two separate SQL reopens returned the published rows in both tables")
+            print(f"repair evidence: {before.sha256} -> {after1.sha256} -> {after2.sha256}")
+            verify.kill_direct_child(require_live=True)
+            print("recovery guest: direct QEMU child received SIGKILL and exited with status -9")
+        finally:
+            verify.cleanup()
+
+    print("guest-to-guest SQL restart check passed; no power-loss or storage-cache claim")
+
+
+def _arguments(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run a bounded, unprivileged QEMU TCG guest restart check. "
+            "The required .deb files are extracted privately and never installed."
+        )
+    )
+    parser.add_argument("--kernel-image-deb", required=True, type=Path)
+    parser.add_argument("--kernel-modules-deb", required=True, type=Path)
+    parser.add_argument("--probe", required=True, type=Path)
+    parser.add_argument("--busybox", type=Path, default=Path("/usr/bin/busybox"))
+    parser.add_argument("--qemu", type=Path, default=Path("/usr/bin/qemu-system-x86_64"))
+    parser.add_argument("--mkfs", type=Path, default=Path(shutil.which("mkfs.ext4") or "/usr/sbin/mkfs.ext4"))
+    parser.add_argument("--cpio", type=Path, default=Path(shutil.which("cpio") or "/usr/bin/cpio"))
+    parser.add_argument("--dpkg-deb", type=Path, default=Path(shutil.which("dpkg-deb") or "/usr/bin/dpkg-deb"))
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    old_umask = os.umask(0o077)
+    try:
+        arguments = _arguments(argv)
+        run_guest_restart(
+            kernel_image_package=arguments.kernel_image_deb,
+            modules_package=arguments.kernel_modules_deb,
+            probe=arguments.probe,
+            busybox=arguments.busybox,
+            qemu=arguments.qemu,
+            mkfs=arguments.mkfs,
+            cpio=arguments.cpio,
+            dpkg_deb=arguments.dpkg_deb,
+        )
+    except (
+        GuestRestartError,
+        OSError,
+        subprocess.SubprocessError,
+        check_linux.CheckError,
+        ledger.LedgerMismatch,
+    ) as error:
+        print(f"guest restart check failed: {error}", file=sys.stderr)
+        return 1
+    finally:
+        os.umask(old_umask)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

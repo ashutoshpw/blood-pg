@@ -1,66 +1,79 @@
-# QEMU guest restart feasibility
+# QEMU guest restart check
 
-Status: blocked at BloodPG 826707ba8ccf820d1d288d5f8fca7120a2c01d21.
+Status: passed one bounded guest-to-guest SQL restart with Blood 0.0.26 built
+for `BLOOD_CPU=generic`, QEMU 6.2 TCG, Ubuntu's 5.15.0-198 guest kernel, and a
+private 64 MiB ext4 image. The earlier default-build failure remains recorded
+below; this result does not identify its cause.
 
-QEMU 6.2 TCG booted the disposable Ubuntu guest and mounted a private 64 MiB
-ext4 image. The unmodified int4_probe.linux.main executable then failed while
-validating its database root, before it returned any SQL response. Therefore
-there is no acknowledged COMMIT to test across guests. No controller or
-guest-restart prototype is retained in this directory. The separate stat
-diagnostic below is retained for follow-up triage.
+This is an opt-in Linux test. The controller runs a hash-pinned build of the
+existing, unmodified `tests/int4/linux.blood` probe, extracts hash-pinned
+kernel packages under a mode-0700 temporary directory, and launches QEMU
+directly as an unprivileged child. The guest sees one private virtio block
+image, no network, and no host mount or device. QEMU uses TCG, one vCPU, 256
+MiB RAM, no display or monitor, and a private local Unix serial socket. Each
+guest has a 90-second limit; the controller caps serial output at 2 MiB and
+QEMU stderr at 256 KiB.
 
-## Exact blocker
+## Result
+
+The seed guest mounted the private ext4 image itself at `/mnt/db`, created the
+private database root, and ran the existing `int4_probe.linux.main` probe. It
+returned all seven expected operation responses. The controller parsed the
+actual final `COMMIT` response as `CommandComplete(COMMIT)` followed by
+`ReadyForQuery(I)` through the existing independent process ledger before it
+sent SIGKILL to the direct QEMU child. That child exited with status `-9`.
+
+The init script then replaced only the derived `data` file with 65,536 zero
+bytes and measured its SHA-256 as
+`de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31`.
+The controller booted a new guest with the same disk image. Its first separate
+reopen returned `items=(7,80)` and `created=(9,90)`, and changed the derived
+data image to
+`0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`.
+The second separate reopen returned both rows again and left the data image
+unchanged. The full raw-response ledger classified the acknowledged COMMIT as
+published after both reopens.
+
+The probe reads stdin until EOF. A serial connection stays open between guest
+phases, so the guest init script reads the controller's known, bounded request
+length into a private temporary file and redirects the unmodified probe's
+stdin from that regular file. This gives the probe EOF without closing the
+serial channel that carries its raw SQL replies.
+
+The kernel config has `VIRTIO_PCI=y`, so virtio PCI is built into the kernel.
+Only `virtio_blk` is a module; the guest loads that module from the extracted
+matching modules package. It does not load a `virtio_pci` module.
+
+## Original default-build evidence
 
 On the Linux host, the default build of the existing probe completed the
 COMMIT schedule and two independent reopen processes. The existing
-tests/process_ledger/check_linux.py helper classified that host run as
+`tests/process_ledger/check_linux.py` helper classified that host run as
 published.
 
-The same default-built binary, when run in the guest under QEMU TCG with
-the max CPU model, emitted:
+The same default-built binary, when run in the guest under QEMU TCG with the
+max CPU model, emitted:
 
 ~~~text
 blood trap: bounds_check in std.stat_timespec_at at std/sys/fs/stat.blood:204: index 206158430224 out of bounds for len 18
 blood crash: SIGILL (signal 4)
 ~~~
 
-The guest init script confirmed the ext4 mount before starting the probe.
-The query stream did not produce any backend response, and the controller
-could not establish a COMMIT acknowledgment. A development build of the same
-source avoided the bounds trap but exited with storage.linux_files.Error
-during root validation. The default qemu64 CPU model exited with Illegal
-instruction before a probe result. Using EPYC-v3 under TCG emitted warnings
-for unsupported CPU features and did not avoid the stat failure.
+The guest init script confirmed the ext4 mount before starting the probe. The
+query stream did not produce any backend response, and the controller could
+not establish a COMMIT acknowledgment. A development build of the same source
+avoided the bounds trap but exited with `storage.linux_files.Error` during
+root validation. The default qemu64 CPU model exited with Illegal instruction
+before a probe result. Using EPYC-v3 under TCG emitted warnings for unsupported
+CPU features and did not avoid the stat failure. The initial stat-isolation
+slice did not try another CPU model.
 
-The initial full-system guest diagnostic reported cpu=x86_64,
-atime=8388608, mtime=19018633889, ctime=13 and lstat=ok. On the host, the
-same diagnostic reported atime=9, mtime=11, ctime=13. The pinned std source
-defines the x86-64 Linux offsets as 9, 11, and 13. These observations do not
-identify whether the mismatch comes from Blood's compiler/runtime, emulated
-stat ABI behavior, or guest setup.
+The initial full-system guest diagnostic reported `cpu=x86_64`,
+`atime=8388608`, `mtime=19018633889`, `ctime=13`, and `lstat=ok`. On the host,
+the same diagnostic reported `atime=9`, `mtime=11`, and `ctime=13`. The pinned
+std source defines the x86-64 Linux offsets as 9, 11, and 13.
 
-## Bounded stat isolation
-
-The small diagnostic in
-[`stat_diag/guest_stat_diag.blood`](stat_diag/guest_stat_diag.blood) prints
-`std.sys.stat_layout()` values, then calls `std.sys.Fs.lstat` on its second
-argument. Its package manifest is
-[`stat_diag/package.blood`](stat_diag/package.blood). The signatures were
-checked with `blood guide std` and `blood map std.sys --sig --all`.
-
-The diagnostic was built once with the pinned Blood compiler. Native and
-qemu-user runs used that same binary, the same private input file, the same
-`fresh <absolute-input-path>` arguments, the same working directory and
-locale, no stdin, and a 10-second process timeout. Native execution returned:
-
-~~~text
-cpu=x86_64 atime=9 mtime=11 ctime=13
-lstat=ok
-~~~
-
-An Ubuntu Jammy qemu-user package was downloaded to private scratch and
-extracted only; it was not installed. Running
-`qemu-x86_64 -cpu max <stat-diagnostic> fresh <same-input-path>` returned a
+The default-built diagnostic under extracted qemu-user emitted a different
 malformed stat view and trapped in `std.stat_timespec_at`:
 
 ~~~text
@@ -69,176 +82,210 @@ blood trap: bounds_check in std.stat_timespec_at at std/sys/fs/stat.blood:204: i
 blood crash: SIGILL (signal 4)
 ~~~
 
-The qemu-user process exited from SIGILL before `lstat=ok`. This reproduces a
-related failure without a guest kernel, block device, or ext4 guest mount, but
-does not distinguish a Blood compiler/runtime issue from QEMU's user-mode stat
-translation. The full-system TCG guest also fails, with different malformed
-values. A separate `--target x86_64-unknown-linux-gnu` build was observed to
-retain the default probe hash and YMM instructions; target selection alone
-did not isolate ISA effects. No other CPU model was tried in this isolation
-slice.
+A separate `--target x86_64-unknown-linux-gnu` build retained the default
+probe hash and YMM instructions; target selection alone did not isolate ISA
+effects. The generic build below passes the small stat diagnostic natively and
+under qemu-user, and the full guest passes with the generic Linux probe. This
+establishes that the generic build works in these checks; it does not explain
+the earlier default-build failure. The remaining diagnosis is open across
+Blood compiler/runtime, emulation, and guest setup.
 
-After downloading the package from the signed index above, set `QEMU_USER_DEB`
-to that hash-verified `.deb` path and reproduce the diagnostic with:
+## Generic-build comparison
+
+Build the unmodified Linux probe and the retained stat diagnostic with the
+pinned compiler. No source or compiler changes are needed. The diagnostic is
+run as one binary on the host and under qemu-user with the same private input,
+absolute `fresh` path, working directory, locale, and no stdin:
 
 ~~~bash
 set -eu
-: "${QEMU_USER_DEB:?set this to the hash-verified qemu-user .deb}"
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/bpg-stat-diagnostic.XXXXXX")
-trap 'rm -rf "$scratch"' EXIT HUP INT TERM
-umask 077
-dpkg-deb -x "$QEMU_USER_DEB" "$scratch/qemu-user"
-printf 'private stat diagnostic input\n' > "$scratch/input"
-cd tests/guest_restart/stat_diag
-BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" \
-  build guest_stat_diag.main --offline -o "$scratch/stat_diag"
-"$scratch/stat_diag" fresh "$scratch/input"
-"$scratch/qemu-user/usr/bin/qemu-x86_64" -cpu max \
-  "$scratch/stat_diag" fresh "$scratch/input"
+repo=$PWD
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/bpg-guest-restart.XXXXXX")
+chmod 700 "$scratch"
+mkdir "$scratch/pkgs"
+
+cd tests/int4
+BLOOD_CPU=generic BLOOD_OBJ_CACHE=0 BLOOD_NO_VERDICT_CACHE=1 \
+  "$HOME/.blood/blood" build int4_probe.linux.main --offline \
+  -o "$scratch/probe-generic"
+cd ../guest_restart/stat_diag
+BLOOD_CPU=generic BLOOD_OBJ_CACHE=0 BLOOD_NO_VERDICT_CACHE=1 \
+  "$HOME/.blood/blood" build guest_stat_diag.main --offline \
+  -o "$scratch/stat-diag-generic"
+cd "$repo"
 ~~~
+
+Run the following command blocks in the same shell so `$scratch` remains set.
+
+The generic probe SHA-256 is
+`be181405b0e37adbcfa0d735e8b2468053732d6b209ebcc7a6cefe68bb602401` and the
+generic diagnostic SHA-256 is
+`f3640fbb1e2a332466fbc89e97c446f87fc7ec6086cc01ed717db3d8267fa337`.
+Native and qemu-user runs of the generic diagnostic both returned:
+
+~~~text
+cpu=x86_64 atime=9 mtime=11 ctime=13
+lstat=ok
+~~~
+
+The existing process-ledger check also passed through a private wrapper that
+execs the extracted `qemu-x86_64 -cpu max` and the generic probe. It classified
+COMMIT as published and ROLLBACK as unpublished, with two separate reopens for
+each outcome. This is qemu-user evidence only; it is separate from the
+full-system guest result.
+
+For that comparison, download and extract qemu-user into the same private
+scratch directory; this does not install it:
+
+~~~bash
+cd "$scratch/pkgs"
+apt-get download 'qemu-user=1:6.2+dfsg-2ubuntu6.32'
+qemu_user="$scratch/qemu-user"
+mkdir "$qemu_user"
+dpkg-deb -x qemu-user_1%3a6.2+dfsg-2ubuntu6.32_amd64.deb "$qemu_user"
+sha256sum qemu-user_1%3a6.2+dfsg-2ubuntu6.32_amd64.deb "$qemu_user/usr/bin/qemu-x86_64"
+printf 'private stat diagnostic input\n' > "$scratch/stat-input"
+"$scratch/stat-diag-generic" fresh "$scratch/stat-input" < /dev/null
+"$qemu_user/usr/bin/qemu-x86_64" -cpu max \
+  "$scratch/stat-diag-generic" fresh "$scratch/stat-input" < /dev/null
+printf '#!/bin/sh\nexec "%s" -cpu max "%s" "$@"\n' \
+  "$qemu_user/usr/bin/qemu-x86_64" "$scratch/probe-generic" > "$scratch/qemu-probe"
+chmod 700 "$scratch/qemu-probe"
+cd "$repo"
+PYTHONDONTWRITEBYTECODE=1 python3 tests/process_ledger/check_linux.py "$scratch/qemu-probe"
+~~~
+
+## Reproduction
+
+The controller accepts only the pinned probe, BusyBox, kernel packages, QEMU,
+and host runtime tools described below. It rejects root execution. It does not
+download, install, mount, or change system packages.
+
+First obtain the two kernel packages in a private directory. The downloaded
+files are verified by the controller against the package hashes from the
+authenticated Jammy package index recorded below.
+
+~~~bash
+cd "$scratch/pkgs"
+apt-get download \
+  'linux-image-5.15.0-198-generic=5.15.0-198.208' \
+  'linux-modules-5.15.0-198-generic=5.15.0-198.208'
+~~~
+
+Build the probe as shown above, then run the opt-in controller from the
+repository root. Replace `$scratch` with the same private directory used for
+the package downloads and build:
+
+~~~bash
+PYTHONDONTWRITEBYTECODE=1 python3 tests/guest_restart/check.py \
+  --kernel-image-deb "$scratch/pkgs/linux-image-5.15.0-198-generic_5.15.0-198.208_amd64.deb" \
+  --kernel-modules-deb "$scratch/pkgs/linux-modules-5.15.0-198-generic_5.15.0-198.208_amd64.deb" \
+  --probe "$scratch/probe-generic" \
+  --busybox /usr/bin/busybox \
+  --qemu /usr/bin/qemu-system-x86_64
+~~~
+
+Remove the scratch files after the comparison and guest run:
+
+~~~bash
+rm -rf "$scratch"
+~~~
+
+The controller extracts both packages only under its own mode-0700 temporary
+directory. It creates a mode-0600 64 MiB raw ext4 image there and passes it as
+the guest's sole block device. It uses no KVM, host mount, host device, guest
+network, external service, elevation, or host reset. It sends SIGKILL only to
+the direct QEMU child after validating the seed COMMIT response; cleanup also
+targets only that direct child. The private directory is removed at exit.
 
 ## Environment and provenance
 
-The host was Ubuntu 22.04.5, Linux 5.15.0-198-generic, x86-64, Python 3.14.5.
-The host kernel image at /boot/vmlinuz-5.15.0-198-generic was mode 0600 and
-unreadable to the regular test user. I downloaded and extracted the exact
-Ubuntu packages in a mode-0700 /tmp directory. Nothing was installed.
+The host was Ubuntu 22.04.5, Linux 5.15.0-198-generic x86-64, Python 3.14.5,
+and Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`). QEMU system
+emulation was 6.2.0, Debian package `1:6.2+dfsg-2ubuntu6.31`. The apt package
+downloads below were performed with `apt-get download` only; no package was
+installed. Package extraction and guest construction used private temporary
+directories. The Ubuntu package copyright notices were present in the
+corresponding package metadata or extracted package docs. No third-party
+source, generated code, binary image, or package artifact is committed here.
 
-The kernel packages came from the Ubuntu jammy-security main index. Its
-InRelease file had SHA-256
-9cb0d6e41567b7a4e8331dcb4e1f812c2adb011f0adac800a90e62950bbd13ff and
-verified with gpgv as a good signature by Ubuntu Archive Automatic Signing
-Key (2018), key F6ECB3762474EDA9D21B7022871920D1991BC93C. The local Packages
-index had SHA-256
-e7c2e5553217a7c7b718bf9ddb631b1252590c19563224f2f3e3afb2f524bda2.
+The active mirror was `mirror.hetzner.com/ubuntu/packages`, Jammy updates.
+`gpgv --keyring /usr/share/keyrings/ubuntu-archive-keyring.gpg` reported a
+good signature on its `InRelease` from Ubuntu Archive Automatic Signing Key
+(2018), fingerprint `F6ECB3762474EDA9D21B7022871920D1991BC93C`. The signed
+`InRelease` SHA-256 was
+`712a5f4cd6d5fde5efc963858c7e9748ff15e05c6311650173092a505e1d24bc`.
+The local `jammy-updates/main` `Packages` index SHA-256 was
+`f56d9bf913f8f3d38fd6f676e99ec9372afa760fa1a071badb032be9061f9cfe`; the
+`jammy-updates/universe` index SHA-256 was
+`88ee6cc159063e93395c585299307043b9610e5fcca78da0afa8a3c5000a1f1c`.
+`apt-cache show` reported the package size and SHA-256 fields below, and the
+downloaded `.deb` files matched those values.
 
-| Input | Version | SHA-256 |
-| --- | --- | --- |
-| linux-image-5.15.0-198-generic | 5.15.0-198.208 | f92ba2f6e717891165a1288a0c0350d0791176b19c41c180b272b305c9704cb0 |
-| linux-modules-5.15.0-198-generic | 5.15.0-198.208 | c56ec2803fb39d34365e2874cbebd2b9bcaaa1f9adb87f22c77e93277d494bef |
-| QEMU `/usr/bin/qemu-system-x86_64` | 6.2.0, Debian 1:6.2+dfsg-2ubuntu6.31 | 55862c768c21fa7d3e72ca1b24797d8ab5b406eb5ef4c9ab9c2280f4e0b8f330 |
-| qemu-user `.deb`, Jammy updates/universe | 1:6.2+dfsg-2ubuntu6.32 | 8d9c717bfc6e3151e6e12a8ecfd838d2876fd7bd43a2a74d5382e48508c70972 |
-| Extracted `/usr/bin/qemu-x86_64` | QEMU 6.2.0, Debian 1:6.2+dfsg-2ubuntu6.32 | 96a4473cf076549900e99c54a8b32d644b88c0bf8fd9e12c1150f75adc23e7e1 |
-| e2fsprogs `/usr/sbin/mkfs.ext4` | 1.46.5-2ubuntu1.2 | a7c9ea9ecd5c143f911ff4d52e5770fb18288e14e902480782ea30b6b2f99689 |
-| GNU cpio `/usr/bin/cpio` | 2.13+dfsg-7ubuntu0.2 | bc7bb1dfe7a262acb015bb2da29f29d9899214717da7d5efa3f10daeffe9c0d1 |
-| BusyBox `/usr/bin/busybox` | 1:1.30.1-7ubuntu3.1, statically linked | b3c1009e1b5c927e537487c80639cdf404f69e3eb49371d9be5d841672be3ff9 |
-| Blood Linux probe, default build | Blood 0.0.26 (#9278c48e, store vintage #33f2e756) | 78f10a07d523805e6ed7660b3a25ed8a3ebceff505f935a6252d438bc0f5b024 |
-| Blood CLI `/home/ashutosh/.blood/blood` | 0.0.26 (#9278c48e, store vintage #33f2e756) | f6f1c44da629d35f7fc79dfb3fe16bbc4ed8aaeaba0877659229b579e2413f40 |
-| Diagnostic source `stat_diag/guest_stat_diag.blood` | Original Blood, built with 0.0.26 | 2c8eec668eb0f4d26f4f6ddff4d4dd3b1445594b9e14d7ee9240f663a8949256 |
-| Blood stat diagnostic, default build | Blood 0.0.26 (#9278c48e, store vintage #33f2e756) | 7c6f83b6f01f515ca0b2322d50f5c7f7199a5685351ae1a8e35191482000110e |
-| Probe runtime libc | Ubuntu GLIBC 2.35-0ubuntu3.20 | c7d1c3f3650a75cfca10e5dc4878552620ee1d7599b6d6b3746845a655769ac5 |
-| Probe runtime loader | /lib64/ld-linux-x86-64.so.2 | 51ef4809d4bef7f5f3a521c2c5af682cd777554a52c3ddd7b1be3f492eca0ad1 |
+| Input | Version | Size | SHA-256 |
+| --- | --- | ---: | --- |
+| linux-image-5.15.0-198-generic `.deb` | 5.15.0-198.208 | 11,587,434 | f92ba2f6e717891165a1288a0c0350d0791176b19c41c180b272b305c9704cb0 |
+| linux-modules-5.15.0-198-generic `.deb` | 5.15.0-198.208 | 22,783,104 | c56ec2803fb39d34365e2874cbebd2b9bcaaa1f9adb87f22c77e93277d494bef |
+| extracted `vmlinuz-5.15.0-198-generic` | 5.15.0-198.208 | 11,741,416 | e674dce98d3b3f3bca3ffaca1d2a22ed50c36fa2ff530a74c0908867363cd001 |
+| extracted `virtio_blk.ko` | 5.15.0-198.208 | 42,353 | 93d3e27adf5e303dec7c96a8a6162989a712ba35c1c05b6465d02a7bf1d2af84 |
+| qemu-user `.deb`, Jammy updates/universe | 1:6.2+dfsg-2ubuntu6.32 | 16,014,520 | 8d9c717bfc6e3151e6e12a8ecfd838d2876fd7bd43a2a74d5382e48508c70972 |
+| extracted `/usr/bin/qemu-x86_64` | 6.2.0, Debian 1:6.2+dfsg-2ubuntu6.32 | — | 96a4473cf076549900e99c54a8b32d644b88c0bf8fd9e12c1150f75adc23e7e1 |
+| QEMU `/usr/bin/qemu-system-x86_64` | 6.2.0, Debian 1:6.2+dfsg-2ubuntu6.31 | — | 55862c768c21fa7d3e72ca1b24797d8ab5b406eb5ef4c9ab9c2280f4e0b8f330 |
+| e2fsprogs `/usr/sbin/mkfs.ext4` | 1.46.5-2ubuntu1.2 | — | a7c9ea9ecd5c143f911ff4d52e5770fb18288e14e902480782ea30b6b2f99689 |
+| GNU cpio `/usr/bin/cpio` | 2.13+dfsg-7ubuntu0.2 | — | bc7bb1dfe7a262acb015bb2da29f29d9899214717da7d5efa3f10daeffe9c0d1 |
+| static BusyBox `/usr/bin/busybox` | 1:1.30.1-7ubuntu3.1 | — | b3c1009e1b5c927e537487c80639cdf404f69e3eb49371d9be5d841672be3ff9 |
+| host glibc `/lib/x86_64-linux-gnu/libc.so.6` | 2.35-0ubuntu3.20 | — | c7d1c3f3650a75cfca10e5dc4878552620ee1d7599b6d6b3746845a655769ac5 |
+| host loader `/lib64/ld-linux-x86-64.so.2` | 2.35-0ubuntu3.20 | — | 51ef4809d4bef7f5f3a521c2c5af682cd777554a52c3ddd7b1be3f492eca0ad1 |
+| Blood CLI `/home/ashutosh/.blood/blood` | 0.0.26 (`#9278c48e`, store `#33f2e756`) | — | f6f1c44da629d35f7fc79dfb3fe16bbc4ed8aaeaba0877659229b579e2413f40 |
+| Blood Linux probe, default build | Blood 0.0.26 | — | 78f10a07d523805e6ed7660b3a25ed8a3ebceff505f935a6252d438bc0f5b024 |
+| Blood Linux probe, generic build | Blood 0.0.26, `BLOOD_CPU=generic` | — | be181405b0e37adbcfa0d735e8b2468053732d6b209ebcc7a6cefe68bb602401 |
+| Blood stat diagnostic source | Original Blood | — | 2c8eec668eb0f4d26f4f6ddff4d4dd3b1445594b9e14d7ee9240f663a8949256 |
+| Blood stat diagnostic, generic build | Blood 0.0.26, `BLOOD_CPU=generic` | — | f3640fbb1e2a332466fbc89e97c446f87fc7ec6086cc01ed717db3d8267fa337 |
 
-The system QEMU, e2fsprogs, cpio, BusyBox and libc were installed Ubuntu 22.04
-packages at the versions shown; executable hashes were recorded from the host
-paths above. The qemu-user package was downloaded and extracted privately for
-the user-mode comparison. The Blood CLI came from the already installed pinned
-Blood toolchain. The probe was built from this repository's unmodified `tests/int4`
-source. The libc, loader and BusyBox copied into the initramfs came from the
-host packages. For the full guest, only the two kernel `.deb` files were
-downloaded; all package extraction and guest construction took place under
-the private temporary directory. License notices for the external software
-were retained with its Ubuntu packages in their
-`/usr/share/doc/<package>/copyright` files. No third-party source, generated
-code, binary image or package artifact is committed here.
+The matching host kernel config reported `PROC_FS=y`, `SYSFS=y`, `DEVTMPFS=y`,
+`VIRTIO=y`, `VIRTIO_PCI=y`, `VIRTIO_BLK=m`, and `EXT4_FS=y`; the config SHA-256
+was `9fc6a5e2fbaa0a9f49bf867c7f2bb0fcd7b222c913c007a63e5bbb185fdf2cff`.
+The full guest used the unmodified probe, static BusyBox, its libc and loader,
+and the matching `virtio_blk.ko`. The controller enforces hashes for the
+kernel packages, extracted kernel and module, probe, BusyBox, QEMU, cpio, ext4
+formatter, libc, and loader.
 
-For qemu-user, the private Jammy updates/universe `InRelease` had SHA-256
-fd00b8a9c03bf3a6536cdbd8381104df3f8f6d0c79b33ab3b557bdc5766a86ea and a
-good signature from Ubuntu Archive Automatic Signing Key (2018), fingerprint
-F6ECB3762474EDA9D21B7022871920D1991BC93C. Its local amd64 `Packages` index
-had SHA-256 fb2334c64d3f5a8e1e7ce3bc418c0be5b46c982cb72803fefcccb68045716ffe.
-The qemu-user package hash above matched the `SHA256` field in that signed
-index. The package was fetched with `apt-get download` from
-`archive.ubuntu.com jammy-updates/universe` and extracted with `dpkg-deb -x`.
-Its runtime dependencies resolved against already installed host libraries;
-no system package was installed.
+The controller and focused tests are original BloodPG Python standard-library
+code. The guest init script is original test tooling. SQL streams and response
+validation reuse the existing `tests/process_ledger/check_linux.py` and
+`tests/process_ledger/ledger.py`; the independent ledger uses the local raw
+PostgreSQL simple-query decoder. No pgrust code, foreign fixture, generated
+translation, production endpoint, user data, or secret is used. No repository
+license is asserted here because this checkout has no project `LICENSE`,
+`COPYING`, or `NOTICE` file.
 
-The extracted kernel config had PROC_FS=y, SYSFS=y, DEVTMPFS=y,
-VIRTIO_PCI=y, VIRTIO_BLK=m, and EXT4_FS=y. The private initramfs included
-the unmodified probe, static BusyBox, its runtime loader and libc, and the
-matching virtio_blk.ko from the hashed modules package. QEMU used
-`-no-user-config -nodefaults -machine pc,accel=tcg -m 256M -smp 1 -cpu max`,
-so it used TCG, 256 MiB RAM, and one vCPU. It also used `-nic none`, no
-display or monitor, and one temporary raw virtio block image. The guest
-mounted the image itself. The controller supervised only the direct QEMU
-child, limited serial output to 2 MiB, imposed a 90-second guest timeout, and
-used a five-second cleanup wait before sending SIGKILL to that child.
-No KVM, host mount, host device, guest network, elevation, external service,
-or host reset was used.
+## Checks and limits
 
-## Guest root and SQL schedule
+- Generic probe and stat diagnostic built with Blood 0.0.26, `BLOOD_CPU=generic`,
+  `BLOOD_OBJ_CACHE=0`, `BLOOD_NO_VERDICT_CACHE=1`, and `--offline`.
+- Generic stat diagnostic passed natively and under extracted qemu-user 6.2
+  with `-cpu max`, returning offsets `9/11/13` and `lstat=ok` in both runs.
+- `tests/process_ledger/check_linux.py` passed through qemu-user for both
+  COMMIT and ROLLBACK, with two separate reopen processes per outcome.
+- The opt-in full-system controller passed with QEMU 6.2 TCG. It verified the
+  COMMIT acknowledgment before directly killing the first QEMU child, then
+  verified two SQL reopens and applied-repair evidence in a new guest using
+  the same private ext4 image.
+- Eight focused `tests/guest_restart/test_controller.py` tests passed.
+- `BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 scripts/check`
+  exited zero. Blood tests passed 222/222; the process-ledger unit suite
+  passed 44/44; offline oracle checks passed 12 fixtures, 3 extended exchanges,
+  20 transaction queries, and 44 protocol regressions; benchmark contracts
+  passed 31/31. All configured Linux process, interruption, writer, corruption,
+  capacity, socket, and client preflights passed. `PG_BIN` was unset, so live
+  PostgreSQL reference checks were not run.
 
-The initramfs mounted proc, sysfs and devtmpfs, loaded the packaged
-`virtio_pci` and `virtio_blk` modules, waited up to 10 seconds for `/dev/vda`,
-and mounted the ext4 image with `noatime` at `/mnt/db`. It created
-`/mnt/db/runtime` and set that directory to mode `0700`. The seed probe was
-invoked as `/probe fresh /mnt/db/runtime`; its stdin was the seed stream below.
-
-The guest harness used the existing
-[`tests/process_ledger/check_linux.py`](../process_ledger/check_linux.py)
-helpers to construct both streams. The seed used
-`query_stream(QUERY_PREFIX + ("COMMIT",))`: CREATE `items`, INSERT `(7,70)`,
-BEGIN, UPDATE amount to 80, CREATE `created`, INSERT `(9,90)`, COMMIT, then
-Terminate. Each query is a simple-query `Q` frame with a big-endian length and
-NUL-terminated SQL; Terminate is an `X` frame. The planned recovery guest used
-`/probe reopen /mnt/db/runtime` twice, each with
-`query_stream(RECOVERY_QUERIES)` for `SELECT * FROM items` and
-`SELECT * FROM created`, then Terminate. Those guest recovery processes were
-not reached because the seed probe failed during root validation.
-
-## Reproduction inputs
-
-Build the probe from the unmodified repository entry:
-
-~~~bash
-set -eu
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/bpg-guest-restart.XXXXXX")
-trap 'rm -rf "$scratch"' EXIT HUP INT TERM
-cd tests/int4
-BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" \
-  build int4_probe.linux.main -o "$scratch/bpg-linux-probe"
-~~~
-
-The exact kernel packages were downloaded with apt-get download from
-security.ubuntu.com, after apt-get update verified the signed jammy-security
-index, then checked against the package hashes above. The full guest
-initramfs was assembled only in private temporary storage for this trial.
-The attempted QEMU invocation used these relevant arguments:
-
-~~~text
--no-user-config -nodefaults
--machine pc,accel=tcg -m 256M -smp 1 -cpu max
--kernel <extracted-vmlinuz-5.15.0-198-generic>
--initrd <private-initramfs.cpio.gz>
--append "console=ttyS0,115200n8 rdinit=/init loglevel=0 panic=1 stage=seed"
--drive if=none,id=guestdisk,file=<private-64MiB-ext4-image>,format=raw,cache=writeback
--device virtio-blk-pci,drive=guestdisk
--nic none -display none -serial stdio -monitor none -no-reboot
-~~~
-
-The remaining dependency is a reviewed diagnosis of the stat-layout behavior
-across native execution, qemu-user and full-system TCG. The user-mode result
-shows that the ext4 guest mount is not required to reproduce a related
-failure, but it does not identify a responsible component or rule out a guest
-setup interaction. After that contract is resolved, rerun the unmodified
-probe through the guest SQL schedule and verify the actual COMMIT response
-before attempting the guest-to-guest recovery check.
-
-## Checks run
-
-- The unmodified host probe completed COMMIT and two separate recovery
-  processes; the existing process ledger reported published.
-- The uncached repository command
-  `BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 scripts/check`
-  completed successfully. It reported 222/222 Blood tests, 44 process-ledger
-  unit tests, all configured Linux process and interruption checks, and 31/31
-  benchmark contract tests.
-- The standalone stat diagnostic built with `--offline`. Its native run
-  passed; the extracted qemu-user run produced the malformed stat values and
-  `std.stat_timespec_at` trap recorded above.
-- PG_BIN was unset, so live PostgreSQL reference checks were not run.
-- The guest probe check did not reach a SQL response. No guest recovery or
-  durability result is claimed.
-
-The guest trial does not establish process-crash restart recovery, power-loss
-durability, cache loss, device ordering, or storage-device behavior.
+This checks one acknowledged transaction and two clean reopen processes after
+an abrupt test QEMU process stop. It does not exercise a transaction
+interrupted inside the guest, a host reset, loss of host page cache, a power
+cut, storage-cache loss, device ordering, or storage-device behavior. The
+guest itself deliberately zeros the derived data file before restart; the
+first reopen repairs that test input. No durability or cache guarantee follows
+from this run. The next dependencies are an independent diagnosis of the
+default-build stat/ISA failure and, if the M3 gate requires it, a separate
+bounded schedule that interrupts a transaction inside the guest.
