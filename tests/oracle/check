@@ -1,0 +1,688 @@
+#!/usr/bin/env python3
+"""Check the pinned PostgreSQL behavioral oracle using only Python's stdlib."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pwd
+import re
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+
+EXPECTED_VERSION = "18.6"
+EXPECTED_SERVER_VERSION_NUM = "180006"
+FIXTURE_PATH = Path(__file__).with_name("fixtures.json")
+MAX_MESSAGE_SIZE = 64 * 1024 * 1024
+ERROR_FIELD_NAMES = {
+    "S": "severity",
+    "V": "severity_nonlocalized",
+    "C": "sqlstate",
+    "M": "message",
+    "D": "detail",
+    "H": "hint",
+    "P": "position",
+    "p": "internal_position",
+    "q": "internal_query",
+    "W": "where",
+    "s": "schema_name",
+    "t": "table_name",
+    "c": "column_name",
+    "d": "data_type_name",
+    "n": "constraint_name",
+    "F": "file",
+    "L": "line",
+    "R": "routine",
+}
+
+
+class OracleError(Exception):
+    """An actionable failure in the oracle harness or its captured contract."""
+
+
+def fail(message: str) -> None:
+    raise OracleError(message)
+
+
+def read_fixtures() -> dict[str, Any]:
+    try:
+        fixtures = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        fail(f"cannot read {FIXTURE_PATH}: {error}")
+    if not isinstance(fixtures, dict) or fixtures.get("oracle_version") != EXPECTED_VERSION:
+        fail(f"fixture oracle_version must be {EXPECTED_VERSION}")
+    if fixtures.get("protocol_version") != "3.0":
+        fail("fixture protocol_version must be 3.0")
+    expected_environment = {
+        "encoding": "UTF8",
+        "locale": "C",
+        "timezone": "UTC",
+        "client_message_locale": "C",
+    }
+    if fixtures.get("environment") != expected_environment:
+        fail(f"fixture environment must be {expected_environment!r}")
+    provenance = fixtures.get("provenance")
+    if not isinstance(provenance, dict) or provenance.get("source") != "PostgreSQL source release 18.6":
+        fail("fixture provenance must identify the PostgreSQL 18.6 source release")
+    if provenance.get("license") != "PostgreSQL License":
+        fail("fixture provenance must record the PostgreSQL License")
+    cases = fixtures.get("cases")
+    if not isinstance(cases, list) or not cases:
+        fail("fixtures must contain a non-empty cases array")
+    identifiers: set[str] = set()
+    kinds: set[str] = set()
+    for case in cases:
+        if not isinstance(case, dict):
+            fail("each fixture case must be an object")
+        identifier = case.get("id")
+        if not isinstance(identifier, str) or not identifier or identifier in identifiers:
+            fail(f"fixture id must be unique and non-empty: {identifier!r}")
+        identifiers.add(identifier)
+        if case.get("kind") not in {"positive", "negative"}:
+            fail(f"fixture {identifier}: kind must be positive or negative")
+        kinds.add(case["kind"])
+        if not isinstance(case.get("sql"), str) or not case["sql"].strip():
+            fail(f"fixture {identifier}: sql must be non-empty text")
+        expected = case.get("expected")
+        if not isinstance(expected, dict):
+            fail(f"fixture {identifier}: expected must be an object")
+        if set(expected) != {"command", "descriptor", "rows", "error", "notices", "protocol"}:
+            fail(f"fixture {identifier}: expected must capture result, errors, notices, and protocol transcript")
+        if not isinstance(expected["descriptor"], list) or not isinstance(expected["rows"], list):
+            fail(f"fixture {identifier}: descriptor and rows must be arrays")
+        if not isinstance(expected["notices"], list):
+            fail(f"fixture {identifier}: notices must be an array")
+        protocol = expected["protocol"]
+        if (
+            not isinstance(protocol, dict)
+            or set(protocol) != {"message_kinds", "ready_status"}
+            or not isinstance(protocol["message_kinds"], list)
+            or any(not isinstance(kind, str) or len(kind) != 1 for kind in protocol["message_kinds"])
+            or protocol["ready_status"] != "I"
+            or not protocol["message_kinds"]
+            or protocol["message_kinds"][-1] != "Z"
+        ):
+            fail(f"fixture {identifier}: protocol must record ordered message kinds ending in idle ReadyForQuery")
+        if case["kind"] == "positive":
+            if expected["error"] is not None or not isinstance(expected["command"], str):
+                fail(f"fixture {identifier}: positive case needs a command and no error")
+            for descriptor in expected["descriptor"]:
+                if not isinstance(descriptor, dict) or set(descriptor) != {
+                    "name",
+                    "table_oid",
+                    "attribute_number",
+                    "type_oid",
+                    "type_size",
+                    "type_modifier",
+                    "format_code",
+                }:
+                    fail(f"fixture {identifier}: descriptor is missing PostgreSQL RowDescription fields")
+        else:
+            if expected["command"] is not None or not isinstance(expected["error"], dict):
+                fail(f"fixture {identifier}: negative case needs an error and no command")
+            for required in ("severity", "sqlstate", "message"):
+                if not isinstance(expected["error"].get(required), str):
+                    fail(f"fixture {identifier}: error is missing {required}")
+    if kinds != {"positive", "negative"}:
+        fail("fixtures must include both positive and negative cases")
+    return fixtures
+
+
+def parse_tool_version(output: str) -> str | None:
+    match = re.search(r"\(PostgreSQL\)\s+([0-9]+(?:\.[0-9]+)+)(?:\s|$)", output)
+    return match.group(1) if match else None
+
+
+def require_version_output(tool: str, output: str, expected: str = EXPECTED_VERSION) -> None:
+    actual = parse_tool_version(output)
+    if actual != expected:
+        fail(f"{tool} version guard rejected {actual or output.strip()!r}; required PostgreSQL {expected}")
+
+
+def differences(expected: Any, actual: Any, path: str = "$") -> list[str]:
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        found: list[str] = []
+        for key in sorted(expected.keys() | actual.keys()):
+            if key not in expected:
+                found.append(f"{path}.{key}: unexpected {actual[key]!r}")
+            elif key not in actual:
+                found.append(f"{path}.{key}: missing (expected {expected[key]!r})")
+            else:
+                found.extend(differences(expected[key], actual[key], f"{path}.{key}"))
+        return found
+    if isinstance(expected, list) and isinstance(actual, list):
+        found = []
+        for index in range(max(len(expected), len(actual))):
+            if index >= len(expected):
+                found.append(f"{path}[{index}]: unexpected {actual[index]!r}")
+            elif index >= len(actual):
+                found.append(f"{path}[{index}]: missing (expected {expected[index]!r})")
+            else:
+                found.extend(differences(expected[index], actual[index], f"{path}[{index}]"))
+        return found
+    if expected != actual:
+        return [f"{path}: expected {expected!r}, got {actual!r}"]
+    return []
+
+
+def check_self_tests(fixtures: dict[str, Any]) -> int:
+    require_version_output("self-test", "postgres (PostgreSQL) 18.6")
+    try:
+        require_version_output("mismatch self-test", "postgres (PostgreSQL) 18.7")
+    except OracleError:
+        pass
+    else:
+        fail("version guard mismatch self-test was accepted")
+
+    positive = next(case for case in fixtures["cases"] if case["kind"] == "positive")
+    altered = json.loads(json.dumps(positive["expected"]))
+    if not altered["descriptor"]:
+        fail("mismatch self-test needs at least one descriptor")
+    altered["descriptor"][0]["type_oid"] += 1
+    if not differences(positive["expected"], altered):
+        fail("fixture mismatch self-test was accepted")
+    return run_offline_regression_tests(fixtures)
+
+
+def clean_environment() -> dict[str, str]:
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("PG") and key not in {"LANG", "LC_ALL", "LC_MESSAGES", "TZ"}
+    }
+    environment.update({"LANG": "C", "LC_ALL": "C", "TZ": "UTC"})
+    return environment
+
+
+def run_tool(command: list[str], environment: dict[str, str], timeout: int = 30) -> str:
+    try:
+        result = subprocess.run(
+            command,
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=environment,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        fail(f"could not run {command[0]}: {error}")
+    combined = (result.stdout + result.stderr).strip()
+    if result.returncode != 0:
+        fail(f"command failed ({result.returncode}): {' '.join(command)}\n{combined}")
+    return combined
+
+
+def receive_exact(connection: socket.socket, count: int) -> bytes:
+    chunks = bytearray()
+    while len(chunks) < count:
+        part = connection.recv(count - len(chunks))
+        if not part:
+            fail("PostgreSQL closed the local socket before a complete protocol message")
+        chunks.extend(part)
+    return bytes(chunks)
+
+
+def receive_message(connection: socket.socket) -> tuple[bytes, bytes]:
+    kind = receive_exact(connection, 1)
+    size = struct.unpack("!I", receive_exact(connection, 4))[0]
+    if size < 4 or size > MAX_MESSAGE_SIZE:
+        fail(f"invalid PostgreSQL message length {size}")
+    return kind, receive_exact(connection, size - 4)
+
+
+def cstring(payload: bytes, offset: int) -> tuple[bytes, int]:
+    end = payload.find(b"\0", offset)
+    if end < 0:
+        fail("unterminated string in PostgreSQL protocol message")
+    return payload[offset:end], end + 1
+
+
+def decode_text(value: bytes) -> str:
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError as error:
+        fail(f"PostgreSQL returned non-UTF-8 text: {error}")
+
+
+def parse_error(payload: bytes) -> dict[str, str]:
+    result: dict[str, str] = {}
+    offset = 0
+    terminated = False
+    while offset < len(payload):
+        field = payload[offset]
+        offset += 1
+        if field == 0:
+            if offset != len(payload):
+                fail("trailing bytes in PostgreSQL ErrorResponse")
+            terminated = True
+            break
+        value, offset = cstring(payload, offset)
+        name = ERROR_FIELD_NAMES.get(chr(field), f"unknown_field_0x{field:02x}")
+        if name in result:
+            fail(f"duplicate PostgreSQL ErrorResponse field {name}")
+        result[name] = decode_text(value)
+    if not terminated:
+        fail("PostgreSQL ErrorResponse has no field terminator")
+    return result
+
+
+def parse_row_description(payload: bytes) -> list[dict[str, Any]]:
+    if len(payload) < 2:
+        fail("truncated PostgreSQL RowDescription")
+    count = struct.unpack_from("!H", payload)[0]
+    offset = 2
+    fields = []
+    for _ in range(count):
+        name, offset = cstring(payload, offset)
+        if offset + 18 > len(payload):
+            fail("truncated PostgreSQL field descriptor")
+        table_oid, attribute_number, type_oid, type_size, type_modifier, format_code = struct.unpack_from(
+            "!IhIhih", payload, offset
+        )
+        offset += 18
+        fields.append(
+            {
+                "name": decode_text(name),
+                "table_oid": table_oid,
+                "attribute_number": attribute_number,
+                "type_oid": type_oid,
+                "type_size": type_size,
+                "type_modifier": type_modifier,
+                "format_code": format_code,
+            }
+        )
+    if offset != len(payload):
+        fail("trailing bytes in PostgreSQL RowDescription")
+    return fields
+
+
+def parse_data_row(payload: bytes) -> list[str | None]:
+    if len(payload) < 2:
+        fail("truncated PostgreSQL DataRow")
+    count = struct.unpack_from("!H", payload)[0]
+    offset = 2
+    values: list[str | None] = []
+    for _ in range(count):
+        if offset + 4 > len(payload):
+            fail("truncated PostgreSQL DataRow value length")
+        length = struct.unpack_from("!i", payload, offset)[0]
+        offset += 4
+        if length == -1:
+            values.append(None)
+            continue
+        if length < 0 or offset + length > len(payload):
+            fail(f"invalid PostgreSQL DataRow value length {length}")
+        values.append(decode_text(payload[offset : offset + length]))
+        offset += length
+    if offset != len(payload):
+        fail("trailing bytes in PostgreSQL DataRow")
+    return values
+
+
+def parse_ready_status(payload: bytes, context: str) -> str:
+    if len(payload) != 1 or payload not in {b"I", b"T", b"E"}:
+        fail(f"invalid PostgreSQL ReadyForQuery during {context}")
+    return payload.decode("ascii")
+
+
+def require_startup_idle(payload: bytes) -> str:
+    status = parse_ready_status(payload, "startup")
+    if status != "I":
+        fail(f"PostgreSQL startup ended in transaction status {status!r}, expected idle")
+    return status
+
+
+def parse_simple_query_response(messages: list[tuple[bytes, bytes]]) -> dict[str, Any]:
+    if not messages or messages[-1][0] != b"Z":
+        fail("PostgreSQL simple-query response has no final ReadyForQuery")
+    if any(kind == b"Z" for kind, _ in messages[:-1]):
+        fail("PostgreSQL simple-query response contains messages after ReadyForQuery")
+
+    result: dict[str, Any] = {
+        "command": None,
+        "descriptor": [],
+        "rows": [],
+        "error": None,
+        "notices": [],
+        "protocol": {
+            "message_kinds": [kind.decode("ascii", errors="backslashreplace") for kind, _ in messages],
+            "ready_status": parse_ready_status(messages[-1][1], "simple query"),
+        },
+    }
+    saw_descriptor = False
+    for kind, payload in messages[:-1]:
+        if kind == b"T":
+            if saw_descriptor or result["command"] is not None or result["error"] is not None:
+                fail("unexpected duplicate or late RowDescription in simple-query response")
+            result["descriptor"] = parse_row_description(payload)
+            saw_descriptor = True
+        elif kind == b"D":
+            if not saw_descriptor or result["command"] is not None or result["error"] is not None:
+                fail("unexpected DataRow outside a simple-query row result")
+            result["rows"].append(parse_data_row(payload))
+        elif kind == b"C":
+            if result["command"] is not None or result["error"] is not None:
+                fail("duplicate or conflicting completion in simple-query response")
+            tag, offset = cstring(payload, 0)
+            if offset != len(payload):
+                fail("trailing bytes in PostgreSQL CommandComplete")
+            result["command"] = decode_text(tag)
+        elif kind == b"E":
+            if result["error"] is not None or result["command"] is not None:
+                fail("duplicate or conflicting ErrorResponse in simple-query response")
+            result["error"] = parse_error(payload)
+        elif kind == b"N":
+            result["notices"].append(parse_error(payload))
+        else:
+            fail(f"unexpected PostgreSQL message {kind!r} in simple-query response")
+
+    if (result["command"] is None) == (result["error"] is None):
+        fail("simple-query response must contain exactly one CommandComplete or ErrorResponse")
+    return result
+
+
+def error_response_payload(error: dict[str, str]) -> bytes:
+    payload = bytearray()
+    for code, name in ERROR_FIELD_NAMES.items():
+        if name in error:
+            payload.extend(code.encode("ascii"))
+            payload.extend(error[name].encode("utf-8"))
+            payload.append(0)
+    payload.append(0)
+    return bytes(payload)
+
+
+def row_description_payload(descriptor: list[dict[str, Any]]) -> bytes:
+    payload = bytearray(struct.pack("!H", len(descriptor)))
+    for field in descriptor:
+        payload.extend(field["name"].encode("utf-8"))
+        payload.append(0)
+        payload.extend(
+            struct.pack(
+                "!IhIhih",
+                field["table_oid"],
+                field["attribute_number"],
+                field["type_oid"],
+                field["type_size"],
+                field["type_modifier"],
+                field["format_code"],
+            )
+        )
+    return bytes(payload)
+
+
+def data_row_payload(row: list[str | None]) -> bytes:
+    payload = bytearray(struct.pack("!H", len(row)))
+    for value in row:
+        if value is None:
+            payload.extend(struct.pack("!i", -1))
+            continue
+        encoded = value.encode("utf-8")
+        payload.extend(struct.pack("!i", len(encoded)))
+        payload.extend(encoded)
+    return bytes(payload)
+
+
+class ProtocolRegressionTests(unittest.TestCase):
+    fixtures: dict[str, Any] = {}
+
+    def case(self, identifier: str) -> dict[str, Any]:
+        return next(case for case in self.fixtures["cases"] if case["id"] == identifier)
+
+    def test_valid_positive_capture_matches_fixture(self) -> None:
+        expected = self.case("typed-row-description-empty-text-and-null")["expected"]
+        actual = parse_simple_query_response(
+            [
+                (b"T", row_description_payload(expected["descriptor"])),
+                (b"D", data_row_payload(expected["rows"][0])),
+                (b"C", expected["command"].encode("utf-8") + b"\0"),
+                (b"Z", b"I"),
+            ]
+        )
+        self.assertEqual(differences(expected, actual), [])
+
+    def test_valid_error_transcript_matches_fixture(self) -> None:
+        expected = self.case("division-by-zero-error")["expected"]
+        actual = parse_simple_query_response(
+            [
+                (b"E", error_response_payload(expected["error"])),
+                (b"Z", b"I"),
+            ]
+        )
+        self.assertEqual(differences(expected, actual), [])
+
+    def test_error_ready_status_is_part_of_capture(self) -> None:
+        expected = self.case("division-by-zero-error")["expected"]
+        actual = parse_simple_query_response(
+            [
+                (b"E", error_response_payload(expected["error"])),
+                (b"Z", b"E"),
+            ]
+        )
+        self.assertTrue(any("ready_status" in difference for difference in differences(expected, actual)))
+
+    def test_parse_complete_is_rejected(self) -> None:
+        expected = self.case("division-by-zero-error")["expected"]
+        with self.assertRaises(OracleError):
+            parse_simple_query_response(
+                [
+                    (b"1", b""),
+                    (b"E", error_response_payload(expected["error"])),
+                    (b"Z", b"I"),
+                ]
+            )
+
+    def test_duplicate_errors_are_rejected(self) -> None:
+        expected = self.case("division-by-zero-error")["expected"]
+        error = error_response_payload(expected["error"])
+        with self.assertRaises(OracleError):
+            parse_simple_query_response([(b"E", error), (b"E", error), (b"Z", b"I")])
+
+    def test_startup_requires_idle_status(self) -> None:
+        self.assertEqual(require_startup_idle(b"I"), "I")
+        with self.assertRaises(OracleError):
+            require_startup_idle(b"E")
+
+
+def run_offline_regression_tests(fixtures: dict[str, Any]) -> int:
+    ProtocolRegressionTests.fixtures = fixtures
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(ProtocolRegressionTests)
+    result = unittest.TextTestRunner(stream=sys.stderr, verbosity=0).run(suite)
+    if not result.wasSuccessful():
+        fail(f"offline protocol regression tests failed: {len(result.failures)} failures, {len(result.errors)} errors")
+    return result.testsRun
+
+
+class PgConnection:
+    def __init__(self, socket_path: Path, user: str):
+        self.connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.connection.settimeout(10)
+        try:
+            self.connection.connect(str(socket_path))
+            parameters = {
+                "user": user,
+                "database": "postgres",
+                "client_encoding": "UTF8",
+                "options": "-c TimeZone=UTC -c DateStyle=ISO,MDY",
+                "application_name": "bloodpg-oracle-m1",
+            }
+            body = struct.pack("!I", 196608) + b"".join(
+                key.encode() + b"\0" + value.encode() + b"\0" for key, value in parameters.items()
+            ) + b"\0"
+            self.connection.sendall(struct.pack("!I", len(body) + 4) + body)
+            self.server_parameters: dict[str, str] = {}
+            while True:
+                kind, payload = receive_message(self.connection)
+                if kind == b"R":
+                    if len(payload) != 4 or struct.unpack("!I", payload)[0] != 0:
+                        fail("private trust-authenticated oracle requested an unexpected authentication method")
+                elif kind == b"S":
+                    key, offset = cstring(payload, 0)
+                    value, offset = cstring(payload, offset)
+                    if offset != len(payload):
+                        fail("trailing bytes in PostgreSQL ParameterStatus")
+                    self.server_parameters[decode_text(key)] = decode_text(value)
+                elif kind == b"E":
+                    fail(f"PostgreSQL startup error: {parse_error(payload)}")
+                elif kind == b"Z":
+                    self.startup_ready_status = require_startup_idle(payload)
+                    break
+                elif kind in {b"K", b"N"}:
+                    continue
+                else:
+                    fail(f"unexpected PostgreSQL startup message {kind!r}")
+        except BaseException:
+            self.connection.close()
+            raise
+
+    def query(self, sql: str) -> dict[str, Any]:
+        self.connection.sendall(b"Q" + struct.pack("!I", len(sql.encode("utf-8")) + 5) + sql.encode("utf-8") + b"\0")
+        messages = []
+        while True:
+            kind, payload = receive_message(self.connection)
+            messages.append((kind, payload))
+            if kind == b"Z":
+                break
+        return parse_simple_query_response(messages)
+
+    def close(self) -> None:
+        try:
+            self.connection.sendall(b"X\0\0\0\4")
+        except OSError:
+            pass
+        self.connection.close()
+
+
+def live_check(fixtures: dict[str, Any], pg_bin: Path) -> None:
+    environment = clean_environment()
+    tool_names = ("postgres", "initdb", "pg_ctl")
+    tool_paths = {name: pg_bin / name for name in tool_names}
+    for name, path in tool_paths.items():
+        if not path.is_file() or not os.access(path, os.X_OK):
+            fail(f"required PostgreSQL executable is missing or not executable: {path}")
+        output = run_tool([str(path), "--version"], environment)
+        require_version_output(name, output)
+
+    current_user = pwd.getpwuid(os.getuid()).pw_name
+    with tempfile.TemporaryDirectory(prefix="bloodpg-oracle-") as temporary:
+        root = Path(temporary)
+        root.chmod(0o700)
+        data = root / "data"
+        sockets = root / "socket"
+        sockets.mkdir(mode=0o700)
+        init_command = [
+            str(tool_paths["initdb"]),
+            "--pgdata",
+            str(data),
+            "--username",
+            current_user,
+            "--auth-local=trust",
+            "--auth-host=reject",
+            "--encoding=UTF8",
+            "--locale=C",
+            "--no-instructions",
+        ]
+        run_tool(init_command, environment, timeout=60)
+
+        port = 55432
+        options = " ".join(
+            (
+                "-c listen_addresses=",
+                f"-c unix_socket_directories={sockets}",
+                "-c unix_socket_permissions=0700",
+                f"-c port={port}",
+                "-c timezone=UTC",
+                "-c datestyle=ISO,MDY",
+                "-c lc_messages=C",
+                "-c max_connections=5",
+                "-c fsync=on",
+                "-c synchronous_commit=on",
+            )
+        )
+        log_path = root / "postgres.log"
+        started = False
+        try:
+            run_tool(
+                [str(tool_paths["pg_ctl"]), "--pgdata", str(data), "--log", str(log_path), "--options", options, "--wait", "start"],
+                environment,
+                timeout=60,
+            )
+            started = True
+            socket_path = sockets / f".s.PGSQL.{port}"
+            connection = PgConnection(socket_path, current_user)
+            try:
+                server_version = connection.server_parameters.get("server_version")
+                if server_version != EXPECTED_VERSION:
+                    fail(f"running PostgreSQL server reported {server_version!r}; required {EXPECTED_VERSION}")
+                version_result = connection.query("SHOW server_version_num")
+                if version_result["rows"] != [[EXPECTED_SERVER_VERSION_NUM]]:
+                    fail(f"running PostgreSQL version number mismatch: {version_result['rows']!r}")
+                for case in fixtures["cases"]:
+                    actual = connection.query(case["sql"])
+                    mismatch = differences(case["expected"], actual)
+                    if mismatch:
+                        rendered = json.dumps(actual, ensure_ascii=False, indent=2, sort_keys=True)
+                        fail(
+                            f"fixture {case['id']} differs from PostgreSQL {EXPECTED_VERSION}:\n"
+                            + "\n".join(mismatch)
+                            + "\nactual protocol capture:\n"
+                            + rendered
+                        )
+            finally:
+                connection.close()
+        finally:
+            if started:
+                run_tool(
+                    [str(tool_paths["pg_ctl"]), "--pgdata", str(data), "--mode=fast", "--wait", "stop"],
+                    environment,
+                    timeout=60,
+                )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--offline", action="store_true", help="validate fixtures and self-tests without PostgreSQL")
+    modes.add_argument("--live", action="store_true", help="require PG_BIN and run a private PostgreSQL cluster")
+    args = parser.parse_args()
+    try:
+        fixtures = read_fixtures()
+        regression_count = check_self_tests(fixtures)
+        if args.offline:
+            print(
+                f"oracle offline checks passed: fixtures={len(fixtures['cases'])} protocol_regressions={regression_count} "
+                "version_mismatch=rejected descriptor_mismatch=rejected"
+            )
+            return 0
+        configured_bin = os.environ.get("PG_BIN")
+        if args.live and not configured_bin:
+            fail("--live requires PG_BIN to name the PostgreSQL 18.6 bin directory")
+        if configured_bin:
+            pg_bin = Path(configured_bin).expanduser().resolve()
+            if not pg_bin.is_dir():
+                fail(f"PG_BIN is not a directory: {pg_bin}")
+            live_check(fixtures, pg_bin)
+            print(f"oracle live checks passed: PostgreSQL {EXPECTED_VERSION}, fixtures={len(fixtures['cases'])}, private_cluster=stopped_and_removed")
+        else:
+            print(
+                f"oracle offline checks passed: fixtures={len(fixtures['cases'])} protocol_regressions={regression_count} "
+                "version_mismatch=rejected descriptor_mismatch=rejected (set PG_BIN for live checks)"
+            )
+        return 0
+    except OracleError as error:
+        print(f"oracle check failed: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
