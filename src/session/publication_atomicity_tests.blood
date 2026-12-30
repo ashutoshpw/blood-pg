@@ -1,0 +1,174 @@
+namespace bloodpg.session
+
+fn atomicity_reply(mut s: bloodpg.session.publication.Session, sql_text: str, expected: [u8]) {
+    let frame = query_frame(std.bytes.of_str(sql_text))
+    match s.step(frame) {
+        .Ok(.Reply { consumed, bytes }) => {
+            assert consumed == frame.len()
+            assert bytes == expected
+        },
+        .Ok(.NeedMore { .. }) | .Ok(.Terminate { .. }) | .Ok(.Rejected { .. }) | .Err(_) => {
+            assert false
+        },
+    }
+}
+
+fn atomicity_stage_cross_table(mut s: bloodpg.session.publication.Session) {
+    atomicity_reply(mut s, "BEGIN", command_response(.Begin, .InTransaction))
+    atomicity_reply(
+        mut s,
+        "UPDATE items SET amount = 80 WHERE id = 7",
+        command_response(.Update { rows: 1 }, .InTransaction),
+    )
+    atomicity_reply(
+        mut s,
+        "CREATE TABLE created (id int4, amount int4)",
+        command_response(.CreateTable, .InTransaction),
+    )
+    atomicity_reply(
+        mut s,
+        "INSERT INTO created (id, amount) VALUES (9, 90)",
+        command_response(.Insert { rows: 1 }, .InTransaction),
+    )
+}
+
+fn atomicity_select_response(
+    table_oid: u32,
+    rows: [storage.int4_heap.Row],
+    status: bloodpg.wire.TransactionStatus,
+) -> Vec<u8> {
+    let output = std.bytes.Bytes.new()
+    let .Ok(description) = bloodpg.wire.encode_int4_pair_row_description(
+        b"id",
+        b"amount",
+        table_oid,
+        1,
+        2,
+    ) else { assert false }
+    output.push_bytes(description)
+    for row in rows {
+        output.push_bytes(bloodpg.wire.encode_int4_pair_data_row(row.first, row.second))
+    }
+    output.push_bytes(bloodpg.wire.encode_command_complete(.Select { rows: rows.len() }))
+    output.push_bytes(bloodpg.wire.encode_ready_for_query(status))
+    output.into_vec()
+}
+
+fn atomicity_check_items(mut s: bloodpg.session.publication.Session, amount: i32) {
+    atomicity_reply(
+        mut s,
+        "SELECT * FROM items",
+        atomicity_select_response(
+            16_384,
+            [storage.int4_heap.Row { first: 7, second: amount }],
+            .Idle,
+        ),
+    )
+}
+
+fn atomicity_check_created(mut s: bloodpg.session.publication.Session, amount: i32) {
+    atomicity_reply(
+        mut s,
+        "SELECT * FROM created",
+        atomicity_select_response(
+            16_385,
+            [storage.int4_heap.Row { first: 9, second: amount }],
+            .Idle,
+        ),
+    )
+}
+
+fn atomicity_check_created_missing(mut s: bloodpg.session.publication.Session) {
+    atomicity_reply(
+        mut s,
+        "SELECT * FROM created",
+        missing_relation_response("created", 15, .Idle),
+    )
+}
+
+fn atomicity_fail_commit(mut s: bloodpg.session.publication.Session, marker_persisted: bool) {
+    let hooks = storage.wal_publish.FaultHooks.clean()
+    let persisted: Vec<storage.fault_file.ByteRange> = []
+    if marker_persisted {
+        let marker = storage.wal_control.CONTROL_HEADER_BYTES +
+            3 * storage.wal_control.CONTROL_SLOT_BYTES - 1
+        persisted.push(storage.fault_file.ByteRange { offset: marker, length: 1 })
+    }
+    hooks.marker_sync = .Fail { persisted }
+    let .Err(.Uncertain { phase, .. }) = s.step_with_hooks(query_frame(b"COMMIT"), move hooks) else {
+        assert false
+    }
+    assert phase == .MarkerSync
+    check_closed(mut s)
+}
+
+fn atomicity_interrupt_repair(mut s: bloodpg.session.publication.Session, stop_offset: u64) {
+    let .Err(.Repair { error: .WriteFailed { offset, .. } }) = s.restart(
+        [
+            .Short { max_bytes: stop_offset },
+            .FailEio,
+        ],
+        .Complete,
+    ) else { assert false }
+    assert offset == stop_offset
+    check_closed(mut s)
+}
+
+test "one explicit transaction publishes catalog and both heap changes together" {
+    let s = published_base()
+    atomicity_stage_cross_table(mut s)
+    atomicity_reply(mut s, "COMMIT", command_response(.Commit, .Idle))
+    atomicity_check_items(mut s, 80)
+    atomicity_check_created(mut s, 90)
+
+    let .Ok(recovered) = s.restart([], .Complete) else { assert false }
+    assert recovered.published_slot_count == 3
+    assert recovered.repaired_page_count == 3
+    atomicity_check_items(mut s, 80)
+    atomicity_check_created(mut s, 90)
+}
+
+test "an absent marker leaves old catalog and heaps visible after interrupted repair" {
+    let s = published_base()
+    atomicity_stage_cross_table(mut s)
+    atomicity_fail_commit(mut s, false)
+
+    atomicity_interrupt_repair(mut s, 4096)
+    atomicity_interrupt_repair(mut s, 8192)
+    let .Ok(recovered) = s.restart([], .Complete) else { assert false }
+    assert recovered.published_slot_count == 2
+    assert recovered.repaired_page_count == 2
+    atomicity_check_items(mut s, 70)
+    atomicity_check_created_missing(mut s)
+
+    // The unpublished catalog entry did not consume the next allocator slot.
+    atomicity_reply(
+        mut s,
+        "CREATE TABLE created (id int4, amount int4)",
+        command_response(.CreateTable, .Idle),
+    )
+    atomicity_reply(
+        mut s,
+        "INSERT INTO created (id, amount) VALUES (9, 91)",
+        command_response(.Insert { rows: 1 }, .Idle),
+    )
+    let .Ok(after_later_writes) = s.restart([], .Complete) else { assert false }
+    assert after_later_writes.published_slot_count == 4
+    assert after_later_writes.repaired_page_count == 3
+    atomicity_check_items(mut s, 70)
+    atomicity_check_created(mut s, 91)
+}
+
+test "a present marker publishes all pages even when repair is interrupted between pages" {
+    let s = published_base()
+    atomicity_stage_cross_table(mut s)
+    atomicity_fail_commit(mut s, true)
+
+    atomicity_interrupt_repair(mut s, 4096)
+    atomicity_interrupt_repair(mut s, 8192)
+    let .Ok(recovered) = s.restart([], .Complete) else { assert false }
+    assert recovered.published_slot_count == 3
+    assert recovered.repaired_page_count == 3
+    atomicity_check_items(mut s, 80)
+    atomicity_check_created(mut s, 90)
+}
