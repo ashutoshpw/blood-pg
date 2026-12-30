@@ -87,3 +87,11 @@ source fields described above are excluded on the Blood leg. The controller chec
 orders of simple and extended cycles and rejects Bind without Parse and Query before Sync.
 These two rejections are local policy. Sync drops the unnamed statement here, whereas
 PostgreSQL permits reuse until replacement or a simple Query.
+
+With `PG_BIN`, the two libpq legs each continue on the same connection after the
+nine simple cases. The [shared helper](../tests/oracle/libpq_live.py) runs three
+zero-parameter `PQexecParams` calls using a single explicit text result format.
+Check the int4 descriptor, values, tags, error fields, absence of notices and idle
+status after each result. PostgreSQL retains the scanner fields and separately
+exercises delivery of a positive notice. Blood excludes only F/L/R on errors.
+The raw exchanges remain necessary because libpq hides individual backend frames.
