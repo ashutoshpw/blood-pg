@@ -1,0 +1,429 @@
+namespace storage.redo_apply_tests
+
+struct Fixture {
+    control: Vec<u8>
+    wal: Vec<u8>
+    certified_end: u64
+    expected: Vec<u8>
+}
+
+fn relation() -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: "widgets",
+        first_column: "id",
+        second_column: "amount",
+        relation_oid: 16_384,
+        heap_page_id: 1,
+    }
+}
+
+fn page_record(
+    lsn: u64,
+    transaction_id: u64,
+    page_id: u64,
+    move image: Vec<u8>,
+) -> storage.wal_codec.Record {
+    storage.wal_codec.Record {
+        lsn,
+        transaction_id,
+        kind: .PageImage { page_id, image },
+    }
+}
+
+fn terminal(lsn: u64, transaction_id: u64, abort: bool) -> storage.wal_codec.Record {
+    storage.wal_codec.Record {
+        lsn,
+        transaction_id,
+        kind: if abort { .Abort } else { .Commit },
+    }
+}
+
+fn append_record(mut wal: std.bytes.Bytes, record: storage.wal_codec.Record) {
+    let .Ok(encoded) = storage.wal_codec.encode(record.clone()) else { assert false }
+    wal.push_bytes(encoded)
+}
+
+fn publish(control: [u8], prepared: storage.wal_control.PreparedSlot) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(control.len())
+    bytes.push_bytes(control)
+    for offset in 0..prepared.body.len() {
+        bytes.set(prepared.slot_offset + offset, prepared.body[offset])
+    }
+    bytes.set(prepared.marker_offset, 0xa5)
+    bytes.into_vec()
+}
+
+fn page_bytes(input: [u8], page_id: u64) -> [u8] {
+    let start = page_id * storage.page_codec.PAGE_BYTES
+    input[start..start + storage.page_codec.PAGE_BYTES]
+}
+
+fn full_fixture() -> Fixture {
+    let .Ok(catalog) = storage.int4_catalog.create(
+        storage.int4_catalog.empty(),
+        relation(),
+    ) else { assert false }
+    let .Ok(empty_heap) = storage.int4_heap.new(16_384) else { assert false }
+    let .Ok(first_heap) = storage.int4_heap.insert(
+        empty_heap,
+        storage.int4_heap.Row { first: 7, second: 70 },
+    ) else { assert false }
+    let first_catalog_image = storage.int4_catalog.encode_page(catalog, 1)
+    let .Ok(first_catalog_image) = first_catalog_image else { assert false }
+    let .Ok(first_heap_image) = storage.page_codec.encode(storage.page_codec.Page {
+        kind: .Heap,
+        page_id: 1,
+        page_lsn: 2,
+        payload: storage.int4_heap.encode(first_heap),
+    }) else { assert false }
+
+    let second_mutation = storage.int4_heap.update_equal(
+        first_heap,
+        .First,
+        7,
+        .Second,
+        71,
+    )
+    let .Ok(second_heap_image) = storage.page_codec.encode(storage.page_codec.Page {
+        kind: .Heap,
+        page_id: 1,
+        page_lsn: 4,
+        payload: storage.int4_heap.encode(second_mutation.heap),
+    }) else { assert false }
+    let aborted_mutation = storage.int4_heap.update_equal(
+        second_mutation.heap,
+        .First,
+        7,
+        .Second,
+        999,
+    )
+    let .Ok(aborted_heap_image) = storage.page_codec.encode(storage.page_codec.Page {
+        kind: .Heap,
+        page_id: 1,
+        page_lsn: 6,
+        payload: storage.int4_heap.encode(aborted_mutation.heap),
+    }) else { assert false }
+    let suffix_mutation = storage.int4_heap.update_equal(
+        second_mutation.heap,
+        .First,
+        7,
+        .Second,
+        88,
+    )
+    let .Ok(suffix_heap_image) = storage.page_codec.encode(storage.page_codec.Page {
+        kind: .Heap,
+        page_id: 1,
+        page_lsn: 8,
+        payload: storage.int4_heap.encode(suffix_mutation.heap),
+    }) else { assert false }
+
+    let wal = std.bytes.Bytes.new()
+    let control = storage.wal_control.initialized_bytes()
+    append_record(mut wal, page_record(1, 1, 0, first_catalog_image.clone()))
+    append_record(mut wal, page_record(2, 1, 1, first_heap_image.clone()))
+    append_record(mut wal, terminal(3, 1, false))
+    let first_end = wal.len()
+    let .Ok(first_slot) = storage.wal_control.prepare_next(control.clone(), wal.view_of(), first_end) else {
+        assert false
+    }
+    control = publish(control, first_slot)
+
+    append_record(mut wal, page_record(4, 2, 1, second_heap_image.clone()))
+    append_record(mut wal, terminal(5, 2, false))
+    let second_end = wal.len()
+    let .Ok(second_slot) = storage.wal_control.prepare_next(control.clone(), wal.view_of(), second_end) else {
+        assert false
+    }
+    control = publish(control, second_slot)
+
+    append_record(mut wal, page_record(6, 3, 1, aborted_heap_image))
+    append_record(mut wal, terminal(7, 3, true))
+    let third_end = wal.len()
+    let .Ok(third_slot) = storage.wal_control.prepare_next(control.clone(), wal.view_of(), third_end) else {
+        assert false
+    }
+    control = publish(control, third_slot)
+
+    // This complete committed transaction is outside the last published end.
+    append_record(mut wal, page_record(8, 4, 1, suffix_heap_image))
+    append_record(mut wal, terminal(9, 4, false))
+
+    let expected = std.bytes.Bytes.zeroed(storage.redo_apply.DATA_FILE_BYTES)
+    expected.copy_from_slice(0, first_catalog_image, 0, storage.page_codec.PAGE_BYTES)
+    expected.copy_from_slice(
+        storage.page_codec.PAGE_BYTES,
+        second_heap_image,
+        0,
+        storage.page_codec.PAGE_BYTES,
+    )
+    Fixture {
+        control,
+        wal: wal.into_vec(),
+        certified_end: third_end,
+        expected: expected.into_vec(),
+    }
+}
+
+fn one_bad_page_fixture() -> (Vec<u8>, Vec<u8>) {
+    let .Ok(catalog) = storage.int4_catalog.create(
+        storage.int4_catalog.empty(),
+        relation(),
+    ) else { assert false }
+    let .Ok(image) = storage.int4_catalog.encode_page(catalog, 1) else { assert false }
+    image[40] = image[40] ^ 1
+
+    let wal = std.bytes.Bytes.new()
+    append_record(mut wal, page_record(1, 1, 0, image))
+    append_record(mut wal, terminal(2, 1, false))
+    let wal = wal.into_vec()
+    let control = storage.wal_control.initialized_bytes()
+    let .Ok(slot) = storage.wal_control.prepare_next(control.clone(), wal.clone(), wal.len()) else {
+        assert false
+    }
+    (publish(control, slot), wal)
+}
+
+fn initialized_data(fill: u8) -> storage.fault_file.File {
+    let .Ok(data) = storage.fault_file.File.new(storage.redo_apply.DATA_FILE_BYTES) else {
+        assert false
+    }
+    assert data.write_at(
+        0,
+        Vec.filled<u8>(storage.redo_apply.DATA_FILE_BYTES, 0),
+        .Complete,
+    ) == .Ok(storage.redo_apply.DATA_FILE_BYTES)
+    assert data.sync().is_ok()
+    if fill != 0 {
+        assert data.write_at(
+            0,
+            Vec.filled<u8>(storage.redo_apply.DATA_FILE_BYTES, fill),
+            .Complete,
+        ) == .Ok(storage.redo_apply.DATA_FILE_BYTES)
+        assert data.sync().is_ok()
+    }
+    data
+}
+
+fn stable_bytes(file: storage.fault_file.File) -> Vec<u8> {
+    let .Ok(bytes) = file.read_stable_at(0, storage.redo_apply.DATA_FILE_BYTES) else {
+        assert false
+    }
+    bytes
+}
+
+fn volatile_bytes(file: storage.fault_file.File) -> Vec<u8> {
+    let .Ok(bytes) = file.read_at(0, storage.redo_apply.DATA_FILE_BYTES) else { assert false }
+    bytes
+}
+
+fn reopened_stable(input: Vec<u8>) -> Vec<u8> {
+    let .Ok(file) = storage.fault_file.File.new(storage.fault_file.MIN_CAPACITY) else {
+        assert false
+    }
+    assert file.write_at(0, input.clone(), .Complete) == .Ok(input.len())
+    assert file.sync().is_ok()
+    assert file.power_loss_reopen().is_ok()
+    let .Ok(bytes) = file.read_stable_at(0, input.len()) else { assert false }
+    bytes
+}
+
+fn source_bytes(fixture: Fixture) -> (Vec<u8>, Vec<u8>) {
+    (reopened_stable(fixture.control), reopened_stable(fixture.wal))
+}
+
+test "validated publication repairs the full derived file and ignores abort and suffix" {
+    let fixture = full_fixture()
+    let (control, wal) = source_bytes(fixture.clone())
+    let data = initialized_data(0x7c)
+
+    let .Ok(recovery) = storage.redo_apply.recover(
+        control,
+        wal,
+        mut data,
+        [],
+        .Complete,
+    ) else { assert false }
+    assert recovery.certified_end == fixture.certified_end
+    assert recovery.published_slot_count == 3
+    assert recovery.repaired_page_count == 2
+    assert data.power_loss_reopen().is_ok()
+
+    let actual = stable_bytes(data)
+    assert std.bytes.eq(actual, fixture.expected)
+    for page_id in 2..16 {
+        let empty_page = page_bytes(actual, page_id)
+        for byte in empty_page { assert byte == 0 }
+    }
+
+    let .Ok(catalog_page) = storage.page_codec.decode(
+        page_bytes(actual, 0),
+        storage.int4_catalog.GLOBAL_PAGE_ID,
+    ) else { assert false }
+    let .Ok(catalog) = storage.int4_catalog.decode(catalog_page.payload) else { assert false }
+    let .Some(descriptor) = storage.int4_catalog.lookup(catalog, "widgets") else { assert false }
+    assert descriptor.relation_oid == 16_384
+    assert descriptor.heap_page_id == 1
+
+    let .Ok(heap_page) = storage.page_codec.decode(page_bytes(actual, 1), 1) else { assert false }
+    let .Ok(heap) = storage.int4_heap.decode(heap_page.payload, descriptor.relation_oid) else {
+        assert false
+    }
+    assert storage.int4_heap.read_all(heap) == [
+        storage.int4_heap.Row { first: 7, second: 71 },
+    ]
+}
+
+test "short writes are retried and zero progress, EIO, and ENOSPC fail closed" {
+    let fixture = full_fixture()
+    let (control, wal) = source_bytes(fixture.clone())
+    let short_data = initialized_data(0x44)
+    assert storage.redo_apply.recover(
+        control.clone(),
+        wal.clone(),
+        mut short_data,
+        [
+            storage.fault_file.WriteMode.Short { max_bytes: 13 },
+            storage.fault_file.WriteMode.Short { max_bytes: 71 },
+        ],
+        .Complete,
+    ).is_ok()
+    assert std.bytes.eq(stable_bytes(short_data), fixture.expected)
+
+    let zero_data = initialized_data(0x55)
+    let prior_stable = stable_bytes(zero_data)
+    let .Err(.WriteMadeNoProgress { offset: 0 }) = storage.redo_apply.recover(
+        control.clone(),
+        wal.clone(),
+        mut zero_data,
+        [storage.fault_file.WriteMode.Zero],
+        .Complete,
+    ) else { assert false }
+    assert std.bytes.eq(stable_bytes(zero_data), prior_stable)
+    assert zero_data.power_loss_reopen().is_ok()
+    assert storage.redo_apply.recover(control.clone(), wal.clone(), mut zero_data, [], .Complete).is_ok()
+    assert std.bytes.eq(stable_bytes(zero_data), fixture.expected)
+
+    let eio_data = initialized_data(0x66)
+    let prior_eio_stable = stable_bytes(eio_data)
+    let .Err(.WriteFailed { offset: 23, error: .Eio }) = storage.redo_apply.recover(
+        control.clone(),
+        wal.clone(),
+        mut eio_data,
+        [
+            storage.fault_file.WriteMode.Short { max_bytes: 23 },
+            storage.fault_file.WriteMode.FailEio,
+        ],
+        .Complete,
+    ) else { assert false }
+    assert std.bytes.eq(stable_bytes(eio_data), prior_eio_stable)
+    assert eio_data.power_loss_reopen().is_ok()
+
+    let enospc_data = initialized_data(0x77)
+    let prior_enospc_stable = stable_bytes(enospc_data)
+    let .Err(.WriteFailed { offset: 0, error: .Enospc }) = storage.redo_apply.recover(
+        control,
+        wal,
+        mut enospc_data,
+        [storage.fault_file.WriteMode.FailEnospc],
+        .Complete,
+    ) else { assert false }
+    assert std.bytes.eq(stable_bytes(enospc_data), prior_enospc_stable)
+    assert enospc_data.power_loss_reopen().is_ok()
+}
+
+test "failed sync tears are idempotent across repeated reopen and retry" {
+    let fixture = full_fixture()
+    let (control, wal) = source_bytes(fixture.clone())
+    let data = initialized_data(0x7c)
+
+    // Repeat interrupted repairs. The first range cuts through the catalog
+    // header, leaving a torn overwrite mixed with old bytes after each reopen.
+    for attempt in 0..3 {
+        let .Err(.SyncFailed { error: .Eio }) = storage.redo_apply.recover(
+            control.clone(),
+            wal.clone(),
+            mut data,
+            [],
+            .Fail {
+                persisted: [
+                    storage.fault_file.ByteRange { offset: attempt, length: 1 },
+                    storage.fault_file.ByteRange { offset: 4_110, length: 3 },
+                ],
+            },
+        ) else { assert false }
+        assert data.is_fenced()
+        assert data.power_loss_reopen().is_ok()
+        assert !data.is_fenced()
+    }
+
+    assert storage.redo_apply.recover(control.clone(), wal.clone(), mut data, [], .Complete).is_ok()
+    assert data.power_loss_reopen().is_ok()
+    assert std.bytes.eq(stable_bytes(data), fixture.expected)
+
+    let .Err(.SyncFailed { error: .Eio }) = storage.redo_apply.recover(
+        control,
+        wal,
+        mut data,
+        [],
+        .Fail {
+            persisted: [storage.fault_file.ByteRange {
+                offset: 0,
+                length: storage.redo_apply.DATA_FILE_BYTES,
+            }],
+        },
+    ) else { assert false }
+    assert data.is_fenced()
+    assert data.power_loss_reopen().is_ok()
+    assert std.bytes.eq(stable_bytes(data), fixture.expected)
+}
+
+test "bad control, required WAL, and required page bytes are rejected before writes" {
+    let fixture = full_fixture()
+    let (control, wal) = source_bytes(fixture.clone())
+    let data = initialized_data(0x2d)
+    let before_volatile = volatile_bytes(data)
+    let before_stable = stable_bytes(data)
+
+    let bad_control = std.bytes.Bytes.with_capacity(control.len())
+    bad_control.push_bytes(control)
+    bad_control.set(0, 0)
+    let bad_control = bad_control.into_vec()
+    assert storage.redo_apply.recover(
+        bad_control,
+        wal.clone(),
+        mut data,
+        [],
+        .Complete,
+    ).is_err()
+    assert std.bytes.eq(volatile_bytes(data), before_volatile)
+    assert std.bytes.eq(stable_bytes(data), before_stable)
+
+    let bad_wal = std.bytes.Bytes.with_capacity(wal.len())
+    bad_wal.push_bytes(wal)
+    bad_wal.set(40, bad_wal.view_of()[40] ^ 1)
+    let bad_wal = bad_wal.into_vec()
+    assert storage.redo_apply.recover(
+        control,
+        bad_wal,
+        mut data,
+        [],
+        .Complete,
+    ).is_err()
+    assert std.bytes.eq(volatile_bytes(data), before_volatile)
+    assert std.bytes.eq(stable_bytes(data), before_stable)
+
+    let (bad_page_control, bad_page_wal) = one_bad_page_fixture()
+    let .Ok(validated) = storage.wal_control.validate(bad_page_control.clone(), bad_page_wal.clone()) else {
+        assert false
+    }
+    assert storage.redo_plan.build(validated.scan).is_err()
+    assert storage.redo_apply.recover(
+        bad_page_control,
+        bad_page_wal,
+        mut data,
+        [],
+        .Complete,
+    ).is_err()
+    assert std.bytes.eq(volatile_bytes(data), before_volatile)
+    assert std.bytes.eq(stable_bytes(data), before_stable)
+}

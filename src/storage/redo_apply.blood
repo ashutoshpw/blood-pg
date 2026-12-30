@@ -1,0 +1,141 @@
+namespace storage.redo_apply
+
+/// The derived data file is exactly sixteen fixed 4,096-byte page positions.
+pub const DATA_FILE_BYTES: u64 = 65_536
+/// Bound the caller-provided write schedule. Missing entries use Complete.
+pub const MAX_INJECTED_WRITE_STEPS: u64 = 256
+
+@derive(Eq)
+pub enum SyncMode {
+    Complete
+    /// Persist only these ranges, then report EIO and leave the data file fenced.
+    Fail { persisted: Vec<storage.fault_file.ByteRange> }
+}
+
+@derive(Eq)
+pub enum Error {
+    ControlValidation { error: storage.wal_control.ControlError }
+    RedoPlanning { error: storage.redo_plan.Error }
+    InvalidDataFile {
+        capacity: u64,
+        volatile_length: u64,
+        stable_length: u64,
+    }
+    DataFileFenced
+    TooManyWriteSteps { actual: u64, maximum: u64 }
+    InvalidSyncRange { index: u64, range: storage.fault_file.ByteRange }
+    WriteFailed { offset: u64, error: storage.fault_file.FileError }
+    WriteMadeNoProgress { offset: u64 }
+    SyncFailed { error: storage.fault_file.FileError }
+}
+
+@derive(Eq)
+pub struct Recovery {
+    pub certified_end: u64
+    pub published_slot_count: u64
+    pub repaired_page_count: u64
+}
+
+/// Rebuild the entire fixed data file from reopened, stable control and WAL
+/// bytes. All control/WAL checks and the complete redo plan are built before
+/// the first data write. Existing data bytes are never read or trusted.
+///
+/// `write_modes` injects one `fault_file.WriteMode` per low-level write call;
+/// unspecified calls use `Complete`. A short write is retried at its exact
+/// continuation offset. `sync_mode` can model a successful full sync or a
+/// failed sync that persisted any bounded set of byte ranges.
+pub fn recover(
+    control: [u8],
+    wal: [u8],
+    mut data: storage.fault_file.File,
+    write_modes: [storage.fault_file.WriteMode],
+    sync_mode: SyncMode,
+) -> Result<Recovery, Error> {
+    let validation = match storage.wal_control.validate(control, wal) {
+        .Ok(result) => result,
+        .Err(error) => return .Err(.ControlValidation { error }),
+    }
+    let certified_end = validation.certified_end
+    let published_slot_count = validation.published_slot_count
+    let plan = match storage.redo_plan.build(validation.scan) {
+        .Ok(result) => result,
+        .Err(error) => return .Err(.RedoPlanning { error }),
+    }
+
+    if data.is_fenced() { return .Err(.DataFileFenced) }
+    if data.capacity() != DATA_FILE_BYTES ||
+        data.volatile_len() != DATA_FILE_BYTES ||
+        data.stable_len() != DATA_FILE_BYTES {
+        return .Err(.InvalidDataFile {
+            capacity: data.capacity(),
+            volatile_length: data.volatile_len(),
+            stable_length: data.stable_len(),
+        })
+    }
+    if write_modes.len() > MAX_INJECTED_WRITE_STEPS {
+        return .Err(.TooManyWriteSteps {
+            actual: write_modes.len(),
+            maximum: MAX_INJECTED_WRITE_STEPS,
+        })
+    }
+    validate_sync_mode(sync_mode)?
+
+    let target = build_target(plan.images.view_of())
+    let repaired_page_count = plan.images.len()
+    let offset = 0u64
+    let write_index = 0u64
+    while offset < DATA_FILE_BYTES {
+        let mode = if write_index < write_modes.len() {
+            write_modes[write_index]
+        } else {
+            storage.fault_file.WriteMode.Complete
+        }
+        let remaining = target[offset..DATA_FILE_BYTES]
+        let written = match data.write_at(offset, remaining, mode) {
+            .Ok(count) => count,
+            .Err(error) => return .Err(.WriteFailed { offset, error }),
+        }
+        if written == 0 { return .Err(.WriteMadeNoProgress { offset }) }
+        offset += written
+        write_index += 1
+    }
+
+    match sync_mode {
+        .Complete => match data.sync() {
+            .Ok(()) => (),
+            .Err(error) => return .Err(.SyncFailed { error }),
+        },
+        .Fail { persisted } => match data.fail_sync(persisted) {
+            .Ok(()) => return .Err(.SyncFailed { error: storage.fault_file.FileError.Eio }),
+            .Err(error) => return .Err(.SyncFailed { error }),
+        },
+    }
+
+    .Ok(Recovery { certified_end, published_slot_count, repaired_page_count })
+}
+
+fn validate_sync_mode(mode: SyncMode) -> Result<(), Error> {
+    match mode {
+        .Complete => .Ok(()),
+        .Fail { persisted } => {
+            let index = 0u64
+            for range in persisted {
+                if range.offset > DATA_FILE_BYTES ||
+                    range.length > DATA_FILE_BYTES - range.offset {
+                    return .Err(.InvalidSyncRange { index, range })
+                }
+                index += 1
+            }
+            .Ok(())
+        },
+    }
+}
+
+fn build_target(images: [storage.redo_plan.PlannedImage]) -> Vec<u8> {
+    let target = std.bytes.Bytes.zeroed(DATA_FILE_BYTES)
+    for image in images {
+        let offset = image.page_id * storage.page_codec.PAGE_BYTES
+        target.copy_from_slice(offset, image.image, 0, storage.page_codec.PAGE_BYTES)
+    }
+    target.into_vec()
+}
