@@ -29,6 +29,12 @@ if [[ $(uname -s) == Linux ]]; then
   "$blood" build int4_probe.linux.main -o "$tmp/linux-probe"
   python3 tests/process_ledger/check_linux.py "$tmp/linux-probe"
   python3 tests/linux_history/check.py "$tmp/linux-probe"
+  python3 -m unittest discover -s tests/linux_history_oracle
+  if [[ -n ${PG_BIN:-} ]]; then
+    python3 tests/linux_history_oracle/check.py "$tmp/linux-probe"
+  fi
+  "$blood" build int4_probe.linux_socket.main -o "$tmp/linux-socket-probe"
+  python3 tests/int4/linux_socket_check.py "$tmp/linux-socket-probe"
   python3 -m unittest discover -s tests/linux_corruption
   python3 tests/linux_corruption/check.py "$tmp/linux-probe"
   python3 tests/linux_capacity/check.py "$tmp/linux-probe"

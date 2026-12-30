@@ -39,7 +39,9 @@ controls before the live run. Offline regressions can be run with:
 python3 -m unittest discover -s tests/linux_history_oracle
 ```
 
-The repository-wide command remains:
+On Linux, `scripts/check` runs the offline tests on every invocation. With
+`PG_BIN` set it also runs the live replay using the existing Linux probe.
+Run in a Git checkout so the evidence can record HEAD.
 
 ```sh
 BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 \
@@ -123,8 +125,8 @@ The requested uncached repository command
 also exited successfully on this branch: 222/222 Blood tests, 44 oracle
 regressions, the existing Linux process/history/interruption checks, private
 PostgreSQL 18.6 checks, and 31 benchmark contract checks passed. The owner-slice
-live differential above ran separately; `scripts/check` and shared CI remain
-integration-owner scope. A deliberate `PG_BIN=/tmp/bpg-ref/pg/bin python3
+live differential above ran separately before shared integration.
+A deliberate `PG_BIN=/tmp/bpg-ref/pg/bin python3
 tests/linux_history_oracle/check.py /usr/bin/true` failure reproduced the
 zero-of-13-replies case. It preserved all 13 completed PostgreSQL replies and
 the full fresh-writer schedule, plus the original count error and bounded probe

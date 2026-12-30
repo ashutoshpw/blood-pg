@@ -25,8 +25,9 @@ and a local `AF_UNIX` socketpair, starts one Blood process at a time, and applie
 three-second socket and five-second process timeouts. Its startup bytes are sent
 in fragments; it waits for Blood to consume each partial fragment before sending
 the next. Each `Q` is sent only after the previous response has arrived. The
-controller sends `X` and closes the client write side only after the final
-response. It then starts a separate `reopen` process and checks a SQL read.
+controller sends `X` after the final response and waits for process exit
+with the client write side open. It then starts a separate `reopen` process
+and checks a SQL read.
 
 The fixed smoke schedule creates and populates an int4 table, stages an update,
 receives a missing-relation error, rolls back, and reads the old row. It then
@@ -69,10 +70,9 @@ response and ends the process.
 
 Input is capped at 8,192 bytes for the complete connection, including startup.
 Output is capped at 1 MiB. Malformed or incomplete protocol input, unsupported
-transactions, I/O errors, or a receipt mismatch fail the process. This entry is
-not part of `scripts/check`; run the focused command above separately. The
-existing `scripts/check` continues to run its staged publication and repair
-instrumentation against the finite Linux entry.
+transactions, I/O errors, or a receipt mismatch fail the process. On Linux,
+`scripts/check` runs this smoke test and separately runs staged publication
+and repair checks against the finite Linux entry.
 
 ## Local evidence
 
@@ -85,7 +85,7 @@ Environment: Linux 5.15.0-198-generic x86-64, Python 3.14.5, Blood 0.0.26
 | `python3 tests/int4/linux_socket_check.py "$build_dir/probe"` | Passed exact response checks, fragmented startup/Query/Terminate, four rejected response controls, rollback and error recovery, COMMIT acknowledgment, exit on Terminate before client shutdown, and a separate reopen read. |
 | `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check` | Passed 222 Blood tests, 44 offline oracle regressions, transaction and process-ledger tests, all existing staged Linux interruption/contention/history/partial-write gates, socket/client checks, and 31 benchmark contract checks. The live PostgreSQL leg was skipped because `PG_BIN` was unset. |
 
-The direct socket smoke and the full shared check are separate runs. The shared
+The results above predate integration of the smoke test. The shared
 check's staged probes retain their existing hook boundaries in `linux.blood`.
 The staged builder adjusts the shared admission helper arguments in its private
 copy so the finite interruption probe can still add its repair instrumentation.

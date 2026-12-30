@@ -395,3 +395,24 @@ passed on their respective merged trees. Both now run in `scripts/check`.
 M3 remains open. Next compare actual seeded transaction responses with
 PostgreSQL 18.6 and test interactive acknowledgments before disconnect
 and restart. These process tests keep the kernel running throughout.
+
+### M3 live histories and interactive transactions
+
+On 2026-12-30 on Linux with Blood 0.0.26, the [focused checks](testing.md#linux-interactive-transactions-and-reference-replay)
+passed on their respective merged trees.
+
+* [#83](https://github.com/ashutoshpw/blood-pg/pull/83) at `5c788e2`
+  merged as `b8b91d5`. Across seeds 3, 13 and 29, 119 replies in 18
+  sessions matched private PostgreSQL 18.6. Of these, 74 matched exactly
+  and 45 matched under the documented comparison rules. A missing writer
+  stream and a truncated final read retained 13 and two reference replies
+  respectively in separate failure tests.
+* [#84](https://github.com/ashutoshpw/blood-pg/pull/84) at `a33c879`
+  merged as `f39dc1b`. The private socket probe returned COMMIT before
+  disconnect and a new process read the committed row. Four malformed
+  response controls failed as expected. The test checks fragmented
+  startup, Query and Terminate using a synthetic preauthorized client.
+
+M3 remains open. Next verify committed deletes with duplicates, automate
+process kills after observed socket acknowledgments, and check transaction
+status and restart reads through libpq. Power loss remains untested.
