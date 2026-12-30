@@ -138,3 +138,26 @@ commit boundary. Control validation and redo planning can proceed independently
 from the merged scanner and page codec. The integration owner connects them to
 the fault file and external acknowledgment ledger. Catalog and heap payloads
 remain separate until their formats have passed review. M3 remains open.
+
+### M3 integration at 185b96c
+
+The [heap](../src/storage/int4_heap.md) from [#37](https://github.com/ashutoshpw/blood-pg/pull/37)
+preserves each matching row's other field during a single-column update.
+The [catalog](../src/storage/int4_catalog.md) from [#39](https://github.com/ashutoshpw/blood-pg/pull/39)
+identifies up to 15 two-int4 relations. The [redo planner](../src/storage/redo_plan.md)
+from [#41](https://github.com/ashutoshpw/blood-pg/pull/41) checks every committed
+image and verifies catalog and heap identities at each transaction boundary.
+It returns a repair plan without modifying any files.
+
+At `185b96c4d868be0fbf8c21e5ee25ccadabff20b2`, the live check passed 154 Blood
+tests, 44 oracle regressions, private client checks, the PostgreSQL 18.6
+transaction trace and 31 benchmark contract checks. The 13 synthetic tests for
+the [response comparator](../tests/transaction/README.md) from
+[#40](https://github.com/ashutoshpw/blood-pg/pull/40) passed separately.
+The shared check now runs them in both offline and live modes.
+
+M3 remains open. The integration owner must connect certified WAL metadata to
+the planner, exercise interrupted writes and repeated repairs against the
+independent ledger, and supply actual BloodPG responses for the 20-query
+trace. The synthetic comparator tests establish no transaction execution or
+durability guarantee.
