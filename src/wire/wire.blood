@@ -1,0 +1,182 @@
+namespace bloodpg.wire
+
+/// PostgreSQL 18.6 checks the packet body, after the four-byte length word, against 10000 bytes.
+pub const MAX_STARTUP_PAYLOAD_LENGTH: u64 = 10_000
+/// The wire length includes the four-byte length word.
+pub const MAX_STARTUP_PACKET_LENGTH: u32 = 10_004
+pub const SSL_REQUEST_CODE: u32 = 80_877_103
+pub const PROTOCOL_3_0: u32 = 196_608
+
+pub struct Parameter {
+    pub name: Vec<u8>
+    pub value: Vec<u8>
+}
+
+pub enum Message {
+    SslRequest
+    Startup { pub parameters: Vec<Parameter> }
+}
+
+pub enum LayoutIssue {
+    MissingPacketTerminator
+    MissingParameterValue
+    MissingStringTerminator
+    UnexpectedTrailingBytes
+}
+
+pub enum DecodeError {
+    InvalidLength { declared: u32 }
+    InvalidSslRequestLength { declared: u32 }
+    UnsupportedVersion { version: u32 }
+    InvalidLayout { offset: u64, issue: LayoutIssue }
+    MissingUser
+    IncompleteInput { received: u64, expected: u64 }
+}
+
+pub enum DecodeResult {
+    /// `minimum` is the total number of bytes needed in the current buffer.
+    NeedMore { minimum: u64 }
+    /// `consumed` is the packet size; bytes after it remain for the caller.
+    Message { consumed: u64, message: Message }
+    Error { error: DecodeError }
+}
+
+fn read_u32_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24)
+        | (bytes[at + 1].to_u32() << 16)
+        | (bytes[at + 2].to_u32() << 8)
+        | bytes[at + 3].to_u32()
+}
+
+fn is_user_name(name: [u8]) -> bool {
+    if name.len() != 4 {
+        false
+    } else {
+        name[0] == 'u' && name[1] == 's' && name[2] == 'e' && name[3] == 'r'
+    }
+}
+
+fn copy_range(input: [u8], start: u64, end: u64) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(end - start)
+    bytes.push_bytes(input[start..end])
+    bytes.into_vec()
+}
+
+/// Decode one PostgreSQL 3.0 startup packet from a possibly fragmented byte stream.
+///
+/// Packet lengths are checked before waiting for or copying the body. Parameter strings remain
+/// raw bytes so client encoding is left to a later layer. Only protocol 3.0 and SSLRequest are
+/// recognized in this M1 slice.
+pub fn decode(input: [u8]) -> DecodeResult {
+    if input.len() < 4 {
+        return .NeedMore { minimum: 4 }
+    }
+
+    let declared = read_u32_be(input, 0)
+    if declared < 8 || declared > MAX_STARTUP_PACKET_LENGTH {
+        return .Error { error: .InvalidLength { declared } }
+    }
+
+    if input.len() < 8 {
+        return .NeedMore { minimum: 8 }
+    }
+
+    let request = read_u32_be(input, 4)
+    if request == SSL_REQUEST_CODE {
+        if declared != 8 {
+            return .Error { error: .InvalidSslRequestLength { declared } }
+        }
+        return .Message { consumed: 8, message: .SslRequest }
+    }
+    if request != PROTOCOL_3_0 {
+        return .Error { error: .UnsupportedVersion { version: request } }
+    }
+
+    let total = declared.to_u64()
+    if input.len() < total {
+        return .NeedMore { minimum: total }
+    }
+
+    let parameters = Vec.new<Parameter>()
+    let offset = 8
+    let user_has_value = false
+    while offset < total {
+        if input[offset] == 0 {
+            if offset != total - 1 {
+                return .Error {
+                    error: .InvalidLayout {
+                        offset,
+                        issue: .UnexpectedTrailingBytes,
+                    },
+                }
+            }
+            if !user_has_value {
+                return .Error { error: .MissingUser }
+            }
+            return .Message {
+                consumed: total,
+                message: .Startup { parameters },
+            }
+        }
+
+        let name_start = offset
+        let name_end = std.bytes.find_byte(input, name_start, total, 0)
+        if name_end == total {
+            return .Error {
+                error: .InvalidLayout {
+                    offset: name_start,
+                    issue: .MissingStringTerminator,
+                },
+            }
+        }
+
+        let value_start = name_end + 1
+        if value_start >= total {
+            return .Error {
+                error: .InvalidLayout {
+                    offset: value_start,
+                    issue: .MissingParameterValue,
+                },
+            }
+        }
+
+        let value_end = std.bytes.find_byte(input, value_start, total, 0)
+        if value_end == total {
+            return .Error {
+                error: .InvalidLayout {
+                    offset: value_start,
+                    issue: .MissingStringTerminator,
+                },
+            }
+        }
+
+        let name = copy_range(input, name_start, name_end)
+        let value = copy_range(input, value_start, value_end)
+        if is_user_name(name) {
+            user_has_value = value.len() > 0
+        }
+        parameters.push(Parameter { name, value })
+        offset = value_end + 1
+    }
+
+    .Error {
+        error: .InvalidLayout {
+            offset: total,
+            issue: .MissingPacketTerminator,
+        },
+    }
+}
+
+/// Convert an incomplete decode into a terminal EOF error after the transport reports closure.
+pub fn finish(input: [u8]) -> DecodeResult {
+    match decode(input) {
+        .NeedMore { minimum } => .Error {
+            error: .IncompleteInput {
+                received: input.len(),
+                expected: minimum,
+            },
+        },
+        .Message { consumed, message } => .Message { consumed, message },
+        .Error { error } => .Error { error },
+    }
+}

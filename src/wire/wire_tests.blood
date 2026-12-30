@@ -1,0 +1,223 @@
+namespace bloodpg.wire_tests
+
+fn raw_packet(version: u32, payload: [u8]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(payload.len() + 8)
+    bytes.push_u32_be(0)
+    bytes.push_u32_be(version)
+    bytes.push_bytes(payload)
+    let total = bytes.len().to_u32()
+    bytes.put_u32_be(0, total)
+    bytes.into_vec()
+}
+
+fn bytes_equal(left: [u8], right: [u8]) -> bool {
+    std.bytes.cmp(left, right) == std.Ordering.Equal
+}
+
+test "decodes protocol 3.0 parameter vectors as raw bytes" {
+    let packet = raw_packet(
+        bloodpg.wire.PROTOCOL_3_0,
+        b"user\x00alice\x00database\x00appdb\x00application_name\x00wire-test\x00\x00",
+    )
+    assert match bloodpg.wire.decode(packet) {
+        .Message { consumed, message } => match message {
+            .Startup { parameters } =>
+                consumed == packet.len()
+                    && parameters.len() == 3
+                    && bytes_equal(parameters[0].name, b"user")
+                    && bytes_equal(parameters[0].value, b"alice")
+                    && bytes_equal(parameters[1].name, b"database")
+                    && bytes_equal(parameters[1].value, b"appdb")
+                    && bytes_equal(parameters[2].name, b"application_name")
+                    && bytes_equal(parameters[2].value, b"wire-test")
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+test "requests more bytes at every valid startup packet split" {
+    let packet = raw_packet(bloodpg.wire.PROTOCOL_3_0, b"user\x00alice\x00\x00")
+    for split in 0..packet.len() {
+        let minimum = if split < 4 { 4 } else if split < 8 { 8 } else { packet.len() }
+        assert match bloodpg.wire.decode(packet[..split]) {
+            .NeedMore { minimum: needed } => needed == minimum
+            _ => false,
+        }
+        assert match bloodpg.wire.finish(packet[..split]) {
+            .Error {
+                error: .IncompleteInput {
+                    received,
+                    expected,
+                },
+            } => received == split && expected == minimum
+            _ => false,
+        }
+    }
+    assert bloodpg.wire.decode(packet) is .Message
+
+    let request = raw_packet(bloodpg.wire.SSL_REQUEST_CODE, b"")
+    for split in 0..request.len() {
+        let minimum = if split < 4 { 4 } else { 8 }
+        assert match bloodpg.wire.decode(request[..split]) {
+            .NeedMore { minimum: needed } => needed == minimum
+            _ => false,
+        }
+    }
+    assert bloodpg.wire.decode(request) is .Message
+}
+
+test "classifies the exact SSLRequest vector" {
+    let request = raw_packet(bloodpg.wire.SSL_REQUEST_CODE, b"")
+    assert request.len() == 8
+    assert match bloodpg.wire.decode(request) {
+        .Message { consumed, message: .SslRequest } => consumed == 8
+        _ => false,
+    }
+}
+
+test "rejects invalid length bounds before waiting for a body" {
+    let too_short = std.bytes.Bytes.with_capacity(4)
+    too_short.push_u32_be(7)
+    assert match bloodpg.wire.decode(too_short) {
+        .Error { error: .InvalidLength { declared } } => declared == 7
+        _ => false,
+    }
+
+    let too_large = std.bytes.Bytes.with_capacity(4)
+    too_large.push_u32_be(bloodpg.wire.MAX_STARTUP_PACKET_LENGTH + 1)
+    assert match bloodpg.wire.decode(too_large) {
+        .Error { error: .InvalidLength { declared } } =>
+            declared == bloodpg.wire.MAX_STARTUP_PACKET_LENGTH + 1
+        _ => false,
+    }
+}
+
+test "accepts the configured maximum packet length" {
+    let bytes = std.bytes.Bytes.with_capacity(10_004)
+    bytes.push_u32_be(0)
+    bytes.push_u32_be(bloodpg.wire.PROTOCOL_3_0)
+    bytes.push_str("user")
+    bytes.push_byte(0)
+    bytes.push_byte('a')
+    let i: u64 = 0
+    while i < 9_988 {
+        bytes.push_byte('x')
+        i += 1
+    }
+    bytes.push_byte(0)
+    bytes.push_byte(0)
+    let total = bytes.len().to_u32()
+    bytes.put_u32_be(0, total)
+    let packet = bytes.into_vec()
+    assert packet.len() == bloodpg.wire.MAX_STARTUP_PAYLOAD_LENGTH + 4
+    assert match bloodpg.wire.decode(packet) {
+        .Message { consumed, .. } => consumed == packet.len()
+        _ => false,
+    }
+}
+
+test "rejects unsupported protocol versions" {
+    let packet = raw_packet(196_609, b"user\x00alice\x00\x00")
+    assert match bloodpg.wire.decode(packet) {
+        .Error { error: .UnsupportedVersion { version } } => version == 196_609
+        _ => false,
+    }
+}
+
+test "rejects malformed parameter and packet termination" {
+    let no_name_end = raw_packet(bloodpg.wire.PROTOCOL_3_0, b"user")
+    assert match bloodpg.wire.decode(no_name_end) {
+        .Error {
+            error: .InvalidLayout {
+                issue: .MissingStringTerminator,
+                ..,
+            },
+        } => true
+        _ => false,
+    }
+
+    let no_value = raw_packet(bloodpg.wire.PROTOCOL_3_0, b"user\x00")
+    assert match bloodpg.wire.decode(no_value) {
+        .Error {
+            error: .InvalidLayout {
+                issue: .MissingParameterValue,
+                ..,
+            },
+        } => true
+        _ => false,
+    }
+
+    let no_value_end = raw_packet(bloodpg.wire.PROTOCOL_3_0, b"user\x00alice")
+    assert match bloodpg.wire.decode(no_value_end) {
+        .Error {
+            error: .InvalidLayout {
+                issue: .MissingStringTerminator,
+                ..,
+            },
+        } => true
+        _ => false,
+    }
+
+    let no_packet_end = raw_packet(bloodpg.wire.PROTOCOL_3_0, b"user\x00alice\x00")
+    assert match bloodpg.wire.decode(no_packet_end) {
+        .Error {
+            error: .InvalidLayout {
+                issue: .MissingPacketTerminator,
+                ..,
+            },
+        } => true
+        _ => false,
+    }
+
+    let trailing = raw_packet(bloodpg.wire.PROTOCOL_3_0, b"user\x00alice\x00\x00x")
+    assert match bloodpg.wire.decode(trailing) {
+        .Error {
+            error: .InvalidLayout {
+                issue: .UnexpectedTrailingBytes,
+                ..,
+            },
+        } => true
+        _ => false,
+    }
+}
+
+test "requires a non-empty user parameter, including after duplicates" {
+    let missing = raw_packet(bloodpg.wire.PROTOCOL_3_0, b"\x00")
+    assert match bloodpg.wire.decode(missing) {
+        .Error { error: .MissingUser } => true
+        _ => false,
+    }
+
+    let empty = raw_packet(bloodpg.wire.PROTOCOL_3_0, b"user\x00\x00\x00")
+    assert match bloodpg.wire.decode(empty) {
+        .Error { error: .MissingUser } => true
+        _ => false,
+    }
+
+    let duplicate = raw_packet(bloodpg.wire.PROTOCOL_3_0, b"user\x00alice\x00user\x00\x00\x00")
+    assert match bloodpg.wire.decode(duplicate) {
+        .Error { error: .MissingUser } => true
+        _ => false,
+    }
+}
+
+test "rejects SSLRequest with a non-eight-byte declared length" {
+    let request = raw_packet(bloodpg.wire.SSL_REQUEST_CODE, b"x")
+    assert match bloodpg.wire.decode(request) {
+        .Error { error: .InvalidSslRequestLength { declared } } => declared == 9
+        _ => false,
+    }
+}
+
+test "consumed length leaves a following frame to the caller" {
+    let request = raw_packet(bloodpg.wire.SSL_REQUEST_CODE, b"")
+    let startup = raw_packet(bloodpg.wire.PROTOCOL_3_0, b"user\x00alice\x00\x00")
+    let joined = std.bytes.Bytes.with_capacity(request.len() + startup.len())
+    joined.push_bytes(request)
+    joined.push_bytes(startup)
+    assert match bloodpg.wire.decode(joined) {
+        .Message { consumed, message: .SslRequest } => consumed == 8
+        _ => false,
+    }
+}
