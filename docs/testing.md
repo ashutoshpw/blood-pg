@@ -334,3 +334,19 @@ controller records both frames before checking the child exit status,
 requires the WAL to extend its previous prefix, and checks that two
 separate SQL reopens return 77 with identical recovered files. This
 schedule delivers the reply to the client. Lost replies need separate tests.
+
+## Linux COMMIT reply loss
+
+On Linux, `scripts/check` also runs the [reply-loss tests](../tests/linux_reply_loss/README.md).
+A local relay reads the complete BloodPG COMMIT reply before forwarding
+all bytes, no bytes or just CommandComplete. The client ledger counts
+only the full reply as acknowledged. The two shorter deliveries leave the
+outcome ambiguous for the client. A separate check verifies the exact
+bytes and EOF for each delivery.
+
+Each schedule starts with an acknowledged value of 70. After the update,
+a fresh SQL process must read 99 and supply a clean data image. The test
+then overwrites the derived image once. Two more SQL processes must each
+read 99 and reproduce every byte of the clean image with unchanged control
+and WAL. The relay deliberately withholds bytes after the server sends
+them successfully. Server write errors and power loss require separate tests.
