@@ -1,20 +1,59 @@
-# SQL literal subset
+# SQL parser subset
 
-This independent Blood 0.0.26 package recognizes one `SELECT` containing one
-signed decimal int4 literal, optional SQL whitespace, and an optional final
-semicolon. It returns the signed value and PostgreSQL-style column descriptor
-metadata. It does not execute statements, resolve names, accept expressions or
-produce wire rows.
+This independent Blood 0.0.26 package provides `parse_int4_select` and the
+typed `parse_statement` API. It recognizes one statement, optional SQL
+whitespace, and an optional final semicolon. It returns syntax data only: it
+does not execute statements, resolve names, validate catalog state, or produce
+wire rows.
+
+## Accepted statements
+
+`parse_statement` accepts:
+
+- `BEGIN`, `COMMIT`, or `ROLLBACK`.
+- `CREATE TABLE relation (first_column int4, second_column int4)` with exactly
+  two columns.
+- `INSERT INTO relation (first_column, second_column) VALUES (int4, int4)` with
+  one row and two explicit columns.
+- `SELECT column, column FROM relation` or `SELECT * FROM relation`.
+- `UPDATE relation SET column = int4 WHERE column = int4` with one assignment
+  and one equality predicate.
+- `DELETE FROM relation WHERE column = int4` with one equality predicate.
+- `SELECT` with one signed decimal int4 literal, delegated to the existing
+  `parse_int4_select` implementation.
+
+Identifiers and values are read from tokens, not fixture-specific strings.
+Unquoted identifiers use ASCII letters or `_` initially, then ASCII letters,
+digits, `_`, or `$`; names fold to ASCII lowercase. The scanner rejects
+PostgreSQL 18.6 `RESERVED_KEYWORD` and `TYPE_FUNC_NAME_KEYWORD` words, plus this
+grammar's command/type words, as bare names. Identifiers are limited to 63
+ASCII bytes; longer names are rejected instead of being truncated. Quoted and
+non-ASCII identifiers, comments, qualified names,
+constraints, aliases, expressions, extra columns or assignments, multi-row
+inserts, extra predicates, and multi-statement input are outside this subset.
+The table definition accepts only the `int4` type spelling.
+
+## Public AST and errors
+
+`Statement` has transaction variants plus `CreateTable`, `Insert`, `SelectFrom`,
+`SelectInt4`, `Update`, and `Delete` payloads. `SelectProjection` distinguishes
+the two-column list from `*`. `Identifier` stores its folded name and original
+one-based character position. Every relation identifier therefore retains the
+source position needed by a downstream analyzer to report a missing-relation
+42P01 error. `Int4Literal` stores the signed value and the start position of
+its digit token. The two column types in `CreateTable` are implicit int4 by
+construction.
 
 `ParseError.position` is a one-based UTF-8 character position. `Unsupported`
 means the input is outside this package's accepted shape; its position marks
 the first disqualifying token or end of input. It is not a general PostgreSQL
-grammar diagnosis or a SQLSTATE mapping, and its `diagnostic` is `None`.
-`Syntax` is limited to an incomplete unary sign after a recognized `SELECT`;
-its `diagnostic` is a typed `SqlDiagnostic` carrying SQLSTATE `42601`, the
-English C-locale message, and the same one-based position as `ParseError`.
-The diagnostic is selected in the existing parse path at the already-detected
-semicolon or end of input. No second grammar pass is performed.
+grammar diagnosis or SQLSTATE mapping, and its `diagnostic` is `None`. DML
+integer overflow is `Unsupported`, including positive `2147483648` and
+negative `-2147483649`; `-2147483648` is accepted. DML integer tokens attached
+to an identifier-start character are also rejected. `Syntax` remains limited
+to an incomplete unary sign after a recognized literal `SELECT`; its typed
+`SqlDiagnostic` carries SQLSTATE `42601`, the English C-locale message, and the
+same one-based position. No second grammar pass is performed.
 
 ## Local checks
 
@@ -34,10 +73,12 @@ BLOOD="$HOME/.blood/blood" PG_BIN=/tmp/bpg-ref/pg/bin \
 ```
 
 On 2026-12-30, Linux x86-64 with Blood `0.0.26 (#9278c48e, store vintage
-#33f2e756)`, the package check passed and both uncached package test modes
-passed all 6 tests. The full command passed with 17 wire tests, 6 SQL tests,
-9 storage tests, 6 offline oracle regressions, 3 live PostgreSQL fixtures,
-and 31 benchmark tests. The oracle's temporary PostgreSQL 18.6 cluster was
+#33f2e756)`, `blood check` passed, `blood test` and `blood test --release` each
+passed all 81 workspace tests, and `blood test -k 'sql.'` passed all 15 SQL
+tests. The full uncached `scripts/check` passed those 81 Blood tests, 44 oracle
+regressions, 12 live simple fixtures, 20 transaction-query cases, 3 extended
+exchanges, reference and Blood libpq checks, the Blood client and socket checks,
+and 31 benchmark contract tests. Its PostgreSQL 18.6 private cluster was
 stopped and removed. No performance trial was run.
 
 ## Oracle evidence and provenance
@@ -105,14 +146,18 @@ produces the one int4 value and descriptor this package implements. Incomplete
 unary signs are `Syntax`; the narrow parser reports the first unexpected
 semicolon or end position without attempting general SQL parsing.
 
-The implementation is original and imports no PostgreSQL or pgrust code. The
-behavioral reference is the unmodified PostgreSQL 18.6 source release, built
-from the archive and SHA-256 recorded in `docs/testing.md`. The SQLSTATE,
+The parser implementation is original Blood and imports no PostgreSQL or
+pgrust code. The SQL subset is scoped to the project's local transaction trace
+shapes, with hand-written varied-name, boundary, and rejection tests; the
+package does not load or embed the oracle fixture file. The behavioral
+reference is the unmodified PostgreSQL 18.6 source release, built from the
+archive and SHA-256 recorded in `docs/testing.md`. The SQLSTATE,
 English message and positions above were captured from its private server's
 protocol ErrorResponse. Existing type behavior also follows PostgreSQL 18.6
 `src/backend/parser/parse_node.c` (`make_const`, natural integer type
 selection and source positions), `src/backend/parser/gram.y` (unary sign
-expression location), and `src/include/catalog/pg_type.dat` (int4 OID 23 and
-four-byte length). PostgreSQL source is covered by the PostgreSQL License;
-no PostgreSQL or third-party implementation text, code or fixtures are copied
-here.
+expression location), `src/include/catalog/pg_type.dat` (int4 OID 23 and
+four-byte length), `src/include/parser/kwlist.h` (keyword classes), and
+`src/backend/parser/gram.y` (`ColId` name classification).
+PostgreSQL source is covered by the PostgreSQL License; no PostgreSQL or
+third-party implementation text, code or fixtures are copied here.

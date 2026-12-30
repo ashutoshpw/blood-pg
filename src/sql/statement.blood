@@ -1,0 +1,641 @@
+namespace sql
+
+// Unquoted SQL identifiers are folded to ASCII lowercase. Positions are
+// PostgreSQL-style one-based character positions in the original query.
+pub struct Identifier {
+    pub name: str,
+    pub position: u64,
+}
+
+pub struct Int4Literal {
+    pub value: i32,
+    pub position: u64,
+}
+
+pub struct CreateTable {
+    pub relation: Identifier,
+    pub first_column: Identifier,
+    pub second_column: Identifier,
+}
+
+pub struct Insert {
+    pub relation: Identifier,
+    pub first_column: Identifier,
+    pub second_column: Identifier,
+    pub first_value: Int4Literal,
+    pub second_value: Int4Literal,
+}
+
+pub enum SelectProjection {
+    Star,
+    TwoColumns { first: Identifier, second: Identifier },
+}
+
+pub struct SelectFrom {
+    pub projection: SelectProjection,
+    pub relation: Identifier,
+}
+
+pub struct Update {
+    pub relation: Identifier,
+    pub assignment_column: Identifier,
+    pub assignment_value: Int4Literal,
+    pub predicate_column: Identifier,
+    pub predicate_value: Int4Literal,
+}
+
+pub struct Delete {
+    pub relation: Identifier,
+    pub predicate_column: Identifier,
+    pub predicate_value: Int4Literal,
+}
+
+pub enum Statement {
+    Begin,
+    Commit,
+    Rollback,
+    CreateTable(CreateTable),
+    Insert(Insert),
+    SelectFrom(SelectFrom),
+    SelectInt4(SelectInt4),
+    Update(Update),
+    Delete(Delete),
+}
+
+enum TokenKind {
+    Word(str),
+    Number { magnitude: u64, too_large: bool },
+    Symbol(u8),
+    Other,
+    End,
+}
+
+struct Token {
+    kind: TokenKind,
+    position: u64,
+    end: u64,
+}
+
+fn is_ascii_letter(byte: u8) -> bool {
+    (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+}
+
+fn is_identifier_start(byte: u8) -> bool {
+    is_ascii_letter(byte) || byte == 95
+}
+
+fn is_identifier_continue(byte: u8) -> bool {
+    is_identifier_start(byte) || is_digit(byte) || byte == 36
+}
+
+fn fold_identifier(query: str, from: u64, to: u64) -> str {
+    let folded = std.text.with_capacity(to - from)
+    for at in from..to {
+        folded.push_byte(lower_ascii(query.byte(at)))
+    }
+    folded
+}
+
+// PostgreSQL 18.6's RESERVED_KEYWORD class.
+fn is_reserved_identifier(name: str) -> bool {
+    name == "all" || name == "analyse" || name == "analyze" || name == "and" ||
+        name == "any" || name == "array" || name == "as" || name == "asc" ||
+        name == "asymmetric" || name == "both" || name == "case" || name == "cast" ||
+        name == "check" || name == "collate" || name == "column" ||
+        name == "constraint" || name == "create" || name == "current_catalog" ||
+        name == "current_date" || name == "current_role" || name == "current_time" ||
+        name == "current_timestamp" || name == "current_user" || name == "default" ||
+        name == "deferrable" || name == "desc" || name == "distinct" || name == "do" ||
+        name == "else" || name == "end" || name == "except" || name == "false" ||
+        name == "fetch" || name == "for" || name == "foreign" || name == "from" ||
+        name == "grant" || name == "group" || name == "having" || name == "in" ||
+        name == "initially" || name == "intersect" || name == "into" ||
+        name == "lateral" || name == "leading" || name == "limit" ||
+        name == "localtime" || name == "localtimestamp" || name == "not" ||
+        name == "null" || name == "offset" || name == "on" || name == "only" ||
+        name == "or" || name == "order" || name == "placing" || name == "primary" ||
+        name == "references" || name == "returning" || name == "select" ||
+        name == "session_user" || name == "some" || name == "symmetric" ||
+        name == "system_user" || name == "table" || name == "then" || name == "to" ||
+        name == "trailing" || name == "true" || name == "union" || name == "unique" ||
+        name == "user" || name == "using" || name == "variadic" || name == "when" ||
+        name == "where" || name == "window" || name == "with"
+}
+
+// gram.y's ColId accepts unreserved_keyword and col_name_keyword, but not
+// type_func_name_keyword. Keep that exclusion for relation and column names.
+fn is_type_func_name_keyword(name: str) -> bool {
+    name == "authorization" || name == "binary" || name == "collation" ||
+        name == "concurrently" || name == "cross" || name == "current_schema" ||
+        name == "freeze" || name == "full" || name == "ilike" || name == "inner" ||
+        name == "is" || name == "isnull" || name == "join" || name == "left" ||
+        name == "like" || name == "natural" || name == "notnull" || name == "outer" ||
+        name == "overlaps" || name == "right" || name == "similar" ||
+        name == "tablesample" || name == "verbose"
+}
+
+fn is_subset_command_or_type_word(name: str) -> bool {
+    name == "begin" || name == "commit" || name == "rollback" || name == "create" ||
+        name == "table" || name == "int4" || name == "insert" || name == "into" ||
+        name == "values" || name == "select" || name == "update" || name == "set" ||
+        name == "delete" || name == "from" || name == "where"
+}
+
+fn is_disallowed_identifier(name: str) -> bool {
+    is_reserved_identifier(name) || is_type_func_name_keyword(name) ||
+        is_subset_command_or_type_word(name)
+}
+
+fn is_symbol(token: Token, wanted: u8) -> bool {
+    match token.kind {
+        .Symbol(byte) => byte == wanted,
+        _ => false,
+    }
+}
+
+fn is_end(token: Token) -> bool {
+    match token.kind {
+        .End => true,
+        _ => false,
+    }
+}
+
+fn is_word(token: Token, wanted: str) -> bool {
+    match token.kind {
+        .Word(word) => word == wanted,
+        _ => false,
+    }
+}
+
+fn token_at(query: str, from: u64) -> Token {
+    let at = skip_space(query, from)
+    if at == query.len() {
+        return Token { kind: .End, position: at, end: at }
+    }
+
+    let first = query.byte(at)
+    if is_identifier_start(first) {
+        let end = loop (cursor: u64 = at + 1) {
+            if cursor < query.len() && is_identifier_continue(query.byte(cursor)) {
+                continue(cursor + 1)
+            } else {
+                break cursor
+            }
+        }
+        return Token {
+            kind: .Word(fold_identifier(query, at, end)),
+            position: at,
+            end,
+        }
+    }
+
+    if is_digit(first) {
+        let magnitude: u64 = 0
+        let too_large = false
+        let end = loop (cursor: u64 = at) {
+            if cursor < query.len() && is_digit(query.byte(cursor)) {
+                let digit = (query.byte(cursor) - 48).to_u64()
+                if !too_large {
+                    if magnitude > (2147483648 - digit) / 10 {
+                        too_large = true
+                    } else {
+                        magnitude = magnitude * 10 + digit
+                    }
+                }
+                continue(cursor + 1)
+            } else {
+                break cursor
+            }
+        }
+        return Token { kind: .Number { magnitude, too_large }, position: at, end }
+    }
+
+    if first == 43 || first == 45 || first == 40 || first == 41 || first == 44 ||
+        first == 42 || first == 59 || first == 61 || first == 46 {
+        return Token { kind: .Symbol(first), position: at, end: at + 1 }
+    }
+    Token { kind: .Other, position: at, end: at + 1 }
+}
+
+fn expect_keyword(query: str, from: u64, wanted: str) -> Result<u64, ParseError> {
+    let token = token_at(query, from)
+    let position = token.position
+    let end = token.end
+    if is_word(token, wanted) {
+        .Ok(end)
+    } else {
+        .Err(reject_unsupported(query, position))
+    }
+}
+
+fn expect_symbol(query: str, from: u64, wanted: u8) -> Result<u64, ParseError> {
+    let token = token_at(query, from)
+    let position = token.position
+    let end = token.end
+    if is_symbol(token, wanted) {
+        .Ok(end)
+    } else {
+        .Err(reject_unsupported(query, position))
+    }
+}
+
+fn expect_identifier(query: str, from: u64) -> Result<(Identifier, u64), ParseError> {
+    let token = token_at(query, from)
+    let position = token.position
+    let end = token.end
+    match token.kind {
+        .Word(name) => {
+            if is_disallowed_identifier(name) || name.len() > 63 {
+                .Err(reject_unsupported(query, position))
+            } else {
+                .Ok((Identifier { name, position: character_position(query, position) }, end))
+            }
+        },
+        _ => .Err(reject_unsupported(query, position)),
+    }
+}
+
+fn parse_int4_value(query: str, from: u64) -> Result<(Int4Literal, u64), ParseError> {
+    let first = token_at(query, from)
+    let negative = is_symbol(first, 45)
+    let positive_sign = is_symbol(first, 43)
+    let number = if negative || positive_sign {
+        token_at(query, first.end)
+    } else {
+        first
+    }
+    let next = number.end
+    let position = number.position
+    match number.kind {
+        .Number { magnitude, too_large } => {
+            let limit: u64 = if negative { 2147483648 } else { 2147483647 }
+            let followed_by_identifier = next < query.len() && is_identifier_start(query.byte(next))
+            if followed_by_identifier || too_large || magnitude > limit {
+                .Err(reject_unsupported(query, position))
+            } else {
+                let signed = if negative { -(magnitude.to_i64()) } else { magnitude.to_i64() }
+                .Ok((Int4Literal { value: signed.to_i32(), position: character_position(query, position) }, next))
+            }
+        },
+        _ => .Err(reject_unsupported(query, position)),
+    }
+}
+
+fn finish_statement(query: str, from: u64) -> Result<(), ParseError> {
+    let token = token_at(query, from)
+    if is_end(token) {
+        return .Ok(())
+    }
+    let position = token.position
+    if is_symbol(token, 59) {
+        let trailing = token_at(query, token.end)
+        if is_end(trailing) {
+            .Ok(())
+        } else {
+            .Err(reject_unsupported(query, trailing.position))
+        }
+    } else {
+        .Err(reject_unsupported(query, position))
+    }
+}
+
+fn parse_create_table(query: str, from: u64) -> Result<Statement, ParseError> {
+    let at = expect_keyword(query, from, "table")?
+    let (relation, next) = expect_identifier(query, at)?
+    at = expect_symbol(query, next, 40)?
+    let (first_column, next) = expect_identifier(query, at)?
+    at = expect_keyword(query, next, "int4")?
+    at = expect_symbol(query, at, 44)?
+    let (second_column, next) = expect_identifier(query, at)?
+    at = expect_keyword(query, next, "int4")?
+    at = expect_symbol(query, at, 41)?
+    finish_statement(query, at)?
+    .Ok(Statement.CreateTable(CreateTable { relation, first_column, second_column }))
+}
+
+fn parse_insert(query: str, from: u64) -> Result<Statement, ParseError> {
+    let at = expect_keyword(query, from, "into")?
+    let (relation, next) = expect_identifier(query, at)?
+    at = expect_symbol(query, next, 40)?
+    let (first_column, next) = expect_identifier(query, at)?
+    at = expect_symbol(query, next, 44)?
+    let (second_column, next) = expect_identifier(query, at)?
+    at = expect_symbol(query, next, 41)?
+    at = expect_keyword(query, at, "values")?
+    at = expect_symbol(query, at, 40)?
+    let (first_value, next) = parse_int4_value(query, at)?
+    at = expect_symbol(query, next, 44)?
+    let (second_value, next) = parse_int4_value(query, at)?
+    at = expect_symbol(query, next, 41)?
+    finish_statement(query, at)?
+    .Ok(Statement.Insert(Insert {
+        relation,
+        first_column,
+        second_column,
+        first_value,
+        second_value,
+    }))
+}
+
+fn parse_select_from(query: str, from: u64) -> Result<Statement, ParseError> {
+    let first = token_at(query, from)
+    let first_end = first.end
+    let is_star = is_symbol(first, 42)
+    let at = from
+    let projection = if is_star {
+        at = first_end
+        SelectProjection.Star
+    } else {
+        let (first_column, next) = expect_identifier(query, from)?
+        at = expect_symbol(query, next, 44)?
+        let (second_column, next) = expect_identifier(query, at)?
+        at = expect_keyword(query, next, "from")?
+        SelectProjection.TwoColumns { first: first_column, second: second_column }
+    }
+    if is_star {
+        at = expect_keyword(query, at, "from")?
+    }
+    let (relation, next) = expect_identifier(query, at)?
+    finish_statement(query, next)?
+    .Ok(Statement.SelectFrom(SelectFrom { projection, relation }))
+}
+
+fn parse_update(query: str, from: u64) -> Result<Statement, ParseError> {
+    let (relation, next) = expect_identifier(query, from)?
+    let at = expect_keyword(query, next, "set")?
+    let (assignment_column, next) = expect_identifier(query, at)?
+    at = expect_symbol(query, next, 61)?
+    let (assignment_value, next) = parse_int4_value(query, at)?
+    at = expect_keyword(query, next, "where")?
+    let (predicate_column, next) = expect_identifier(query, at)?
+    at = expect_symbol(query, next, 61)?
+    let (predicate_value, next) = parse_int4_value(query, at)?
+    finish_statement(query, next)?
+    .Ok(Statement.Update(Update {
+        relation,
+        assignment_column,
+        assignment_value,
+        predicate_column,
+        predicate_value,
+    }))
+}
+
+fn parse_delete(query: str, from: u64) -> Result<Statement, ParseError> {
+    let at = expect_keyword(query, from, "from")?
+    let (relation, next) = expect_identifier(query, at)?
+    at = expect_keyword(query, next, "where")?
+    let (predicate_column, next) = expect_identifier(query, at)?
+    at = expect_symbol(query, next, 61)?
+    let (predicate_value, next) = parse_int4_value(query, at)?
+    finish_statement(query, next)?
+    .Ok(Statement.Delete(Delete { relation, predicate_column, predicate_value }))
+}
+
+// Parses exactly one statement from the documented SQL subset. Parsing never
+// resolves names or executes the returned AST.
+pub fn parse_statement(query: str) -> Result<Statement, ParseError> {
+    let first = token_at(query, 0)
+    let first_position = first.position
+    let after_command = first.end
+    let command = match first.kind {
+        .Word(word) => word,
+        _ => return .Err(reject_unsupported(query, first_position)),
+    }
+
+    if command == "begin" {
+        finish_statement(query, after_command)?
+        return .Ok(Statement.Begin)
+    }
+    if command == "commit" {
+        finish_statement(query, after_command)?
+        return .Ok(Statement.Commit)
+    }
+    if command == "rollback" {
+        finish_statement(query, after_command)?
+        return .Ok(Statement.Rollback)
+    }
+    if command == "create" {
+        return parse_create_table(query, after_command)
+    }
+    if command == "insert" {
+        return parse_insert(query, after_command)
+    }
+    if command == "update" {
+        return parse_update(query, after_command)
+    }
+    if command == "delete" {
+        return parse_delete(query, after_command)
+    }
+    if command == "select" {
+        let next = token_at(query, after_command)
+        let is_int4_literal = match next.kind {
+            .Number { .. } => true,
+            .Symbol(43) => true,
+            .Symbol(45) => true,
+            _ => false,
+        }
+        if is_int4_literal {
+            return match parse_int4_select(query) {
+                .Ok(selected) => .Ok(Statement.SelectInt4(selected)),
+                .Err(error) => .Err(error),
+            }
+        }
+        return parse_select_from(query, after_command)
+    }
+
+    .Err(reject_unsupported(query, first_position))
+}
+
+fn expect_statement_unsupported(query: str, position: u64) {
+    match parse_statement(query) {
+        .Err(error) => {
+            assert error.position == position
+            assert match error.kind {
+                RejectKind.Unsupported => true,
+                RejectKind.Syntax => false,
+            }
+            assert error.diagnostic.is_none()
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "transaction commands and one optional semicolon" {
+    assert match parse_statement("  bEgIn ;\n")? {
+        Statement.Begin => true,
+        _ => false,
+    }
+    assert match parse_statement("COMMIT")? {
+        Statement.Commit => true,
+        _ => false,
+    }
+    assert match parse_statement("rollback;")? {
+        Statement.Rollback => true,
+        _ => false,
+    }
+}
+
+test "create table parses folded relation and two int4 column names" {
+    let parsed = parse_statement(" CrEaTe\tTaBlE Ledger_2026 (EntryID INT4, amount$4 int4); \n")?
+    match parsed {
+        Statement.CreateTable(table) => {
+            assert table.relation.name == "ledger_2026"
+            assert table.relation.position == 15
+            assert table.first_column.name == "entryid"
+            assert table.second_column.name == "amount$4"
+        },
+        _ => assert false,
+    }
+}
+
+test "insert parses explicit columns and signed int4 values" {
+    let parsed = parse_statement("INSERT INTO Ledger (entry_id, amount) VALUES (-2147483648, +2147483647)")?
+    match parsed {
+        Statement.Insert(insert) => {
+            assert insert.relation.name == "ledger"
+            assert insert.first_column.name == "entry_id"
+            assert insert.second_column.name == "amount"
+            assert insert.first_value.value == -2147483648
+            assert insert.second_value.value == 2147483647
+        },
+        _ => assert false,
+    }
+
+    let spaced = parse_statement("insert into t (a, b) values (-  7, + 8);")?
+    match spaced {
+        Statement.Insert(insert) => {
+            assert insert.first_value.value == -7
+            assert insert.second_value.value == 8
+        },
+        _ => assert false,
+    }
+}
+
+test "select table projections preserve relation position and literal delegation" {
+    let columns = parse_statement("select id, v from t")?
+    match columns {
+        Statement.SelectFrom(selected) => {
+            assert selected.relation.name == "t"
+            assert selected.relation.position == 19
+            match selected.projection {
+                SelectProjection.TwoColumns { first, second } => {
+                    assert first.name == "id"
+                    assert second.name == "v"
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let star = parse_statement("SELECT * FROM missing_relation")?
+    match star {
+        Statement.SelectFrom(selected) => {
+            assert selected.relation.name == "missing_relation"
+            assert selected.relation.position == 15
+            assert match selected.projection {
+                SelectProjection.Star => true,
+                _ => false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let literal = parse_statement("SELECT -2147483648")?
+    match literal {
+        Statement.SelectInt4(selected) => assert selected.value == -2147483648,
+        _ => assert false,
+    }
+}
+
+test "update and delete parse equality predicates with varied values" {
+    let updated = parse_statement("UPDATE t SET v = -11 WHERE id = +1;")?
+    match updated {
+        Statement.Update(update) => {
+            assert update.relation.name == "t"
+            assert update.assignment_column.name == "v"
+            assert update.assignment_value.value == -11
+            assert update.predicate_column.name == "id"
+            assert update.predicate_value.value == 1
+        },
+        _ => assert false,
+    }
+
+    let separated = parse_statement("UPDATE t SET v = +1 WHERE id = 2")?
+    match separated {
+        Statement.Update(update) => {
+            assert update.assignment_value.value == 1
+            assert update.predicate_value.value == 2
+        },
+        _ => assert false,
+    }
+
+    let deleted = parse_statement("delete from T where id = - 2147483648")?
+    match deleted {
+        Statement.Delete(delete) => {
+            assert delete.relation.name == "t"
+            assert delete.predicate_column.name == "id"
+            assert delete.predicate_value.value == -2147483648
+        },
+        _ => assert false,
+    }
+}
+
+test "keyword boundaries reserved names and extra statements are rejected" {
+    expect_statement_unsupported("BEGINx", 1)
+    expect_statement_unsupported("SELECTx 1", 1)
+    expect_statement_unsupported("CREATE TABLEx t (a int4, b int4)", 8)
+    expect_statement_unsupported("CREATE TABLE select (a int4, b int4)", 14)
+    expect_statement_unsupported("CREATE TABLE system_user (a int4, b int4)", 14)
+    expect_statement_unsupported("CREATE TABLE t (from int4, b int4)", 17)
+    expect_statement_unsupported("SELECT * FROM join", 15)
+    expect_statement_unsupported("CREATE TABLE t (left int4, v int4)", 17)
+    expect_statement_unsupported("SELECT * FROM missing_relation; SELECT 1", 33)
+    expect_statement_unsupported("BEGIN; COMMIT", 8)
+    expect_statement_unsupported("SELECT * FROM café", 18)
+}
+
+test "syntax outside each supported statement shape is rejected" {
+    expect_statement_unsupported("BEGIN TRANSACTION", 7)
+    expect_statement_unsupported("CREATE TABLE t (a int4, b int4, c int4)", 31)
+    expect_statement_unsupported("CREATE TABLE t (a integer, b int4)", 19)
+    expect_statement_unsupported("INSERT INTO t VALUES (1, 2)", 15)
+    expect_statement_unsupported("INSERT INTO t (a, b) VALUES (1, 2), (3, 4)", 35)
+    expect_statement_unsupported("SELECT id FROM t", 11)
+    expect_statement_unsupported("SELECT id, v FROM t WHERE id = 1", 21)
+    expect_statement_unsupported("UPDATE t SET v = 1, id = 2 WHERE id = 3", 19)
+    expect_statement_unsupported("UPDATE t SET v=1WHERE id=2", 16)
+    expect_statement_unsupported("UPDATE t SET v=+1WHERE id=2", 17)
+    expect_statement_unsupported("DELETE FROM t WHERE id > 1", 24)
+    expect_statement_unsupported("DELETE FROM t", 14)
+    expect_statement_unsupported("SELECT * FROM public.t", 21)
+    expect_statement_unsupported("SELECT * FROM \"t\"", 15)
+    expect_statement_unsupported("SELECT * FROM t -- comment", 17)
+}
+
+test "int4 overflow and non-integer values are rejected" {
+    expect_statement_unsupported("INSERT INTO t (a, b) VALUES (2147483648, 1)", 30)
+    expect_statement_unsupported("INSERT INTO t (a, b) VALUES (-2147483649, 1)", 31)
+    expect_statement_unsupported("UPDATE t SET v = 2147483648 WHERE id = 1", 18)
+    expect_statement_unsupported("DELETE FROM t WHERE id = -2147483649", 27)
+    expect_statement_unsupported("INSERT INTO t (a, b) VALUES (1.5, 2)", 31)
+    expect_statement_unsupported("UPDATE t SET v = NULL WHERE id = 1", 18)
+}
+
+test "identifiers are bounded to 63 ASCII bytes" {
+    let relation63 = std.text.repeat("r", 63)
+    let column63 = std.text.repeat("c", 63)
+    let accepted = parse_statement("CREATE TABLE ${relation63} (${column63} int4, v int4)")?
+    match accepted {
+        Statement.CreateTable(table) => {
+            assert table.relation.name.len() == 63
+            assert table.first_column.name.len() == 63
+        },
+        _ => assert false,
+    }
+
+    let relation64 = std.text.repeat("r", 64)
+    let column64 = std.text.repeat("c", 64)
+    expect_statement_unsupported("CREATE TABLE ${relation64} (a int4, b int4)", 14)
+    expect_statement_unsupported("CREATE TABLE t (${column64} int4, v int4)", 17)
+}
