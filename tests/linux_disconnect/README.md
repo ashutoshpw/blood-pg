@@ -110,5 +110,5 @@ Environment: Linux 5.15.0-198-generic x86-64, pinned Blood 0.0.26
 | `PYTHONDONTWRITEBYTECODE=1 python3 tests/linux_disconnect/check.py "$build_dir/probe"` | Passed all three half-close schedules, exact child outcomes, stable full data images, and 8 negative controls. |
 | `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check` | Passed the uncached shared suite, including 222 Blood tests and offline Linux, transaction, oracle, and benchmark checks. `PG_BIN` was unset, so live PostgreSQL checks were not run. |
 
-This focused controller is not added to the shared `scripts/check` gate in this
-slice. The shared check validates the unchanged repository gate separately.
+On Linux, `scripts/check` now runs the unit tests and all three schedules
+using the shared socket probe. No PostgreSQL installation is required.

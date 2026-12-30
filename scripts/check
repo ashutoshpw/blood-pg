@@ -33,9 +33,11 @@ if [[ $(uname -s) == Linux ]]; then
   python3 -m unittest discover -s tests/linux_delete
   python3 -m unittest discover -s tests/linux_libpq
   python3 -m unittest discover -s tests/linux_socket_interrupt
+  python3 -m unittest discover -s tests/linux_disconnect
   "$blood" build int4_probe.linux_socket.main -o "$tmp/linux-socket-probe"
   python3 tests/int4/linux_socket_check.py "$tmp/linux-socket-probe"
   python3 tests/linux_socket_interrupt/check.py "$tmp/linux-socket-probe"
+  python3 tests/linux_disconnect/check.py "$tmp/linux-socket-probe"
   if [[ -n ${PG_BIN:-} ]]; then
     python3 tests/linux_history_oracle/check.py "$tmp/linux-probe"
     python3 tests/linux_delete/check.py "$tmp/linux-probe"

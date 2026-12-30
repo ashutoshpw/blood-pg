@@ -267,6 +267,10 @@ guide has focused reproduction commands.
 The actual syscall substitutions require local Linux strace 5.16 and
 permission to trace newly launched test children. Run separately with
 `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 python3 tests/linux_io_errors/check.py`.
+The default injects EIO at 11 phases. Repeat with `--errno ENOSPC` for the
+10 write and sync phases. The readback is excluded from ENOSPC. Both runs
+check the exact injected errno and reject later traced mutations or syncs.
+strace skips the targeted syscall and supplies the error to the child.
 Inspect the printed private evidence directory. Keep failed database roots
 quarantined. Never reopen them to try to clear an I/O failure.
 
@@ -318,3 +322,15 @@ below. The process-kill scenario also runs without a PostgreSQL installation.
 * With `PG_BIN` set, [libpq](../tests/linux_libpq/README.md) checks
   simple Query through the pinned client on two private Unix connections.
   It checks failed transaction status, rollback, commit and a restart read.
+
+## Linux client write EOF
+
+On Linux, `scripts/check` runs the [disconnect tests](../tests/linux_disconnect/README.md)
+with the same private socket probe. The client closes its write side and
+keeps reading. A staged update without COMMIT and a COMMIT missing its
+last byte must both leave the recovered row at 99. A complete COMMIT must
+return CommandComplete and idle ReadyForQuery before socket EOF. The
+controller records both frames before checking the child exit status,
+requires the WAL to extend its previous prefix, and checks that two
+separate SQL reopens return 77 with identical recovered files. This
+schedule delivers the reply to the client. Lost replies need separate tests.

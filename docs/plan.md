@@ -420,7 +420,8 @@ status and restart reads through libpq. Power loss remains untested.
 ### M3 DELETE, socket interruption and driver evidence
 
 On 2026-12-30 on Linux with Blood 0.0.26, the [focused checks](testing.md#committed-deletes-socket-interruption-and-libpq)
-passed on their respective merged trees. Live checks used PostgreSQL 18.6.
+passed on their respective merged trees. DELETE used PostgreSQL 18.6,
+the driver check used libpq 18.6 and the socket test used BloodPG alone.
 
 * [#87](https://github.com/ashutoshpw/blood-pg/pull/87) at `6fced5a`
   merged as `91b16d4`. Across 42 sessions, 93 replies matched the
@@ -439,3 +440,20 @@ passed on their respective merged trees. Live checks used PostgreSQL 18.6.
 M3 remains open for client disconnects around COMMIT and Linux no-space
 error handling. These checks cover one writer with a running kernel.
 Controlled power-loss evidence remains outstanding.
+
+### M3 Linux I/O failures and client write EOF
+
+* [#90](https://github.com/ashutoshpw/blood-pg/pull/90) at `a5d43a4`
+  merged as `d5bb778`. Local strace runs passed 11 EIO and 10 ENOSPC
+  cases and five negative controls. No subsequent database writes or
+  barriers appeared in the traces. Failed roots stayed quarantined.
+  Only the offline controls run in CI.
+* [#91](https://github.com/ashutoshpw/blood-pg/pull/91) at `0e585e3`
+  merged as `bfdd562`. All three [half-close schedules](testing.md#linux-client-write-eof)
+  and eight negative controls passed. Forcing a wrong exit status after
+  the complete reply failed the check and retained both acknowledgments
+  in the saved ledger.
+
+M3 remains open for partial and lost COMMIT replies and controlled
+restart evidence. Syscall substitution and process exits on a running
+kernel do not establish power-loss durability.
