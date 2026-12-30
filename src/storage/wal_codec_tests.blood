@@ -62,11 +62,20 @@ fn expect_round_trip(record: storage.wal_codec.Record) -> bool {
 fn all_prefixes_need_more(encoded: [u8]) -> bool {
     for split in 0..encoded.len() {
         match storage.wal_codec.decode_one(encoded[..split]) {
-            .Ok(.NeedMore { .. }) => {},
+            .Ok(.NeedMore { minimum }) => {
+                if minimum <= split || minimum > encoded.len() { return false }
+            },
             _ => return false,
         }
     }
     true
+}
+
+fn need_more_is(input: [u8], expected: u64) -> bool {
+    match storage.wal_codec.decode_one(input) {
+        .Ok(.NeedMore { minimum }) => minimum == expected
+        _ => false,
+    }
 }
 
 test "CRC-32C uses the standard check vector" {
@@ -211,6 +220,66 @@ test "rejects zero sequence and transaction IDs and checksum corruption" {
     assert storage.wal_codec.encode(storage.wal_codec.Record {
         lsn: 1, transaction_id: 0, kind: .Abort,
     }).is_err()
+}
+
+test "rejects impossible partial fields, zero LSN, and checksum prefixes" {
+    let .Ok(encoded) = storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn: 1, transaction_id: 2, kind: .Commit,
+    }) else { assert false }
+    let bad_header_prefix = replace_u8(encoded, 6, 1)
+    let bad_length_prefix = replace_u8(encoded, 8, 1)
+    let zero_lsn = replace_u64_be(encoded, 12, 0)
+    let bad_checksum_prefix = replace_u8(encoded, 28, 0)
+
+    assert match storage.wal_codec.decode_one(bad_header_prefix[..7]) {
+        .Err(.InvalidHeaderLengthPrefix { offset: 6, found: 1, expected: 0 }) => true
+        _ => false,
+    }
+    assert match storage.wal_codec.decode_one(bad_length_prefix[..9]) {
+        .Err(.InvalidRecordLengthPrefix { offset: 8, found: 1, expected: 0 }) => true
+        _ => false,
+    }
+    assert match storage.wal_codec.decode_one(zero_lsn[..20]) {
+        .Err(.ZeroLsn) => true
+        _ => false,
+    }
+    assert match storage.wal_codec.decode_one(bad_checksum_prefix[..29]) {
+        .Err(.ChecksumPrefixMismatch { offset: 28, found: 0, expected: 0x89 }) => true
+        _ => false,
+    }
+}
+
+test "NeedMore minimum advances to the next validation boundary" {
+    let .Ok(commit) = storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn: 1, transaction_id: 2, kind: .Commit,
+    }) else { assert false }
+    assert need_more_is(commit[..0], 4)
+    assert need_more_is(commit[..4], 5)
+    assert need_more_is(commit[..5], 6)
+    assert need_more_is(commit[..6], 7)
+    assert need_more_is(commit[..7], 8)
+    assert need_more_is(commit[..8], 9)
+    assert need_more_is(commit[..9], 10)
+    assert need_more_is(commit[..10], 11)
+    assert need_more_is(commit[..11], 12)
+    assert need_more_is(commit[..12], 20)
+    assert need_more_is(commit[..19], 20)
+    assert need_more_is(commit[..20], 28)
+    assert need_more_is(commit[..27], 28)
+    assert need_more_is(commit[..28], 29)
+    assert need_more_is(commit[..29], 30)
+    assert need_more_is(commit[..30], 31)
+    assert need_more_is(commit[..31], 32)
+
+    let .Ok(page) = storage.wal_codec.encode(storage.wal_codec.Record {
+        lsn: 1,
+        transaction_id: 2,
+        kind: .PageImage { page_id: 3, image: image_bytes(0xa5) },
+    }) else { assert false }
+    assert need_more_is(page[..28], 4_132)
+    assert need_more_is(page[..4_132], 4_133)
+    assert need_more_is(page[..4_133], 4_134)
+    assert need_more_is(page[..4_135], 4_136)
 }
 
 test "rejects a page image with any length other than 4096" {

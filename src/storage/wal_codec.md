@@ -41,12 +41,19 @@ standard check input `123456789` yields `0xE3069283`.
 - `crc32c(input)` exposes the checksum calculation for the known-vector test
   and callers that need the same checksum convention.
 
-The decoder checks available magic/version/kind bytes, the fixed header length,
-and the exact kind-specific record length before examining the body. It does
-not allocate from the declared length. Once the full fixed header is present,
-it returns the exact fixed record size as `minimum` until that many bytes are
-available. A single-record decoder does not validate LSN continuity or
-transaction state across records.
+The decoder checks each available magic, version, kind, header-length, and
+record-length byte as soon as it can rule out every valid continuation. It does
+not allocate from the declared length. It validates a zero LSN as soon as all
+eight LSN bytes are available, before waiting for the transaction ID. Once the
+bytes before the checksum are present, it checks each available checksum byte
+immediately and retains the full-checksum diagnostic when all four bytes are
+available.
+
+`NeedMore.minimum` is the next total input size needed to advance validation,
+not necessarily the complete record size. For example, a partial LSN asks for
+the remaining LSN bytes, a complete LSN asks for the transaction ID, and a
+complete checksum body asks for one checksum byte at a time. A single-record
+decoder does not validate LSN continuity or transaction state across records.
 
 ## Tests and local commands
 
@@ -63,17 +70,21 @@ records, a fixed page-image header and checksum, all three record round trips,
 every proper record prefix, concatenation and consumed length, invalid magic,
 unsupported version and kind, malformed header and record lengths, zero IDs,
 checksum-field and page-image corruption, image length rejection, and maximum
-unsigned LSN, transaction ID, and page ID.
+unsigned LSN, transaction ID, and page ID. Negative split tests reject
+impossible partial header and length fields, a complete zero LSN before the
+transaction ID arrives, and an incorrect partial checksum. Valid prefixes for
+all record kinds remain incomplete, with the next required buffer size checked
+at each validation boundary.
 
 At the implementation worktree, `blood check` passed. Both uncached normal and
-release test commands executed 81 tests and passed 81 with no skips or refusals.
+release test commands executed 83 tests and passed 83 with no skips or refusals.
 The repository integration command is:
 
 ```sh
 BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 PG_BIN=/tmp/bpg-ref/pg/bin scripts/check
 ```
 
-That exact root command passed on 2026-12-30. It ran the 81 Blood tests, the
+That exact root command passed on 2026-12-30. It ran the 83 Blood tests, the
 private PostgreSQL 18.6 checks and socket/client replays, and 31 baseline tests;
 its disposable PostgreSQL cluster was stopped and removed.
 

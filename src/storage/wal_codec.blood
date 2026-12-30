@@ -43,15 +43,19 @@ pub enum DecodeError {
     UnsupportedVersion { version: u8 }
     UnsupportedKind { kind: u8 }
     InvalidHeaderLength { declared: u16 }
+    InvalidHeaderLengthPrefix { offset: u64, found: u8, expected: u8 }
     InvalidRecordLength { declared: u32, expected: u32 }
+    InvalidRecordLengthPrefix { offset: u64, found: u8, expected: u8 }
     ZeroLsn
     ZeroTransactionId
+    ChecksumPrefixMismatch { offset: u64, found: u8, expected: u8 }
     ChecksumMismatch { computed: u32, stored: u32 }
 }
 
 @derive(Eq)
 pub enum DecodeResult {
-    /// `minimum` is the total buffer size needed before this record can be returned.
+    /// `minimum` is the next total input size needed to advance validation.
+    /// It can be smaller than the complete record size.
     NeedMore { minimum: u64 }
     /// `consumed` is exactly one record; bytes after it remain for the caller.
     Record { consumed: u64, record: Record }
@@ -98,34 +102,77 @@ pub fn decode_one(input: [u8]) -> Result<DecodeResult, DecodeError> {
         COMMIT_KIND | ABORT_KIND => TERMINAL_RECORD_BYTES,
         _ => return .Err(.UnsupportedKind { kind }),
     }
+    if input.len() < 7 { return .Ok(.NeedMore { minimum: 7 }) }
+    let expected_header_high = (HEADER_BYTES.to_u16() >> 8).to_u8()
+    if input[6] != expected_header_high {
+        return .Err(.InvalidHeaderLengthPrefix {
+            offset: 6,
+            found: input[6],
+            expected: expected_header_high,
+        })
+    }
     if input.len() < 8 { return .Ok(.NeedMore { minimum: 8 }) }
     let declared_header_length = read_u16_be(input, 6)
     if declared_header_length != HEADER_BYTES.to_u16() {
         return .Err(.InvalidHeaderLength { declared: declared_header_length })
     }
 
-    if input.len() < 12 { return .Ok(.NeedMore { minimum: 12 }) }
+    if input.len() < 12 {
+        for field_offset in 0..(input.len() - 8) {
+            let expected = u32_byte_be(expected_length, field_offset)
+            let offset = 8 + field_offset
+            if input[offset] != expected {
+                return .Err(.InvalidRecordLengthPrefix {
+                    offset,
+                    found: input[offset],
+                    expected,
+                })
+            }
+        }
+        return .Ok(.NeedMore { minimum: input.len() + 1 })
+    }
     let declared_length = read_u32_be(input, 8)
     if declared_length != expected_length {
         return .Err(.InvalidRecordLength { declared: declared_length, expected: expected_length })
     }
 
-    if input.len() < HEADER_BYTES { return .Ok(.NeedMore { minimum: HEADER_BYTES }) }
+    if input.len() < 20 { return .Ok(.NeedMore { minimum: 20 }) }
     let lsn = read_u64_be(input, 12)
     if lsn == 0 { return .Err(.ZeroLsn) }
+    if input.len() < HEADER_BYTES { return .Ok(.NeedMore { minimum: HEADER_BYTES }) }
     let transaction_id = read_u64_be(input, 20)
     if transaction_id == 0 { return .Err(.ZeroTransactionId) }
 
     let record_length = expected_length.to_u64()
-    if input.len() < record_length {
-        return .Ok(.NeedMore { minimum: record_length })
-    }
-
     let checksum_offset = record_length - CHECKSUM_BYTES
+    if input.len() < checksum_offset {
+        return .Ok(.NeedMore { minimum: checksum_offset })
+    }
     let computed_checksum = crc32c(input[..checksum_offset])
-    let stored_checksum = read_u32_be(input, checksum_offset)
-    if computed_checksum != stored_checksum {
-        return .Err(.ChecksumMismatch { computed: computed_checksum, stored: stored_checksum })
+    let available_checksum_bytes = if input.len() - checksum_offset < CHECKSUM_BYTES {
+        input.len() - checksum_offset
+    } else {
+        CHECKSUM_BYTES
+    }
+    for field_offset in 0..available_checksum_bytes {
+        let expected = u32_byte_be(computed_checksum, field_offset)
+        let offset = checksum_offset + field_offset
+        if input[offset] != expected {
+            if available_checksum_bytes == CHECKSUM_BYTES {
+                let stored_checksum = read_u32_be(input, checksum_offset)
+                return .Err(.ChecksumMismatch { computed: computed_checksum, stored: stored_checksum })
+            }
+            return .Err(.ChecksumPrefixMismatch {
+                offset,
+                found: input[offset],
+                expected,
+            })
+        }
+    }
+    if available_checksum_bytes < CHECKSUM_BYTES {
+        return .Ok(.NeedMore {
+            minimum: checksum_offset + available_checksum_bytes + 1,
+        })
     }
 
     let record_kind = match kind {
@@ -223,6 +270,16 @@ fn magic_byte(offset: u64) -> u8 {
 
 fn read_u16_be(input: [u8], at: u64) -> u16 {
     (input[at].to_u16() << 8) | input[at + 1].to_u16()
+}
+
+fn u32_byte_be(value: u32, at: u64) -> u8 {
+    match at {
+        0 => ((value >> 24) & 0xff).to_u8(),
+        1 => ((value >> 16) & 0xff).to_u8(),
+        2 => ((value >> 8) & 0xff).to_u8(),
+        3 => (value & 0xff).to_u8(),
+        _ => 0,
+    }
 }
 
 fn read_u32_be(input: [u8], at: u64) -> u32 {
