@@ -119,3 +119,31 @@ The test knows the two record-pair offsets. It cannot infer a safe truncation
 point, repair corruption or prove a general recovery algorithm. Reopening the
 simulated file twice exercises no redo writes. There is no filesystem, real
 power loss, client network acknowledgment or database durability result.
+
+## Publication and applied recovery
+
+The [publication tests](../src/storage/wal_publish_tests.blood) run a fixed
+matrix of 18 schedules. Each starts with a simulated acknowledgment of a
+catalog and one populated heap. Transaction two adds a second table and row
+with either a commit or abort terminal. The test observer records a row only
+when it receives the corresponding commit-eligible result. The writer and
+repair code receive no ledger or expected output.
+
+| Second publication outcome | Committed second table after restart | Aborted second table after restart |
+|---|---|---|
+| WAL write failure or failed sync with all WAL bytes persisted | Absent | Absent |
+| Zero-progress slot write or failed sync with 19 body bytes persisted | Absent | Absent |
+| Marker write failure or failed sync without marker persistence | Absent | Absent |
+| Failed sync with marker persistence or lost reply after sync | Present without acknowledgment | Absent |
+| Successful publication and reply | Present with acknowledgment | Absent |
+
+Each schedule starts with a dirty 64 KiB simulated data file. Interrupt two
+successive repairs by persisting 11 bytes at offsets 4093 and 8189 respectively
+before reporting sync failure. Reopen all files between attempts. After a
+successful repair and reopen, decode the stable catalog and heap rows and
+check every unoccupied page is zero. Repeat the repair sequence on the same
+files. The first acknowledged row must always survive.
+
+Run with `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --release`.
+This exercises modeled reply delivery and byte persistence. It does not send
+a network response, execute SQL, kill a process or test a storage device.
