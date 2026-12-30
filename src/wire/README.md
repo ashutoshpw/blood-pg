@@ -140,3 +140,69 @@ benchmark-only merge of PR #5; its diff did not include `src/wire`. The feature 
 based on the requested `7f9376192bd6074bc1335476f9d44349396438db`. An uncached `scripts/check` on a
 temporary no-commit merge of current `origin/main` and this feature also passed, including all 31
 benchmark tests; that merge was aborted afterward.
+
+## M2 post-startup frontend frame decoder
+
+`decode_frontend([u8])` and `finish_frontend([u8])` are additive APIs. They leave the existing
+startup `decode`/`finish` functions and response encoders unchanged. The frontend result is
+`NeedMore { minimum }`, one `Message { consumed, message }`, or a typed error. `consumed` covers
+only the first complete frame, so the caller can retain pipelined bytes and invoke the decoder on
+the remainder. `finish_frontend` converts only `NeedMore` into `IncompleteInput` with received and
+expected byte counts after the transport reports EOF.
+
+The supported messages are PostgreSQL simple Query (`Q`) and Terminate (`X`). The length is a
+big-endian 32-bit value after the type byte; it includes its own four bytes and excludes the type
+byte. Terminate must declare length 4. Query must declare at least length 5 and its body must end
+with one NUL. The decoder rejects a missing final NUL and any earlier NUL, then returns the query
+bytes without the terminator. An empty query is represented by a one-byte NUL body and is accepted.
+Unknown message tags fail explicitly as `UnsupportedTag`. `InvalidLength` covers a declaration
+below 4 or above the cap, `InvalidQueryLength` covers a Query declaration of 4, and
+`InvalidTerminateLength` covers a Terminate declaration other than 4. `EmbeddedQueryNul.offset` is
+a zero-based byte offset from the message type byte.
+
+`MAX_FRONTEND_MESSAGE_LENGTH` is a local limit of 1,000,000 bytes for the declared length field
+(including the four length bytes). The frame including the type byte can therefore be at most
+1,000,001 bytes. The decoder rejects lengths below 4 or above that cap from the header before
+waiting for the message body or allocating query storage. Other malformed lengths have specific
+typed errors for Query and Terminate. `NeedMore.minimum` is 1 byte before the tag, 5 bytes before
+the complete header, and the full frame size after a valid bounded header.
+
+The tests use UTF-8 examples where useful and also prove that `0xff` is preserved unchanged. The
+wire decoder does not validate UTF-8 or impose a client-encoding policy; encoding conversion and
+validation belong to a later layer after negotiation. These test vectors are byte-level policy
+checks, not a claim that every client encoding is UTF-8.
+
+This slice does not parse or execute SQL, loop over commands, own a socket, perform authentication,
+implement other frontend tags, or manage session/transaction state. The caller must handle the
+typed message and decide how to respond or close the connection.
+
+### PostgreSQL provenance
+
+The message framing and Query/Terminate layouts were checked against PostgreSQL 18.6's
+`doc/src/sgml/protocol.sgml` sections “Messaging Overview”, “Simple Query”, Query message format,
+and Terminate message format in the read-only local reference tree
+`/tmp/bpg-ref/postgresql-18.6`. PostgreSQL is distributed under the PostgreSQL License. No
+PostgreSQL or pgrust code, fixtures, tests, or generated translations were copied. The decoder,
+error types, boundary choices, and byte vectors are original BloodPG work.
+
+### M2 decoder evidence
+
+Captured on 2026-12-30 with Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`) in this package:
+
+- `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" check` passed.
+- `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test` passed 25 tests (25 executed, 0 failed,
+  0 skipped, 0 refused).
+- `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --release` passed 25 tests (25 executed,
+  0 failed, 0 skipped, 0 refused).
+
+Independent literal `Q` and `X` bytes, every split before completion, pipelined consumption, EOF,
+short and oversized declared lengths, Query NUL layout, invalid UTF-8 pass-through, and the exact
+declared-length cap are covered. This is offline decoder evidence; it does not prove socket,
+session, SQL, or live PostgreSQL behavior.
+
+The requested repository gate also passed on this branch with
+`BLOOD="$HOME/.blood/blood" PG_BIN=/tmp/bpg-ref/pg/bin scripts/check`. The gate reported 25 wire
+tests from cache after the uncached package runs above, 6 SQL tests, 9 storage tests, 6 oracle
+regressions, 3 live fixtures against a temporary private PostgreSQL 18.6 cluster, and 31 benchmark
+tests. The cluster was stopped and removed. The benchmark gate validated deterministic synthetic
+input only; it did not connect to a database or run a performance trial.
