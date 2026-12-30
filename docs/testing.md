@@ -287,3 +287,17 @@ workspaces for diagnosis.
   file comparisons and clean SQL reopen. An unexpected I/O failure or
   signal ends the run. The buffered probe cannot show whether it evaluated
   the trailing SELECT in the failed process.
+
+## Linux interactive transactions and reference replay
+
+On Linux, `scripts/check` runs the [private socketpair test](../tests/int4/linux_socket.md)
+and six [history comparator tests](../tests/linux_history_oracle/README.md).
+The socket test requires a complete response before the next Query and
+process exit on Terminate while the client can still write.
+
+For a live comparison, run `PG_BIN=/tmp/bpg-ref/pg/bin scripts/check` with
+the pinned PostgreSQL 18.6 tools in a Git checkout. Inspect the printed
+private evidence path for the SQL and both reply streams. The comparison
+uses the finite Linux probe. It permits consistent per-database relation
+OID mapping, PostgreSQL-only source fields in errors and unordered rows
+with duplicate counts preserved. Hosted CI leaves `PG_BIN` unset.
