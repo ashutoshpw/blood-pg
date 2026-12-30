@@ -486,3 +486,18 @@ reopen. They covered signal termination, unexpected diagnostics, a failed
 sync followed by success, reordered barriers and a failed close.
 The shared suite runs the offline controls. Controlled restart and
 power-loss evidence remain open.
+
+### M3 guest restart after sync
+
+[#95](https://github.com/ashutoshpw/blood-pg/pull/95) at `2edea28` merged
+as `b30774c`. With a generic CPU build, the [QEMU restart check](testing.md#linux-guest-restart-after-sync)
+verified the COMMIT reply before stopping the synced guest. Both SQL
+reopens in a new guest returned `items=(7,80)` and `created=(9,90)`.
+Both recovered data images matched the clean native reference. A separate
+control changed byte 65,535 after each reopen. The SQL ledger still
+reported the published rows, but the image check rejected the corruption
+and retained the disk and logs.
+
+M3 remains open. Next test a guest stop without the extra sync. The
+default CPU build's stat failure under emulation remains unexplained.
+Host cache loss and power loss remain untested.

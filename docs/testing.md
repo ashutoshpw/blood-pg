@@ -368,3 +368,23 @@ For both the clean and failed sends, a separate SQL reopen must read 99.
 The controller then dirties the data file before each of two more reopens.
 Each must return 99 and reproduce the full clean image with unchanged
 control and WAL. The kernel stays running throughout.
+
+## Linux guest restart after sync
+
+On Linux, `scripts/check` runs the guest controller's offline tests. The
+[full restart check](../tests/guest_restart/README.md) runs separately.
+It needs the pinned QEMU TCG tools, kernel packages and a probe built
+with `BLOOD_CPU=generic`. The offline tests do not boot a guest.
+
+The host validates seven SQL replies including the COMMIT acknowledgment.
+After the probe exits, guest init zeros the derived file and runs a
+guest-wide sync. The host kills the QEMU process only after checking the
+acknowledgment and the synced zero image. A second guest boots from the
+same private ext4 image. Two separate SQL processes must each return
+both committed rows. The controller also compares the SHA-256 of each
+65,536-byte data image with a clean native reference. A repeated wrong
+image fails even when both SQL reads succeed.
+
+Keep the printed private workspace on failure. The sync can flush earlier
+writes and the host kernel remains running. This schedule cannot establish
+survival of an immediate stop after acknowledgment or of power loss.
