@@ -6,7 +6,9 @@ from __future__ import annotations
 import fcntl
 import os
 from pathlib import Path
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -342,6 +344,18 @@ def check_completed_caps(clean_binary: Path, partial_binary: Path, parent: Path)
     capped_recovery = process_check_linux.split_at_ready(capped_replies, 2, "capped completed repair")
     if capped_replies != clean_replies:
         fail("capped completed repair SQL replies differ byte-for-byte from clean binary")
+    clean_after_first = process_check_linux.read_layout(clean_repair_root)
+    capped_after_first = process_check_linux.read_layout(capped_repair_root)
+    if clean_after_first != capped_after_first:
+        fail("capped completed repair differs from clean immediately after the first reopen")
+    if clean_after_first.control != clean_before.control or clean_after_first.wal != clean_before.wal:
+        fail("first clean data repair changed its committed control or WAL bytes")
+    if clean_after_first.data == clean_dirty:
+        fail("first clean repair reopen left its data file dirty")
+    clean_files_after_first = database_files(clean_repair_root)
+    capped_files_after_first = database_files(capped_repair_root)
+    if clean_files_after_first != capped_files_after_first:
+        fail("capped completed repair database files differ after the first reopen")
     clean_replies_second = run_child(
         clean_binary, "reopen", clean_repair_root, "none", process_check_linux.RECOVERY_QUERIES
     )
@@ -366,20 +380,26 @@ def check_completed_caps(clean_binary: Path, partial_binary: Path, parent: Path)
             if getattr(clean_after, name) != getattr(capped_after, name)
         )
         fail(f"capped completed data repair files differ from clean binary: {differences}")
-    if database_files(clean_repair_root) != database_files(capped_repair_root):
+    if clean_after != clean_after_first or capped_after != capped_after_first:
+        fail("completed data repair file bytes changed between the first and second reopen")
+    clean_files_after_second = database_files(clean_repair_root)
+    capped_files_after_second = database_files(capped_repair_root)
+    if clean_files_after_second != capped_files_after_second:
         fail("capped completed data repair database files differ from clean binary")
+    if clean_files_after_second != clean_files_after_first or capped_files_after_second != capped_files_after_first:
+        fail("completed repair database files changed between the first and second reopen")
     if clean_after.control != clean_before.control or clean_after.wal != clean_before.wal:
         fail("clean data repair changed its committed control or WAL bytes")
     if clean_after.data == clean_dirty:
         fail("clean repair fixture remained dirty after reopen")
     evaluate(
         process_ledger.Outcome.CLEAN,
-        capped_operations,
+        clean_operations,
         (
             process_ledger.RecoveryObservation(clean_recovery[0], clean_recovery[1]),
             process_ledger.RecoveryObservation(clean_recovery_second[0], clean_recovery_second[1]),
         ),
-        "capped completed repair",
+        "clean completed repair",
     )
     evaluate(
         process_ledger.Outcome.CLEAN,
@@ -403,7 +423,7 @@ def check_partial_publication(
     committed_state: process_check_linux.FileSnapshot,
     committed_stdout: bytes,
     old_repaired_data: bytes,
-) -> int:
+) -> None:
     root = parent / event
     process_check_linux._create_empty_root(root)
     capture = process_interrupt.supervise_interruption(
@@ -430,6 +450,7 @@ def check_partial_publication(
         )
         if after_stop.control != old_state.control or after_stop.data != old_state.data:
             fail("partial WAL stop changed the old control or data image")
+        prefix_evidence = f"exact WAL append prefix length {prefix_bytes} bytes"
     elif event == "partial_body_write":
         slot = CONTROL_HEADER_BYTES + 2 * CONTROL_SLOT_BYTES
         old_body = old_state.control[slot : slot + CONTROL_BODY_BYTES]
@@ -450,7 +471,10 @@ def check_partial_publication(
             fail("partial control body stop changed the third publication marker")
         if after_stop.wal != committed_state.wal or after_stop.data != old_state.data:
             fail("partial control body stop did not leave complete WAL and old data bytes")
-        prefix_bytes = max(candidates)
+        prefix_evidence = (
+            "control body write count candidates under the 11-byte cap: "
+            + ", ".join(str(count) for count in candidates)
+        )
     else:
         fail(f"unsupported partial publication event {event!r}")
 
@@ -476,10 +500,9 @@ def check_partial_publication(
     if report.recovered_state is not process_ledger.RecoveryState.UNPUBLISHED:
         fail(f"{event}: expected the old whole state after pre-marker interruption")
     print(
-        f"{event}: supervisor SIGSTOP then SIGKILL; direct file prefix {prefix_bytes} bytes; "
+        f"{event}: supervisor SIGSTOP then SIGKILL; {prefix_evidence}; "
         "lock contended at stop and reacquired after kill; two clean SQL reopens returned old whole state"
     )
-    return prefix_bytes
 
 
 def check_partial_repair(
@@ -489,7 +512,7 @@ def check_partial_repair(
     committed_state: process_check_linux.FileSnapshot,
     committed_repaired_data: bytes,
     committed_stdout: bytes,
-) -> tuple[int, ...]:
+) -> None:
     root = parent / "partial_repair_write"
     process_check_linux._create_empty_root(root)
     fresh_stdout = run_child(clean_binary, "fresh", root, "none", FRESH_QUERIES)
@@ -545,10 +568,10 @@ def check_partial_repair(
         fail("interrupted repair failed to retain the acknowledged COMMIT")
     print(
         "partial_repair_write: supervisor SIGSTOP then SIGKILL after the first capped pwrite; "
-        f"direct prefix candidates {candidates[0]}..{candidates[-1]} bytes; lock contended at stop "
+        f"data repair byte count candidates under the 1,021-byte cap: {candidates}; "
+        "lock contended at stop "
         "and reacquired after kill; two clean SQL reopens retained acknowledged COMMIT"
     )
-    return candidates
 
 
 def check(clean_path: Path, partial_path: Path) -> None:
@@ -559,8 +582,12 @@ def check(clean_path: Path, partial_path: Path) -> None:
     if clean_binary == partial_binary:
         fail("clean and partial probes must be separate executable files")
 
-    with tempfile.TemporaryDirectory(prefix="bloodpg-linux-partial-") as temporary:
-        parent = Path(temporary).resolve(strict=True)
+    parent = Path(tempfile.mkdtemp(prefix="bloodpg-linux-partial-")).resolve(strict=True)
+    os.chmod(parent, 0o700)
+    try:
+        parent_info = parent.stat()
+        if stat.S_IMODE(parent_info.st_mode) != 0o700 or parent_info.st_uid != os.geteuid():
+            fail(f"private evidence root has unexpected mode or owner: {parent}")
         old_state, committed_state, committed_stdout, old_repaired_data, committed_repaired_data = (
             prepare_reference_states(clean_binary, parent)
         )
@@ -586,6 +613,17 @@ def check(clean_path: Path, partial_path: Path) -> None:
             committed_repaired_data,
             committed_stdout,
         )
+    except BaseException as error:
+        print(
+            f"preserved private partial-write evidence at {parent}: {type(error).__name__}: {error}",
+            file=sys.stderr,
+        )
+        raise
+    else:
+        try:
+            shutil.rmtree(parent)
+        except OSError as error:
+            fail(f"could not remove successful private evidence workspace {parent}: {error}")
 
 
 def main(argv: list[str] | None = None) -> int:

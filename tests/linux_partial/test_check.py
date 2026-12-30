@@ -27,6 +27,16 @@ class PartialPrefixTests(unittest.TestCase):
         observed = complete[:7] + old[7:]
         self.assertEqual(in_place_prefix_lengths(old, complete, observed, 11, "body"), (7,))
 
+    def test_control_slot_with_equal_bytes_reports_all_possible_write_counts(self) -> None:
+        old = bytes(32)
+        complete = bytes.fromhex("00000003000061500000000000000009000000000000000384ab91030aa8e4bb")
+        self.assertEqual(len(complete), 32)
+        observed = complete[:11] + old[11:]
+        self.assertEqual(
+            in_place_prefix_lengths(old, complete, observed, 11, "control body"),
+            (8, 9, 10, 11),
+        )
+
     def test_in_place_prefix_rejects_no_write_complete_write_and_holes(self) -> None:
         old = bytes(32)
         complete = bytes(range(1, 33))

@@ -14,21 +14,23 @@ Run on Linux with Blood 0.0.26. The requested output paths must be new paths
 inside an existing private temporary directory.
 
 ```sh
+set -eu
 build_dir="$(mktemp -d /tmp/bloodpg-linux-partial.XXXXXXXX)"
-trap 'rm -rf "$build_dir"' EXIT
 PYTHONDONTWRITEBYTECODE=1 BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 \
   python3 tests/linux_partial/build.py "$build_dir/clean-probe" "$build_dir/partial-probe"
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
   -s tests/linux_partial -p 'test_*.py'
 PYTHONDONTWRITEBYTECODE=1 python3 tests/linux_partial/check.py \
   "$build_dir/clean-probe" "$build_dir/partial-probe"
+rm -rf "$build_dir"
 ```
 
 The focused check uses only private temporary roots and local subprocesses.
 It compares a full seven-query COMMIT run through the clean and capped probes,
 then seeds equal dirty data files and compares their completed reopen repairs.
 Both comparisons require byte-identical database files and actual backend SQL
-reply bytes.
+reply bytes. The repair comparison snapshots both databases after the first
+reopen, then requires byte-for-byte stability after the second reopen.
 
 The check also runs three deterministic interruption cases. The partial probe
 self-stops after the first successful capped positional write in publication
@@ -60,11 +62,22 @@ counts, and retries until the original complete byte range has been written.
 The stop events occur only after a successful write result. They do not fake a
 returned count or change the complete-write loops.
 
+Some control-body bytes are unchanged between the old and new slot. The file
+alone therefore cannot identify one exact write count. The check reports the
+full candidate set under the cap instead of selecting the largest candidate.
+With the current third slot, counts 8, 9, 10, and 11 produce identical
+observed control bytes.
+
 This constrains caller request slices. It does not cause or characterize
 spontaneous short syscalls, filesystem reordering, a machine crash, power loss,
 or media failure. Successful local `fsync` calls and direct post-kill file
 contents make no durability claim. This check is intentionally standalone and
 does not modify the shared gate or CI configuration.
+
+On a failed check, the private fixture root is retained and its path is printed
+to stderr. A failed build also retains and reports its staged source directory.
+Successful temporary workspace cleanup errors fail the command with the path
+and OS error.
 
 The project code and synthetic SQL inputs are original BloodPG material. The
 staged build copies only the local workspace members used by
@@ -81,8 +94,9 @@ Environment: Linux 5.15.0-198-generic x86_64, Python 3.14.5, Blood 0.0.26
 
 The focused unit and staged process checks passed. Capped completion produced
 byte-identical database files and SQL replies. At the three stop points, the
-direct observed prefixes were 389 WAL bytes, 11 control-body bytes, and 1,021
-data bytes. The two publication cases recovered the old cross-table state;
+direct WAL and data prefixes were 389 and 1,021 bytes. The control file matched
+all four possible write lengths, 8 through 11 bytes, because the next three
+body bytes were unchanged. The two publication cases recovered the old cross-table state;
 interrupted repair retained the acknowledged COMMIT after two clean SQL
 reopens. Each stop showed lock contention while stopped, parent SIGKILL, and
 lock reacquisition afterward.

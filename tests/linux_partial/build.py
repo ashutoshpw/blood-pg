@@ -254,15 +254,22 @@ def build(output: Path, *, partial: bool) -> Path:
                 f"stdout:\n{result.stdout}\n"
                 f"stderr:\n{result.stderr}"
             )
-    except interrupt_build.BuildError:
+        if not output.is_file() or not os.access(output, os.X_OK):
+            fail(f"Blood reported success but output is not an executable file: {output}")
+    except (KeyboardInterrupt, SystemExit):
+        print(f"preserving failed staged workspace at {stage}", file=sys.stderr)
         raise
-    except OSError as error:
-        fail(f"could not prepare private staged workspace: {error}")
-    finally:
-        shutil.rmtree(stage, ignore_errors=True)
+    except interrupt_build.BuildError:
+        print(f"preserving failed staged workspace at {stage}", file=sys.stderr)
+        raise
+    except Exception as error:
+        print(f"preserving failed staged workspace at {stage}", file=sys.stderr)
+        fail(f"could not prepare or build private staged workspace: {error}")
 
-    if not output.is_file() or not os.access(output, os.X_OK):
-        fail(f"Blood reported success but output is not an executable file: {output}")
+    try:
+        shutil.rmtree(stage)
+    except OSError as error:
+        fail(f"could not remove successful staged workspace at {stage}: {error}")
     return output
 
 
