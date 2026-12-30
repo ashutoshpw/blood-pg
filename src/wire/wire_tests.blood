@@ -573,6 +573,36 @@ test "rejects malformed and unsupported Bind layouts without conflating them" {
         _ => false,
     }
 
+    let mismatched_format_count: [u8; 17] =
+        b"B\x00\x00\x00\x10\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert match bloodpg.wire.decode_extended_frontend(mismatched_format_count) {
+        .Error {
+            error: .Malformed {
+                issue: .BindParameterFormatCountMismatch { format_count, parameter_count },
+                ..,
+            },
+        } => format_count == 2 && parameter_count == 0
+        _ => false,
+    }
+
+    let matching_format_count: [u8; 25] =
+        b"B\x00\x00\x00\x18\x00\x00\x00\x02\x00\x00\x00\x01\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert match bloodpg.wire.decode_extended_frontend(matching_format_count) {
+        .Error {
+            error: .Unsupported { feature: .BindParameterFormatCodes, .. },
+        } => true
+        _ => false,
+    }
+
+    let universal_format_count: [u8; 23] =
+        b"B\x00\x00\x00\x16\x00\x00\x00\x01\x00\x01\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert match bloodpg.wire.decode_extended_frontend(universal_format_count) {
+        .Error {
+            error: .Unsupported { feature: .BindParameterFormatCodes, .. },
+        } => true
+        _ => false,
+    }
+
     let parameter_value: [u8; 17] = b"B\x00\x00\x00\x10\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"
     assert match bloodpg.wire.decode_extended_frontend(parameter_value) {
         .Error {

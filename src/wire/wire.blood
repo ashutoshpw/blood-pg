@@ -116,6 +116,7 @@ pub enum ExtendedFrontendLayoutIssue {
     TruncatedParameterValue { declared: u32, remaining: u64 }
     InvalidDescribeTarget { target: u8 }
     InvalidFormatCode { value: u16 }
+    BindParameterFormatCountMismatch { format_count: u16, parameter_count: u16 }
     InvalidParameterLength { declared: i32 }
     UnexpectedTrailingBytes { remaining: u64 }
 }
@@ -736,7 +737,8 @@ pub fn decode_extended_frontend(input: [u8]) -> ExtendedFrontendDecodeResult {
                 .TruncatedField { expected: 2, remaining },
             )
         }
-        let format_count = std.bytes.load_u16_be(input, format_count_at).to_u64()
+        let format_count_value = std.bytes.load_u16_be(input, format_count_at)
+        let format_count = format_count_value.to_u64()
         let format_bytes = format_count * 2
         let formats_at = format_count_at + 2
         let formats_remaining = total - formats_at
@@ -772,7 +774,8 @@ pub fn decode_extended_frontend(input: [u8]) -> ExtendedFrontendDecodeResult {
                 .TruncatedField { expected: 2, remaining: parameter_count_remaining },
             )
         }
-        let parameter_count = std.bytes.load_u16_be(input, parameter_count_at).to_u64()
+        let parameter_count_value = std.bytes.load_u16_be(input, parameter_count_at)
+        let parameter_count = parameter_count_value.to_u64()
         let parameter_at = parameter_count_at + 2
         let parameter_index = 0
         while parameter_index < parameter_count {
@@ -855,6 +858,16 @@ pub fn decode_extended_frontend(input: [u8]) -> ExtendedFrontendDecodeResult {
             )
         }
 
+        if format_count > 1 && format_count != parameter_count {
+            return extended_malformed(
+                tag,
+                format_count_at,
+                .BindParameterFormatCountMismatch {
+                    format_count: format_count_value,
+                    parameter_count: parameter_count_value,
+                },
+            )
+        }
         if portal_end > portal_start {
             return extended_unsupported(tag, .NamedBindPortal)
         }

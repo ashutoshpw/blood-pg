@@ -303,6 +303,9 @@ tree `/tmp/bpg-ref/postgresql-18.6`: `doc/src/sgml/protocol.sgml` entries for Pa
 Bind, BindComplete, Describe, Execute, and Sync; `src/backend/tcop/postgres.c` message dispatch and
 `exec_bind_message`; and `src/backend/libpq/pqformat.c` `pq_getmsgint` integer decoding. The decoder
 also follows protocol 3.0 framing: the four-byte length includes itself and not the type byte.
+For Bind, the source rejects a parameter-format count greater than one unless it equals the
+parameter-value count; the decoder reports that relation as a typed malformed layout before
+classifying otherwise unsupported formats.
 PostgreSQL is distributed under the PostgreSQL License. These sources were consulted as behavior
 references only. No PostgreSQL or pgrust source, fixtures, tests, or generated translations were
 copied. Decoder logic and literal vectors are original BloodPG code.
@@ -317,16 +320,21 @@ Evidence collected on 2026-12-30 used Blood 0.0.26 (`#9278c48e`, store vintage `
 - The same uncached test command with `--release` passed the same 51 tests.
 - `BLOOD="$HOME/.blood/blood" PG_BIN=/tmp/bpg-ref/pg/bin BLOOD_NO_VERDICT_CACHE=1 scripts/check`
   passed: 51 Blood tests, 22 oracle tests, 12 live PostgreSQL 18.6 fixtures, seven int4 response
-  comparisons, two syntax-position checks, and 31 benchmark tests. The private PostgreSQL cluster
-  was stopped and removed. The benchmark checks validated synthetic input and did not connect to a
+  comparisons, the nine-case simple-query replay, seven rejected-stream cases, and 31 benchmark
+  tests. The replay compares complete ErrorResponse frames after removing only PostgreSQL-specific
+  source file, line, and routine fields (`F`, `L`, and `R`); both SQL-error cases include their
+  stable severity, SQLSTATE, message, position, and terminator. The private PostgreSQL cluster was
+  stopped and removed. The benchmark checks validated synthetic input and did not connect to a
   database or run a performance trial.
 
 Independent literal vectors cover all five supported frontend messages and both completion
 encoders. Negative vectors distinguish unsupported valid features from malformed layouts, including
-incomplete Parse OIDs, invalid Bind format codes and parameter lengths, truncated parameter bytes,
-invalid Describe targets, and bad Sync framing. Tests also cover every pre-completion split for the
-five supported frames, exact consumed lengths across concatenated frames, raw non-UTF-8 query
-preservation, and acceptance of the exact 1,000,000-byte declared cap.
+incomplete Parse OIDs, mismatched Bind format counts, invalid Bind format codes and parameter
+lengths, truncated parameter bytes, invalid Describe targets, and bad Sync framing. Matching
+format/value counts and one universal format code remain valid unsupported options. Tests also
+cover every pre-completion split for the five supported frames, exact consumed lengths across
+concatenated frames, raw non-UTF-8 query preservation, and acceptance of the exact 1,000,000-byte
+declared cap.
 
 This local one-megabyte cap is intentionally smaller than PostgreSQL's general protocol limits.
 The checks cover the existing simple-protocol live fixtures, not a live socket or libpq extended
