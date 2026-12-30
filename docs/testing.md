@@ -400,6 +400,34 @@ clean reference hashes as above. The input may already be clean, so a
 matching image alone establishes no repair. Neither schedule interrupts
 an active transaction or drops the host page cache.
 
+### Second reopen corruption control
+
+For the private control recorded in the [M3 tracker](plan.md#m3-guest-stop-after-commit),
+extract a disposable copy with the following commands at the repository root.
+
+~~~bash
+control=$(mktemp -d)
+git archive 367c253e43442dcbe708a03916748b794f01e4ee | tar -x -C "$control"
+~~~
+
+Only in that copy, open `tests/guest_restart/guest_init.sh`. In the
+`verify:commit-stop)` branch insert this line between `run_probe reopen2 reopen`
+and `measure_data after2`.
+
+~~~sh
+        printf '\001' | /bin/busybox dd of=/mnt/db/runtime/database/data bs=1 seek=65535 conv=notrunc 2>/dev/null || fail controlled-drift
+~~~
+
+From `"$control"`, run the [commit-stop command](../tests/guest_restart/README.md#reproduction)
+with the pinned generic probe and kernel packages. Expect exit 1 at
+`committed-image-validation`. In the printed failure directory, verify
+that `ledger.json` reports a published, acknowledged COMMIT and two recovery
+passes. The first digest must match the clean reference. The second must be
+`e37eafd44176c1d18f558d2bef47d6a75b183faf0e71aa9835902414f5254f2c`.
+Check that `failure.txt` identifies the second reopen and that
+`guest-ext4.img` remains present. This changes the guest file after both
+SQL reads, independently of the offline validator tests.
+
 ### CPU compatibility check
 
 Use the [private scratch directory and pinned qemu-user package](../tests/guest_restart/README.md#generic-build-comparison)
