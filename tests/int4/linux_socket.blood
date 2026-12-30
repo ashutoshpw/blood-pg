@@ -13,8 +13,6 @@ pub enum Error {
     InputLimit
     TrailingInput
     InvalidProgress { consumed: u64, available: u64 }
-    UnexpectedAbortReceipt
-    ReceiptMismatch
     OutputTooLarge { maximum: u64 }
 }
 
@@ -29,49 +27,6 @@ fn validate_root(root: str) -> () needs { std.sys.Fs } fails {
 } {
     if !root.starts_with("/") { fail .RelativeRoot }
     storage.linux_files.validate_directory(root)?
-}
-
-fn admit(
-    database: str,
-    lock_fd: std.os.Fd,
-    control_fd: std.os.Fd,
-    wal_fd: std.os.Fd,
-    data_fd: std.os.Fd,
-) -> bloodpg.session.TransactionEngine needs { std.os.Libc, std.sys.Fs } fails {
-    std.sys.IoError,
-    storage.linux_files.Error,
-    storage.redo_apply.Error,
-    storage.linux_repair.Error,
-    bloodpg.session.transaction_state.RestoreError,
-} {
-    let files = storage.linux_files.read_reopen_locked(
-        database,
-        lock_fd,
-        control_fd,
-        wal_fd,
-        data_fd,
-    )?
-    let prepared = storage.redo_apply.prepare(files.control, files.wal)?
-    let verified = storage.linux_repair.apply(data_fd.borrow(), prepared)?
-    bloodpg.session.transaction_state.restore_engine(verified.readback())?
-}
-
-fn require_receipt(
-    transaction_id: u64,
-    terminal_lsn: u64,
-    wal_end: u64,
-    outcome: storage.linux_publish.Outcome,
-) -> () fails { Error } {
-    match outcome {
-        .Committed { receipt } => {
-            if receipt.transaction_id != transaction_id ||
-                receipt.terminal_lsn != terminal_lsn ||
-                receipt.wal_end != wal_end {
-                fail .ReceiptMismatch
-            }
-        },
-        .Aborted { .. } => fail .UnexpectedAbortReceipt,
-    }
 }
 
 fn send_bounded(
@@ -103,6 +58,7 @@ fn serve(
     storage.linux_files.Error,
     storage.int4_delta.Error,
     storage.linux_publish.PublishError,
+    int4_probe.linux.Error,
     Error,
 } {
     let input = std.bytes.Bytes.new()
@@ -141,16 +97,16 @@ fn serve(
                     if minimum > input_budget + input.len() { fail .InputLimit }
                 },
                 .Terminate { consumed, .. } => {
-                    if consumed != input.len() { fail .TrailingInput }
+                    if consumed != input.len() { fail Error.TrailingInput }
                     return
                 },
                 .Rejected { error, .. } => fail error,
                 .Reply { consumed, bytes, engine: proposed } => {
                     if consumed == 0 || consumed > input.len() {
-                        fail .InvalidProgress { consumed, available: input.len() }
+                        fail Error.InvalidProgress { consumed, available: input.len() }
                     }
                     if bytes.len() > MAX_OUTPUT_BYTES - sent {
-                        fail .OutputTooLarge { maximum: MAX_OUTPUT_BYTES }
+                        fail Error.OutputTooLarge { maximum: MAX_OUTPUT_BYTES }
                     }
 
                     let snapshot = bloodpg.session.committed_snapshot(proposed.clone())?
@@ -174,7 +130,12 @@ fn serve(
                                 wal_fd,
                                 transaction_bytes,
                             )?
-                            require_receipt(transaction_id, terminal_lsn, wal_end, outcome)?
+                            int4_probe.linux.require_receipt(
+                                transaction_id,
+                                terminal_lsn,
+                                wal_end,
+                                outcome,
+                            )?
                         },
                     }
 
@@ -208,6 +169,7 @@ fn run(
     storage.int4_delta.Error,
     bloodpg.session.TransactionError,
     bloodpg.session.TestStartupError,
+    int4_probe.linux.Error,
     bloodpg.session.transaction_state.RestoreError,
     Error,
 } {
@@ -215,7 +177,9 @@ fn run(
     let database = join(root, storage.linux_files.DATABASE_DIR_NAME)
     if is_fresh {
         let entries = std.sys.Fs.list(root)?
-        if !entries.is_empty() { fail .FreshRootNotEmpty { entries: entries.len() } }
+        if !entries.is_empty() {
+            fail Error.FreshRootNotEmpty { entries: entries.len() }
+        }
         std.sys.Fs.create_dir_mode_os(
             std.path.OsPath.from_str(database),
             storage.linux_files.DIRECTORY_MODE.to_u32(),
@@ -300,7 +264,7 @@ fn run(
             data_fd,
         )?
     }
-    let engine = admit(database, lock_fd, control_fd, wal_fd, data_fd)?
+    let engine = int4_probe.linux.admit(database, lock_fd, control_fd, wal_fd, data_fd)?
     serve(fd, mut engine, database, lock_fd, control_fd, wal_fd, data_fd)?
 }
 
@@ -316,12 +280,15 @@ pub fn main() needs { std.os.Libc } fails {
     storage.int4_delta.Error,
     bloodpg.session.TransactionError,
     bloodpg.session.TestStartupError,
+    int4_probe.linux.Error,
     bloodpg.session.transaction_state.RestoreError,
     Error,
 } {
     provide { std.sys.Host } {
         let arguments = std.os.args()
-        if arguments.len() != 2 { fail .WrongArgumentCount { count: arguments.len() } }
+        if arguments.len() != 2 {
+            fail Error.WrongArgumentCount { count: arguments.len() }
+        }
         let mode = arguments[0].clone()
         let root = arguments[1].clone()
         let is_fresh = if mode == "fresh" {
@@ -329,7 +296,7 @@ pub fn main() needs { std.os.Libc } fails {
         } else if mode == "reopen" {
             false
         } else {
-            fail .UnknownMode { mode }
+            fail Error.UnknownMode { mode }
         }
         let fd = std.os.from_raw(0)
         defer std.os.close_quiet(fd)

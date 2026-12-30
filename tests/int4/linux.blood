@@ -26,7 +26,7 @@ fn validate_root(root: str) -> () needs { std.sys.Fs } fails { Error, std.sys.Io
     storage.linux_files.validate_directory(root)?
 }
 
-fn admit(
+pub fn admit(
     database: str,
     lock_fd: std.os.Fd,
     control_fd: std.os.Fd,
@@ -51,7 +51,7 @@ fn admit(
     bloodpg.session.transaction_state.restore_engine(verified.readback())?
 }
 
-fn require_receipt(
+pub fn require_receipt(
     transaction_id: u64,
     terminal_lsn: u64,
     wal_end: u64,

@@ -259,6 +259,24 @@ fn validate_root(root: str) -> () needs { std.sys.Fs } fails { Error, std.sys.Io
     )
 
 
+def patch_linux_socket(stage: Path) -> None:
+    probe = stage / "tests/int4/linux_socket.blood"
+    replace_exact(
+        probe,
+        "    let engine = int4_probe.linux.admit(database, lock_fd, control_fd, wal_fd, data_fd)?\n",
+        "    let engine = int4_probe.linux.admit(\n"
+        "        database,\n"
+        "        lock_fd,\n"
+        "        control_fd,\n"
+        "        wal_fd,\n"
+        "        data_fd,\n"
+        "        !is_fresh,\n"
+        '        "none",\n'
+        "    )?\n",
+        "shared lifecycle helper staged arguments",
+    )
+
+
 def patch_linux_publish(stage: Path) -> None:
     source = stage / "src/storage/linux_publish.blood"
     replace_exact(
@@ -428,6 +446,7 @@ def stage_workspace(destination: Path) -> None:
         shutil.copytree(source, target)
     patch_package_manifest(destination)
     patch_linux_probe(destination)
+    patch_linux_socket(destination)
     patch_linux_publish(destination)
     patch_linux_repair(destination)
 

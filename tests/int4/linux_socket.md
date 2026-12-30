@@ -11,9 +11,12 @@ descriptors open until the client sends `X` or the connection fails.
 From the repository root, build and run the bounded Python socketpair smoke:
 
 ```sh
+set -eu
+build_dir=$(mktemp -d "${TMPDIR:-/tmp}/bloodpg-linux-socket.XXXXXX")
+trap 'rm -rf "$build_dir"' EXIT
 BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" build int4_probe.linux_socket.main \
-  -o /tmp/bpg-linux-socket-probe
-python3 tests/int4/linux_socket_check.py /tmp/bpg-linux-socket-probe
+  -o "$build_dir/probe"
+python3 tests/int4/linux_socket_check.py "$build_dir/probe"
 ```
 
 The Python controller uses only `socket`, `subprocess`, `select`, `struct`, and
@@ -30,6 +33,16 @@ receives a missing-relation error, rolls back, and reads the old row. It then
 stages and commits a second update, reads the COMMIT acknowledgment while the
 socket remains open, and checks the updated row through a separate process after
 reopen.
+
+Every backend response is compared as a complete ordered list of frame tags and
+bodies. This includes both startup responses, row description metadata, row
+values, command tags, ReadyForQuery states, and the missing-relation SQLSTATE,
+message, and position. Four offline negative controls reject a contradictory
+ErrorResponse plus COMMIT, missing SELECT metadata, a wrong SELECT command tag,
+and a wrong SQLSTATE. The controller fragments a Query and Terminate, waits for
+the server to consume each incomplete prefix, and checks that no response arrives
+early. It waits for the process to exit after the final Terminate byte while the
+client write side remains open.
 
 ## Process contract
 
@@ -48,9 +61,11 @@ and Terminate frames. Before each SQL response, it snapshots the proposed
 committed engine, reads the current files under the held lock, and builds an
 int4 delta. A changed snapshot goes through `storage.linux_publish.publish`;
 the complete transaction id, terminal LSN, and WAL end must match the committed
-receipt before the engine advances and `send_all` writes the response. An
-unchanged snapshot is still checked against the reopened bytes before its reply.
-Terminate produces no response and ends the process.
+receipt before the engine advances and `send_all` writes the response. Admission
+and receipt validation call the shared `int4_probe.linux.admit` and
+`int4_probe.linux.require_receipt` helpers. An unchanged snapshot is still
+checked against the reopened bytes before its reply. Terminate produces no
+response and ends the process.
 
 Input is capped at 8,192 bytes for the complete connection, including startup.
 Output is capped at 1 MiB. Malformed or incomplete protocol input, unsupported
@@ -66,13 +81,14 @@ Environment: Linux 5.15.0-198-generic x86-64, Python 3.14.5, Blood 0.0.26
 
 | Check | Result |
 |---|---|
-| `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" build int4_probe.linux_socket.main -o /tmp/bpg-linux-socket-probe` | Built the interactive entry. |
-| `python3 tests/int4/linux_socket_check.py /tmp/bpg-linux-socket-probe` | Passed fragmented startup, one response per Query before EOF, rollback and error recovery, COMMIT acknowledgment, Terminate, and a separate reopen read. |
+| Private `mktemp -d` build of `int4_probe.linux_socket.main` with `BLOOD_NO_VERDICT_CACHE=1` | Built the interactive entry. |
+| `python3 tests/int4/linux_socket_check.py "$build_dir/probe"` | Passed exact response checks, fragmented startup/Query/Terminate, four rejected response controls, rollback and error recovery, COMMIT acknowledgment, exit on Terminate before client shutdown, and a separate reopen read. |
 | `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check` | Passed 222 Blood tests, 44 offline oracle regressions, transaction and process-ledger tests, all existing staged Linux interruption/contention/history/partial-write gates, socket/client checks, and 31 benchmark contract checks. The live PostgreSQL leg was skipped because `PG_BIN` was unset. |
 
 The direct socket smoke and the full shared check are separate runs. The shared
-check's staged probes preserve their source anchors in `linux.blood`; this
-entry does not add instrumentation hooks to those builds.
+check's staged probes retain their existing hook boundaries in `linux.blood`.
+The staged builder adjusts the shared admission helper arguments in its private
+copy so the finite interruption probe can still add its repair instrumentation.
 
 ## Provenance and limits
 
@@ -85,8 +101,8 @@ session, Linux file, repair, delta, and publish APIs. No pgrust code, foreign
 fixtures, generated translation, network service, real credentials, production
 data, or secret is used.
 
-This verifies the selected successful local syscalls, response ordering, and
-one synthetic transaction/reopen history on this host. It does not test the
+This verifies the selected successful local syscalls, exact response ordering,
+and one synthetic transaction/reopen history on this host. It does not test the
 socket entry's SSL-refusal branch or input-limit rejection, concurrent clients,
 spontaneous short I/O, syscall fault injection, process interruption, a host
 crash, storage-device failure, or power loss. It does not add authentication,
