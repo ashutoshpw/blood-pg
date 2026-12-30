@@ -169,6 +169,18 @@ def read_layout(root: Path) -> FileSnapshot:
     for name in sorted(FILE_NAMES):
         path = database / name
         infos[name] = _require_file(path)
+
+    expected_sizes = {
+        "lock": (0, 0),
+        "control": (CONTROL_BYTES, CONTROL_BYTES),
+        "wal": (1, MAX_WAL_BYTES),
+        "data": (DATA_BYTES, DATA_BYTES),
+    }
+    for name, (minimum, maximum) in expected_sizes.items():
+        size = infos[name].st_size
+        if not minimum <= size <= maximum:
+            fail(f"{name} file stat size {size} is outside {minimum}..{maximum} bytes")
+
     identities = {(info.st_dev, info.st_ino) for info in infos.values()}
     if len(identities) != len(FILE_NAMES):
         fail("database files do not have four distinct filesystem identities")
@@ -186,8 +198,6 @@ def read_layout(root: Path) -> FileSnapshot:
         fail(f"WAL length {len(images['wal'])} is outside 1..{MAX_WAL_BYTES} bytes")
     if len(images["data"]) != DATA_BYTES:
         fail(f"data file has {len(images['data'])} bytes, expected {DATA_BYTES}")
-    if not any(images["data"]):
-        fail("derived data file contains only zero bytes")
     if images["lock"]:
         fail(f"lock file contains {len(images['lock'])} bytes, expected zero")
     return FileSnapshot(control=images["control"], wal=images["wal"], data=images["data"])
@@ -214,15 +224,11 @@ def _write_data_exact(path: Path, data: bytes) -> None:
         fail(f"dirty derived data write did not persist in the local process view at {path}")
 
 
-def seed_dirty_data(root: Path, baseline: bytes) -> bytes:
-    if len(baseline) != DATA_BYTES or not any(baseline):
-        fail("cannot seed dirty data from an invalid or all-zero derived image")
-    dirty = bytearray(baseline)
-    dirty[0] ^= 0xFF
-    if bytes(dirty) == baseline:
-        fail("failed to change derived data while seeding the recovery check")
-    _write_data_exact(root / DATABASE_NAME / "data", bytes(dirty))
-    return bytes(dirty)
+def seed_dirty_data(root: Path) -> bytes:
+    """Install a full, known nonzero image without trusting fresh data bytes."""
+    dirty = bytes((index % 251) + 1 for index in range(DATA_BYTES))
+    _write_data_exact(root / DATABASE_NAME / "data", dirty)
+    return dirty
 
 
 def _environment(private_parent: Path) -> dict[str, str]:
@@ -312,12 +318,12 @@ def check_scenario(
     operation_raw = split_at_ready(initial_stdout, len(operation_names), "fresh process")
     initial = read_layout(root)
 
-    dirty = seed_dirty_data(root, initial.data)
+    dirty = seed_dirty_data(root)
     dirty_snapshot = read_layout(root)
     if dirty_snapshot.control != initial.control or dirty_snapshot.wal != initial.wal:
         fail("seeding dirty derived data changed the control or WAL file")
-    if dirty_snapshot.data != dirty or dirty_snapshot.data == initial.data:
-        fail("derived data was not dirty before the first reopen")
+    if dirty_snapshot.data != dirty:
+        fail("known dirty derived data was not present before the first reopen")
 
     observations: list[RecoveryObservation] = []
     repaired_data: bytes | None = None
@@ -329,16 +335,17 @@ def check_scenario(
             fail(f"control bytes changed during reopen process {pass_number}")
         if after.wal != initial.wal:
             fail(f"WAL bytes changed during reopen process {pass_number}")
-        if not any(after.data):
-            fail(f"repaired data is all zero after reopen process {pass_number}")
         if pass_number == 1:
+            if not any(after.data):
+                fail("first reopen left an all-zero derived data file")
             if after.data == dirty:
-                fail("first reopen did not repair the dirty derived data")
-            if after.data != initial.data:
-                fail("first reopen did not restore the pre-damage derived bytes")
+                fail("first reopen did not replace the known dirty derived data")
             repaired_data = after.data
-        elif after.data != repaired_data:
-            fail("derived data bytes changed across the second separate reopen")
+        else:
+            if not any(after.data):
+                fail("second reopen left an all-zero derived data file")
+            if after.data != repaired_data:
+                fail("derived data bytes changed across the second separate reopen")
         observations.append(RecoveryObservation(items=replies[0], created=replies[1]))
 
     outcome = Outcome.CLEAN if terminal == "COMMIT" else Outcome.ROLLED_BACK

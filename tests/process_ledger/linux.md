@@ -21,14 +21,15 @@ directories with mode `0700`. The database directory must contain exactly four
 distinct regular files named `lock`, `control`, `wal`, and `data`, each owned
 by the controller, mode `0600`, and with one hard link. The lock must be empty,
 the control file must be exactly 65,536 bytes and start with `BPGCTL01`, the
-data file must be exactly 65,536 bytes and nonzero, and the WAL must be between
-one byte and 1 MiB.
+data file must be exactly 65,536 bytes, and the WAL must be between one byte
+and 1 MiB. Fresh data may be zero or stale; recovered data must be nonzero.
 
-After the fresh process exits, the controller saves the control, WAL, and
-derived data bytes. It changes one byte of the data file before the first
-reopen. The first reopen must restore the exact pre-damage nonzero bytes. The
-second reopen must preserve those repaired bytes. Both reads must leave the
-control and WAL byte-for-byte unchanged. The controller splits each actual
+After the fresh process exits, the controller saves the control and WAL bytes.
+Fresh data may be zeroed or stale, so it is not used as the recovery
+expectation. The controller writes a known full dirty image before
+the first reopen. The first reopen must replace it with nonzero bytes. The
+second reopen must preserve those repaired bytes exactly. Both reads must leave
+the control and WAL byte-for-byte unchanged. The controller splits each actual
 stdout stream at `ReadyForQuery` and passes all seven operation replies and
 both pairs of recovery SELECT replies to the existing independent
 `evaluate_process_run` ledger.
@@ -37,19 +38,21 @@ both pairs of recovery SELECT replies to the existing independent
 
 The synthetic controller tests pass a controlled spawn double that creates
 private test files and supplies local raw protocol frames. They check the
-positive COMMIT and ROLLBACK schedules and reject nonzero exit, stderr,
-timeout, malformed stdout, an unexpected file, WAL mutation, missing repair,
-and data drift on the second reopen. These cases do not invoke or depend on a
-Blood driver.
+positive COMMIT and ROLLBACK schedules from zero-initialized data and a stale
+nonzero initial image. They reject nonzero exit, stderr, timeout, malformed
+stdout, an unexpected file, an oversized WAL from its stat size, nonprivate
+file mode, WAL or control mutation, all-zero repair, missing repair, and data
+drift on the second reopen. These cases do not invoke or depend on a Blood
+driver.
 
 ## Evidence and limits
 
 On 2026-12-30, `python3 -m unittest discover -s tests/process_ledger -v`
-passed 26 tests: 15 ledger controls and 11 controller controls. The controller
+passed 30 tests: 15 ledger controls and 15 controller controls. The controller
 was not run against a real process-ledger binary in this slice. The supplied
 `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1
 PG_BIN=/tmp/bpg-ref/pg/bin scripts/check` command also exited zero. It included
-the same 26 process-ledger tests, the Blood check/test suite, Linux file and
+the same 30 process-ledger tests, the Blood check/test suite, Linux file and
 lock probes, PostgreSQL 18.6 reference checks, transaction checks, and
 benchmark contract tests. The parent owns the real executable check and wiring
 it into shared CI.

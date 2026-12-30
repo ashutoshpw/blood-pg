@@ -24,11 +24,14 @@ class ControlledChild:
         timeout_mode: str | None = None,
         malformed_reopen: int | None = None,
         extra_file: bool = False,
+        oversize_wal: bool = False,
         mutate_wal_on_reopen: int | None = None,
         mutate_control_on_reopen: int | None = None,
         bad_file_mode: bool = False,
         repair_reopens: tuple[int, ...] = (1, 2),
         change_reopen_data: int | None = None,
+        all_zero_repair_on: int | None = None,
+        initial_data: bytes | None = None,
     ) -> None:
         self.terminal = terminal
         self.nonzero_mode = nonzero_mode
@@ -36,14 +39,17 @@ class ControlledChild:
         self.timeout_mode = timeout_mode
         self.malformed_reopen = malformed_reopen
         self.extra_file = extra_file
+        self.oversize_wal = oversize_wal
         self.mutate_wal_on_reopen = mutate_wal_on_reopen
         self.mutate_control_on_reopen = mutate_control_on_reopen
         self.bad_file_mode = bad_file_mode
         self.repair_reopens = repair_reopens
         self.change_reopen_data = change_reopen_data
+        self.all_zero_repair_on = all_zero_repair_on
         self.calls: list[tuple[str, Path, bytes, int]] = []
         self.reopen_count = 0
-        self.data = bytes(index % 251 for index in range(check_linux.DATA_BYTES))
+        self.initial_data = initial_data if initial_data is not None else bytes(check_linux.DATA_BYTES)
+        self.repaired_data = bytes(index % 251 for index in range(check_linux.DATA_BYTES))
 
     def __call__(self, command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
         mode = command[1]
@@ -76,7 +82,9 @@ class ControlledChild:
                 control[8] ^= 0x01
                 control_path.write_bytes(control)
             if self.reopen_count in self.repair_reopens:
-                data = self.data
+                data = self.repaired_data
+                if self.reopen_count == self.all_zero_repair_on:
+                    data = bytes(check_linux.DATA_BYTES)
                 if self.reopen_count == self.change_reopen_data:
                     data = bytes([data[0] ^ 1]) + data[1:]
                 data_path.write_bytes(data)
@@ -97,8 +105,12 @@ class ControlledChild:
         images = {
             "lock": b"",
             "control": b"BPGCTL01" + bytes(check_linux.CONTROL_BYTES - 8),
-            "wal": b"synthetic committed WAL bytes",
-            "data": self.data,
+            "wal": (
+                b"W" * (check_linux.MAX_WAL_BYTES + 1)
+                if self.oversize_wal
+                else b"synthetic committed WAL bytes"
+            ),
+            "data": self.initial_data,
         }
         for name, image in images.items():
             path = database / name
@@ -150,6 +162,15 @@ class LinuxProcessControllerTests(unittest.TestCase):
                 self.assertTrue(all(call[2].endswith(b"X\0\0\0\x04") for call in child.calls))
                 self.assertTrue(all(call[3] == 0 for call in child.calls))
 
+    def test_repairs_zero_initialized_data(self) -> None:
+        child = ControlledChild(initial_data=bytes(check_linux.DATA_BYTES))
+        self.assertEqual(self.run_scenario("COMMIT", child), "published")
+
+    def test_repairs_stale_nonzero_initial_data(self) -> None:
+        stale = bytes([0x5A]) * check_linux.DATA_BYTES
+        child = ControlledChild(initial_data=stale)
+        self.assertEqual(self.run_scenario("COMMIT", child), "published")
+
     def test_rejects_nonzero_child_exit(self) -> None:
         child = ControlledChild(nonzero_mode="fresh")
         with self.assertRaisesRegex(check_linux.CheckError, "exited 9"):
@@ -175,6 +196,11 @@ class LinuxProcessControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(check_linux.CheckError, "database file set differs"):
             self.run_scenario("COMMIT", child)
 
+    def test_rejects_oversize_wal_from_stat_before_read(self) -> None:
+        child = ControlledChild(oversize_wal=True)
+        with self.assertRaisesRegex(check_linux.CheckError, "wal file stat size"):
+            self.run_scenario("COMMIT", child)
+
     def test_rejects_non_private_file_mode(self) -> None:
         child = ControlledChild(bad_file_mode=True)
         with self.assertRaisesRegex(check_linux.CheckError, "file mode.*expected 0600"):
@@ -192,7 +218,12 @@ class LinuxProcessControllerTests(unittest.TestCase):
 
     def test_rejects_unrepaired_derived_bytes(self) -> None:
         child = ControlledChild(repair_reopens=())
-        with self.assertRaisesRegex(check_linux.CheckError, "did not repair"):
+        with self.assertRaisesRegex(check_linux.CheckError, "did not replace the known dirty"):
+            self.run_scenario("COMMIT", child)
+
+    def test_rejects_all_zero_repaired_data(self) -> None:
+        child = ControlledChild(all_zero_repair_on=1)
+        with self.assertRaisesRegex(check_linux.CheckError, "all-zero derived data"):
             self.run_scenario("COMMIT", child)
 
     def test_rejects_data_drift_on_second_reopen(self) -> None:
