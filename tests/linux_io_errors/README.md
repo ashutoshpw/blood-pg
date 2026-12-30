@@ -31,11 +31,15 @@ and offset/count where applicable. A mismatch fails the positive case.
 Two live negative controls inject EIO at a prior WAL write while claiming the
 final transaction WAL write, and at the final control body sync while claiming
 the final marker sync. The harness must recognize the real EIO and reject each
-wrong phase. Unit tests also cover wrong file, wrong offset, wrong sync
-ordinal, missing injection markers, and duplicate injections.
+wrong phase. Unit tests also reject wrong files, offsets, sync ordinals,
+missing or duplicate injection markers, signal exits, unrelated diagnostics,
+and post-error database writes. Disposable Python children check timeout and
+interrupt cleanup for the whole private process group. Snapshot tests verify
+file type and size before reading image bytes.
 
-Every error case requires a nonzero probe exit, empty stdout from the buffered
-driver, and no later database write or sync in the trace. Every case gets a
+Every error case requires exit code 1, the exact phase diagnostic, empty stdout
+from the buffered driver, and no later traced database mutation or sync. These
+are observations of process output and traced syscalls. Every case gets a
 separate private root. A failed root is never reopened by the Blood probe; the
 parent reads only its file images to preserve evidence.
 
@@ -63,9 +67,9 @@ Do not delete the path until the evidence is no longer needed.
 
 `strace --inject` substitutes the selected child syscall result with `-1 EIO`.
 For the injected call, the kernel operation is skipped. This verifies the
-Blood code's fail-closed response to the reported error and the absence of
-later mutation/admission in that process. It does not create an actual
-filesystem, kernel writeback, or device error. In particular, it does not
+Blood code's reported error path, empty buffered-driver stdout, and absence of
+later database mutations or syncs visible in the trace. It does not create an
+actual filesystem, kernel writeback, or device error. In particular, it does not
 prove power-loss behavior, hardware writeback, cross-file atomicity, or the
 survival of successful `fsync` calls. The parent-side file images are ordinary
 post-process observations, not a recovery attempt or durability proof.

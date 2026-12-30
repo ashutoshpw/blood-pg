@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import shutil
 import stat
 import subprocess
@@ -52,6 +53,11 @@ BUILD_TIMEOUT_SECONDS = 300
 MAX_STDOUT_BYTES = 1_048_576
 MAX_STDERR_BYTES = 1_048_576
 MAX_TRACE_BYTES = 4_194_304
+PROCESS_GROUP_WAIT_SECONDS = 2.0
+PROCESS_OUTPUT_DRAIN_SECONDS = 2.0
+PUBLISH_ERROR_STDERR = b"blood failure: storage.linux_publish.PublishError\n"
+SYS_ERROR_STDERR = b"blood failure: std.sys.IoError\n"
+REPAIR_ERROR_STDERR = b"blood failure: storage.linux_repair.Error\n"
 POSITIONAL_WRITE_SYSCALLS = frozenset(("pwrite64", "pwritev", "pwritev2"))
 POSITIONAL_READ_SYSCALLS = frozenset(("pread64", "preadv", "preadv2"))
 READ_SYSCALLS = POSITIONAL_READ_SYSCALLS | {"read"}
@@ -158,6 +164,75 @@ class ChildRun:
     command: tuple[str, ...]
 
 
+def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
+    """Kill the private session created for one probe/tool and reap its leader."""
+    group_id = process.pid
+    try:
+        os.killpg(group_id, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError as error:
+        fail(f"could not kill private process group {group_id}: {error}")
+
+    try:
+        process.wait(timeout=PROCESS_GROUP_WAIT_SECONDS)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+        try:
+            process.wait(timeout=PROCESS_GROUP_WAIT_SECONDS)
+        except subprocess.TimeoutExpired as error:
+            fail(f"private process group leader {group_id} did not exit after SIGKILL: {error}")
+    except OSError as error:
+        fail(f"could not reap private process group leader {group_id}: {error}")
+
+
+def _communicate_bounded(
+    process: subprocess.Popen[bytes],
+    input_bytes: bytes | None,
+    timeout: float,
+) -> tuple[bytes, bytes]:
+    try:
+        stdout, stderr = process.communicate(input=input_bytes, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _terminate_process_group(process)
+        raise
+    except KeyboardInterrupt:
+        _terminate_process_group(process)
+        raise
+    return stdout or b"", stderr or b""
+
+
+def _collect_after_abort(process: subprocess.Popen[bytes]) -> tuple[bytes, bytes]:
+    try:
+        stdout, stderr = process.communicate(timeout=PROCESS_OUTPUT_DRAIN_SECONDS)
+    except subprocess.TimeoutExpired:
+        _terminate_process_group(process)
+        try:
+            stdout, stderr = process.communicate(timeout=PROCESS_OUTPUT_DRAIN_SECONDS)
+        except subprocess.TimeoutExpired as final_error:
+            fail(f"private child output pipes stayed open after group cleanup: {final_error}")
+    except OSError as error:
+        fail(f"could not collect output after private process cleanup: {error}")
+    return stdout or b"", stderr or b""
+
+
+def _save_process_output(directory: Path, stdout: bytes, stderr: bytes) -> None:
+    _write_private(directory / "stdout.bin", stdout[:MAX_STDOUT_BYTES])
+    _write_private(directory / "stderr.bin", stderr[:MAX_STDERR_BYTES])
+    _write_json(
+        directory / "process-output.json",
+        {
+            "stdout_bytes": len(stdout),
+            "stderr_bytes": len(stderr),
+            "stdout_truncated": len(stdout) > MAX_STDOUT_BYTES,
+            "stderr_truncated": len(stderr) > MAX_STDERR_BYTES,
+        },
+    )
+
+
 def _write_private(path: Path, data: bytes) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     flags |= getattr(os, "O_NOFOLLOW", 0)
@@ -184,6 +259,16 @@ def _write_json(path: Path, value: object) -> None:
         _replace_private(path, encoded)
     else:
         _write_private(path, encoded)
+
+
+def _record_failure_report(evidence: Path | None, description: str) -> str:
+    if evidence is None:
+        return description
+    try:
+        _write_json(evidence / "failure.json", {"error": description})
+    except CheckError as report_error:
+        return f"{description}; could not preserve failure.json: {report_error}"
+    return description
 
 
 def _check_private_directory(path: Path, *, expected_mode: int = 0o700) -> None:
@@ -243,21 +328,33 @@ def _private_environment(home: Path) -> dict[str, str]:
 
 def _check_tool_version(command: list[str], expected: str, label: str) -> None:
     try:
-        result = subprocess.run(
+        process = subprocess.Popen(
             command,
-            capture_output=True,
-            check=False,
-            timeout=10,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"},
+            start_new_session=True,
+            umask=0o077,
         )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        fail(f"could not check {label}: {error}")
-    output = result.stdout.decode("utf-8", errors="replace").strip()
-    first_line = output.splitlines()[0] if output else ""
-    error_output = result.stderr.decode("utf-8", errors="replace").strip()
-    if result.returncode != 0 or first_line != expected:
+        stdout, stderr = _communicate_bounded(process, None, 10)
+    except subprocess.TimeoutExpired:
+        stdout, stderr = _collect_after_abort(process)
         fail(
-            f"{label} version mismatch: expected {expected!r}, exit={result.returncode}, "
+            f"could not check {label}: command exceeded 10s; "
+            f"stdout={stdout[:256]!r}, stderr={stderr[:256]!r}"
+        )
+    except KeyboardInterrupt:
+        if "process" in locals():
+            _collect_after_abort(process)
+        raise
+    except OSError as error:
+        fail(f"could not check {label}: {error}")
+    output = stdout.decode("utf-8", errors="replace").strip()
+    first_line = output.splitlines()[0] if output else ""
+    error_output = stderr.decode("utf-8", errors="replace").strip()
+    if process.returncode != 0 or first_line != expected:
+        fail(
+            f"{label} version mismatch: expected {expected!r}, exit={process.returncode}, "
             f"stdout={output!r}, stderr={error_output!r}"
         )
 
@@ -299,24 +396,64 @@ def _build_probe(evidence: Path) -> Path:
         str(output),
     )
     try:
-        result = subprocess.run(
+        process = subprocess.Popen(
             command,
             cwd=REPO_ROOT / "tests" / "int4",
             env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"},
-            capture_output=True,
-            check=False,
-            timeout=BUILD_TIMEOUT_SECONDS,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
             umask=0o077,
         )
-    except (OSError, subprocess.TimeoutExpired) as error:
+        stdout, stderr = _communicate_bounded(process, None, BUILD_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        stdout, stderr = _collect_after_abort(process)
+        _write_private(build_dir / "stdout.bin", stdout[:MAX_STDOUT_BYTES])
+        _write_private(build_dir / "stderr.bin", stderr[:MAX_STDERR_BYTES])
+        _write_json(
+            build_dir / "build.json",
+            {
+                "command": list(command),
+                "returncode": process.returncode,
+                "cwd": str(REPO_ROOT / "tests" / "int4"),
+                "timed_out": True,
+            },
+        )
+        fail(
+            f"existing int4_probe.linux.main build exceeded {BUILD_TIMEOUT_SECONDS}s; "
+            f"evidence remains in {build_dir}"
+        )
+    except KeyboardInterrupt:
+        if "process" in locals():
+            stdout, stderr = _collect_after_abort(process)
+            _write_private(build_dir / "stdout.bin", stdout[:MAX_STDOUT_BYTES])
+            _write_private(build_dir / "stderr.bin", stderr[:MAX_STDERR_BYTES])
+            _write_json(
+                build_dir / "build.json",
+                {
+                    "command": list(command),
+                    "returncode": process.returncode,
+                    "cwd": str(REPO_ROOT / "tests" / "int4"),
+                    "interrupted": True,
+                },
+            )
+        raise
+    except OSError as error:
         fail(f"could not build the existing int4_probe.linux.main: {error}")
-    _write_private(build_dir / "stdout.bin", result.stdout)
-    _write_private(build_dir / "stderr.bin", result.stderr)
+    _write_private(build_dir / "stdout.bin", stdout[:MAX_STDOUT_BYTES])
+    _write_private(build_dir / "stderr.bin", stderr[:MAX_STDERR_BYTES])
     _write_json(
         build_dir / "build.json",
-        {"command": list(command), "returncode": result.returncode, "cwd": str(REPO_ROOT / "tests" / "int4")},
+        {
+            "command": list(command),
+            "returncode": process.returncode,
+            "cwd": str(REPO_ROOT / "tests" / "int4"),
+            "stdout_bytes": len(stdout),
+            "stderr_bytes": len(stderr),
+        },
     )
-    if result.returncode != 0:
+    if process.returncode != 0:
         fail(
             "existing int4_probe.linux.main build failed; see build/stdout.bin and build/stderr.bin"
         )
@@ -615,6 +752,22 @@ def _parse_syscall_trace(trace_path: Path) -> tuple[str, tuple[TraceEvent, ...]]
     return raw, _parse_trace(raw)
 
 
+def _preserve_trace_file(trace_path: Path) -> bool:
+    try:
+        info = trace_path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        fail(f"cannot inspect strace output {trace_path}: {error}")
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+        fail(f"strace output is not an owned regular file: {trace_path}")
+    try:
+        trace_path.chmod(0o600)
+    except OSError as error:
+        fail(f"cannot secure strace output {trace_path}: {error}")
+    return True
+
+
 def _run_traced_child(
     *,
     strace: Path,
@@ -648,41 +801,64 @@ def _run_traced_child(
     command.extend(("--", str(executable), mode, str(root)))
     environment = _private_environment(case_dir)
     try:
-        result = subprocess.run(
+        process = subprocess.Popen(
             command,
-            input=query_stream(queries),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             cwd=case_dir,
             env=environment,
-            capture_output=True,
-            check=False,
-            timeout=PROCESS_TIMEOUT_SECONDS,
+            start_new_session=True,
             umask=0o077,
         )
-    except subprocess.TimeoutExpired as error:
-        if trace_path.exists():
-            trace_path.chmod(0o600)
-        stdout = error.stdout if isinstance(error.stdout, bytes) else b""
-        stderr = error.stderr if isinstance(error.stderr, bytes) else b""
-        if not (case_dir / "stdout.bin").exists():
-            _write_private(case_dir / "stdout.bin", stdout)
-        if not (case_dir / "stderr.bin").exists():
-            _write_private(case_dir / "stderr.bin", stderr)
+        stdout, stderr = _communicate_bounded(
+            process,
+            query_stream(queries),
+            PROCESS_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        stdout, stderr = _collect_after_abort(process)
+        _save_process_output(case_dir, stdout, stderr)
+        trace_exists = _preserve_trace_file(trace_path)
+        _write_json(
+            case_dir / "command.json",
+            {
+                "command": list(command),
+                "returncode": process.returncode,
+                "timed_out": True,
+                "trace_preserved": trace_exists,
+            },
+        )
         fail(f"{mode} child exceeded {PROCESS_TIMEOUT_SECONDS}s; evidence remains in {case_dir}")
+    except KeyboardInterrupt:
+        if "process" in locals():
+            stdout, stderr = _collect_after_abort(process)
+            _save_process_output(case_dir, stdout, stderr)
+            trace_exists = _preserve_trace_file(trace_path)
+            _write_json(
+                case_dir / "command.json",
+                {
+                    "command": list(command),
+                    "returncode": process.returncode,
+                    "interrupted": True,
+                    "trace_preserved": trace_exists,
+                },
+            )
+        raise
     except OSError as error:
         fail(f"could not start a new {mode} Blood probe child: {error}")
 
-    if len(result.stdout) > MAX_STDOUT_BYTES or len(result.stderr) > MAX_STDERR_BYTES:
+    if len(stdout) > MAX_STDOUT_BYTES or len(stderr) > MAX_STDERR_BYTES:
+        _save_process_output(case_dir, stdout, stderr)
         fail(f"{mode} child exceeded the bounded output capture in {case_dir}")
-    _write_private(case_dir / "stdout.bin", result.stdout)
-    _write_private(case_dir / "stderr.bin", result.stderr)
-    if not trace_path.is_file():
+    _save_process_output(case_dir, stdout, stderr)
+    if not _preserve_trace_file(trace_path):
         fail(f"strace did not create its trace at {trace_path}")
-    trace_path.chmod(0o600)
     trace, _ = _parse_syscall_trace(trace_path)
     return ChildRun(
-        returncode=result.returncode,
-        stdout=result.stdout,
-        stderr=result.stderr,
+        returncode=process.returncode,
+        stdout=stdout,
+        stderr=stderr,
         trace=trace,
         command=tuple(command),
     )
@@ -714,19 +890,66 @@ def _snapshot_root(root: Path) -> dict[str, bytes]:
         fail(f"cannot list private database root {database}: {error}")
     if names != set(FILE_NAMES):
         fail(f"private file set changed at {database}: {sorted(names)!r}")
-    images: dict[str, bytes] = {}
+    size_bounds = {
+        "control": (CONTROL_BYTES, CONTROL_BYTES),
+        "data": (DATA_BYTES, DATA_BYTES),
+        "lock": (0, 0),
+        "wal": (0, MAX_WAL_BYTES),
+    }
+    if set(size_bounds) != set(FILE_NAMES):
+        fail(f"snapshot size contract does not cover the expected file set: {FILE_NAMES!r}")
+    metadata: dict[str, os.stat_result] = {}
     for name in sorted(FILE_NAMES):
         path = database / name
         try:
             info = path.lstat()
-            data = path.read_bytes()
         except OSError as error:
-            fail(f"cannot preserve file image {path}: {error}")
+            fail(f"cannot inspect file image {path}: {error}")
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
             fail(f"unexpected file kind or owner at {path}")
         if stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1:
             fail(f"unexpected mode or hard-link count at {path}")
-        images[name] = data
+        minimum, maximum = size_bounds[name]
+        if not minimum <= info.st_size <= maximum:
+            fail(
+                f"file image size at {path} is outside {minimum}..{maximum} bytes: "
+                f"{info.st_size}"
+            )
+        metadata[name] = info
+
+    images: dict[str, bytes] = {}
+    for name in sorted(FILE_NAMES):
+        path = database / name
+        expected = metadata[name]
+        _, maximum = size_bounds[name]
+        descriptor = -1
+        try:
+            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            opened = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or opened.st_uid != os.geteuid()
+                or stat.S_IMODE(opened.st_mode) != 0o600
+                or opened.st_nlink != 1
+                or opened.st_dev != expected.st_dev
+                or opened.st_ino != expected.st_ino
+                or opened.st_size != expected.st_size
+            ):
+                fail(f"file metadata changed before reading image {path}")
+            data = bytearray()
+            while len(data) <= maximum:
+                chunk = os.read(descriptor, min(65_536, maximum + 1 - len(data)))
+                if not chunk:
+                    break
+                data.extend(chunk)
+            if len(data) > maximum or len(data) != expected.st_size:
+                fail(f"file image changed size while reading {path}")
+            images[name] = bytes(data)
+        except OSError as error:
+            fail(f"cannot preserve file image {path}: {error}")
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
     if len(images["control"]) != CONTROL_BYTES or not images["control"].startswith(b"BPGCTL01"):
         fail(f"control image has an unexpected length or header at {database}")
     if not 0 <= len(images["wal"]) <= MAX_WAL_BYTES:
@@ -798,11 +1021,29 @@ def _assert_no_post_error_mutation(
         fail(f"{context}: database mutation or barrier happened after EIO: {offenders!r}")
 
 
-def _assert_failed_child(run: ChildRun, case: str) -> None:
-    if run.returncode == 0:
-        fail(f"{case}: injected EIO child unexpectedly exited zero")
+def _expected_error_stderr(mode: str, injection_target: EventTarget) -> bytes:
+    if mode == "fresh" and (
+        injection_target.phase.startswith("final transaction")
+        or injection_target.phase.startswith("earlier transaction")
+    ):
+        return PUBLISH_ERROR_STDERR
+    if mode == "reopen" and injection_target.phase.startswith("reopen "):
+        return SYS_ERROR_STDERR
+    if mode == "reopen" and injection_target.phase.startswith("derived data repair"):
+        return REPAIR_ERROR_STDERR
+    fail(f"no expected failure diagnostic for mode={mode!r}, phase={injection_target.phase!r}")
+
+
+def _assert_failed_child(run: ChildRun, case: str, expected_stderr: bytes) -> None:
+    if run.returncode != 1:
+        fail(f"{case}: injected EIO child exited {run.returncode}, expected exit 1")
     if run.stdout:
         fail(f"{case}: buffered driver emitted stdout after injected EIO: {run.stdout[:256]!r}")
+    if run.stderr != expected_stderr:
+        fail(
+            f"{case}: injected EIO produced unexpected diagnostic: "
+            f"expected={expected_stderr!r}, got={run.stderr!r}"
+        )
 
 
 def _run_failure_case(
@@ -847,6 +1088,7 @@ def _run_failure_case(
             "injection": f"{inject_target.syscall}:error=EIO:when={inject_target.ordinal}",
             "negative_control": negative_control,
             "query_schedule": list(queries),
+            "expected_error_stderr": _expected_error_stderr(mode, inject_target).decode("ascii"),
         },
     )
     run = _run_traced_child(
@@ -860,7 +1102,7 @@ def _run_failure_case(
     )
     _save_responses(case_dir, expected_names, ())
     _write_json(case_dir / "command.json", {"command": list(run.command), "returncode": run.returncode})
-    _assert_failed_child(run, case_dir.name)
+    _assert_failed_child(run, case_dir.name, _expected_error_stderr(mode, inject_target))
     events = _parse_trace(run.trace)
     injected = _injected_event(events, case_dir.name)
     _require_target(injected, inject_target, root)
@@ -1177,22 +1419,14 @@ def main(argv: list[str] | None = None) -> int:
         evidence = _create_evidence_root(arguments.evidence_dir)
         summary = run_check(evidence)
     except CheckError as error:
-        if evidence is not None:
-            try:
-                _write_json(evidence / "failure.json", {"error": str(error)})
-            except CheckError:
-                pass
-        print(f"Linux I/O error fencing check failed: {error}", file=sys.stderr)
+        description = _record_failure_report(evidence, str(error))
+        print(f"Linux I/O error fencing check failed: {description}", file=sys.stderr)
         if evidence is not None:
             print(f"private evidence: {evidence}", file=sys.stderr)
         return 1
     except Exception as error:
         description = f"unexpected {type(error).__name__}: {error}"
-        if evidence is not None:
-            try:
-                _write_json(evidence / "failure.json", {"error": description})
-            except CheckError:
-                pass
+        description = _record_failure_report(evidence, description)
         print(f"Linux I/O error fencing check failed: {description}", file=sys.stderr)
         if evidence is not None:
             print(f"private evidence: {evidence}", file=sys.stderr)
