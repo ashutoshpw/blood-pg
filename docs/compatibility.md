@@ -25,9 +25,10 @@ expected errors. All other frame bytes must match.
 
 Idle COMMIT and ROLLBACK and attempts to define system columns return typed
 rejections. PostgreSQL warnings and errors for those cases remain unsupported.
-The executor runs in memory without WAL, concurrent sessions or a listener.
-The separate simulated recovery checks provide no persistence guarantee for
-these queries.
+The stdio probe now wraps the executor in a [simulated publication
+session](../src/session/publication.md). Its recovery tests check SQL results
+after simulated failures. Filesystem persistence, concurrent sessions and
+a transaction listener remain unverified.
 
 ## Planned server checks
 

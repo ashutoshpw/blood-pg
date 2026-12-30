@@ -1,0 +1,153 @@
+namespace bloodpg.session.publication
+
+/// One private simple-query stream. Only the simulator owns the certified prefix.
+pub struct Session {
+    priv engine: bloodpg.session.TransactionEngine,
+    priv writer: storage.wal_publish.Simulator,
+    priv data: storage.fault_file.File,
+    priv fenced: bool,
+}
+
+pub enum Error {
+    Init { error: storage.wal_publish.InitError },
+    Data { error: storage.fault_file.FileError },
+    ShortInitialization,
+    Fenced,
+    Snapshot { error: bloodpg.session.TransactionError },
+    History { error: storage.wal_publish.RecoveryError },
+    Delta { error: storage.int4_delta.Error },
+    Publish { error: storage.wal_publish.RejectError },
+    Uncertain { phase: storage.wal_publish.Phase, cause: storage.wal_publish.UncertainCause },
+    UnexpectedReceipt,
+    Repair { error: storage.redo_apply.Error },
+    Restore { error: bloodpg.session.transaction_state.RestoreError },
+}
+
+pub enum Step {
+    NeedMore { minimum: u64 },
+    Reply { consumed: u64, bytes: Vec<u8> },
+    Terminate { consumed: u64 },
+    Rejected { consumed: Option<u64>, error: bloodpg.session.TransactionError },
+}
+
+pub fn Session.new() -> Result<Session, Error> {
+    let writer = match storage.wal_publish.Simulator.new() {
+        .Ok(value) => value,
+        .Err(error) => return .Err(.Init { error }),
+    }
+    let size = storage.redo_apply.DATA_FILE_BYTES
+    let data = match storage.fault_file.File.new(size) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(.Data { error }),
+    }
+    match data.write_at(0, Vec.filled<u8>(size, 0), .Complete) {
+        .Ok(count) => if count != size { return .Err(.ShortInitialization) },
+        .Err(error) => return .Err(.Data { error }),
+    }
+    match data.sync() {
+        .Ok(()) => (),
+        .Err(error) => return .Err(.Data { error }),
+    }
+    .Ok(Session { engine: bloodpg.session.new_transaction_engine(), writer, data, fenced: false })
+}
+
+/// The common clean path keeps fault injection out of stdio clients.
+pub fn Session.step(mut s: Session, input: [u8]) -> Result<Step, Error> {
+    s.step_with_hooks(input, storage.wal_publish.FaultHooks.clean())
+}
+
+/// Hooks apply only if this frame changes committed data. Any storage error
+/// closes the stream until restart. A rejected SQL operation can still change
+/// the transaction status to failed.
+pub fn Session.step_with_hooks(
+    mut s: Session,
+    input: [u8],
+    move hooks: storage.wal_publish.FaultHooks,
+) -> Result<Step, Error> {
+    if s.fenced { return .Err(.Fenced) }
+    match bloodpg.session.step_transaction(s.engine.clone(), input) {
+        .NeedMore { minimum, .. } => .Ok(.NeedMore { minimum }),
+        .Terminate { consumed, .. } => {
+            s.fenced = true
+            .Ok(.Terminate { consumed })
+        },
+        .Rejected { consumed, error, engine } => {
+            s.engine = engine
+            .Ok(.Rejected { consumed, error })
+        },
+        .Reply { consumed, bytes, engine } => {
+            s.fenced = true
+            certify(mut s.writer, engine, move hooks)?
+            s.engine = engine
+            s.fenced = false
+            .Ok(.Reply { consumed, bytes })
+        },
+    }
+}
+
+fn certify(
+    mut writer: storage.wal_publish.Simulator,
+    proposed: bloodpg.session.TransactionEngine,
+    move hooks: storage.wal_publish.FaultHooks,
+) -> Result<(), Error> {
+    let snapshot = match bloodpg.session.committed_snapshot(proposed) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(.Snapshot { error }),
+    }
+    let stable = match writer.stable_snapshot() {
+        .Ok(value) => value,
+        .Err(error) => return .Err(.History { error }),
+    }
+    match storage.int4_delta.build(stable.control, stable.wal, snapshot.catalog, snapshot.heaps) {
+        .Err(error) => .Err(.Delta { error }),
+        .Ok(.Unchanged) => .Ok(()),
+        .Ok(.Changed { transaction_id, terminal_lsn, wal_end, transaction_bytes, .. }) =>
+            match writer.publish(transaction_bytes, move hooks) {
+                .Err(error) => .Err(.Publish { error }),
+                .Ok(.Uncertain { phase, cause }) => .Err(.Uncertain { phase, cause }),
+                .Ok(.Aborted { .. }) => .Err(.UnexpectedReceipt),
+                .Ok(.CommitEligible { transaction_id: id, terminal_lsn: lsn, wal_end: end }) => {
+                    if id != transaction_id || lsn != terminal_lsn || end != wal_end {
+                        return .Err(.UnexpectedReceipt)
+                    }
+                    .Ok(())
+                },
+            },
+    }
+}
+
+/// Discard volatile file state and replace the engine only after synchronized
+/// repair and decoding of the complete stable image. Every failure stays fenced.
+pub fn Session.restart(
+    mut s: Session,
+    writes: [storage.fault_file.WriteMode],
+    sync: storage.redo_apply.SyncMode,
+) -> Result<storage.redo_apply.Recovery, Error> {
+    s.fenced = true
+    match s.writer.power_loss_reopen() {
+        .Ok(_) => (),
+        .Err(error) => return .Err(.History { error }),
+    }
+    match s.data.power_loss_reopen() {
+        .Ok(()) => (),
+        .Err(error) => return .Err(.Data { error }),
+    }
+    let stable = match s.writer.stable_snapshot() {
+        .Ok(value) => value,
+        .Err(error) => return .Err(.History { error }),
+    }
+    let receipt = match storage.redo_apply.recover(stable.control, stable.wal, mut s.data, writes, sync) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(.Repair { error }),
+    }
+    let image = match s.data.read_stable_at(0, storage.redo_apply.DATA_FILE_BYTES) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(.Data { error }),
+    }
+    match bloodpg.session.transaction_state.restore_engine(image) {
+        .Ok(engine) => s.engine = engine,
+        .Err(error) => return .Err(.Restore { error }),
+    }
+    s.fenced = false
+    .Ok(receipt)
+}
