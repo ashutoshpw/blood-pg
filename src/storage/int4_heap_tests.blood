@@ -81,39 +81,81 @@ test "insert, read, update, and delete preserve deterministic order and exact ma
         storage.int4_heap.Row { first: 2, second: 20 }
     ]
 
-    let updated = storage.int4_heap.update_equal(
+    let same_column = storage.int4_heap.update_equal(
         heap,
         .First,
         1,
-        storage.int4_heap.Row { first: 7, second: 70 }
+        .First,
+        7
     )
-    assert updated.affected == 3
+    assert same_column.affected == 3
     assert storage.int4_heap.read_all(heap) == [
         storage.int4_heap.Row { first: 1, second: 10 },
         storage.int4_heap.Row { first: 2, second: 20 },
         storage.int4_heap.Row { first: 1, second: 30 },
         storage.int4_heap.Row { first: 1, second: 10 }
     ]
-    assert storage.int4_heap.read_all(updated.heap) == [
+    assert storage.int4_heap.read_all(same_column.heap) == [
+        storage.int4_heap.Row { first: 7, second: 10 },
+        storage.int4_heap.Row { first: 2, second: 20 },
+        storage.int4_heap.Row { first: 7, second: 30 },
+        storage.int4_heap.Row { first: 7, second: 10 }
+    ]
+
+    let first_to_second = storage.int4_heap.update_equal(
+        same_column.heap,
+        .First,
+        7,
+        .Second,
+        70
+    )
+    assert first_to_second.affected == 3
+    assert storage.int4_heap.read_all(first_to_second.heap) == [
         storage.int4_heap.Row { first: 7, second: 70 },
         storage.int4_heap.Row { first: 2, second: 20 },
         storage.int4_heap.Row { first: 7, second: 70 },
         storage.int4_heap.Row { first: 7, second: 70 }
     ]
 
+    let second_to_first = storage.int4_heap.update_equal(
+        first_to_second.heap,
+        .Second,
+        20,
+        .First,
+        9
+    )
+    assert second_to_first.affected == 1
+    assert storage.int4_heap.read_all(second_to_first.heap) == [
+        storage.int4_heap.Row { first: 7, second: 70 },
+        storage.int4_heap.Row { first: 9, second: 20 },
+        storage.int4_heap.Row { first: 7, second: 70 },
+        storage.int4_heap.Row { first: 7, second: 70 }
+    ]
+
     let unchanged = storage.int4_heap.update_equal(
-        updated.heap,
+        second_to_first.heap,
         .First,
         7,
-        storage.int4_heap.Row { first: 7, second: 70 }
+        .First,
+        7
     )
     assert unchanged.affected == 3
-    assert unchanged.heap == updated.heap
+    assert unchanged.heap == second_to_first.heap
+
+    let no_update = storage.int4_heap.update_equal(
+        unchanged.heap,
+        .Second,
+        -1,
+        .First,
+        4
+    )
+    assert no_update.affected == 0
+    assert no_update.heap == unchanged.heap
 
     let deleted = storage.int4_heap.delete_equal(unchanged.heap, .Second, 70)
     assert deleted.affected == 3
     assert storage.int4_heap.read_all(deleted.heap) == [
-        storage.int4_heap.Row { first: 2, second: 20 }
+        storage.int4_heap.Row { first: 9, second: 20 }
     ]
 
     let no_match = storage.int4_heap.delete_equal(deleted.heap, .Second, -1)

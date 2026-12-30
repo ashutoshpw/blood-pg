@@ -12,8 +12,10 @@ order and provides no SQL or transaction execution.
 - `read_all` returns all rows in insertion order. `read` filters by a selected
   `Column` and returns every match in that same order, including duplicates.
 - `insert` returns a new heap with the row appended, or `HeapFull` at capacity.
-- `update_equal` replaces every matching row with the supplied two-column row.
-  Its `affected` count includes duplicate and unchanged matches.
+- `update_equal` takes a predicate column and value plus an assignment column
+  and value. It assigns only the selected field in every matching row and
+  retains each row's other field. Its `affected` count includes duplicate and
+  unchanged matches.
 - `delete_equal` removes every match, retains the order of the remaining rows,
   and reports the exact number removed.
 - Operations read their input heap and return new values. A failed insert does
@@ -72,7 +74,9 @@ and maximum, relation OID bounds and mismatch, exact payload lengths, empty and
 full capacity, failed insert immutability, deterministic reads, duplicates,
 multi-row updates and deletes, unchanged update counts, a `Heap` page round
 trip, and an inner payload with invalid structure whose outer page checksum is
-valid.
+valid. Update tests cover same-column duplicate assignments, both cross-column
+predicate and assignment orientations, unchanged values, no matches, and
+preservation of the source heap.
 
 ## Limits and next dependency
 
