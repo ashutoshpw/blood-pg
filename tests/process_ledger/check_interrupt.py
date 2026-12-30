@@ -14,6 +14,7 @@ import re
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -56,7 +57,7 @@ REPAIR_EVENTS = (
 STOP_PREFIX = b"STOP "
 MAX_STDOUT_BYTES = MAX_RESPONSE_BYTES * 8
 MAX_STDERR_BYTES = 4096
-STOP_STABILITY_SECONDS = 0.02
+MAX_ARTIFACT_DIRECTORY_ENTRIES = 128
 
 
 class CheckError(RuntimeError):
@@ -73,6 +74,7 @@ class ProcessCapture:
     stop_verified: bool = False
     lock_contended: bool | None = None
     killed_by_supervisor: bool = False
+    error: str | None = None
 
 
 @dataclass
@@ -84,6 +86,7 @@ class ScenarioTrace:
     mount: dict[str, object]
     captures: list[ProcessCapture] = field(default_factory=list)
     snapshots: list[tuple[str, check_linux.FileSnapshot]] = field(default_factory=list)
+    snapshot_errors: list[tuple[str, str]] = field(default_factory=list)
     operations: list[OperationResponse] = field(default_factory=list)
     recoveries: list[RecoveryObservation] = field(default_factory=list)
     outcome: Outcome | None = None
@@ -120,25 +123,31 @@ def command_for(
 
 
 def probe_exclusive_lock(lock_path: Path) -> None:
-    """Require a separate open-file description to contend with the child."""
+    """Require both shared and exclusive opens to contend with the child."""
     flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         descriptor = os.open(lock_path, flags)
     except OSError as error:
         fail(f"cannot independently open the child's lock file {lock_path}: {error}")
     try:
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            if error.errno not in (errno.EACCES, errno.EAGAIN):
-                fail(f"independent lock probe failed with errno {error.errno}: {error}")
-            return
-        except OSError as error:
-            fail(f"independent lock probe failed: {error}")
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-        finally:
-            fail("instrumented child did not retain the exclusive lock at STOP")
+        for mode, name in (
+            (fcntl.LOCK_EX, "exclusive"),
+            (fcntl.LOCK_SH, "shared"),
+        ):
+            try:
+                fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                if error.errno in (errno.EACCES, errno.EAGAIN):
+                    continue
+                fail(f"independent {name} lock probe failed with errno {error.errno}: {error}")
+            except OSError as error:
+                fail(f"independent {name} lock probe failed: {error}")
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            finally:
+                if name == "exclusive":
+                    fail("instrumented child did not retain an exclusive lock at STOP")
+                fail("instrumented child retained only a shared lock at STOP")
     finally:
         os.close(descriptor)
 
@@ -149,6 +158,45 @@ def _append_bounded(target: bytearray, data: bytes, limit: int, stream: str) -> 
         target.extend(data[:remaining])
         fail(f"instrumented child {stream} exceeded the {limit}-byte capture bound")
     target.extend(data)
+
+
+def _wait_for_kernel_sigstop(
+    process: subprocess.Popen[bytes],
+    deadline: float,
+    event: str,
+) -> None:
+    """Observe an unconsumed direct-child stop or exit status with waitid."""
+    required = ("waitid", "P_PID", "WSTOPPED", "WEXITED", "WNOHANG", "WNOWAIT")
+    missing = tuple(name for name in required if not hasattr(os, name))
+    if missing:
+        fail(f"Linux Python runtime lacks waitid stop support: {', '.join(missing)}")
+    flags = os.WSTOPPED | os.WEXITED | os.WNOHANG | os.WNOWAIT
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            fail(f"instrumented child did not self-stop at {event} before the deadline")
+        try:
+            status = os.waitid(os.P_PID, process.pid, flags)
+        except ChildProcessError as error:
+            fail(f"direct child status was consumed before waitid confirmed {event}: {error}")
+        if status is not None and status.si_pid:
+            if status.si_code == os.CLD_STOPPED:
+                if status.si_status != signal.SIGSTOP:
+                    fail(
+                        f"instrumented child stopped with signal {status.si_status} at {event}; "
+                        f"expected SIGSTOP ({signal.SIGSTOP})"
+                    )
+                return
+            if status.si_code == os.CLD_EXITED:
+                fail(
+                    f"instrumented child exited with status {status.si_status} after STOP {event} "
+                    "instead of self-stopping"
+                )
+            fail(
+                f"instrumented child changed state after STOP {event}: "
+                f"si_code={status.si_code}, si_status={status.si_status}"
+            )
+        time.sleep(min(0.005, remaining))
 
 
 def _capture_read(
@@ -298,18 +346,10 @@ def supervise_interruption(
                             )
                         if stdin_open:
                             fail("instrumented child announced STOP before receiving Q/X and EOF")
+                        _wait_for_kernel_sigstop(process, deadline, event)
                         if process.poll() is not None:
-                            fail(f"instrumented child exited instead of blocking at {event}")
+                            fail(f"instrumented child exited after kernel stop at {event}")
                         probe_exclusive_lock(root / check_linux.DATABASE_NAME / "lock")
-                        try:
-                            early_return = process.wait(timeout=STOP_STABILITY_SECONDS)
-                        except subprocess.TimeoutExpired:
-                            early_return = None
-                        if early_return is not None:
-                            fail(f"instrumented child exited instead of blocking at {event}")
-                        probe_exclusive_lock(root / check_linux.DATABASE_NAME / "lock")
-                        if process.poll() is not None:
-                            fail(f"instrumented child exited while its exclusive lock was probed at {event}")
                         capture.stop_verified = True
                         capture.lock_contended = True
                         event_line_seen = True
@@ -427,11 +467,24 @@ def _run_clean_child(
     command = (str(executable), mode, str(root))
     capture = ProcessCapture(command=command, stdin=check_linux.query_stream(queries))
     trace.captures.append(capture)
-    stdout = check_linux.run_child(executable, mode, root, queries)
-    capture.stdout = stdout
-    capture.stderr = b""
-    capture.returncode = 0
-    return stdout
+
+    def observe_spawn(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        try:
+            result = subprocess.run(command, **kwargs)
+        except subprocess.TimeoutExpired as error:
+            capture.stdout = error.stdout if type(error.stdout) is bytes else b""
+            capture.stderr = error.stderr if type(error.stderr) is bytes else b""
+            capture.error = str(error)
+            raise
+        except OSError as error:
+            capture.error = str(error)
+            raise
+        capture.stdout = result.stdout if type(result.stdout) is bytes else b""
+        capture.stderr = result.stderr if type(result.stderr) is bytes else b""
+        capture.returncode = result.returncode
+        return result
+
+    return check_linux.run_child(executable, mode, root, queries, spawn=observe_spawn)
 
 
 def _prepare_operations(raw: bytes, count: int, *, disconnected_commit: bool) -> list[OperationResponse]:
@@ -573,21 +626,34 @@ def _run_repair_schedule(
     if before_interrupt.control != committed.control or before_interrupt.wal != committed.wal:
         fail("seeding dirty derived data changed the control or WAL file")
 
-    capture = supervise_interruption(
-        instrumented_binary,
-        "reopen",
-        trace.root,
-        trace.event,
-        check_linux.RECOVERY_QUERIES,
-        trace=trace,
-    )
-    after_interrupt = _record_snapshot(trace, "after-interrupted-repair", trace.root)
-    if capture.stdout:
-        fail(f"interrupted repair emitted stdout before recovery: {capture.stdout!r}")
-    if after_interrupt.control != committed.control:
-        fail("control bytes changed during interrupted repair")
-    if after_interrupt.wal != committed.wal:
-        fail("WAL bytes changed during interrupted repair")
+    for pass_number in (1, 2):
+        label = f"after-interrupted-repair-{pass_number}"
+        try:
+            capture = supervise_interruption(
+                instrumented_binary,
+                "reopen",
+                trace.root,
+                trace.event,
+                check_linux.RECOVERY_QUERIES,
+                trace=trace,
+            )
+        except Exception:
+            try:
+                _record_snapshot(trace, label, trace.root)
+            except Exception as snapshot_error:
+                trace.snapshot_errors.append((label, str(snapshot_error)))
+            raise
+        try:
+            after_interrupt = _record_snapshot(trace, label, trace.root)
+        except Exception as snapshot_error:
+            trace.snapshot_errors.append((label, str(snapshot_error)))
+            raise
+        if capture.stdout:
+            fail(f"interrupted repair pass {pass_number} emitted stdout: {capture.stdout!r}")
+        if after_interrupt.control != committed.control:
+            fail(f"control bytes changed during interrupted repair pass {pass_number}")
+        if after_interrupt.wal != committed.wal:
+            fail(f"WAL bytes changed during interrupted repair pass {pass_number}")
 
     _recover_twice(
         trace,
@@ -612,6 +678,113 @@ def _file_summary(raw: bytes) -> dict[str, object]:
     return {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
+def _capture_current_files(database: Path, destination: Path) -> dict[str, object]:
+    limits = {
+        "lock": 0,
+        "control": check_linux.CONTROL_BYTES,
+        "wal": check_linux.MAX_WAL_BYTES,
+        "data": check_linux.DATA_BYTES,
+    }
+    metadata: dict[str, object] = {"entries": [], "files": {}}
+    try:
+        database_info = database.lstat()
+    except FileNotFoundError:
+        metadata["database"] = {"exists": False}
+        return metadata
+    except OSError as error:
+        metadata["database"] = {"exists": None, "error": str(error)}
+        return metadata
+    metadata["database"] = {
+        "exists": True,
+        "mode": stat.S_IMODE(database_info.st_mode),
+        "kind": stat.S_IFMT(database_info.st_mode),
+    }
+    if not stat.S_ISDIR(database_info.st_mode):
+        return metadata
+
+    try:
+        entries: list[str] = []
+        entries_truncated = False
+        for entry in database.iterdir():
+            if len(entries) == MAX_ARTIFACT_DIRECTORY_ENTRIES:
+                entries_truncated = True
+                break
+            entries.append(entry.name)
+    except OSError as error:
+        metadata["entry_error"] = str(error)
+        return metadata
+    metadata["entries"] = sorted(entries)
+    metadata["entries_truncated"] = entries_truncated
+    files: dict[str, object] = {}
+    metadata["files"] = files
+    for name, limit in limits.items():
+        path = database / name
+        record: dict[str, object] = {"exists": True}
+        files[name] = record
+        try:
+            path_info = path.lstat()
+        except FileNotFoundError:
+            record["exists"] = False
+            continue
+        except OSError as error:
+            record["lstat_error"] = str(error)
+            continue
+        record.update(
+            {
+                "mode": stat.S_IMODE(path_info.st_mode),
+                "kind": stat.S_IFMT(path_info.st_mode),
+                "declared_size": path_info.st_size,
+                "links": path_info.st_nlink,
+            }
+        )
+        if stat.S_ISLNK(path_info.st_mode):
+            try:
+                target = os.readlink(path)
+                record["symlink_target"] = target[:4096]
+                record["symlink_target_truncated"] = len(target) > 4096
+            except OSError as error:
+                record["readlink_error"] = str(error)
+            continue
+        if not stat.S_ISREG(path_info.st_mode):
+            continue
+
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        flags |= getattr(os, "O_NONBLOCK", 0)
+        try:
+            descriptor = os.open(path, flags)
+            try:
+                opened_info = os.fstat(descriptor)
+                record["opened_size"] = opened_info.st_size
+                if not stat.S_ISREG(opened_info.st_mode):
+                    record["open_kind_changed"] = True
+                    continue
+                maximum_read = limit + 1
+                prefix = bytearray()
+                while len(prefix) < maximum_read:
+                    chunk = os.read(descriptor, min(65536, maximum_read - len(prefix)))
+                    if not chunk:
+                        break
+                    prefix.extend(chunk)
+            finally:
+                os.close(descriptor)
+        except OSError as error:
+            record["read_error"] = str(error)
+            continue
+
+        captured = bytes(prefix[:limit])
+        truncated = (
+            path_info.st_size > limit
+            or opened_info.st_size > limit
+            or len(prefix) > limit
+        )
+        record["captured_bytes"] = len(captured)
+        record["truncated"] = truncated
+        if not truncated and len(captured) != opened_info.st_size:
+            record["short_read"] = True
+        _write_private(destination / f"{name}.bin", captured)
+    return metadata
+
+
 def _write_failure_artifacts(trace: ScenarioTrace, error: BaseException) -> None:
     evidence = trace.scenario_dir / "failure-artifacts"
     evidence.mkdir(mode=0o700, exist_ok=True)
@@ -622,6 +795,10 @@ def _write_failure_artifacts(trace: ScenarioTrace, error: BaseException) -> None
         "event": trace.event,
         "root": str(trace.root),
         "mount": trace.mount,
+        "snapshot_errors": [
+            {"label": label, "error": message}
+            for label, message in trace.snapshot_errors
+        ],
         "processes": [
             {
                 "command": list(capture.command),
@@ -629,6 +806,7 @@ def _write_failure_artifacts(trace: ScenarioTrace, error: BaseException) -> None
                 "stop_verified": capture.stop_verified,
                 "lock_contended": capture.lock_contended,
                 "killed_by_supervisor": capture.killed_by_supervisor,
+                "error": capture.error,
             }
             for capture in trace.captures
         ],
@@ -695,15 +873,31 @@ def _write_failure_artifacts(trace: ScenarioTrace, error: BaseException) -> None
         phase.mkdir(mode=0o700)
         for name in ("control", "wal", "data"):
             _write_private(phase / f"{name}.bin", getattr(snapshot, name))
-    if trace.root.exists():
-        database = trace.root / check_linux.DATABASE_NAME
-        if database.is_dir():
-            current = images_dir / "current"
-            current.mkdir(mode=0o700)
-            for name in sorted(check_linux.FILE_NAMES):
-                path = database / name
-                if path.is_file() and not path.is_symlink():
-                    _write_private(current / f"{name}.bin", path.read_bytes())
+    current = images_dir / "current"
+    current.mkdir(mode=0o700)
+    try:
+        root_info = trace.root.lstat()
+    except FileNotFoundError:
+        current_metadata: dict[str, object] = {"root": {"exists": False}}
+    except OSError as error:
+        current_metadata = {"root": {"exists": None, "error": str(error)}}
+    else:
+        current_metadata = {
+            "root": {
+                "exists": True,
+                "mode": stat.S_IMODE(root_info.st_mode),
+                "kind": stat.S_IFMT(root_info.st_mode),
+            }
+        }
+        if stat.S_ISDIR(root_info.st_mode):
+            current_metadata["database"] = _capture_current_files(
+                trace.root / check_linux.DATABASE_NAME,
+                current,
+            )
+    _write_private(
+        current / "current-file-metadata.json",
+        (json.dumps(current_metadata, indent=2, sort_keys=True) + "\n").encode(),
+    )
 
 
 def check_scenario(
@@ -714,6 +908,7 @@ def check_scenario(
     event: str,
     *,
     preserve_failures: bool = False,
+    trace_sink: list[ScenarioTrace] | None = None,
 ) -> LedgerReport:
     if kind not in ("publication", "repair"):
         fail(f"unsupported schedule kind {kind!r}")
@@ -733,6 +928,8 @@ def check_scenario(
         scenario_dir=scenario_dir,
         mount=_mount_details(private_parent),
     )
+    if trace_sink is not None:
+        trace_sink.append(trace)
     try:
         if kind == "publication":
             report = _run_publication_schedule(trace, instrumented_binary, clean_binary)

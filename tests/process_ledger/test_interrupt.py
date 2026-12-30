@@ -37,6 +37,7 @@ def controlled_program(behavior: str = "normal") -> bytes:
 import fcntl
 import os
 from pathlib import Path
+import signal
 import sys
 import time
 
@@ -70,23 +71,30 @@ def write_data(data):
 def acquire_lock():
     descriptor = os.open(database / "lock", os.O_RDWR)
     if BEHAVIOR != "no_lock":
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        mode = fcntl.LOCK_SH if BEHAVIOR == "shared_lock" else fcntl.LOCK_EX
+        fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
     return descriptor
 
 def stop_and_block():
     if BEHAVIOR == "no_stop":
         while True:
             time.sleep(3600)
-    if BEHAVIOR == "wrong_stop":
+    wrong_stop = BEHAVIOR == "wrong_stop"
+    if BEHAVIOR == "fail_second_repair" and mode == "reopen":
+        counter = database.parent.parent / "repair-interrupt-count"
+        previous = int(counter.read_text() or "0") if counter.exists() else 0
+        counter.write_text(str(previous + 1))
+        wrong_stop = previous + 1 == 2
+    if wrong_stop:
         os.write(2, b"STOP wrong_event\\n")
     else:
         os.write(2, b"STOP " + event.encode("ascii") + b"\\n")
     if BEHAVIOR == "extra_stderr":
         os.write(2, b"extra\\n")
     if BEHAVIOR == "exit_after_stop":
+        time.sleep(0.1)
         return
-    while True:
-        time.sleep(3600)
+    os.kill(os.getpid(), signal.SIGSTOP)
 
 if mode == "fresh":
     database.mkdir(mode=0o700)
@@ -115,6 +123,10 @@ elif mode == "reopen":
             os.write(1, b"unexpected")
         stop_and_block()
     else:
+        if BEHAVIOR == "fail_clean_reopen":
+            os.write(1, b"partial clean stdout")
+            os.write(2, b"controlled clean stderr")
+            raise SystemExit(7)
         write_data(REPAIR_IMAGE)
         selected = PUBLISHED if (database / "control").read_bytes()[-1] else UNPUBLISHED
         os.write(1, b"".join(selected))
@@ -140,13 +152,23 @@ class InterruptControllerTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temporary.cleanup()
 
-    def scenario(self, kind: str, event: str, binary: Path | None = None):
+    def scenario(
+        self,
+        kind: str,
+        event: str,
+        binary: Path | None = None,
+        *,
+        trace_sink: list[check_interrupt.ScenarioTrace] | None = None,
+        preserve_failures: bool = False,
+    ):
         return check_interrupt.check_scenario(
             binary or self.binary,
             self.binary,
             self.workspace,
             kind,
             event,
+            trace_sink=trace_sink,
+            preserve_failures=preserve_failures,
         )
 
     def test_publication_event_order_and_ledger_classification(self) -> None:
@@ -183,7 +205,7 @@ class InterruptControllerTests(unittest.TestCase):
                 self.assertEqual(report.recovery_pass_count, 2)
                 self.assertEqual(report.commit_acknowledged, event == "after_reply")
 
-    def test_all_repair_interrupts_reopen_twice_and_keep_commit_acknowledged(self) -> None:
+    def test_each_repair_event_interrupts_twice_before_two_clean_reopens(self) -> None:
         self.assertEqual(
             check_interrupt.REPAIR_EVENTS,
             (
@@ -195,11 +217,38 @@ class InterruptControllerTests(unittest.TestCase):
         )
         for event in check_interrupt.REPAIR_EVENTS:
             with self.subTest(event=event):
-                report = self.scenario("repair", event)
+                traces: list[check_interrupt.ScenarioTrace] = []
+                report = self.scenario("repair", event, trace_sink=traces)
                 self.assertIs(report.outcome, Outcome.CLEAN)
                 self.assertIs(report.recovered_state, RecoveryState.PUBLISHED)
                 self.assertTrue(report.commit_acknowledged)
                 self.assertEqual(report.recovery_pass_count, 2)
+                interrupted = [
+                    capture
+                    for capture in traces[0].captures
+                    if len(capture.command) == 4 and capture.command[1] == "reopen"
+                ]
+                self.assertEqual(len(interrupted), 2)
+                self.assertTrue(all(capture.stop_verified for capture in interrupted))
+                self.assertTrue(all(capture.stdout == b"" for capture in interrupted))
+                self.assertEqual(len({capture.command[2] for capture in interrupted}), 1)
+                self.assertEqual(interrupted[0].stdin, interrupted[1].stdin)
+                labels = {label for label, _ in traces[0].snapshots}
+                self.assertIn("after-interrupted-repair-1", labels)
+                self.assertIn("after-interrupted-repair-2", labels)
+                snapshots = {label: image for label, image in traces[0].snapshots}
+                first = snapshots["after-interrupted-repair-1"]
+                second = snapshots["after-interrupted-repair-2"]
+                committed = snapshots["after-clean-acknowledged-commit"]
+                self.assertEqual(first.control, committed.control)
+                self.assertEqual(second.control, committed.control)
+                self.assertEqual(first.wal, committed.wal)
+                self.assertEqual(second.wal, committed.wal)
+                self.assertEqual(first.data, second.data)
+                self.assertEqual(
+                    [capture.command[-1] for capture in interrupted],
+                    [event, event],
+                )
 
     def test_supervisor_uses_exact_argv_stdin_and_requires_sigkill(self) -> None:
         root = self.workspace / "direct-root"
@@ -249,7 +298,7 @@ class InterruptControllerTests(unittest.TestCase):
         binary = make_executable(self.workspace, "no_lock")
         root = self.workspace / "unlocked-root"
         root.mkdir(mode=0o700)
-        with self.assertRaisesRegex(check_interrupt.CheckError, "did not retain the exclusive lock"):
+        with self.assertRaisesRegex(check_interrupt.CheckError, "did not retain an exclusive lock"):
             check_interrupt.supervise_interruption(
                 binary,
                 "fresh",
@@ -258,13 +307,33 @@ class InterruptControllerTests(unittest.TestCase):
                 check_linux.QUERY_PREFIX + ("COMMIT",),
             )
 
+    def test_rejects_a_child_that_holds_only_a_shared_lock(self) -> None:
+        binary = make_executable(self.workspace, "shared_lock")
+        root = self.workspace / "shared-lock-root"
+        root.mkdir(mode=0o700)
+        with self.assertRaisesRegex(check_interrupt.CheckError, "only a shared lock"):
+            check_interrupt.supervise_interruption(
+                binary,
+                "fresh",
+                root,
+                "after_reply",
+                check_linux.QUERY_PREFIX + ("COMMIT",),
+            )
+
     def test_rejects_a_child_that_exits_instead_of_blocking(self) -> None:
         binary = make_executable(self.workspace, "exit_after_stop")
         root = self.workspace / "early-exit-root"
         root.mkdir(mode=0o700)
+        trace = check_interrupt.ScenarioTrace(
+            kind="publication",
+            event="before_wal_write",
+            root=root,
+            scenario_dir=self.workspace,
+            mount={},
+        )
         with self.assertRaisesRegex(
             check_interrupt.CheckError,
-            "exited instead of blocking|did not retain the exclusive lock|not reaped with SIGKILL",
+            "exited with status 0 after STOP .* instead of self-stopping",
         ):
             check_interrupt.supervise_interruption(
                 binary,
@@ -272,7 +341,79 @@ class InterruptControllerTests(unittest.TestCase):
                 root,
                 "before_wal_write",
                 check_linux.QUERY_PREFIX + ("COMMIT",),
+                trace=trace,
             )
+        self.assertEqual(trace.captures[0].returncode, 0)
+
+    def test_second_interrupted_reopen_failure_keeps_first_and_second_evidence(self) -> None:
+        scenario_parent = self.workspace / "second-interruption-failure"
+        scenario_parent.mkdir(mode=0o700)
+        binary = make_executable(self.workspace, "fail_second_repair")
+        traces: list[check_interrupt.ScenarioTrace] = []
+        with self.assertRaisesRegex(check_interrupt.CheckError, "stop event mismatch"):
+            check_interrupt.check_scenario(
+                binary,
+                self.binary,
+                scenario_parent,
+                "repair",
+                "after_repair_sync",
+                preserve_failures=True,
+                trace_sink=traces,
+            )
+        trace = traces[0]
+        interrupted = [
+            capture
+            for capture in trace.captures
+            if len(capture.command) == 4 and capture.command[1] == "reopen"
+        ]
+        self.assertEqual(len(interrupted), 2)
+        self.assertTrue(interrupted[0].stop_verified)
+        self.assertFalse(interrupted[1].stop_verified)
+        labels = {label for label, _ in trace.snapshots}
+        self.assertIn("after-interrupted-repair-1", labels)
+        self.assertIn("after-interrupted-repair-2", labels)
+        self.assertFalse(any(capture.command[1] == "reopen" and len(capture.command) == 3 for capture in trace.captures))
+        evidence_images = scenario_parent / "repair-after_repair_sync" / "failure-artifacts" / "images"
+        self.assertTrue((evidence_images / "after-interrupted-repair-1" / "data.bin").is_file())
+        self.assertTrue((evidence_images / "after-interrupted-repair-2" / "data.bin").is_file())
+
+    def test_failed_clean_child_output_and_status_are_preserved(self) -> None:
+        scenario_parent = self.workspace / "failed-clean-child"
+        scenario_parent.mkdir(mode=0o700)
+        binary = make_executable(self.workspace, "fail_clean_reopen")
+        traces: list[check_interrupt.ScenarioTrace] = []
+        with self.assertRaisesRegex(check_linux.CheckError, "reopen child exited 7"):
+            check_interrupt.check_scenario(
+                self.binary,
+                binary,
+                scenario_parent,
+                "repair",
+                "before_repair_write",
+                preserve_failures=True,
+                trace_sink=traces,
+            )
+        capture = traces[0].captures[-1]
+        self.assertEqual(capture.returncode, 7)
+        self.assertEqual(capture.stdout, b"partial clean stdout")
+        self.assertEqual(capture.stderr, b"controlled clean stderr")
+        artifact_dir = scenario_parent / "repair-before_repair_write" / "failure-artifacts" / "captures"
+        self.assertIn(b"partial clean stdout", (artifact_dir / "04-reopen-clean-stdout.bin").read_bytes())
+        self.assertIn(b"controlled clean stderr", (artifact_dir / "04-reopen-clean-stderr.bin").read_bytes())
+
+    def test_invalid_current_file_artifacts_are_bounded(self) -> None:
+        database = self.workspace / "invalid-layout" / "database"
+        database.mkdir(mode=0o700, parents=True)
+        oversized_wal = database / "wal"
+        with oversized_wal.open("wb") as handle:
+            handle.truncate(check_linux.MAX_WAL_BYTES * 8)
+        destination = self.workspace / "bounded-artifact"
+        destination.mkdir(mode=0o700)
+        metadata = check_interrupt._capture_current_files(database, destination)
+        record = metadata["files"]["wal"]
+        self.assertEqual(record["declared_size"], check_linux.MAX_WAL_BYTES * 8)
+        self.assertTrue(record["truncated"])
+        self.assertEqual(record["captured_bytes"], check_linux.MAX_WAL_BYTES)
+        self.assertEqual((destination / "wal.bin").stat().st_size, check_linux.MAX_WAL_BYTES)
 
     def test_rejects_timeout_before_stop(self) -> None:
         binary = make_executable(self.workspace, "no_stop")
@@ -290,14 +431,14 @@ class InterruptControllerTests(unittest.TestCase):
 
     def test_rejects_stdout_from_interrupted_repair(self) -> None:
         binary = make_executable(self.workspace, "repair_stdout")
-        with self.assertRaisesRegex(check_interrupt.CheckError, "interrupted repair emitted stdout"):
+        with self.assertRaisesRegex(check_interrupt.CheckError, "interrupted repair pass 1 emitted stdout"):
             self.scenario("repair", "before_repair_write", binary)
 
     def test_failure_artifacts_keep_mount_images_and_actual_ledger(self) -> None:
         scenario_parent = self.workspace / "preserved"
         scenario_parent.mkdir(mode=0o700)
         binary = make_executable(self.workspace, "repair_stdout")
-        with self.assertRaisesRegex(check_interrupt.CheckError, "interrupted repair emitted stdout"):
+        with self.assertRaisesRegex(check_interrupt.CheckError, "interrupted repair pass 1 emitted stdout"):
             check_interrupt.check_scenario(
                 binary,
                 self.binary,
@@ -310,7 +451,7 @@ class InterruptControllerTests(unittest.TestCase):
         self.assertTrue((evidence / "schedule.json").is_file())
         self.assertTrue((evidence / "ledger.json").is_file())
         self.assertTrue((evidence / "captures").is_dir())
-        self.assertTrue((evidence / "images" / "after-interrupted-repair" / "data.bin").is_file())
+        self.assertTrue((evidence / "images" / "after-interrupted-repair-1" / "data.bin").is_file())
         self.assertEqual(evidence.stat().st_mode & 0o777, 0o700)
 
 

@@ -13,12 +13,14 @@ The instrumented binary accepts `[binary, fresh|reopen, absolute-root, event]`.
 For every event the parent sends the existing simple-query `Q` stream and
 `Terminate` frame, then closes stdin to deliver EOF. The parent drains stdout
 and stderr concurrently under the existing ten-second child deadline. It
-requires the exact `STOP <event>\n` stderr line, verifies the child is still
-alive, and independently opens `database/lock` and attempts a nonblocking
-exclusive `flock`. The probe must report contention while the instrumented
-child is stopped. The parent then sends `SIGKILL` only to that direct child,
-waits for it, and requires return code `-SIGKILL`. Captured stdin, stdout, and
-stderr remain raw bytes.
+requires the exact `STOP <event>\n` stderr line, then uses
+`waitid(P_PID, ..., WSTOPPED | WEXITED | WNOHANG | WNOWAIT)` to confirm that
+the direct child is kernel-stopped by `SIGSTOP` without consuming a possible
+exit status. An independent open-file description must get nonblocking
+contention for both exclusive and shared `flock` attempts. This rejects a
+child that holds only a shared lock. The parent then sends `SIGKILL` only to
+that direct child, waits for it, and requires return code `-SIGKILL`. Captured
+stdin, stdout, and stderr remain raw bytes.
 
 ## COMMIT publication schedules
 
@@ -53,10 +55,14 @@ emit no stdout and stop at one of:
 - `before_repair_sync`
 - `after_repair_sync`
 
-After the parent kills that child, it runs two ordinary clean `reopen`
-processes. Their actual response frames must both satisfy the clean COMMIT
-ledger; the WAL and control images must remain unchanged, and the repaired
-data image must remain byte-for-byte stable across both reopens.
+For each hook event, the parent runs two successive interrupted `reopen`
+processes on that same root without reseeding data between them. Each stop
+must have its own exact event and lock checks, no stdout, and an evidence
+snapshot with a distinct pass label. Both passes must leave WAL and control
+unchanged. After both interrupted children are killed and reaped, the parent
+runs two ordinary clean `reopen` processes. Their actual response frames must
+both satisfy the clean COMMIT ledger, and the repaired data image must remain
+byte-for-byte stable across the clean reopens.
 
 ## Failure artifacts and evidence limits
 
@@ -65,8 +71,12 @@ Its `failure-artifacts` subdirectory records the event and argv, kernel and
 Python versions, matching `/proc/self/mountinfo` line, `statvfs` details,
 raw stdin/stdout/stderr captures, raw control/WAL/data snapshots, and the raw
 operation and recovery response bytes with their ledger classification or
-failure. Artifact files are mode `0600`. The parent removes the private
-workspace after all schedules pass.
+failure. Failed clean child stdout, stderr, status, and timeout information
+are captured through the existing process spawn seam. Reads of the current
+database files are bounded by their contract limits; an oversized or invalid
+file records its metadata and at most one bounded prefix. Artifact files are
+mode `0600`. The parent removes the private workspace after all schedules
+pass.
 
 The standard-library tests use a small controlled Python executable. It
 exercises the parent supervisor, response splitting, lock check, failure
@@ -79,7 +89,7 @@ ordering, Linux process recovery, filesystem behavior, or durability. A
 loss.
 
 On 2026-12-30, `python3 -m unittest discover -s tests/process_ledger -v`
-passed all 40 tests, including the 18 controlled interruption schedules and
+passed all 44 tests, including the 18 controlled interruption schedules and
 the negative supervisor checks. The requested full check exited zero:
 
 ```sh
