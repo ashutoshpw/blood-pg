@@ -74,7 +74,8 @@ prove power-loss behavior, hardware writeback, cross-file atomicity, or the
 survival of successful `fsync` calls. The parent-side file images are ordinary
 post-process observations, not a recovery attempt or durability proof.
 
-The check is local only and does not change `scripts/check` or shared CI.
+The Linux gate runs the unit controls without invoking strace. The injection
+matrix remains a separate local check requiring strace 5.16.
 
 ## Provenance
 

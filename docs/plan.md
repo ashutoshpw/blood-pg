@@ -344,3 +344,32 @@ were separate at that commit.
 M3 remains open for later interrupted commits, competing writers and
 I/O error handling. These staged requests do not establish spontaneous
 short syscall behavior or power-loss durability.
+
+### M3 Linux writer exclusion, error handling and later commits
+
+On 2026-12-30 the parent ran the [focused checks](testing.md#linux-writer-exclusion-longer-histories-and-io-errors)
+on Linux 5.15.0-198-generic x86-64, ext4 (`rw,relatime`), Python 3.14.5 and
+Blood 0.0.26. These checks ran separately from the shared gate at each
+listed merge.
+
+* [#75](https://github.com/ashutoshpw/blood-pg/pull/75) at `af7b859`
+  merged as `bb145e4`. Eight controls and three competing writer cases
+  passed. The refused UPDATE left file contents and identities unchanged
+  before the marker, after the COMMIT reply and during repair before sync.
+  The unlocked change survived two clean reopens in each case.
+* [#76](https://github.com/ashutoshpw/blood-pg/pull/76) at `7ba114e`
+  merged as `1313ce4`. Fourteen controls and two wrong-phase injections
+  passed. In 11 targeted strace 5.16 EIO cases the probe exited 1 with
+  the expected error type, empty stdout and no subsequent traced database
+  mutation or sync. No failed root was reopened. Substitution
+  skips the syscall and cannot reproduce hardware writeback failure.
+* [#78](https://github.com/ashutoshpw/blood-pg/pull/78) at `4651aae`
+  merged as `30c7bd1`. Eight controls and four interruption cases passed.
+  Query 36 followed two acknowledged COMMITs. The previous state survived
+  before marker write. The new state survived after marker write on this
+  host and after marker sync, without a reply in either case. Query 99
+  acknowledged the ninth COMMIT. Eight repair interruptions without
+  reseeding and two clean SQL reopens retained that full state.
+
+M3 remains open for capacity and corruption checks. None of these runs
+demonstrates power-loss durability.

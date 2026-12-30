@@ -62,7 +62,7 @@ python3 tests/linux_history_interrupt/check.py \
   "$build_dir/instrumented-probe" "$build_dir/clean-probe"
 ```
 
-The shared repository gate is separate:
+The shared Linux gate also runs these unit and process checks.
 
 ```sh
 BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check
