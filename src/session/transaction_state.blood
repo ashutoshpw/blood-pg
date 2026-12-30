@@ -1,0 +1,172 @@
+namespace bloodpg.session.transaction_state
+
+/// A checked state-image restore failure. The caller must not admit sessions on error.
+@derive(Eq)
+pub enum RestoreError {
+    InvalidImageLength { actual: u64, expected: u64 },
+    InvalidCatalogPage { error: storage.page_codec.DecodeError },
+    WrongCatalogPageKind { found: storage.page_codec.PageKind },
+    InvalidCatalogPayload { error: storage.int4_catalog.DecodeError },
+    InvalidCatalogDescriptor { relation_index: u64 },
+    IncompatibleAllocatorLayout {
+        relation_index: u64,
+        expected_oid: u32,
+        found_oid: u32,
+        expected_page_id: u64,
+        found_page_id: u64,
+    },
+    MissingHeapPage { relation_index: u64, page_id: u64 },
+    InvalidHeapPage {
+        relation_index: u64,
+        page_id: u64,
+        error: storage.page_codec.DecodeError,
+    },
+    WrongHeapPageKind {
+        relation_index: u64,
+        page_id: u64,
+        found: storage.page_codec.PageKind,
+    },
+    InvalidHeapPayload {
+        relation_index: u64,
+        page_id: u64,
+        error: storage.int4_heap.Error,
+    },
+    OrphanNonzeroPage { page_id: u64 },
+    InvalidSnapshot,
+}
+
+/// Decode a fixed repaired data image into a new idle transaction engine.
+///
+/// Call this only after the caller has successfully run `storage.redo_apply.recover`
+/// and obtained the stable bytes of the repaired data file. This function validates
+/// page structure and the current session allocator layout; it does not inspect WAL,
+/// certify the redo boundary, or establish that any page LSN is fresh.
+pub fn restore_engine(image: [u8]) -> Result<bloodpg.session.TransactionEngine, RestoreError> {
+    if image.len() != storage.redo_apply.DATA_FILE_BYTES {
+        return .Err(.InvalidImageLength {
+            actual: image.len(),
+            expected: storage.redo_apply.DATA_FILE_BYTES,
+        })
+    }
+
+    let catalog_bytes = page_bytes(image, storage.int4_catalog.GLOBAL_PAGE_ID)
+    if is_zero(catalog_bytes) {
+        match first_nonzero_page(image) {
+            .Some(page_id) => return .Err(.OrphanNonzeroPage { page_id }),
+            .None => return .Ok(bloodpg.session.new_transaction_engine()),
+        }
+    }
+
+    let catalog_page = match storage.page_codec.decode(
+        catalog_bytes,
+        storage.int4_catalog.GLOBAL_PAGE_ID,
+    ) {
+        .Ok(page) => page,
+        .Err(error) => return .Err(.InvalidCatalogPage { error }),
+    }
+    if catalog_page.kind != storage.page_codec.PageKind.Catalog {
+        return .Err(.WrongCatalogPageKind { found: catalog_page.kind })
+    }
+    let catalog = match storage.int4_catalog.decode(catalog_page.payload) {
+        .Ok(catalog) => catalog,
+        .Err(error) => return .Err(.InvalidCatalogPayload { error }),
+    }
+
+    let relation_count = storage.int4_catalog.len(catalog)
+    let index = 0u64
+    while index < relation_count {
+        let relation = match storage.int4_catalog.relation_at(catalog, index) {
+            .Some(relation) => relation,
+            .None => return .Err(.InvalidCatalogDescriptor { relation_index: index }),
+        }
+        let expected_oid = storage.int4_catalog.MIN_RELATION_OID + index.to_u32()
+        let expected_page_id = index + 1
+        if relation.relation_oid != expected_oid || relation.heap_page_id != expected_page_id {
+            return .Err(.IncompatibleAllocatorLayout {
+                relation_index: index,
+                expected_oid,
+                found_oid: relation.relation_oid,
+                expected_page_id,
+                found_page_id: relation.heap_page_id,
+            })
+        }
+        index += 1
+    }
+
+    let heaps: Vec<storage.int4_heap.Heap> = []
+    let index = 0u64
+    while index < relation_count {
+        let relation = match storage.int4_catalog.relation_at(catalog, index) {
+            .Some(relation) => relation,
+            .None => return .Err(.InvalidCatalogDescriptor { relation_index: index }),
+        }
+        let bytes = page_bytes(image, relation.heap_page_id)
+        if is_zero(bytes) {
+            return .Err(.MissingHeapPage {
+                relation_index: index,
+                page_id: relation.heap_page_id,
+            })
+        }
+        let page = match storage.page_codec.decode(bytes, relation.heap_page_id) {
+            .Ok(page) => page,
+            .Err(error) => return .Err(.InvalidHeapPage {
+                relation_index: index,
+                page_id: relation.heap_page_id,
+                error,
+            }),
+        }
+        if page.kind != storage.page_codec.PageKind.Heap {
+            return .Err(.WrongHeapPageKind {
+                relation_index: index,
+                page_id: relation.heap_page_id,
+                found: page.kind,
+            })
+        }
+        let heap = match storage.int4_heap.decode(page.payload, relation.relation_oid) {
+            .Ok(heap) => heap,
+            .Err(error) => return .Err(.InvalidHeapPayload {
+                relation_index: index,
+                page_id: relation.heap_page_id,
+                error,
+            }),
+        }
+        heaps.push(heap)
+        index += 1
+    }
+
+    let page_id = 1u64
+    while page_id <= storage.int4_catalog.MAX_RELATIONS {
+        if page_id > relation_count && !is_zero(page_bytes(image, page_id)) {
+            return .Err(.OrphanNonzeroPage { page_id })
+        }
+        page_id += 1
+    }
+
+    match bloodpg.session.engine_from_committed_snapshot(
+        bloodpg.session.CommittedSnapshot { catalog, heaps },
+    ) {
+        .Ok(engine) => .Ok(engine),
+        .Err(_) => .Err(.InvalidSnapshot),
+    }
+}
+
+fn page_bytes(image: [u8], page_id: u64) -> [u8] {
+    let start = page_id * storage.page_codec.PAGE_BYTES
+    image[start..start + storage.page_codec.PAGE_BYTES]
+}
+
+fn is_zero(bytes: [u8]) -> bool {
+    for byte in bytes {
+        if byte != 0 { return false }
+    }
+    true
+}
+
+fn first_nonzero_page(image: [u8]) -> Option<u64> {
+    let page_id = 1u64
+    while page_id <= storage.int4_catalog.MAX_RELATIONS {
+        if !is_zero(page_bytes(image, page_id)) { return .Some(page_id) }
+        page_id += 1
+    }
+    .None
+}

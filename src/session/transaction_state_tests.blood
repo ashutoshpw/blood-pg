@@ -1,0 +1,565 @@
+namespace bloodpg.session.transaction_state_tests
+
+fn base_engine() -> bloodpg.session.TransactionEngine {
+    let engine = bloodpg.session.new_transaction_engine()
+    let engine = must_reply(
+        bloodpg.session.execute_transaction_query(
+            move engine,
+            "CREATE TABLE items (id int4, amount int4)",
+        ),
+        command_response(.CreateTable, .Idle),
+    )
+    must_reply(
+        bloodpg.session.execute_transaction_query(
+            move engine,
+            "INSERT INTO items (id, amount) VALUES (7, 70)",
+        ),
+        command_response(.Insert { rows: 1 }, .Idle),
+    )
+}
+
+fn command_response(
+    command: bloodpg.wire.CommandComplete,
+    status: bloodpg.wire.TransactionStatus,
+) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(bloodpg.wire.encode_command_complete(command))
+    bytes.push_bytes(bloodpg.wire.encode_ready_for_query(status))
+    bytes.into_vec()
+}
+
+fn select_response(
+    table_oid: u32,
+    rows: [storage.int4_heap.Row],
+    status: bloodpg.wire.TransactionStatus,
+) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    let .Ok(description) = bloodpg.wire.encode_int4_pair_row_description(
+        "id",
+        "amount",
+        table_oid,
+        1,
+        2,
+    ) else { assert false }
+    bytes.push_bytes(description)
+    for row in rows {
+        bytes.push_bytes(bloodpg.wire.encode_int4_pair_data_row(row.first, row.second))
+    }
+    bytes.push_bytes(bloodpg.wire.encode_command_complete(.Select { rows: rows.len() }))
+    bytes.push_bytes(bloodpg.wire.encode_ready_for_query(status))
+    bytes.into_vec()
+}
+
+fn missing_relation_response(
+    name: str,
+    position: u32,
+    status: bloodpg.wire.TransactionStatus,
+) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    let .Ok(error) = bloodpg.wire.encode_error_response(
+        bloodpg.wire.ErrorResponse.MissingRelation {
+            relation_name: std.bytes.of_str(name),
+            position,
+        },
+    ) else { assert false }
+    bytes.push_bytes(error)
+    bytes.push_bytes(bloodpg.wire.encode_ready_for_query(status))
+    bytes.into_vec()
+}
+
+fn must_reply(
+    move result: bloodpg.session.QueryResult,
+    expected: [u8],
+) -> bloodpg.session.TransactionEngine {
+    match result {
+        .Reply { bytes, engine } => {
+            assert bytes == expected
+            engine
+        },
+        .Rejected { .. } => {
+            assert false
+            bloodpg.session.new_transaction_engine()
+        },
+    }
+}
+
+fn snapshot(engine: bloodpg.session.TransactionEngine) -> bloodpg.session.CommittedSnapshot {
+    let .Ok(value) = bloodpg.session.committed_snapshot(engine) else { assert false }
+    value
+}
+
+fn restore(image: [u8]) -> bloodpg.session.TransactionEngine {
+    let .Ok(engine) = bloodpg.session.transaction_state.restore_engine(image) else { assert false }
+    engine
+}
+
+fn restore_error(image: [u8]) -> bloodpg.session.transaction_state.RestoreError {
+    match bloodpg.session.transaction_state.restore_engine(image) {
+        .Err(error) => error,
+        .Ok(_) => {
+            assert false
+            bloodpg.session.transaction_state.RestoreError.InvalidSnapshot
+        },
+    }
+}
+
+fn image_from_snapshot(
+    value: bloodpg.session.CommittedSnapshot,
+    first_lsn: u64,
+) -> Vec<u8> {
+    let image = std.bytes.Bytes.zeroed(storage.redo_apply.DATA_FILE_BYTES)
+    let .Ok(catalog_image) = storage.int4_catalog.encode_page(value.catalog, first_lsn) else {
+        assert false
+    }
+    image.copy_from_slice(0, catalog_image, 0, storage.page_codec.PAGE_BYTES)
+
+    let index = 0u64
+    while index < value.heaps.len() {
+        let .Some(relation) = storage.int4_catalog.relation_at(value.catalog, index) else {
+            assert false
+        }
+        let .Ok(heap_image) = storage.page_codec.encode(storage.page_codec.Page {
+            kind: .Heap,
+            page_id: relation.heap_page_id,
+            page_lsn: first_lsn + index + 1,
+            payload: storage.int4_heap.encode(value.heaps[index]),
+        }) else { assert false }
+        image.copy_from_slice(
+            relation.heap_page_id * storage.page_codec.PAGE_BYTES,
+            heap_image,
+            0,
+            storage.page_codec.PAGE_BYTES,
+        )
+        index += 1
+    }
+    image.into_vec()
+}
+
+fn replace_page(image: [u8], page_id: u64, replacement: [u8]) -> Vec<u8> {
+    let output = std.bytes.Bytes.with_capacity(image.len())
+    output.push_bytes(image)
+    output.copy_from_slice(
+        page_id * storage.page_codec.PAGE_BYTES,
+        replacement,
+        0,
+        storage.page_codec.PAGE_BYTES,
+    )
+    output.into_vec()
+}
+
+fn encoded_page(
+    kind: storage.page_codec.PageKind,
+    page_id: u64,
+    page_lsn: u64,
+    payload: [u8],
+) -> Vec<u8> {
+    let .Ok(image) = storage.page_codec.encode(storage.page_codec.Page {
+        kind,
+        page_id,
+        page_lsn,
+        payload: bytes_from(payload),
+    }) else { assert false }
+    image
+}
+
+fn bytes_from(input: [u8]) -> Vec<u8> {
+    let output = std.bytes.Bytes.with_capacity(input.len())
+    output.push_bytes(input)
+    output.into_vec()
+}
+
+fn custom_snapshot(relation_oid: u32, heap_page_id: u64) -> bloodpg.session.CommittedSnapshot {
+    let .Ok(catalog) = storage.int4_catalog.create(
+        storage.int4_catalog.empty(),
+        storage.int4_catalog.Relation {
+            name: "custom",
+            first_column: "k",
+            second_column: "v",
+            relation_oid,
+            heap_page_id,
+        },
+    ) else { assert false }
+    let .Ok(heap) = storage.int4_heap.new(relation_oid) else { assert false }
+    bloodpg.session.CommittedSnapshot { catalog, heaps: [heap] }
+}
+
+fn append_record(mut wal: std.bytes.Bytes, move record: storage.wal_codec.Record) {
+    let .Ok(encoded) = storage.wal_codec.encode(move record) else { assert false }
+    wal.push_bytes(encoded)
+}
+
+fn published_control(
+    control: [u8],
+    prepared: storage.wal_control.PreparedSlot,
+) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(control.len())
+    bytes.push_bytes(control)
+    for offset in 0..prepared.body.len() {
+        bytes.set(prepared.slot_offset + offset, prepared.body[offset])
+    }
+    bytes.set(prepared.marker_offset, 0xa5)
+    bytes.into_vec()
+}
+
+fn stable_image_after_redo(snapshot: bloodpg.session.CommittedSnapshot) -> Vec<u8> {
+    let .Some(relation) = storage.int4_catalog.relation_at(snapshot.catalog, 0) else {
+        assert false
+    }
+    let .Ok(catalog_image) = storage.int4_catalog.encode_page(snapshot.catalog, 1) else {
+        assert false
+    }
+    let .Ok(heap_image) = storage.page_codec.encode(storage.page_codec.Page {
+        kind: .Heap,
+        page_id: relation.heap_page_id,
+        page_lsn: 2,
+        payload: storage.int4_heap.encode(snapshot.heaps[0]),
+    }) else { assert false }
+    let wal = std.bytes.Bytes.new()
+    append_record(mut wal, storage.wal_codec.Record {
+        lsn: 1,
+        transaction_id: 1,
+        kind: .PageImage { page_id: 0, image: catalog_image },
+    })
+    append_record(mut wal, storage.wal_codec.Record {
+        lsn: 2,
+        transaction_id: 1,
+        kind: .PageImage { page_id: relation.heap_page_id, image: heap_image },
+    })
+    append_record(mut wal, storage.wal_codec.Record {
+        lsn: 3,
+        transaction_id: 1,
+        kind: .Commit,
+    })
+    let control = storage.wal_control.initialized_bytes()
+    let .Ok(prepared) = storage.wal_control.prepare_next(
+        control.clone(),
+        wal.view_of(),
+        wal.len(),
+    ) else { assert false }
+    let control = published_control(control, prepared)
+
+    let .Ok(data) = storage.fault_file.File.new(storage.redo_apply.DATA_FILE_BYTES) else {
+        assert false
+    }
+    assert data.write_at(
+        0,
+        Vec.filled<u8>(storage.redo_apply.DATA_FILE_BYTES, 0),
+        .Complete,
+    ) == .Ok(storage.redo_apply.DATA_FILE_BYTES)
+    assert data.sync().is_ok()
+    let .Ok(_) = storage.redo_apply.recover(
+        control,
+        wal.into_vec(),
+        mut data,
+        [],
+        .Complete,
+    ) else { assert false }
+    assert data.power_loss_reopen().is_ok()
+    let .Ok(stable) = data.read_stable_at(0, storage.redo_apply.DATA_FILE_BYTES) else {
+        assert false
+    }
+    stable
+}
+
+test "snapshot reads committed state during staged and failed transactions" {
+    let engine = base_engine()
+    let committed = snapshot(engine)
+    assert storage.int4_catalog.len(committed.catalog) == 1
+    assert storage.int4_heap.read_all(committed.heaps[0]) == [
+        storage.int4_heap.Row { first: 7, second: 70 },
+    ]
+
+    let engine = must_reply(
+        bloodpg.session.execute_transaction_query(move engine, "BEGIN"),
+        command_response(.Begin, .InTransaction),
+    )
+    let engine = must_reply(
+        bloodpg.session.execute_transaction_query(
+            move engine,
+            "UPDATE items SET amount = 700 WHERE id = 7",
+        ),
+        command_response(.Update { rows: 1 }, .InTransaction),
+    )
+    let engine = must_reply(
+        bloodpg.session.execute_transaction_query(
+            move engine,
+            "CREATE TABLE transient (a int4, b int4)",
+        ),
+        command_response(.CreateTable, .InTransaction),
+    )
+    let staged = snapshot(engine)
+    assert staged == committed
+
+    let engine = must_reply(
+        bloodpg.session.execute_transaction_query(move engine, "ROLLBACK"),
+        command_response(.Rollback, .Idle),
+    )
+    assert snapshot(engine) == committed
+
+    let engine = must_reply(
+        bloodpg.session.execute_transaction_query(move engine, "BEGIN"),
+        command_response(.Begin, .InTransaction),
+    )
+    let engine = must_reply(
+        bloodpg.session.execute_transaction_query(
+            move engine,
+            "UPDATE items SET amount = 700 WHERE id = 7",
+        ),
+        command_response(.Update { rows: 1 }, .InTransaction),
+    )
+    let engine = must_reply(
+        bloodpg.session.execute_transaction_query(
+            move engine,
+            "CREATE TABLE transient (a int4, b int4)",
+        ),
+        command_response(.CreateTable, .InTransaction),
+    )
+
+    let engine = must_reply(
+        bloodpg.session.execute_transaction_query(
+            move engine,
+            "SELECT * FROM absent",
+        ),
+        missing_relation_response("absent", 15, .Failed),
+    )
+    assert match bloodpg.session.transaction_status(engine) {
+        .Failed => true
+        _ => false,
+    }
+    assert snapshot(engine) == committed
+
+    let engine = must_reply(
+        bloodpg.session.execute_transaction_query(move engine, "COMMIT"),
+        command_response(.Rollback, .Idle),
+    )
+    assert snapshot(engine) == committed
+    let _engine = must_reply(
+        bloodpg.session.execute_transaction_query(
+            move engine,
+            "SELECT * FROM items",
+        ),
+        select_response(
+            storage.int4_catalog.MIN_RELATION_OID,
+            [storage.int4_heap.Row { first: 7, second: 70 }],
+            .Idle,
+        ),
+    )
+}
+
+test "repaired image restores actual queries and supports later DDL and DML round trips" {
+    let engine = base_engine()
+    let initial_snapshot = snapshot(engine)
+    let image = image_from_snapshot(initial_snapshot, 100)
+    let restored = restore(image)
+    assert match bloodpg.session.transaction_status(restored) {
+        .Idle => true
+        _ => false,
+    }
+    let restored = must_reply(
+        bloodpg.session.execute_transaction_query(
+            move restored,
+            "SELECT * FROM items",
+        ),
+        select_response(
+            storage.int4_catalog.MIN_RELATION_OID,
+            [storage.int4_heap.Row { first: 7, second: 70 }],
+            .Idle,
+        ),
+    )
+
+    let restored = must_reply(
+        bloodpg.session.execute_transaction_query(
+            move restored,
+            "CREATE TABLE later (id int4, amount int4)",
+        ),
+        command_response(.CreateTable, .Idle),
+    )
+    let restored = must_reply(
+        bloodpg.session.execute_transaction_query(
+            move restored,
+            "INSERT INTO later (id, amount) VALUES (9, 90)",
+        ),
+        command_response(.Insert { rows: 1 }, .Idle),
+    )
+    let restored = must_reply(
+        bloodpg.session.execute_transaction_query(
+            move restored,
+            "UPDATE items SET amount = 71 WHERE id = 7",
+        ),
+        command_response(.Update { rows: 1 }, .Idle),
+    )
+    let next_snapshot = snapshot(restored)
+    let next_image = image_from_snapshot(next_snapshot, 200)
+    let round_trip = restore(next_image)
+    assert match bloodpg.session.transaction_status(round_trip) {
+        .Idle => true
+        _ => false,
+    }
+    let round_trip = must_reply(
+        bloodpg.session.execute_transaction_query(
+            move round_trip,
+            "SELECT * FROM items",
+        ),
+        select_response(
+            storage.int4_catalog.MIN_RELATION_OID,
+            [storage.int4_heap.Row { first: 7, second: 71 }],
+            .Idle,
+        ),
+    )
+    let _round_trip = must_reply(
+        bloodpg.session.execute_transaction_query(
+            move round_trip,
+            "SELECT * FROM later",
+        ),
+        select_response(
+            storage.int4_catalog.MIN_RELATION_OID + 1,
+            [storage.int4_heap.Row { first: 9, second: 90 }],
+            .Idle,
+        ),
+    )
+}
+
+test "successful redo_apply stable bytes restore committed query results" {
+    let image = stable_image_after_redo(snapshot(base_engine()))
+    let engine = restore(image)
+    let _engine = must_reply(
+        bloodpg.session.execute_transaction_query(
+            move engine,
+            "SELECT * FROM items",
+        ),
+        select_response(
+            storage.int4_catalog.MIN_RELATION_OID,
+            [storage.int4_heap.Row { first: 7, second: 70 }],
+            .Idle,
+        ),
+    )
+}
+
+test "all-zero image restores fresh state and image length is fixed" {
+    let image = Vec.filled<u8>(storage.redo_apply.DATA_FILE_BYTES, 0)
+    let engine = restore(image)
+    assert match bloodpg.session.transaction_status(engine) {
+        .Idle => true
+        _ => false,
+    }
+    let _engine = must_reply(
+        bloodpg.session.execute_transaction_query(move engine, "SELECT 42"),
+        literal_select_response(42),
+    )
+    assert restore_error(image[..image.len() - 1]) ==
+        .InvalidImageLength {
+            actual: storage.redo_apply.DATA_FILE_BYTES - 1,
+            expected: storage.redo_apply.DATA_FILE_BYTES,
+        }
+}
+
+fn literal_select_response(value: i32) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    let .Ok(description) = bloodpg.wire.encode_int4_row_description("?column?") else { assert false }
+    bytes.push_bytes(description)
+    bytes.push_bytes(bloodpg.wire.encode_int4_data_row(value))
+    bytes.push_bytes(bloodpg.wire.encode_command_complete(.Select { rows: 1 }))
+    bytes.push_bytes(bloodpg.wire.encode_ready_for_query(.Idle))
+    bytes.into_vec()
+}
+
+test "restore rejects wrong page kinds, physical identities, corrupt pages, and missing heaps" {
+    let valid = image_from_snapshot(snapshot(base_engine()), 300)
+    let catalog_payload = storage.int4_catalog.encode(snapshot(base_engine()).catalog)
+    let wrong_catalog_kind = replace_page(
+        valid,
+        0,
+        encoded_page(.Heap, 0, 301, catalog_payload),
+    )
+    assert restore_error(wrong_catalog_kind) ==
+        .WrongCatalogPageKind { found: .Heap }
+
+    let .Ok(empty_catalog) = storage.page_codec.encode(storage.page_codec.Page {
+        kind: .Catalog,
+        page_id: 1,
+        page_lsn: 302,
+        payload: storage.int4_catalog.encode(storage.int4_catalog.empty()),
+    }) else { assert false }
+    let wrong_heap_kind = replace_page(valid, 1, empty_catalog)
+    assert restore_error(wrong_heap_kind) ==
+        .WrongHeapPageKind { relation_index: 0, page_id: 1, found: .Catalog }
+
+    let wrong_page_id = replace_page(valid, 1, encoded_page(.Heap, 2, 303, b"I4HP"))
+    assert match restore_error(wrong_page_id) {
+        .InvalidHeapPage {
+            error: .PageIdMismatch { expected: 1, found: 2 },
+            ..
+        } => true
+        _ => false,
+    }
+
+    let missing_heap = replace_page(valid, 1, Vec.filled<u8>(storage.page_codec.PAGE_BYTES, 0))
+    assert restore_error(missing_heap) ==
+        .MissingHeapPage { relation_index: 0, page_id: 1 }
+
+    let corrupt_heap = bytes_from(valid)
+    corrupt_heap[storage.page_codec.PAGE_BYTES + storage.page_codec.HEADER_BYTES] ^= 1
+    assert match restore_error(corrupt_heap) {
+        .InvalidHeapPage { error: .ChecksumMismatch { .. }, .. } => true
+        _ => false,
+    }
+}
+
+test "restore rejects allocator collisions, orphan slots, and noncanonical page padding" {
+    let incompatible = image_from_snapshot(custom_snapshot(16_385, 2), 400)
+    assert restore_error(incompatible) ==
+        .IncompatibleAllocatorLayout {
+            relation_index: 0,
+            expected_oid: 16_384,
+            found_oid: 16_385,
+            expected_page_id: 1,
+            found_page_id: 2,
+        }
+    let incompatible_snapshot = custom_snapshot(16_385, 2)
+    assert match bloodpg.session.engine_from_committed_snapshot(incompatible_snapshot) {
+        .Err(.IncompatibleAllocatorLayout {
+            relation_index: 0,
+            expected_oid: 16_384,
+            found_oid: 16_385,
+            expected_page_id: 1,
+            found_page_id: 2,
+        }) => true
+        .Err(_) | .Ok(_) => false,
+    }
+
+    let valid = image_from_snapshot(snapshot(base_engine()), 401)
+    let orphan = bytes_from(valid)
+    orphan[2 * storage.page_codec.PAGE_BYTES + 31] = 1
+    assert restore_error(orphan) ==
+        .OrphanNonzeroPage { page_id: 2 }
+
+    let catalog_snapshot = snapshot(base_engine())
+    let padding = storage.page_codec.HEADER_BYTES +
+        storage.int4_catalog.encode(catalog_snapshot.catalog).len()
+    let noncanonical_gap = bytes_from(valid)
+    noncanonical_gap[padding] = 1
+    assert match restore_error(noncanonical_gap) {
+        .InvalidCatalogPage { error: .NonzeroPadding { offset, found } } =>
+            offset == padding && found == 1
+        _ => false,
+    }
+}
+
+test "heap payload OID must match its catalog descriptor" {
+    let image = image_from_snapshot(custom_snapshot(16_384, 1), 500)
+    // Replace the valid empty heap with a valid page whose embedded heap OID differs.
+    let .Ok(wrong_oid_heap) = storage.int4_heap.new(16_385) else { assert false }
+    let wrong_page = encoded_page(
+        .Heap,
+        1,
+        501,
+        storage.int4_heap.encode(wrong_oid_heap),
+    )
+    let mismatched = replace_page(image, 1, wrong_page)
+    assert restore_error(mismatched) ==
+        .InvalidHeapPayload {
+            relation_index: 0,
+            page_id: 1,
+            error: .RelationOidMismatch { expected: 16_384, found: 16_385 },
+        }
+}
