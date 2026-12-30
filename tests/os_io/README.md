@@ -103,9 +103,9 @@ gate were rerun successfully. Temporary-copy controls failed as expected for
 sequential `write_all` substitutions, directory mode `0777`, and file mode
 `0666`.
 
-The focused runner is intentionally standalone and is not added to shared CI.
-The remaining dependency is parent review and integration; process-crash,
-concurrent-lock and power-loss gates remain separate.
+The Linux path in `scripts/check` runs this probe after the separate writer
+lock check. Both use the compiler selected by the shared gate. Process-crash
+and power-loss tests remain separate.
 
 The Blood fixture is original project test code. The runner uses only Python
 standard-library modules. The only external executable is the required local

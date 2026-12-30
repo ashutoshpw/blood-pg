@@ -15,6 +15,7 @@ done
 "$blood" test
 if [[ $(uname -s) == Linux ]]; then
   BLOOD="$blood" tests/os_lock/check
+  BLOOD="$blood" python3 tests/os_io/check.py
 fi
 tests/oracle/check
 python3 -m unittest discover -s tests/transaction

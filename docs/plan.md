@@ -237,3 +237,18 @@ M3 remains open. The [filesystem contract](../src/storage/os_contract.md)
 requires positional I/O and sync preflight, then a real single-writer
 adapter and independent process-crash ledger. Power loss requires separate
 evidence.
+
+### M3 Linux file API checks
+
+On 2026-12-30 at `4bd7db9b465df556019734582dc01c7fb35cbc26`, the
+[standalone I/O probe](../tests/os_io/README.md) passed on Linux
+5.15.0-198-generic x86-64 with Blood 0.0.26. The live gate passed 217 Blood
+tests and the separate lock check. In private copies, replacing positional
+writes with sequential writes failed the byte comparison. Requesting 0666
+files or 0777 directories failed independent mode checks.
+
+The shared Linux gate now runs both probes with the selected compiler.
+Run `BLOOD="$HOME/.blood/blood" scripts/check` for the offline path.
+Next connect the validated WAL and repair logic to one locked database
+directory and test restart under a separate process ledger. Successful
+sync returns alone establish no crash or power-loss guarantee.
