@@ -11,7 +11,7 @@ scripts/install-blood   # once per checkout
 scripts/check
 ```
 
-With the exact compiler already installed, use `BLOOD="$HOME/.blood/blood" scripts/check`. Each engine library builds its test binary via `blood test` in the package directory. The check runs the Blood packages, offline PostgreSQL fixtures and benchmark contract tests. Set PG_BIN to the absolute PostgreSQL 18.6 bin directory to include the live oracle. See [testing](docs/testing.md) for the separate source build and oracle configuration.
+With the exact compiler already installed, use `BLOOD="$HOME/.blood/blood" scripts/check`. Each engine library builds its test binary via `blood test` in the package directory. The check runs the Blood packages, offline PostgreSQL fixtures, private Blood client and peer exchanges, and benchmark contract tests. Set `PG_BIN` to the absolute PostgreSQL 18.6 bin directory to include the live oracle and both driver comparisons. See [testing](docs/testing.md) for the separate source build and oracle configuration.
 
 - [Architecture and dependencies](docs/architecture.md)
 - [Milestones, owners and evidence](docs/plan.md)

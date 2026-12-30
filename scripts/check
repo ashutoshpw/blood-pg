@@ -19,6 +19,12 @@ trap 'rm -rf "$tmp"' EXIT
 "$blood" build int4_probe.main -o "$tmp/int4-probe"
 python3 tests/int4/check.py "$tmp/int4-probe"
 "$blood" build int4_probe.socket.main -o "$tmp/socket-probe"
-python3 tests/int4/socket_check.py "$tmp/socket-probe"
+"$blood" build blood_client.main -o "$tmp/blood-client"
+python3 tests/int4/socket_check.py "$tmp/socket-probe" "$tmp/blood-client"
+if [[ -n ${PG_BIN:-} ]]; then
+  BLOOD="$blood" tests/blood_client/check
+else
+  BLOOD="$blood" tests/blood_client/check --offline
+fi
 benchmarks/check
 git diff --check

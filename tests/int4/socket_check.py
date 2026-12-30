@@ -1,6 +1,7 @@
 """One private socket per Blood process, with bounded synthetic clients only."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import ctypes
 import json
 import os
@@ -89,6 +90,33 @@ def serve_once(listener: socket.socket, probe: Path) -> None:
         subprocess.run([probe], stdin=connection, check=True, timeout=10)
 
 
+@contextmanager
+def private_peer(probe: Path):
+    """Run one Blood peer and require its successful exit after the client disconnects."""
+    with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as listener:
+        root = Path(tmp).resolve()
+        listener.bind(str(root / ".s.PGSQL.5432"))
+        listener.listen(1)
+        listener.settimeout(10)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            worker = pool.submit(serve_once, listener, probe)
+            try:
+                yield root
+            finally:
+                worker.result()
+
+
+def blood_driver_check(probe: Path, client: Path) -> None:
+    with private_peer(probe) as root:
+        result = subprocess.run(
+            [client, "--synthetic-peer", root / ".s.PGSQL.5432"],
+            capture_output=True, timeout=10, check=True,
+        )
+        if b"synthetic peer passed" not in result.stdout or result.stderr:
+            raise AssertionError((result.stdout, result.stderr))
+    print("Blood client to Blood passed: synthetic startup, SELECT 42, idle, Terminate and EOF")
+
+
 def driver_check(probe: Path, fixtures: dict, pg_bin: Path) -> None:
     libdir = subprocess.check_output([pg_bin / "pg_config", "--libdir"], text=True).strip()
     library = pq.pinned_library_path(pg_bin.parent, Path(libdir))
@@ -107,41 +135,34 @@ def driver_check(probe: Path, fixtures: dict, pg_bin: Path) -> None:
 
     api.PQsetNoticeReceiver.argtypes = [ctypes.c_void_p, receiver, ctypes.c_void_p]
     api.PQsetNoticeReceiver.restype = ctypes.c_void_p
-    with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as listener:
-        root = Path(tmp).resolve()
-        listener.bind(str(root / ".s.PGSQL.5432"))
-        listener.listen(1)
-        listener.settimeout(10)
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            worker = pool.submit(serve_once, listener, probe)
-            connection = pq._connect(api, root, 5432, "synthetic-user", root / "disabled.pgpass")
-            try:
-                api.PQsetNoticeReceiver(connection, unexpected_notice, None)
-                pq.require_protocol_version(api.PQprotocolVersion(connection), api.PQfullProtocolVersion(connection))
-                pq.require_server_version(api.PQserverVersion(connection))
-                pq.require_idle_transaction(api.PQtransactionStatus(connection), "startup")
-                cases = {case["id"]: case for case in fixtures["cases"]}
-                for key in fixtures["bounded_simple_query_session"]["case_ids"]:
-                    case = cases[key]
-                    result = api.PQexec(connection, case["sql"].encode())
-                    if not result:
-                        raise AssertionError(f"{key}: no libpq result")
-                    try:
-                        actual, status = pq._capture_result(api, result, notices)
-                    finally:
-                        api.PQclear(result)
-                    expected = case["expected"].copy()
-                    if expected["error"]:
-                        expected["error"] = {k: v for k, v in expected["error"].items()
-                                             if k not in ("file", "line", "routine")}
-                    if status != (pq.PGRES_FATAL_ERROR if expected["error"] else pq.PGRES_TUPLES_OK):
-                        raise AssertionError(f"{key}: wrong result status {status}")
-                    pq.require_idle_transaction(api.PQtransactionStatus(connection), key)
-                    actual["ready_status"] = "I"
-                    pq.assert_driver_result_matches(expected, actual, key)
-            finally:
-                api.PQfinish(connection)
-            worker.result()
+    with private_peer(probe) as root:
+        connection = pq._connect(api, root, 5432, "synthetic-user", root / "disabled.pgpass")
+        try:
+            api.PQsetNoticeReceiver(connection, unexpected_notice, None)
+            pq.require_protocol_version(api.PQprotocolVersion(connection), api.PQfullProtocolVersion(connection))
+            pq.require_server_version(api.PQserverVersion(connection))
+            pq.require_idle_transaction(api.PQtransactionStatus(connection), "startup")
+            cases = {case["id"]: case for case in fixtures["cases"]}
+            for key in fixtures["bounded_simple_query_session"]["case_ids"]:
+                case = cases[key]
+                result = api.PQexec(connection, case["sql"].encode())
+                if not result:
+                    raise AssertionError(f"{key}: no libpq result")
+                try:
+                    actual, status = pq._capture_result(api, result, notices)
+                finally:
+                    api.PQclear(result)
+                expected = case["expected"].copy()
+                if expected["error"]:
+                    expected["error"] = {k: v for k, v in expected["error"].items()
+                                         if k not in ("file", "line", "routine")}
+                if status != (pq.PGRES_FATAL_ERROR if expected["error"] else pq.PGRES_TUPLES_OK):
+                    raise AssertionError(f"{key}: wrong result status {status}")
+                pq.require_idle_transaction(api.PQtransactionStatus(connection), key)
+                actual["ready_status"] = "I"
+                pq.assert_driver_result_matches(expected, actual, key)
+        finally:
+            api.PQfinish(connection)
     print("libpq 18.6 to Blood passed: protocol 3.0, nine simple queries, one private socket")
 
 
@@ -149,5 +170,6 @@ if __name__ == "__main__":
     executable = Path(sys.argv[1]).resolve(strict=True)
     data = json.loads((ORACLE / "fixtures.json").read_text(encoding="utf-8"))
     raw_check(executable, data)
+    blood_driver_check(executable, Path(sys.argv[2]).resolve(strict=True))
     if os.environ.get("PG_BIN"):
         driver_check(executable, data, Path(os.environ["PG_BIN"]).resolve(strict=True))
