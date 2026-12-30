@@ -1,0 +1,369 @@
+namespace storage.int4_catalog
+
+/// A namespace catalog is stored in the global catalog page.
+pub const GLOBAL_PAGE_ID: u64 = 0
+/// This M3 trace catalog holds at most fifteen two-column int4 relations.
+pub const MAX_RELATIONS: u64 = 15
+/// User relation OIDs start at the PostgreSQL user-object boundary.
+pub const MIN_RELATION_OID: u32 = 16_384
+/// Catalog identifiers are already folded ASCII names, at most 63 bytes.
+pub const MAX_NAME_BYTES: u64 = 63
+
+const PAYLOAD_VERSION: u8 = 1
+const PAYLOAD_HEADER_BYTES: u64 = 2
+const RELATION_ID_BYTES: u64 = 12
+/// Largest canonical payload when all fifteen relations use 63-byte names.
+pub const MAX_CATALOG_PAYLOAD_BYTES: u64 =
+    PAYLOAD_HEADER_BYTES + MAX_RELATIONS * (3 * (1 + MAX_NAME_BYTES) + RELATION_ID_BYTES)
+
+@derive(Copy, Eq)
+pub enum IdentifierField {
+    RelationName
+    FirstColumnName
+    SecondColumnName
+}
+
+/// Caller-supplied identity and the ordered int4 column names for one relation.
+@derive(Eq)
+pub struct Relation {
+    pub name: str
+    pub first_column: str
+    pub second_column: str
+    pub relation_oid: u32
+    pub heap_page_id: u64
+}
+
+/// A bounded catalog value. Its relation vector is private so all instances
+/// produced by this module satisfy the descriptor and uniqueness rules.
+@derive(Eq)
+pub struct Catalog {
+    relations: Vec<Relation>
+}
+
+@derive(Eq)
+pub enum CreateError {
+    InvalidIdentifier { field: IdentifierField }
+    DuplicateColumnNames
+    InvalidRelationOid { relation_oid: u32 }
+    InvalidHeapPageId { heap_page_id: u64 }
+    DuplicateRelationName { name: str }
+    DuplicateRelationOid { relation_oid: u32 }
+    DuplicateHeapPageId { heap_page_id: u64 }
+    TooManyRelations { maximum: u64 }
+}
+
+@derive(Eq)
+pub enum DecodeError {
+    PayloadTooLarge { length: u64 }
+    Truncated { offset: u64, needed: u64 }
+    UnsupportedVersion { version: u8 }
+    TooManyRelations { count: u8 }
+    InvalidIdentifier { relation_index: u8, field: IdentifierField }
+    DuplicateColumnNames { relation_index: u8 }
+    InvalidRelationOid { relation_index: u8, relation_oid: u32 }
+    InvalidHeapPageId { relation_index: u8, heap_page_id: u64 }
+    DuplicateRelationName { relation_index: u8, previous_index: u8 }
+    DuplicateRelationOid { relation_index: u8, previous_index: u8 }
+    DuplicateHeapPageId { relation_index: u8, previous_index: u8 }
+    TrailingBytes { offset: u64 }
+}
+
+@derive(Eq)
+pub enum PageDecodeError {
+    InvalidPage { error: storage.page_codec.DecodeError }
+    WrongPageKind { found: storage.page_codec.PageKind }
+    InvalidCatalogPayload { error: DecodeError }
+}
+
+@derive(Copy, Eq)
+enum RelationConflict {
+    Name { previous_index: u8 }
+    Oid { previous_index: u8 }
+    HeapPage { previous_index: u8 }
+}
+
+struct ReadIdentifier {
+    value: str
+    next_offset: u64
+}
+
+/// Return an empty catalog for one namespace.
+pub fn empty() -> Catalog {
+    Catalog { relations: Vec.new<Relation>() }
+}
+
+/// Number of descriptors currently held by the catalog.
+pub fn len(catalog: Catalog) -> u64 {
+    catalog.relations.len()
+}
+
+/// Return a copied descriptor at an index, or None when it is out of range.
+pub fn relation_at(catalog: Catalog, index: u64) -> Option<Relation> {
+    catalog.relations.get_cloned(index)
+}
+
+/// Find a relation by exact folded name. Invalid or absent names return None.
+pub fn lookup(catalog: Catalog, name: str) -> Option<Relation> {
+    let index = 0
+    while index < catalog.relations.len() {
+        let relation = catalog.relations[index]
+        if relation.name == name { return .Some(relation.clone()) }
+        index += 1
+    }
+    .None
+}
+
+/// Return a new catalog containing relation. The source catalog is unchanged
+/// on success and failure; callers can keep a clone as a staging rollback point.
+pub fn create(catalog: Catalog, relation: Relation) -> Result<Catalog, CreateError> {
+    validate_relation(relation)?
+    if catalog.relations.len() >= MAX_RELATIONS {
+        return .Err(.TooManyRelations { maximum: MAX_RELATIONS })
+    }
+
+    match find_conflict(catalog.relations.view_of(), relation) {
+        .Some(.Name { .. }) => return .Err(.DuplicateRelationName { name: relation.name.clone() }),
+        .Some(.Oid { .. }) => return .Err(.DuplicateRelationOid { relation_oid: relation.relation_oid }),
+        .Some(.HeapPage { .. }) => return .Err(.DuplicateHeapPageId { heap_page_id: relation.heap_page_id }),
+        .None => (),
+    }
+
+    let relations = catalog.relations.clone()
+    relations.push(relation.clone())
+    .Ok(Catalog { relations })
+}
+
+/// Encode the canonical v1 payload. The catalog invariants cap the encoded
+/// value at 3,062 bytes, below page_codec.MAX_PAYLOAD_BYTES (4,064 bytes).
+pub fn encode(catalog: Catalog) -> Vec<u8> {
+    let capacity = PAYLOAD_HEADER_BYTES
+    let index = 0
+    while index < catalog.relations.len() {
+        let relation = catalog.relations[index]
+        capacity += 3 + relation.name.len() + relation.first_column.len() + relation.second_column.len()
+            + RELATION_ID_BYTES
+        index += 1
+    }
+    let bytes = std.bytes.Bytes.with_capacity(capacity)
+    bytes.push_byte(PAYLOAD_VERSION)
+    bytes.push_byte(catalog.relations.len().to_u8())
+
+    index = 0
+    while index < catalog.relations.len() {
+        let relation = catalog.relations[index]
+        bytes.push_byte(relation.name.len().to_u8())
+        bytes.push_str(relation.name)
+        bytes.push_byte(relation.first_column.len().to_u8())
+        bytes.push_str(relation.first_column)
+        bytes.push_byte(relation.second_column.len().to_u8())
+        bytes.push_str(relation.second_column)
+        bytes.push_u32_be(relation.relation_oid)
+        bytes.push_u64_be(relation.heap_page_id)
+        index += 1
+    }
+    bytes.into_vec()
+}
+
+/// Decode exactly one canonical v1 payload and reject every invalid descriptor,
+/// duplicate identity, truncation, or trailing byte.
+pub fn decode(input: [u8]) -> Result<Catalog, DecodeError> {
+    if input.len() > storage.page_codec.MAX_PAYLOAD_BYTES {
+        return .Err(.PayloadTooLarge { length: input.len() })
+    }
+    if input.len() < PAYLOAD_HEADER_BYTES {
+        return .Err(.Truncated {
+            offset: input.len(),
+            needed: PAYLOAD_HEADER_BYTES - input.len(),
+        })
+    }
+    if input[0] != PAYLOAD_VERSION {
+        return .Err(.UnsupportedVersion { version: input[0] })
+    }
+
+    let count = input[1]
+    if count.to_u64() > MAX_RELATIONS {
+        return .Err(.TooManyRelations { count })
+    }
+
+    let relations = Vec.with_capacity<Relation>(count.to_u64())
+    let offset = PAYLOAD_HEADER_BYTES
+    let relation_index = 0
+    while relation_index < count.to_u64() {
+        let relation_name = read_identifier(input, offset, relation_index.to_u8(), .RelationName)?
+        let first_column = read_identifier(input, relation_name.next_offset, relation_index.to_u8(), .FirstColumnName)?
+        let second_column = read_identifier(input, first_column.next_offset, relation_index.to_u8(), .SecondColumnName)?
+        let identity_offset = second_column.next_offset
+        if input.len() < identity_offset + RELATION_ID_BYTES {
+            return .Err(.Truncated {
+                offset: input.len(),
+                needed: identity_offset + RELATION_ID_BYTES - input.len(),
+            })
+        }
+
+        let relation = Relation {
+            name: relation_name.value,
+            first_column: first_column.value,
+            second_column: second_column.value,
+            relation_oid: std.bytes.load_u32_be(input, identity_offset),
+            heap_page_id: std.bytes.load_u64_be(input, identity_offset + 4),
+        }
+        validate_decoded_relation(relation, relation_index.to_u8())?
+
+        match find_conflict(relations.view_of(), relation) {
+            .Some(.Name { previous_index }) => return .Err(.DuplicateRelationName {
+                relation_index: relation_index.to_u8(), previous_index,
+            }),
+            .Some(.Oid { previous_index }) => return .Err(.DuplicateRelationOid {
+                relation_index: relation_index.to_u8(), previous_index,
+            }),
+            .Some(.HeapPage { previous_index }) => return .Err(.DuplicateHeapPageId {
+                relation_index: relation_index.to_u8(), previous_index,
+            }),
+            .None => (),
+        }
+
+        relations.push(relation)
+        offset = identity_offset + RELATION_ID_BYTES
+        relation_index += 1
+    }
+    if offset != input.len() {
+        return .Err(.TrailingBytes { offset })
+    }
+    .Ok(Catalog { relations })
+}
+
+/// Wrap the canonical payload in a catalog page whose global page ID is zero.
+pub fn encode_page(catalog: Catalog, page_lsn: u64) -> Result<Vec<u8>, storage.page_codec.EncodeError> {
+    storage.page_codec.encode(storage.page_codec.Page {
+        kind: .Catalog,
+        page_id: GLOBAL_PAGE_ID,
+        page_lsn,
+        payload: encode(catalog),
+    })
+}
+
+/// Decode a global catalog page and then validate its canonical payload.
+pub fn decode_page(image: [u8]) -> Result<Catalog, PageDecodeError> {
+    let page = match storage.page_codec.decode(image, GLOBAL_PAGE_ID) {
+        .Ok(page) => page,
+        .Err(error) => return .Err(.InvalidPage { error }),
+    }
+    if page.kind != .Catalog {
+        return .Err(.WrongPageKind { found: page.kind })
+    }
+    match decode(page.payload) {
+        .Ok(catalog) => .Ok(catalog),
+        .Err(error) => .Err(.InvalidCatalogPayload { error }),
+    }
+}
+
+fn validate_relation(relation: Relation) -> Result<(), CreateError> {
+    if !valid_identifier(relation.name) {
+        return .Err(.InvalidIdentifier { field: .RelationName })
+    }
+    if !valid_identifier(relation.first_column) {
+        return .Err(.InvalidIdentifier { field: .FirstColumnName })
+    }
+    if !valid_identifier(relation.second_column) {
+        return .Err(.InvalidIdentifier { field: .SecondColumnName })
+    }
+    if relation.first_column == relation.second_column {
+        return .Err(.DuplicateColumnNames)
+    }
+    if relation.relation_oid < MIN_RELATION_OID {
+        return .Err(.InvalidRelationOid { relation_oid: relation.relation_oid })
+    }
+    if relation.heap_page_id == 0 || relation.heap_page_id > MAX_RELATIONS {
+        return .Err(.InvalidHeapPageId { heap_page_id: relation.heap_page_id })
+    }
+    .Ok(())
+}
+
+fn validate_decoded_relation(relation: Relation, relation_index: u8) -> Result<(), DecodeError> {
+    if relation.first_column == relation.second_column {
+        return .Err(.DuplicateColumnNames { relation_index })
+    }
+    if relation.relation_oid < MIN_RELATION_OID {
+        return .Err(.InvalidRelationOid { relation_index, relation_oid: relation.relation_oid })
+    }
+    if relation.heap_page_id == 0 || relation.heap_page_id > MAX_RELATIONS {
+        return .Err(.InvalidHeapPageId { relation_index, heap_page_id: relation.heap_page_id })
+    }
+    .Ok(())
+}
+
+fn valid_identifier(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_NAME_BYTES { return false }
+    if !valid_identifier_start(name.byte(0)) { return false }
+    let offset = 1
+    while offset < name.len() {
+        if !valid_identifier_rest(name.byte(offset)) { return false }
+        offset += 1
+    }
+    true
+}
+
+fn valid_identifier_start(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z') || byte == '_'
+}
+
+fn valid_identifier_rest(byte: u8) -> bool {
+    valid_identifier_start(byte) || (byte >= '0' && byte <= '9') || byte == '$'
+}
+
+fn read_identifier(
+    input: [u8],
+    offset: u64,
+    relation_index: u8,
+    field: IdentifierField,
+) -> Result<ReadIdentifier, DecodeError> {
+    if offset >= input.len() {
+        return .Err(.Truncated { offset: input.len(), needed: offset + 1 - input.len() })
+    }
+    let length = input[offset].to_u64()
+    if length == 0 || length > MAX_NAME_BYTES {
+        return .Err(.InvalidIdentifier { relation_index, field })
+    }
+    let start = offset + 1
+    let end = start + length
+    if end > input.len() {
+        return .Err(.Truncated { offset: input.len(), needed: end - input.len() })
+    }
+    if !valid_identifier_bytes(input, start, end) {
+        return .Err(.InvalidIdentifier { relation_index, field })
+    }
+    let value = try {
+        std.text.from_utf8_slice(input[start..end])?
+    } catch {
+        std.Malformed { .. } => return .Err(.InvalidIdentifier { relation_index, field }),
+    }
+    .Ok(ReadIdentifier { value, next_offset: end })
+}
+
+fn valid_identifier_bytes(input: [u8], start: u64, end: u64) -> bool {
+    if start >= end || !valid_identifier_start(input[start]) { return false }
+    let offset = start + 1
+    while offset < end {
+        if !valid_identifier_rest(input[offset]) { return false }
+        offset += 1
+    }
+    true
+}
+
+fn find_conflict(relations: [Relation], candidate: Relation) -> Option<RelationConflict> {
+    let index = 0
+    while index < relations.len() {
+        let existing = relations[index]
+        if existing.name == candidate.name {
+            return .Some(.Name { previous_index: index.to_u8() })
+        }
+        if existing.relation_oid == candidate.relation_oid {
+            return .Some(.Oid { previous_index: index.to_u8() })
+        }
+        if existing.heap_page_id == candidate.heap_page_id {
+            return .Some(.HeapPage { previous_index: index.to_u8() })
+        }
+        index += 1
+    }
+    .None
+}

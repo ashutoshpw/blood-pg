@@ -1,0 +1,326 @@
+namespace storage.int4_catalog_tests
+
+fn relation(
+    name: str,
+    first_column: str,
+    second_column: str,
+    relation_oid: u32,
+    heap_page_id: u64,
+) -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: name.clone(),
+        first_column: first_column.clone(),
+        second_column: second_column.clone(),
+        relation_oid,
+        heap_page_id,
+    }
+}
+
+fn raw_payload(relations: [storage.int4_catalog.Relation]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(2 + relations.len() * 64)
+    bytes.push_byte(1)
+    bytes.push_byte(relations.len().to_u8())
+    let index = 0
+    while index < relations.len() {
+        let descriptor = relations[index]
+        bytes.push_byte(descriptor.name.len().to_u8())
+        bytes.push_str(descriptor.name)
+        bytes.push_byte(descriptor.first_column.len().to_u8())
+        bytes.push_str(descriptor.first_column)
+        bytes.push_byte(descriptor.second_column.len().to_u8())
+        bytes.push_str(descriptor.second_column)
+        bytes.push_u32_be(descriptor.relation_oid)
+        bytes.push_u64_be(descriptor.heap_page_id)
+        index += 1
+    }
+    bytes.into_vec()
+}
+
+fn repeated_name(length: u64) -> str fails { std.Malformed } {
+    let bytes = std.bytes.Bytes.with_capacity(length)
+    let index = 0
+    while index < length {
+        bytes.push_byte('x')
+        index += 1
+    }
+    std.bytes.to_str(bytes.into_vec())?
+}
+
+fn long_identifier(first: u8) -> str fails { std.Malformed } {
+    let bytes = std.bytes.Bytes.with_capacity(storage.int4_catalog.MAX_NAME_BYTES)
+    bytes.push_byte(first)
+    while bytes.len() < storage.int4_catalog.MAX_NAME_BYTES {
+        bytes.push_byte('x')
+    }
+    std.bytes.to_str(bytes.into_vec())?
+}
+
+fn replace_u8(input: [u8], at: u64, value: u8) -> Vec<u8> {
+    let output = std.bytes.Bytes.with_capacity(input.len())
+    output.push_bytes(input[..at])
+    output.push_byte(value)
+    output.push_bytes(input[at + 1..])
+    output.into_vec()
+}
+
+fn replace_u32_be(input: [u8], at: u64, value: u32) -> Vec<u8> {
+    let output = std.bytes.Bytes.with_capacity(input.len())
+    output.push_bytes(input[..at])
+    output.push_u32_be(value)
+    output.push_bytes(input[at + 4..])
+    output.into_vec()
+}
+
+test "empty payload and empty global catalog page round trip" {
+    let catalog = storage.int4_catalog.empty()
+    let payload = storage.int4_catalog.encode(catalog)
+    let expected: [u8; 2] = b"\x01\x00"
+    assert std.bytes.cmp(payload, expected) == std.Ordering.Equal
+    assert storage.int4_catalog.decode(payload) == .Ok(catalog.clone())
+
+    let .Ok(image) = storage.int4_catalog.encode_page(catalog, 1) else { assert false }
+    assert image.len() == storage.page_codec.PAGE_BYTES
+    assert storage.int4_catalog.decode_page(image) == .Ok(catalog)
+}
+
+test "fifteen caller-identified relations round trip through a catalog page" {
+    let catalog = storage.int4_catalog.empty()
+    let index = 0
+    while index < storage.int4_catalog.MAX_RELATIONS {
+        let name = "r${std.text.show(index)}"
+        let descriptor = relation(
+            name,
+            "id",
+            "value",
+            storage.int4_catalog.MIN_RELATION_OID + index.to_u32(),
+            index + 1,
+        )
+        let .Ok(next) = storage.int4_catalog.create(catalog, descriptor) else { assert false }
+        catalog = next
+        index += 1
+    }
+
+    assert storage.int4_catalog.len(catalog) == storage.int4_catalog.MAX_RELATIONS
+    assert storage.int4_catalog.relation_at(catalog, 0) == .Some(relation("r0", "id", "value", 16_384, 1))
+    assert storage.int4_catalog.relation_at(catalog, 14) == .Some(relation("r14", "id", "value", 16_398, 15))
+    let payload = storage.int4_catalog.encode(catalog)
+    assert payload.len() <= storage.page_codec.MAX_PAYLOAD_BYTES
+    assert storage.int4_catalog.decode(payload) == .Ok(catalog.clone())
+
+    let .Ok(image) = storage.int4_catalog.encode_page(catalog, 9) else { assert false }
+    assert storage.int4_catalog.decode_page(image) == .Ok(catalog)
+}
+
+test "maximum-length names produce the largest bounded canonical payload" {
+    let catalog = storage.int4_catalog.empty()
+    let first_column = long_identifier('a')?
+    let second_column = long_identifier('b')?
+    let first_relation_byte: u8 = 'a'
+    let index = 0
+    while index < storage.int4_catalog.MAX_RELATIONS {
+        let name = long_identifier((first_relation_byte.to_u64() + index).to_u8())?
+        let .Ok(next) = storage.int4_catalog.create(catalog, relation(
+            name,
+            first_column,
+            second_column,
+            storage.int4_catalog.MIN_RELATION_OID + index.to_u32(),
+            index + 1,
+        )) else { assert false }
+        catalog = next
+        index += 1
+    }
+
+    let payload = storage.int4_catalog.encode(catalog)
+    assert payload.len() == storage.int4_catalog.MAX_CATALOG_PAYLOAD_BYTES
+    assert payload.len() <= storage.page_codec.MAX_PAYLOAD_BYTES
+    assert storage.int4_catalog.decode(payload) == .Ok(catalog.clone())
+    let .Ok(image) = storage.int4_catalog.encode_page(catalog, 10) else { assert false }
+    assert storage.int4_catalog.decode_page(image) == .Ok(catalog)
+}
+
+test "lookup is exact and returns caller-supplied identifiers" {
+    let empty = storage.int4_catalog.empty()
+    let input = relation("select", "a", "b", 20_001, 15)
+    let .Ok(catalog) = storage.int4_catalog.create(empty, input) else { assert false }
+    assert storage.int4_catalog.lookup(catalog, "select") == .Some(input)
+    assert storage.int4_catalog.lookup(catalog, "SELECT") == .None
+    assert storage.int4_catalog.lookup(catalog, "missing") == .None
+}
+
+test "identifier and numeric boundaries are checked on create" {
+    let empty = storage.int4_catalog.empty()
+    let max_name = repeated_name(storage.int4_catalog.MAX_NAME_BYTES)?
+    let max_descriptor = relation(max_name, "_", "a$9", u32.MAX, 15)
+    let .Ok(max_catalog) = storage.int4_catalog.create(empty, max_descriptor) else { assert false }
+    assert storage.int4_catalog.len(max_catalog) == 1
+
+    let short_identifier = relation("_", "a", "b", storage.int4_catalog.MIN_RELATION_OID, 1)
+    assert storage.int4_catalog.create(empty, short_identifier).is_ok()
+    assert storage.int4_catalog.create(empty, relation("", "a", "b", 16_384, 1))
+        == .Err(.InvalidIdentifier { field: .RelationName })
+    assert storage.int4_catalog.create(empty, relation(repeated_name(64)?, "a", "b", 16_384, 1))
+        == .Err(.InvalidIdentifier { field: .RelationName })
+    assert storage.int4_catalog.create(empty, relation("Upper", "a", "b", 16_384, 1))
+        == .Err(.InvalidIdentifier { field: .RelationName })
+    assert storage.int4_catalog.create(empty, relation("ok", "a", "a", 16_384, 1))
+        == .Err(.DuplicateColumnNames)
+    assert storage.int4_catalog.create(empty, relation("ok", "a", "b", 16_383, 1))
+        == .Err(.InvalidRelationOid { relation_oid: 16_383 })
+    assert storage.int4_catalog.create(empty, relation("ok", "a", "b", 16_384, 0))
+        == .Err(.InvalidHeapPageId { heap_page_id: 0 })
+    assert storage.int4_catalog.create(empty, relation("ok", "a", "b", 16_384, 16))
+        == .Err(.InvalidHeapPageId { heap_page_id: 16 })
+}
+
+test "create rejects every duplicate identity and a sixteenth relation" {
+    let empty = storage.int4_catalog.empty()
+    let original = relation("alpha", "id", "value", 16_384, 1)
+    let .Ok(catalog) = storage.int4_catalog.create(empty, original) else { assert false }
+
+    assert storage.int4_catalog.create(catalog, relation("alpha", "x", "y", 16_385, 2))
+        == .Err(.DuplicateRelationName { name: "alpha" })
+    assert storage.int4_catalog.create(catalog, relation("beta", "x", "y", 16_384, 2))
+        == .Err(.DuplicateRelationOid { relation_oid: 16_384 })
+    assert storage.int4_catalog.create(catalog, relation("beta", "x", "y", 16_385, 1))
+        == .Err(.DuplicateHeapPageId { heap_page_id: 1 })
+
+    let full = storage.int4_catalog.empty()
+    let index = 0
+    while index < storage.int4_catalog.MAX_RELATIONS {
+        let .Ok(next) = storage.int4_catalog.create(full, relation(
+            "r${std.text.show(index)}",
+            "id",
+            "value",
+            16_384 + index.to_u32(),
+            index + 1,
+        )) else { assert false }
+        full = next
+        index += 1
+    }
+    assert storage.int4_catalog.create(full, relation("r15", "id", "value", 16_399, 1))
+        == .Err(.TooManyRelations { maximum: 15 })
+}
+
+test "create failures and independent staged clones leave prior values unchanged" {
+    let empty = storage.int4_catalog.empty()
+    let .Ok(base) = storage.int4_catalog.create(empty, relation("base", "id", "value", 16_384, 1)) else { assert false }
+    let snapshot = base.clone()
+    let staged = base.clone()
+    let .Err(.DuplicateRelationName { .. }) = storage.int4_catalog.create(
+        base,
+        relation("base", "x", "y", 16_385, 2),
+    ) else { assert false }
+    let .Ok(staged_with_new_relation) = storage.int4_catalog.create(
+        staged,
+        relation("next", "x", "y", 16_385, 2),
+    ) else { assert false }
+
+    assert storage.int4_catalog.len(base) == 1
+    assert storage.int4_catalog.len(staged) == 1
+    assert storage.int4_catalog.len(staged_with_new_relation) == 2
+    assert base == snapshot
+    let rollback = snapshot.clone()
+    assert rollback == base
+    assert storage.int4_catalog.lookup(rollback, "next") == .None
+}
+
+test "decoder rejects malformed payloads and checks identities independently" {
+    let one = relation("t", "id", "value", 16_384, 1)
+    let valid = raw_payload([one.clone()])
+    assert storage.int4_catalog.decode(valid) == .Ok({
+        let .Ok(catalog) = storage.int4_catalog.create(storage.int4_catalog.empty(), one) else { assert false }
+        catalog
+    })
+
+    assert storage.int4_catalog.decode(valid[..1])
+        == .Err(.Truncated { offset: 1, needed: 1 })
+    assert storage.int4_catalog.decode(replace_u8(valid, 0, 2))
+        == .Err(.UnsupportedVersion { version: 2 })
+    assert storage.int4_catalog.decode(replace_u8(valid, 1, 16))
+        == .Err(.TooManyRelations { count: 16 })
+    let with_trailing = std.bytes.Bytes.with_capacity(valid.len() + 1)
+    with_trailing.push_bytes(valid)
+    with_trailing.push_byte(0)
+    assert storage.int4_catalog.decode(with_trailing.view_of())
+        == .Err(.TrailingBytes { offset: valid.len() })
+    assert storage.int4_catalog.decode(Vec.filled<u8>(storage.page_codec.MAX_PAYLOAD_BYTES + 1, 0))
+        == .Err(.PayloadTooLarge { length: storage.page_codec.MAX_PAYLOAD_BYTES + 1 })
+
+    let bad_name = raw_payload([relation("Bad", "id", "value", 16_384, 1)])
+    assert storage.int4_catalog.decode(bad_name)
+        == .Err(.InvalidIdentifier { relation_index: 0, field: .RelationName })
+    let long_name = raw_payload([relation(repeated_name(64)?, "id", "value", 16_384, 1)])
+    assert storage.int4_catalog.decode(long_name)
+        == .Err(.InvalidIdentifier { relation_index: 0, field: .RelationName })
+    let bad_column = raw_payload([relation("t", "1id", "value", 16_384, 1)])
+    assert storage.int4_catalog.decode(bad_column)
+        == .Err(.InvalidIdentifier { relation_index: 0, field: .FirstColumnName })
+    let bad_columns = raw_payload([relation("t", "same", "same", 16_384, 1)])
+    assert storage.int4_catalog.decode(bad_columns)
+        == .Err(.DuplicateColumnNames { relation_index: 0 })
+    let bad_oid = raw_payload([relation("t", "id", "value", 16_383, 1)])
+    assert storage.int4_catalog.decode(bad_oid)
+        == .Err(.InvalidRelationOid { relation_index: 0, relation_oid: 16_383 })
+    let bad_page = raw_payload([relation("t", "id", "value", 16_384, 0)])
+    assert storage.int4_catalog.decode(bad_page)
+        == .Err(.InvalidHeapPageId { relation_index: 0, heap_page_id: 0 })
+}
+
+test "decoder rejects duplicate relation names OIDs and heap page IDs" {
+    let first = relation("first", "id", "value", 16_384, 1)
+    let duplicate_name = raw_payload([first.clone(), relation("first", "x", "y", 16_385, 2)])
+    let duplicate_oid = raw_payload([first.clone(), relation("second", "x", "y", 16_384, 2)])
+    let duplicate_page = raw_payload([first.clone(), relation("second", "x", "y", 16_385, 1)])
+    assert storage.int4_catalog.decode(duplicate_name)
+        == .Err(.DuplicateRelationName { relation_index: 1, previous_index: 0 })
+    assert storage.int4_catalog.decode(duplicate_oid)
+        == .Err(.DuplicateRelationOid { relation_index: 1, previous_index: 0 })
+    assert storage.int4_catalog.decode(duplicate_page)
+        == .Err(.DuplicateHeapPageId { relation_index: 1, previous_index: 0 })
+}
+
+test "valid outer checksum cannot make an invalid catalog payload valid" {
+    let payload = raw_payload([relation("t", "id", "value", 16_384, 1)])
+    let oid_offset = 2 + 1 + 1 + 1 + 2 + 1 + 5
+    let malformed = replace_u32_be(payload, oid_offset, 16_383)
+    let .Ok(image) = storage.page_codec.encode(storage.page_codec.Page {
+        kind: .Catalog,
+        page_id: storage.int4_catalog.GLOBAL_PAGE_ID,
+        page_lsn: 1,
+        payload: malformed,
+    }) else { assert false }
+    let .Ok(outer_page) = storage.page_codec.decode(image, storage.int4_catalog.GLOBAL_PAGE_ID) else { assert false }
+    assert match storage.int4_catalog.decode_page(image) {
+        .Err(.InvalidCatalogPayload {
+            error: .InvalidRelationOid { relation_index: 0, relation_oid: 16_383 },
+        }) => true,
+        _ => false,
+    }
+    assert outer_page.kind == .Catalog
+    assert outer_page.page_id == storage.int4_catalog.GLOBAL_PAGE_ID
+}
+
+test "catalog page wrapper rejects wrong kind page ID and zero LSN" {
+    let catalog = storage.int4_catalog.empty()
+    assert storage.int4_catalog.encode_page(catalog, 0) == .Err(.ZeroPageLsn)
+    let .Ok(heap_page) = storage.page_codec.encode(storage.page_codec.Page {
+        kind: .Heap,
+        page_id: storage.int4_catalog.GLOBAL_PAGE_ID,
+        page_lsn: 1,
+        payload: storage.int4_catalog.encode(catalog),
+    }) else { assert false }
+    assert match storage.int4_catalog.decode_page(heap_page) {
+        .Err(.WrongPageKind { found: .Heap }) => true,
+        _ => false,
+    }
+    let .Ok(non_global_page) = storage.page_codec.encode(storage.page_codec.Page {
+        kind: .Catalog,
+        page_id: 1,
+        page_lsn: 1,
+        payload: storage.int4_catalog.encode(catalog),
+    }) else { assert false }
+    assert match storage.int4_catalog.decode_page(non_global_page) {
+        .Err(.InvalidPage { error: .PageIdMismatch { expected: 0, found: 1 } }) => true,
+        _ => false,
+    }
+}
