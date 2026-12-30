@@ -389,13 +389,13 @@ def run_bounded_child(
 
 
 def require_specific_lock_refusal(result: ProcessResult, label: str) -> None:
-    if result.returncode == 0:
-        fail(f"{label}: unmodified BloodPG contender unexpectedly succeeded while holder was stopped")
+    if result.returncode != 1:
+        fail(f"{label}: expected normal BloodPG failure status 1, received {result.returncode}")
     if result.elapsed_seconds > 1.5:
         fail(f"{label}: nonblocking lock refusal took {result.elapsed_seconds:.3f}s")
     if result.stdout:
         fail(f"{label}: lock-refused contender emitted stdout: {result.stdout[:256]!r}")
-    if result.stderr.strip() != b"blood failure: std.sys.IoError":
+    if result.stderr != b"blood failure: std.sys.IoError\n":
         fail(f"{label}: refusal did not expose the expected lock I/O error type: {result.stderr[:512]!r}")
 
 
@@ -713,11 +713,21 @@ def run_case(
     except BaseException as error:
         trace["status"] = "failed"
         trace["error"] = f"{type(error).__name__}: {error}"
+        keep = True
         try:
             _write_trace(case_dir, trace, captures)
-        except OSError:
-            pass
-        keep = True
+        except BaseException as preservation_error:
+            print(
+                f"{label} failed: {error!r}; could not preserve the failure trace at "
+                f"{case_dir}: {preservation_error!r}",
+                file=sys.stderr,
+            )
+            raise CheckError(
+                f"{label} failed with {type(error).__name__}: {error}; "
+                f"failure-artifact preservation also failed with "
+                f"{type(preservation_error).__name__}: {preservation_error}"
+            ) from error
+        print(f"{label} failure artifacts preserved at {case_dir}; original failure: {error}", file=sys.stderr)
         raise
     finally:
         if not keep and case_dir.exists():
@@ -741,26 +751,26 @@ def check(instrumented_binary: Path, clean_binary: Path) -> None:
         fail("instrumented and unmodified binaries must be separate files")
 
     workspace = Path(tempfile.mkdtemp(prefix="bloodpg-linux-contention-"))
-    os.chmod(workspace, 0o700)
-    if stat.S_IMODE(workspace.stat().st_mode) != 0o700 or workspace.stat().st_uid != os.geteuid():
-        fail(f"private workspace has unexpected ownership or mode: {workspace}")
-    reference_root = workspace / "reference"
-    check_linux._create_empty_root(reference_root)
-    reference_stream = check_linux.run_child(
-        clean_binary,
-        "fresh",
-        reference_root,
-        interrupt_check.QUERY_SCHEDULE,
-    )
-    reference_replies = operation_responses(reference_stream, 7, "unmodified reference COMMIT")
-    shutil.rmtree(reference_root)
-
-    cases = (
-        ("pre-marker", "fresh", "before_marker_write", Outcome.PRE_MARKER, 6),
-        ("after-acknowledged-commit", "fresh", "after_reply", Outcome.CLEAN, 7),
-        ("during-repair-before-sync", "reopen", REPAIR_EVENT, Outcome.CLEAN, 7),
-    )
     try:
+        os.chmod(workspace, 0o700)
+        if stat.S_IMODE(workspace.stat().st_mode) != 0o700 or workspace.stat().st_uid != os.geteuid():
+            fail(f"private workspace has unexpected ownership or mode: {workspace}")
+        reference_root = workspace / "reference"
+        check_linux._create_empty_root(reference_root)
+        reference_stream = check_linux.run_child(
+            clean_binary,
+            "fresh",
+            reference_root,
+            interrupt_check.QUERY_SCHEDULE,
+        )
+        reference_replies = operation_responses(reference_stream, 7, "unmodified reference COMMIT")
+        shutil.rmtree(reference_root)
+
+        cases = (
+            ("pre-marker", "fresh", "before_marker_write", Outcome.PRE_MARKER, 6),
+            ("after-acknowledged-commit", "fresh", "after_reply", Outcome.CLEAN, 7),
+            ("during-repair-before-sync", "reopen", REPAIR_EVENT, Outcome.CLEAN, 7),
+        )
         for label, mode, event, outcome, reply_count in cases:
             recovered = run_case(
                 workspace / label,
@@ -774,11 +784,11 @@ def check(instrumented_binary: Path, clean_binary: Path) -> None:
                 reference_replies=reference_replies,
             )
             print(f"{label}: refused a separate writer while SIGSTOP-held; ledger recovered {recovered}")
-    except BaseException:
-        print(f"private contention failure artifacts preserved at {workspace}", file=sys.stderr)
+        if any(workspace.iterdir()):
+            fail(f"private contention workspace contains entries after successful checks: {workspace}")
+    except BaseException as error:
+        print(f"private contention failure artifacts preserved at {workspace}; failure: {error}", file=sys.stderr)
         raise
-    if any(workspace.iterdir()):
-        fail(f"private contention workspace contains entries after successful checks: {workspace}")
     shutil.rmtree(workspace)
 
 

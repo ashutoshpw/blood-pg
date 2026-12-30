@@ -15,9 +15,11 @@ build_dir=$(mktemp -d /tmp/bloodpg-linux-contention-build.XXXXXXXX)
 chmod 700 "$build_dir"
 trap 'rm -rf "$build_dir"' EXIT
 export BLOOD="${BLOOD:-$HOME/.blood/blood}" BLOOD_NO_VERDICT_CACHE=1
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s tests/linux_contention -p 'test_*.py'
 "$BLOOD" build int4_probe.linux.main -o "$build_dir/linux-probe"
 python3 tests/linux_interrupt/build.py "$build_dir/interrupt-probe"
-PYTHONDONTWRITEBYTECODE=1 python3 tests/linux_contention/check.py \
+python3 tests/linux_contention/check.py \
   "$build_dir/interrupt-probe" "$build_dir/linux-probe"
 ```
 
@@ -41,11 +43,12 @@ The existing process-ledger lock helper checks shared and exclusive opens of
 the same lock file and requires kernel contention before and after the
 contender. The actual contender is another unmodified BloodPG process. It
 receives the valid changing request
-`UPDATE items SET amount = 81 WHERE id = 7`, must exit nonzero in at most 1.5
-seconds, and must emit no stdout. The current unmodified entry reports the
-outer error type `blood failure: std.sys.IoError`; it does not print the
-underlying `WouldBlock` errno. The merged lock helper observes `EAGAIN` or
-`EACCES` for its independent kernel probes.
+`UPDATE items SET amount = 81 WHERE id = 7`, must exit with its normal failure
+status `1` in at most 1.5 seconds, and must emit no stdout. The current
+unmodified entry reports the outer error type
+`blood failure: std.sys.IoError`; it does not print the underlying `WouldBlock`
+errno. The merged lock helper observes `EAGAIN` or `EACCES` for its independent
+kernel probes.
 
 Before and after the refused request, the check compares complete bytes for
 the lock, control, WAL, and data files. It also compares device and inode
@@ -61,6 +64,10 @@ visible as amount `81` after two more clean reopens. An unlocked missing-table
 query is a negative control: it returns SQLSTATE `42P01` with no file changes,
 which distinguishes a SQL error response from the lock refusal.
 
+`test_check.py` has deterministic refusal controls. A signalled `-9` exit,
+unexpected stdout, a different process status, or a different diagnostic must
+all fail the locked-refusal predicate.
+
 Failed runs preserve a mode-0700 private directory below `/tmp`, including the
 root, child captures, and a trace manifest. Successful runs remove their
 temporary files.
@@ -73,7 +80,8 @@ The focused check passed on Linux 5.15.0-198-generic x86-64, ext4
 contender; ledger recovery was unpublished for the pre-marker stop and
 published for the acknowledged-commit and repair stops. Each unlocked update
 and invalid-SQL control passed, and the update survived two independent clean
-reopens.
+reopens. The five refusal-predicate unit controls passed, including the
+signalled-exit and unexpected-output/status cases.
 
 On 2026-12-30, the requested uncached root command passed with `PG_BIN` unset:
 222/222 Blood checks; the Linux lock, I/O, file, publication, and repair
@@ -81,8 +89,8 @@ preflights; 44 offline Oracle regressions; 13 transaction tests; 44
 process-ledger tests; both clean Linux process-ledger cases; all 18 staged
 interruption schedules; 31 benchmark contract tests; the Blood client and
 socket checks. No live PostgreSQL reference was run. The root script does not
-invoke this owned contention check, which is run with the focused command
-above.
+invoke the five new refusal-predicate tests or this owned contention check;
+both are run with the focused command above.
 
 The test demonstrates process exclusion while a second BloodPG process tries
 to reopen one private database. The kernel and page cache remain alive. The
@@ -106,6 +114,7 @@ secret is used.
 The shared root gate remains independently reproducible with:
 
 ```sh
+unset PG_BIN
 BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check
 ```
 
