@@ -1,0 +1,64 @@
+namespace int4_probe.socket
+
+enum TransportError {
+    UnexpectedEof
+    InputLimit
+}
+
+fn serve(fd: std.os.Fd) needs { std.os.Libc } fails {
+    std.os.Errno, std.Malformed, TransportError,
+    bloodpg.session.TestStartupError, bloodpg.session.SessionError,
+} {
+    let input = std.bytes.Bytes.new()
+    let stage: bloodpg.session.TestStartupStage = .Initial
+    let ready = false
+    let budget: u64 = 4096
+    loop {
+        if !ready {
+            match bloodpg.session.test_startup_step(input.view_of(), b"synthetic-user", true, stage)? {
+                .NeedMore { minimum } => {
+                    if minimum > budget + input.len() { fail .InputLimit }
+                },
+                .SslRefused { consumed, bytes } => {
+                    std.os.send_all(fd, bytes)?
+                    input.consume(consumed)
+                    stage = .AfterSslRefusal
+                    continue
+                },
+                .StartupComplete { consumed, bytes } => {
+                    std.os.send_all(fd, bytes)?
+                    input.consume(consumed)
+                    ready = true
+                    continue
+                },
+            }
+        } else {
+            match bloodpg.session.step(input.view_of())? {
+                .NeedMore { minimum } => {
+                    if minimum > budget + input.len() { fail .InputLimit }
+                },
+                .Reply { consumed, bytes } => {
+                    std.os.send_all(fd, bytes)?
+                    input.consume(consumed)
+                    continue
+                },
+                .Terminate { .. } => return,
+            }
+        }
+        let count = input.read_from_fd_upto(fd, budget)?
+        if count == 0 { fail .UnexpectedEof }
+        budget -= count
+    }
+}
+
+// One already accepted private test socket is inherited as fd 0.
+pub fn main() fails {
+    std.os.Errno, std.Malformed, TransportError,
+    bloodpg.session.TestStartupError, bloodpg.session.SessionError,
+} {
+    provide { std.os.Libc } {
+        let fd = std.os.from_raw(0)
+        defer std.os.close_quiet(fd)
+        serve(fd)?
+    }
+}

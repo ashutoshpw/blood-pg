@@ -42,3 +42,29 @@ Blood 0.0.26 requires local path dependencies to be workspace members and the co
 The original BloodPG adapter reads at most 4,096 bytes of synthetic protocol 3.0 frames from stdin. It assumes UTF-8 and an idle session after startup. It requires a final Terminate without trailing input. Invalid frames, invalid UTF-8, incomplete input and unsupported SQL fail locally. Only incomplete unary signs produce recoverable SQL errors. The test checks these failure boundaries separately.
 
 Compare the complete output stream byte for byte with the nine PostgreSQL 18.6 cases. For each ErrorResponse only, require the captured S/V/C/M/P/F/L/R layout and remove PostgreSQL's C file, line and routine (F/L/R) from the expected bytes, recomputing the length. Those fields describe PostgreSQL's scanner implementation. Keep the original captures unchanged. All severities, SQLSTATE, messages, positions, ReadyForQuery bytes and successful responses remain exact. This checks sequential dispatch and recovery within one process. It does not exercise startup, transport, transaction state or driver behavior.
+
+## M2 private socket check
+
+Run `scripts/check` with the same Blood and optional `PG_BIN` settings as above. The
+[test controller](../tests/int4/socket_check.py) creates Unix socket pairs for offline tests.
+It sends the nine captured queries after direct startup and after one SSL refusal. It also
+checks an exactly 4,096-byte stream, repeated SSL requests, a wrong user, premature EOF and
+an eight-byte startup header declaring 4,097 bytes. Only the premature EOF case half-closes
+the client before reading. The oversized header must trigger rejection while the client can
+still write. Separate writes can coalesce. The pure startup
+tests independently check partial input at each split.
+
+With `PG_BIN` set, the controller also opens a one-client Unix listener inside a new private
+temporary directory. The pinned libpq 18.6 client connects with protocol 3.0, a synthetic user,
+the fixture settings and SSL disabled. Python passes the accepted socket as fd 0 to a single
+[Blood process](../tests/int4/socket.blood) with a ten-second timeout. Blood performs startup,
+decoding, SQL parsing and response writes. The package's FFI declaration allows the compiler's
+`std.os.Libc` descriptor operations. No custom C code or external server is used for this leg.
+
+The client checks startup version and idle status, then typed results, command tags, unexpected
+notices, error fields and idle status across the nine queries on the same connection. The same
+F/L/R exclusions apply. The private adapter reports the target server version to exercise the
+client. It omits BackendKeyData and provides no cancellation or actual authentication. Never
+expose the probe as a service. Its input budget covers the whole connection. Terminate closes
+the socket without processing further data. The separate finite stdin check rejects trailing
+data. Unsupported inputs can close the socket without a PostgreSQL error response.

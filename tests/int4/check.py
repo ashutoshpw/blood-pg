@@ -24,8 +24,7 @@ def reference(raw: str) -> bytes:
     return frame(b"E", b"\0".join(fields[:5]) + b"\0\0")
 
 
-def main(probe: Path) -> None:
-    fixtures = json.loads((Path(__file__).parent.parent / "oracle/fixtures.json").read_text(encoding="utf-8"))
+def replay_vectors(fixtures: dict) -> tuple[bytes, bytes]:
     by_id = {case["id"]: case for case in fixtures["cases"]}
     stream = bytearray()
     expected = bytearray()
@@ -34,6 +33,12 @@ def main(probe: Path) -> None:
         stream.extend(frame(b"Q", case["sql"].encode() + b"\0"))
         for raw in case["expected"]["raw_backend_frames"]:
             expected.extend(reference(raw))
+    return bytes(stream), bytes(expected)
+
+
+def main(probe: Path) -> None:
+    fixtures = json.loads((Path(__file__).parent.parent / "oracle/fixtures.json").read_text(encoding="utf-8"))
+    stream, expected = replay_vectors(fixtures)
     end = frame(b"X", b"")
     result = subprocess.run([probe], input=stream + end, stdout=subprocess.PIPE, check=True, timeout=10)
     if result.stdout != expected:

@@ -18,5 +18,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 "$blood" build int4_probe.main -o "$tmp/int4-probe"
 python3 tests/int4/check.py "$tmp/int4-probe"
+"$blood" build int4_probe.socket.main -o "$tmp/socket-probe"
+python3 tests/int4/socket_check.py "$tmp/socket-probe"
 benchmarks/check
 git diff --check
