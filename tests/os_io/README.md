@@ -66,6 +66,30 @@ installed `std.sig`, and `blood show --docs` for each filesystem operation.
 `std.sys.Fs` calls keep their `IoError` surface; the probe does not call
 `std.os.Libc` directly.
 
+### Local run record
+
+Recorded on 2026-12-30 for code commit `6e9fc40` based on `origin/main`
+`4eba2b7`. The host reported Linux `5.15.0-198-generic x86_64`, Python
+`3.14.5`, and `ext2/ext3` for `/tmp`. Blood reported the pinned 0.0.26 banner;
+the repository gate identified PostgreSQL `18.6` from `/tmp/bpg-ref/pg/bin`.
+
+```text
+python3 tests/os_io/check.py
+os_io runtime preflight passed: pinned Blood, file I/O, sync, modes, and cleanup
+
+BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 PG_BIN=/tmp/bpg-ref/pg/bin scripts/check
+exit status: 0
+Blood tests: 217/217
+Oracle unit tests: 44 passed
+Transaction comparator tests: 13 passed
+Benchmark contract tests: 31 passed
+Live PostgreSQL evidence: 12 fixtures, 20 transaction queries, 3 extended exchanges
+```
+
+The focused runner is intentionally standalone and is not added to shared CI.
+The remaining dependency is parent review and integration; process-crash,
+concurrent-lock and power-loss gates remain separate.
+
 The Blood fixture is original project test code. The runner uses only Python
 standard-library modules. The only external executable is the required local
 Blood 0.0.26 installation; no foreign database sources, fixtures or generated
