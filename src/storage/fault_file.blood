@@ -1,0 +1,175 @@
+namespace storage.fault_file
+
+pub const MIN_CAPACITY: u64 = 65536
+pub const MAX_CAPACITY: u64 = 1048576
+
+@derive(Copy, Eq)
+pub enum FileError {
+    InvalidCapacity,
+    InvalidOffset,
+    InvalidRange,
+    Enospc,
+    Eio,
+    Fenced
+}
+
+@derive(Copy, Eq)
+pub enum WriteMode {
+    Complete,
+    Short { max_bytes: u64 },
+    Zero,
+    FailEnospc,
+    FailEio
+}
+
+@derive(Copy, Eq)
+pub struct ByteRange {
+    pub offset: u64,
+    pub length: u64
+}
+
+// Bytes are kept only as far as each modeled file's logical length. Capacity
+// is a hard bound; no operating-system file or durability API is involved.
+pub struct File {
+    priv capacity: u64,
+    priv volatile: Vec<u8>,
+    priv stable: Vec<u8>,
+    priv fenced: bool
+}
+
+pub fn File.new(capacity: u64) -> Result<File, FileError> {
+    if capacity < MIN_CAPACITY || capacity > MAX_CAPACITY {
+        return .Err(.InvalidCapacity)
+    }
+    .Ok(File { capacity, volatile: [], stable: [], fenced: false })
+}
+
+pub fn File.capacity(f: File) -> u64 { f.capacity }
+pub fn File.volatile_len(f: File) -> u64 { f.volatile.len() }
+pub fn File.stable_len(f: File) -> u64 { f.stable.len() }
+pub fn File.is_fenced(f: File) -> bool { f.fenced }
+
+// Writes at or before EOF overwrite or append. Writes beyond EOF create a
+// zero-filled hole. Complete writes are all-or-error; Short writes accept at
+// most max_bytes and may also stop at capacity. Injected EIO/ENOSPC writes do
+// not modify bytes. Zero returns success with no progress.
+pub fn File.write_at(mut f: File, offset: u64, bytes: [u8], mode: WriteMode) -> Result<u64, FileError> {
+    if f.fenced { return .Err(.Fenced) }
+    if offset > f.capacity { return .Err(.InvalidOffset) }
+
+    let input_len = bytes.len()
+    let count = match mode {
+        .Complete => {
+            if input_len > f.capacity - offset { return .Err(.Enospc) }
+            input_len
+        },
+        .Short { max_bytes } => {
+            if max_bytes == 0 || input_len == 0 { return .Ok(0) }
+            let available = f.capacity - offset
+            if available == 0 { return .Err(.Enospc) }
+            let wanted = if max_bytes < input_len { max_bytes } else { input_len }
+            if wanted < available { wanted } else { available }
+        },
+        .Zero => return .Ok(0),
+        .FailEnospc => return .Err(.Enospc),
+        .FailEio => return .Err(.Eio)
+    }
+
+    if count == 0 { return .Ok(0) }
+    while f.volatile.len() < offset { f.volatile.push(0) }
+    let i = 0
+    while i < count {
+        let at = offset + i
+        if at < f.volatile.len() {
+            f.volatile[at] = bytes[i]
+        } else {
+            f.volatile.push(bytes[i])
+        }
+        i = i + 1
+    }
+    .Ok(count)
+}
+
+pub fn File.append(mut f: File, bytes: [u8], mode: WriteMode) -> Result<u64, FileError> {
+    let offset = f.volatile.len()
+    f.write_at(offset, bytes, mode)
+}
+
+// Reads require the requested range to fit the configured capacity, then
+// return the available prefix up to EOF. Internal holes are zero bytes.
+pub fn File.read_at(f: File, offset: u64, length: u64) -> Result<Vec<u8>, FileError> {
+    if offset > f.capacity { return .Err(.InvalidOffset) }
+    if length > f.capacity - offset { return .Err(.InvalidRange) }
+    let requested_end = offset + length
+    let start = if offset < f.volatile.len() { offset } else { f.volatile.len() }
+    let end = if requested_end < f.volatile.len() { requested_end } else { f.volatile.len() }
+    .Ok(f.volatile.slice(start, end))
+}
+
+pub fn File.read_stable_at(f: File, offset: u64, length: u64) -> Result<Vec<u8>, FileError> {
+    if offset > f.capacity { return .Err(.InvalidOffset) }
+    if length > f.capacity - offset { return .Err(.InvalidRange) }
+    let requested_end = offset + length
+    let start = if offset < f.stable.len() { offset } else { f.stable.len() }
+    let end = if requested_end < f.stable.len() { requested_end } else { f.stable.len() }
+    .Ok(f.stable.slice(start, end))
+}
+
+// A successful sync makes the whole current volatile file stable.
+pub fn File.sync(mut f: File) -> Result<(), FileError> {
+    if f.fenced { return .Err(.Fenced) }
+    f.stable = f.volatile.clone()
+    .Ok(())
+}
+
+// Persist one selected range without a successful sync. Ranges may be applied
+// in any order. Extending stable length through a later range creates zeroed
+// holes; bytes outside the selected range retain their previous stable value.
+pub fn File.persist_range(mut f: File, offset: u64, length: u64) -> Result<(), FileError> {
+    if f.fenced { return .Err(.Fenced) }
+    if offset > f.capacity { return .Err(.InvalidOffset) }
+    if length > f.capacity - offset { return .Err(.InvalidRange) }
+    let end = offset + length
+    if end > f.volatile.len() { return .Err(.InvalidRange) }
+    copy_range_to_stable(mut f, offset, end)
+    .Ok(())
+}
+
+// A failed sync may leave any supplied ranges persisted, including none or
+// the complete file. All ranges are validated before any stable byte changes.
+// The EIO result fences every writer and sync until power_loss_reopen.
+pub fn File.fail_sync(mut f: File, ranges: [ByteRange]) -> Result<(), FileError> {
+    if f.fenced { return .Err(.Fenced) }
+    for range in ranges {
+        if range.offset > f.capacity { return .Err(.InvalidOffset) }
+        if range.length > f.capacity - range.offset { return .Err(.InvalidRange) }
+        let end = range.offset + range.length
+        if end > f.volatile.len() { return .Err(.InvalidRange) }
+    }
+    for range in ranges {
+        let end = range.offset + range.length
+        copy_range_to_stable(mut f, range.offset, end)
+    }
+    f.fenced = true
+    .Err(.Eio)
+}
+
+// Reopen restores volatile bytes from stable bytes and clears the process
+// fence. This operation can be repeated to model another power loss.
+pub fn File.power_loss_reopen(mut f: File) -> Result<(), FileError> {
+    f.volatile = f.stable.clone()
+    f.fenced = false
+    .Ok(())
+}
+
+pub fn File.invariants_hold(f: File) -> bool {
+    f.capacity >= MIN_CAPACITY && f.capacity <= MAX_CAPACITY &&
+        f.stable.len() <= f.volatile.len() &&
+        f.volatile.len() <= f.capacity
+}
+
+fn copy_range_to_stable(mut f: File, offset: u64, end: u64) {
+    if offset == end { return }
+    while f.stable.len() < end { f.stable.push(0) }
+    for at in offset..end { f.stable[at] = f.volatile[at] }
+}

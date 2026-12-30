@@ -1,0 +1,249 @@
+namespace storage.fault_file
+
+fn expect_bytes(actual: [u8], expected: [u8]) {
+    assert std.bytes.eq(actual, expected)
+}
+
+fn expect_file_bytes(f: File, expected: [u8]) {
+    assert f.volatile_len() == expected.len()
+    let .Ok(actual) = f.read_at(0, expected.len()) else { assert false }
+    expect_bytes(actual, expected)
+}
+
+test "capacity and offset boundaries are checked" {
+    assert File.new(0).is_err()
+    assert File.new(MIN_CAPACITY - 1).is_err()
+    assert File.new(MAX_CAPACITY + 1).is_err()
+    assert File.new(std.u64.MAX).is_err()
+
+    let .Ok(f) = File.new(MIN_CAPACITY) else { assert false }
+    assert f.capacity() == MIN_CAPACITY
+    assert f.write_at(std.u64.MAX, b"x", .Complete).is_err()
+    assert f.read_at(std.u64.MAX, 1).is_err()
+    assert f.read_at(MIN_CAPACITY, 1).is_err()
+    assert f.read_at(MIN_CAPACITY / 2, std.u64.MAX).is_err()
+    assert f.read_at(MIN_CAPACITY, 0).is_ok()
+    assert f.write_at(MIN_CAPACITY, b"", .Complete).is_ok()
+    assert f.invariants_hold()
+}
+
+test "append overwrite hole reads and successful sync" {
+    let .Ok(f) = File.new(MIN_CAPACITY) else { assert false }
+    assert f.append(b"abcd", .Complete) == .Ok(4)
+    assert f.write_at(1, b"XY", .Complete) == .Ok(2)
+    assert f.append(b"!", .Complete) == .Ok(1)
+    assert f.write_at(8, b"z", .Complete) == .Ok(1)
+    assert f.volatile_len() == 9
+    assert f.stable_len() == 0
+
+    let .Ok(volatile) = f.read_at(0, 9) else { assert false }
+    assert volatile[0] == 97
+    assert volatile[1] == 88
+    assert volatile[2] == 89
+    assert volatile[3] == 100
+    assert volatile[4] == 33
+    assert volatile[5] == 0
+    assert volatile[6] == 0
+    assert volatile[7] == 0
+    assert volatile[8] == 122
+    let .Ok(stable_before_sync) = f.read_stable_at(0, 9) else { assert false }
+    assert stable_before_sync.is_empty()
+
+    assert f.sync().is_ok()
+    assert f.stable_len() == 9
+    let .Ok(stable) = f.read_stable_at(0, 9) else { assert false }
+    expect_bytes(stable, volatile)
+    assert f.invariants_hold()
+}
+
+test "short zero enospc and eio writes are deterministic" {
+    let .Ok(f) = File.new(MIN_CAPACITY) else { assert false }
+    assert f.append(b"abcd", .Short { max_bytes: 2 }) == .Ok(2)
+    assert f.volatile_len() == 2
+    assert f.append(b"cd", .Complete) == .Ok(2)
+    expect_file_bytes(f, b"abcd")
+
+    assert f.append(b"ignored", .Zero) == .Ok(0)
+    assert f.volatile_len() == 4
+    let .Err(.Enospc) = f.append(b"ignored", .FailEnospc) else { assert false }
+    let .Err(.Eio) = f.append(b"ignored", .FailEio) else { assert false }
+    expect_file_bytes(f, b"abcd")
+
+    let .Err(.Enospc) = f.write_at(MIN_CAPACITY - 1, b"xy", .Complete) else { assert false }
+    assert f.volatile_len() == 4
+    assert f.write_at(MIN_CAPACITY - 1, b"xy", .Short { max_bytes: 2 }) == .Ok(1)
+    assert f.volatile_len() == MIN_CAPACITY
+    let .Err(.Enospc) = f.append(b"z", .Complete) else { assert false }
+    assert f.invariants_hold()
+}
+
+test "unsynced ranges can persist out of order and preserve other durable bytes" {
+    let .Ok(f) = File.new(MIN_CAPACITY) else { assert false }
+    assert f.append(b"abcdef", .Complete) == .Ok(6)
+    assert f.sync().is_ok()
+    assert f.write_at(1, b"XY", .Complete) == .Ok(2)
+    assert f.write_at(4, b"UV", .Complete) == .Ok(2)
+
+    assert f.persist_range(4, 2).is_ok()
+    assert f.persist_range(1, 2).is_ok()
+    let .Ok(stable) = f.read_stable_at(0, 6) else { assert false }
+    expect_bytes(stable, b"aXYdUV")
+    assert f.power_loss_reopen().is_ok()
+    expect_file_bytes(f, b"aXYdUV")
+    assert f.power_loss_reopen().is_ok()
+    expect_file_bytes(f, b"aXYdUV")
+    assert f.invariants_hold()
+}
+
+test "zero length range persistence does not extend stable EOF" {
+    let .Ok(f) = File.new(MIN_CAPACITY) else { assert false }
+    assert f.append(b"AB", .Complete) == .Ok(2)
+    assert f.sync().is_ok()
+    assert f.append(b"CD", .Complete) == .Ok(2)
+    assert f.volatile_len() == 4
+
+    assert f.persist_range(4, 0).is_ok()
+    assert f.stable_len() == 2
+    assert f.power_loss_reopen().is_ok()
+    assert f.stable_len() == 2
+    expect_file_bytes(f, b"AB")
+}
+
+test "failed sync empty ranges preserve EOF and mixed ranges persist only data" {
+    let .Ok(empty_only) = File.new(MIN_CAPACITY) else { assert false }
+    assert empty_only.append(b"AB", .Complete) == .Ok(2)
+    assert empty_only.sync().is_ok()
+    assert empty_only.append(b"CD", .Complete) == .Ok(2)
+    let empty_range = [ByteRange { offset: 4, length: 0 }]
+    let .Err(.Eio) = empty_only.fail_sync(empty_range) else { assert false }
+    assert empty_only.is_fenced()
+    assert empty_only.stable_len() == 2
+    assert empty_only.power_loss_reopen().is_ok()
+    assert empty_only.stable_len() == 2
+    expect_file_bytes(empty_only, b"AB")
+
+    let .Ok(mixed) = File.new(MIN_CAPACITY) else { assert false }
+    assert mixed.append(b"AB", .Complete) == .Ok(2)
+    assert mixed.sync().is_ok()
+    assert mixed.append(b"CD", .Complete) == .Ok(2)
+    let mixed_ranges = [
+        ByteRange { offset: 4, length: 0 },
+        ByteRange { offset: 2, length: 1 }
+    ]
+    let .Err(.Eio) = mixed.fail_sync(mixed_ranges) else { assert false }
+    assert mixed.is_fenced()
+    assert mixed.stable_len() == 3
+    assert mixed.power_loss_reopen().is_ok()
+    assert mixed.stable_len() == 3
+    expect_file_bytes(mixed, b"ABC")
+}
+
+test "persisted extension defines zero holes and discards other volatile bytes" {
+    let .Ok(f) = File.new(MIN_CAPACITY) else { assert false }
+    assert f.append(b"AB", .Complete) == .Ok(2)
+    assert f.sync().is_ok()
+    assert f.write_at(4, b"E", .Complete) == .Ok(1)
+    assert f.write_at(7, b"H", .Complete) == .Ok(1)
+
+    assert f.persist_range(7, 1).is_ok()
+    assert f.stable_len() == 8
+    let .Ok(stable) = f.read_stable_at(0, 8) else { assert false }
+    assert stable[0] == 65
+    assert stable[1] == 66
+    for i in 2..7 { assert stable[i] == 0 }
+    assert stable[7] == 72
+
+    assert f.power_loss_reopen().is_ok()
+    assert f.volatile_len() == 8
+    let .Ok(reopened) = f.read_at(0, 8) else { assert false }
+    assert reopened[4] == 0
+    assert reopened[7] == 72
+    assert f.append(b"Q", .Complete) == .Ok(1)
+    assert f.power_loss_reopen().is_ok()
+    expect_file_bytes(f, b"AB\0\0\0\0\0H")
+    assert f.invariants_hold()
+}
+
+test "failed sync enumerates every torn overwrite and fences until reopen" {
+    for mask in 0..16 {
+        let .Ok(f) = File.new(MIN_CAPACITY) else { assert false }
+        assert f.append(b"abcd", .Complete) == .Ok(4)
+        assert f.sync().is_ok()
+        assert f.write_at(0, b"WXYZ", .Complete) == .Ok(4)
+
+        let ranges: Vec<ByteRange> = []
+        let bits = mask
+        for offset in 0..4 {
+            if bits % 2 == 1 {
+                ranges.push(ByteRange { offset, length: 1 })
+            }
+            bits = bits / 2
+        }
+        let .Err(.Eio) = f.fail_sync(ranges) else { assert false }
+        assert f.is_fenced()
+        let .Err(.Fenced) = f.append(b"!", .Complete) else { assert false }
+        let .Err(.Fenced) = f.sync() else { assert false }
+
+        assert f.power_loss_reopen().is_ok()
+        assert !f.is_fenced()
+        let .Ok(reopened) = f.read_at(0, 4) else { assert false }
+        let remaining = mask
+        for i in 0..4 {
+            let bit = remaining % 2
+            if bit == 1 { assert reopened[i] == b"WXYZ"[i] }
+            else { assert reopened[i] == b"abcd"[i] }
+            remaining = remaining / 2
+        }
+
+        assert f.append(b"!", .Complete) == .Ok(1)
+        assert f.power_loss_reopen().is_ok()
+        assert f.volatile_len() == 4
+        assert f.invariants_hold()
+    }
+}
+
+test "invalid failed sync ranges do not partially persist or fence" {
+    let .Ok(f) = File.new(MIN_CAPACITY) else { assert false }
+    assert f.append(b"old", .Complete) == .Ok(3)
+    assert f.sync().is_ok()
+    assert f.write_at(0, b"new", .Complete) == .Ok(3)
+    let ranges = [ByteRange { offset: 0, length: 1 }, ByteRange { offset: 3, length: 1 }]
+    assert f.fail_sync(ranges).is_err()
+    assert !f.is_fenced()
+    let .Ok(stable) = f.read_stable_at(0, 3) else { assert false }
+    expect_bytes(stable, b"old")
+    assert f.invariants_hold()
+}
+
+fn apply_trace_action(move f: File, action: u64) -> File {
+    match action {
+        0 => { let _ = f.append(b"A", .Complete) },
+        1 => { let _ = f.write_at(0, b"B", .Complete) },
+        2 => { let _ = f.write_at(2, b"C", .Complete) },
+        3 => { let _ = f.persist_range(0, 1) },
+        4 => { let _ = f.persist_range(2, 1) },
+        5 => { let _ = f.sync() },
+        6 => { let _ = f.fail_sync([]) },
+        7 => { let _ = f.power_loss_reopen() },
+        8 => { let _ = f.write_at(1, b"D", .Short { max_bytes: 1 }) },
+        _ => {}
+    }
+    assert f.invariants_hold()
+    f
+}
+
+test "bounded file action schedules preserve model invariants" {
+    for depth in 0..=4 {
+        let count = 1u64
+        for _ in 0..depth { count = count * 9 }
+        for encoded in 0..count {
+            let .Ok(f) = File.new(MIN_CAPACITY) else { assert false }
+            let rest = encoded
+            for _ in 0..depth {
+                let action = rest % 9
+                rest = rest / 9
+                f = apply_trace_action(move f, action)
+            }
+        }
+    }
+}
