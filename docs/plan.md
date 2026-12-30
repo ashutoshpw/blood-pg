@@ -319,3 +319,28 @@ survive. This result cannot predict a power cut or device failure.
 M3 remains open. Next exercise partial transfers, error fencing and longer
 acknowledged histories across repeated interruptions. Keep power-loss
 testing separate and retain failure artifacts for each failing schedule.
+
+### M3 Linux histories and bounded writes
+
+On 2026-12-30 the parent ran the [focused commands](testing.md#linux-histories-and-bounded-writes)
+on merged main `a771d8771887552b913dfbf540f43d1d9ed17aef` with Linux
+5.15.0-198-generic x86-64, ext4 (`rw,relatime`), Python 3.14.5 and Blood
+0.0.26. The uncached release and normal suites passed 222/222 each and
+`scripts/check` passed with private PostgreSQL 18.6. Both focused checks
+were separate at that commit.
+
+* [#73](https://github.com/ashutoshpw/blood-pg/pull/73) at `e20df3b`
+  merged as `641599e`. Seeds 3, 13 and 29 passed across 18 clean processes
+  including nine dirty-data repairs. The maximum WAL was 20,808 bytes.
+  Actual SQL replies matched the acknowledged model across commits,
+  rollbacks and failed transactions.
+* [#74](https://github.com/ashutoshpw/blood-pg/pull/74) at `3a93706`
+  merged as `a771d87`. Five matcher tests passed. The WAL append left
+  389 bytes and the repair left a 1,021-byte prefix. Control bytes were
+  consistent with any write of 8 through 11 bytes under the cap. Two SQL
+  reopens per stop recovered the previous state for both pre-marker kills
+  and retained the acknowledged commit after interrupted repair.
+
+M3 remains open for later interrupted commits, competing writers and
+I/O error handling. These staged requests do not establish spontaneous
+short syscall behavior or power-loss durability.

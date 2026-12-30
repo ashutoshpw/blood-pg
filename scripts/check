@@ -28,10 +28,14 @@ trap 'rm -rf "$tmp"' EXIT
 if [[ $(uname -s) == Linux ]]; then
   "$blood" build int4_probe.linux.main -o "$tmp/linux-probe"
   python3 tests/process_ledger/check_linux.py "$tmp/linux-probe"
+  python3 tests/linux_history/check.py "$tmp/linux-probe"
   python3 -m unittest discover -s tests/linux_interrupt
   BLOOD="$blood" python3 tests/linux_interrupt/build.py "$tmp/interrupt-probe"
   python3 tests/linux_interrupt/check.py "$tmp/interrupt-probe"
   python3 tests/process_ledger/check_interrupt.py "$tmp/interrupt-probe" "$tmp/linux-probe"
+  python3 -m unittest discover -s tests/linux_partial
+  BLOOD="$blood" python3 tests/linux_partial/build.py "$tmp/clean-probe" "$tmp/partial-probe"
+  python3 tests/linux_partial/check.py "$tmp/clean-probe" "$tmp/partial-probe"
 fi
 "$blood" build int4_probe.transaction.main -o "$tmp/transaction-probe"
 python3 tests/transaction/run_candidate.py "$tmp/transaction-probe"
