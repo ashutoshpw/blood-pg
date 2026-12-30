@@ -18,8 +18,10 @@ The driver creates the fixed database directory and four fixed files using
 create-new opens, then keeps its exclusive nonblocking lock while initialization
 and raw reopen complete. Every descriptor has a deferred checked close. Python
 independently checks exact names, regular-file and directory kinds, modes, and
-all fresh bytes. Reopen is run in a new Blood process and the controller checks
-that no byte changed.
+all fresh bytes. The driver requires exactly those four entries, one link per
+file, and distinct open file identities before file writes, barriers, or reads.
+Reopen is run in a new Blood process and the controller checks that no byte
+changed.
 
 The process test starts a Blood lock holder, requires a second Blood process to
 report contention, releases the holder and requires another process to acquire
@@ -27,11 +29,16 @@ the lock while the holder is still alive after close. The subprocess and both
 handshakes have five-second limits.
 
 Independent reopen rejection cases cover a symlink database directory, a
-symlink lock, control, WAL, and data entries, a directory in place of control
-or WAL, incorrect directory/file modes, a nonempty lock file, short and long
-control/data lengths, and a WAL one byte above the configured bound. The
-fresh-create repeat case verifies create-new refusal leaves existing bytes
-unchanged.
+symlink lock, control, WAL, and data entries, a directory in place of control,
+WAL, or data, incorrect directory/file modes including special bits, an extra
+entry, a nonempty lock file, short and long control/data lengths, a WAL one byte
+above the configured bound, and hard links replacing data/control and WAL/lock.
+Each case requires its exact checked rejection and compares a full filesystem
+fingerprint before and after to prove rejection left contents, types, modes,
+links, and identities unchanged. Fresh setup also rejects an existing database
+with the exact `Exists` error, rejects an extra entry before writing bytes, and
+rejects a repeated control descriptor before writing bytes. The fresh and
+reopen repeated-descriptor cases exercise identity checks directly.
 
 ## Local evidence on 2026-12-30
 
@@ -39,8 +46,11 @@ Linux 5.15.0-198-generic x86-64, Python 3.14.5, and Blood 0.0.26
 (`#9278c48e`, store vintage `#33f2e756`): the command above passed with:
 
 ```text
-linux_files staged check passed with /home/ashutosh/.blood/blood: fresh/reopen, unchanged bytes, create-new, lock exclusion, and 18 invalid type/mode/length cases
+linux_files staged check passed with /home/ashutosh/.blood/blood: fresh/reopen, unchanged bytes, create-new, lock exclusion, 25 invalid type/mode/length cases, exact-entry and repeated-descriptor rejection
 ```
+
+The short-positive-write loop retries from the next positional offset. The
+runtime check does not inject a short positive write count.
 
 The full uncached storage normal and release suites each passed 217/217 tests.
 The repository `scripts/check` command with PostgreSQL 18.6 also completed

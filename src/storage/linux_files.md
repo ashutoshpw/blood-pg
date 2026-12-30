@@ -10,9 +10,12 @@ claim crash or power-loss durability.
 The caller supplies a private harness-owned temp root whose final path is a
 real directory with mode `0700`. `validate_directory` uses `lstat`, so a
 symlink at that path is rejected. Under it, the caller creates the fixed
-`database` directory with mode `0700`. The module exports the fixed entry names
-`lock`, `control`, `wal`, and `data`. Every file must be a regular file with
-mode `0600`; the lock file must stay empty.
+`database` directory with mode `0700`. The module requires exactly four
+directory entries named `lock`, `control`, `wal`, and `data`, all regular files
+with mode `0600`. Their permission checks include the special bits by masking
+with `07777`. Each file must have exactly one hard link, and all four open file
+descriptors must have distinct `Stat.file_id()` identities. The lock file must
+stay empty.
 
 The control file has exactly `storage.wal_control.CONTROL_FILE_BYTES` bytes.
 Fresh setup writes `storage.wal_control.initialized_bytes()` to it. WAL starts
@@ -37,21 +40,27 @@ For fresh setup, create the database directory exclusively below the private
 root, call `sync_directory(root)`, then create each named file with
 `.ReadWriteCreateNew` and mode `0600`. Acquire the lock file before inspecting
 the other files. `initialize_fresh_locked` checks the directory and all file
-descriptors, requires empty files, writes the full control and zero-data
-images through a positional completion loop, and requests stable sync for the
-lock, control, WAL, and data files. It checks the resulting fixed lengths and
-syncs the database directory after its entries are present. Any short or zero
-write count, syscall error, unexpected kind, mode, or length fails the call.
+entries, validates kinds, `07777` modes, link counts and distinct file IDs
+before it writes or requests a file barrier, then requires empty files. It
+writes the full control and zero-data images through positional completion
+loops. Each positive partial count advances to the next byte and retries; a
+zero count or syscall error fails closed. It requests stable sync for the
+lock, control, WAL, and data files, checks the resulting fixed lengths, and
+syncs the database directory after its entries are present. The host check
+does not inject a short positive write count, so that loop is source-reviewed
+but not independently triggered by this run.
 
 For reopen, validate the root and database directory, open the lock file with
 `.ReadWriteNoFollow`, and acquire the exclusive lock before opening or reading
 the three mutable files. Open control, WAL, and data with
 `.ReadWriteNoFollow`. `read_reopen_locked` checks the lock, regular-file kinds,
-exact `0600` modes, exact control and data lengths, and the bounded WAL length.
-It requests stable sync on WAL and then control, then performs exact positional
-reads of WAL, control, and data. A short read is continued at the next byte;
-zero progress fails. The returned `Snapshot` is raw bytes only. No pending-work
-or recovery conclusion is inferred from them.
+exact `07777` modes, one-link counts, distinct file IDs, and the exact four
+directory entries before any file sync or read. It checks exact control and
+data lengths and the bounded WAL length. It requests stable sync on WAL and
+then control, then performs exact positional reads of WAL, control, and data.
+A short read is continued at the next byte; zero progress fails. The returned
+`Snapshot` is raw bytes only. No pending-work or recovery conclusion is
+inferred from them.
 
 The caller must keep the lock descriptor alive after `read_reopen_locked`
 returns if later validation or repair will use the snapshot. All descriptors
@@ -76,9 +85,12 @@ Environment: Linux 5.15.0-198-generic x86-64, Python 3.14.5, Blood 0.0.26
 (`#9278c48e`, store vintage `#33f2e756`), PostgreSQL 18.6 in
 `/tmp/bpg-ref/pg/bin`.
 
-The focused staged check passed with 18 invalid type, mode, and length cases,
-plus fresh initialization, reopen, unchanged bytes, create-new refusal, and
-cross-process lock exclusion. The exact focused and package commands were:
+The focused staged check passed with 25 invalid type, mode, length, hard-link,
+and directory-entry cases, plus fresh initialization, reopen, unchanged bytes,
+create-new refusal, repeated-descriptor checks in both lifecycle paths, and
+cross-process lock exclusion. Rejected reopen cases were required to return the
+exact expected error marker and preserve a before/after tree fingerprint. The
+exact focused and package commands were:
 
 ```sh
 BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 tests/linux_files/check
@@ -108,7 +120,8 @@ The Blood code is original to BloodPG. The implementation uses the installed
 Blood 0.0.26 standard-library `Fs` APIs for no-follow opens, `stat_fd`,
 `lstat`, positional reads and writes, stable file sync, directory sync, and
 exclusive locking. Their names and types were checked with `blood guide std`
-and `blood map src/storage/linux_files.blood --sig --docs`; this records API
+and `blood map 'std.sys.Fs' --sig --all --limit 500` plus
+`blood map src/storage/linux_files.blood --sig --docs`; this records API
 declarations, not general filesystem behavior. Existing storage constants are
 reused for the control, WAL, and data bounds. No external implementation,
 fixture, or generated translation is included.

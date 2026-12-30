@@ -194,9 +194,43 @@ def replace_with_symlink(path: Path, target: str) -> None:
     path.symlink_to(target)
 
 
+def replace_with_hardlink(target: Path, path: Path) -> None:
+    path.unlink()
+    os.link(target, path)
+
+
 def database_symlink(root: Path) -> None:
     database(root).rename(root / "database-saved")
     (root / DATABASE_NAME).symlink_to("database-saved")
+
+
+def tree_fingerprint(root: Path) -> dict[str, tuple[object, ...]]:
+    records: dict[str, tuple[object, ...]] = {}
+
+    def visit(path: Path) -> None:
+        info = path.lstat()
+        relative = path.relative_to(root).as_posix() or "."
+        base: tuple[object, ...] = (
+            stat.S_IFMT(info.st_mode),
+            stat.S_IMODE(info.st_mode),
+            info.st_size,
+            info.st_nlink,
+            info.st_dev,
+            info.st_ino,
+        )
+        if stat.S_ISDIR(info.st_mode):
+            records[relative] = base
+            for child in sorted(path.iterdir()):
+                visit(child)
+        elif stat.S_ISREG(info.st_mode):
+            records[relative] = base + (path.read_bytes(),)
+        elif stat.S_ISLNK(info.st_mode):
+            records[relative] = base + (os.readlink(path),)
+        else:
+            records[relative] = base
+
+    visit(root)
+    return records
 
 
 def expect_reopen_failure(
@@ -204,13 +238,30 @@ def expect_reopen_failure(
     root: Path,
     env: dict[str, str],
     description: str,
+    expected_error: bytes,
+    *,
+    mode: str = "reopen",
 ) -> None:
-    result = run_mode(binary, root, "reopen", env=env, expected=None)
-    if result.returncode == 0 or result.stdout in (b"REOPEN_OK\n", b"CONTENDED\n"):
+    result = run_mode(binary, root, mode, env=env, expected=None)
+    expected_output = b"REJECTED " + expected_error + b"\n"
+    if result.returncode != 0 or result.stdout != expected_output or result.stderr:
         fail(
-            f"invalid {description} was accepted: "
+            f"invalid {description} did not produce its exact checked rejection: "
             f"status={result.returncode}, stdout={result.stdout!r}, stderr={result.stderr!r}"
         )
+
+
+def require_empty_fresh_files(root: Path, names: set[str]) -> None:
+    require_mode(root, 0o700, "directory")
+    directory = database(root)
+    require_mode(directory, 0o700, "directory")
+    if {entry.name for entry in directory.iterdir()} != names:
+        fail(f"rejected fresh setup left unexpected entries: {sorted(entry.name for entry in directory.iterdir())}")
+    for name in sorted(names):
+        path = directory / name
+        require_mode(path, 0o600, "regular file")
+        if path.read_bytes():
+            fail(f"rejected fresh setup wrote bytes to {name}")
 
 
 def expect_line(child: subprocess.Popen[bytes], expected: bytes) -> None:
@@ -296,32 +347,42 @@ def verify_lock_exclusion(binary: Path, root: Path, env: dict[str, str]) -> None
 
 def run_invalid_cases(binary: Path, fixture: Path, work_root: Path, env: dict[str, str]) -> int:
     cases = [
-        ("root-mode", lambda root: os.chmod(root, 0o755)),
-        ("database-mode", lambda root: os.chmod(database(root), 0o755)),
-        ("database-symlink", database_symlink),
-        ("lock-mode", lambda root: os.chmod(database(root) / "lock", 0o644)),
-        ("lock-length", lambda root: (database(root) / "lock").write_bytes(b"x")),
-        ("lock-symlink", lambda root: replace_with_symlink(database(root) / "lock", "wal")),
-        ("control-short", lambda root: resize(database(root) / "control", CONTROL_BYTES - 1)),
-        ("control-long", lambda root: resize(database(root) / "control", CONTROL_BYTES + 1)),
-        ("control-mode", lambda root: os.chmod(database(root) / "control", 0o644)),
-        ("control-directory", lambda root: replace_with_directory(database(root) / "control")),
-        ("control-symlink", lambda root: replace_with_symlink(database(root) / "control", "data")),
-        ("wal-too-large", lambda root: resize(database(root) / "wal", MAX_WAL_BYTES + 1)),
-        ("wal-mode", lambda root: os.chmod(database(root) / "wal", 0o644)),
-        ("wal-directory", lambda root: replace_with_directory(database(root) / "wal")),
-        ("data-short", lambda root: resize(database(root) / "data", DATA_BYTES - 1)),
-        ("data-long", lambda root: resize(database(root) / "data", DATA_BYTES + 1)),
-        ("data-mode", lambda root: os.chmod(database(root) / "data", 0o644)),
-        ("data-symlink", lambda root: replace_with_symlink(database(root) / "data", "wal")),
+        ("root-mode", lambda root: os.chmod(root, 0o755), b"InvalidDirectoryMode"),
+        ("database-mode", lambda root: os.chmod(database(root), 0o755), b"InvalidDirectoryMode"),
+        ("database-special-mode", lambda root: os.chmod(database(root), 0o1700), b"InvalidDirectoryMode"),
+        ("database-symlink", database_symlink, b"InvalidDirectoryKind"),
+        ("extra-entry", lambda root: (database(root) / "extra").write_bytes(b"x"), b"InvalidDirectoryEntryCount"),
+        ("lock-mode", lambda root: os.chmod(database(root) / "lock", 0o644), b"InvalidFileMode"),
+        ("lock-length", lambda root: (database(root) / "lock").write_bytes(b"x"), b"InvalidFileLength"),
+        ("lock-symlink", lambda root: replace_with_symlink(database(root) / "lock", "wal"), b"ELOOP"),
+        ("control-short", lambda root: resize(database(root) / "control", CONTROL_BYTES - 1), b"InvalidFileLength"),
+        ("control-long", lambda root: resize(database(root) / "control", CONTROL_BYTES + 1), b"InvalidFileLength"),
+        ("control-mode", lambda root: os.chmod(database(root) / "control", 0o644), b"InvalidFileMode"),
+        ("control-directory", lambda root: replace_with_directory(database(root) / "control"), b"IsDir"),
+        ("control-symlink", lambda root: replace_with_symlink(database(root) / "control", "data"), b"ELOOP"),
+        ("wal-too-large", lambda root: resize(database(root) / "wal", MAX_WAL_BYTES + 1), b"WalTooLarge"),
+        ("wal-mode", lambda root: os.chmod(database(root) / "wal", 0o644), b"InvalidFileMode"),
+        ("wal-directory", lambda root: replace_with_directory(database(root) / "wal"), b"IsDir"),
+        ("wal-symlink", lambda root: replace_with_symlink(database(root) / "wal", "control"), b"ELOOP"),
+        ("data-short", lambda root: resize(database(root) / "data", DATA_BYTES - 1), b"InvalidFileLength"),
+        ("data-long", lambda root: resize(database(root) / "data", DATA_BYTES + 1), b"InvalidFileLength"),
+        ("data-mode", lambda root: os.chmod(database(root) / "data", 0o644), b"InvalidFileMode"),
+        ("data-special-mode", lambda root: os.chmod(database(root) / "data", 0o4600), b"InvalidFileMode"),
+        ("data-directory", lambda root: replace_with_directory(database(root) / "data"), b"IsDir"),
+        ("data-symlink", lambda root: replace_with_symlink(database(root) / "data", "wal"), b"ELOOP"),
+        ("data-hardlink-control", lambda root: replace_with_hardlink(database(root) / "control", database(root) / "data"), b"MultipleHardLinks"),
+        ("wal-hardlink-lock", lambda root: replace_with_hardlink(database(root) / "lock", database(root) / "wal"), b"MultipleHardLinks"),
     ]
     case_dir = work_root / "invalid-cases"
     case_dir.mkdir(mode=0o700)
-    for name, mutate in cases:
+    for name, mutate, expected_error in cases:
         root = case_dir / name
         clone_fixture(fixture, root)
         mutate(root)
-        expect_reopen_failure(binary, root, env, name)
+        before = tree_fingerprint(root)
+        expect_reopen_failure(binary, root, env, name, expected_error, mode="reject-reopen")
+        if tree_fingerprint(root) != before:
+            fail(f"rejected reopen changed files for {name}")
     return len(cases)
 
 
@@ -342,22 +403,68 @@ def main() -> None:
         before = artifact_bytes(root)
 
         # A second fresh call must leave the existing database unchanged.
-        failed_create = run_mode(binary, root, "fresh", env=env, expected=None)
-        if failed_create.returncode == 0:
-            fail("fresh create accepted an already-existing database directory")
+        run_mode(
+            binary,
+            root,
+            "fresh-existing",
+            env=env,
+            expected=b"REJECTED Exists\n",
+        )
         if artifact_bytes(root) != before:
             fail("rejected fresh create changed an existing file")
+
+        fresh_extra_root = work_root / "fresh-extra-root"
+        fresh_extra_root.mkdir(mode=0o700)
+        os.chmod(fresh_extra_root, 0o700)
+        expect_reopen_failure(
+            binary,
+            fresh_extra_root,
+            env,
+            "fresh extra entry",
+            b"InvalidDirectoryEntryCount",
+            mode="fresh-extra",
+        )
+        require_empty_fresh_files(
+            fresh_extra_root,
+            {"lock", "control", "wal", "data", "unexpected"},
+        )
+
+        fresh_repeat_root = work_root / "fresh-repeat-root"
+        fresh_repeat_root.mkdir(mode=0o700)
+        os.chmod(fresh_repeat_root, 0o700)
+        expect_reopen_failure(
+            binary,
+            fresh_repeat_root,
+            env,
+            "fresh repeated descriptor",
+            b"DuplicateFileIdentity",
+            mode="fresh-repeat",
+        )
+        require_empty_fresh_files(fresh_repeat_root, FILE_NAMES)
 
         run_mode(binary, root, "reopen", env=env, expected=b"REOPEN_OK\n")
         if artifact_bytes(root) != before:
             fail("locked reopen changed file bytes")
+
+        repeated_before = tree_fingerprint(root)
+        expect_reopen_failure(
+            binary,
+            root,
+            env,
+            "reopen repeated descriptor",
+            b"DuplicateFileIdentity",
+            mode="repeat-control",
+        )
+        if tree_fingerprint(root) != repeated_before:
+            fail("rejected repeated-descriptor reopen changed bytes")
 
         verify_lock_exclusion(binary, root, env)
         invalid_count = run_invalid_cases(binary, root, work_root, env)
 
         print(
             f"linux_files staged check passed with {blood}: fresh/reopen, unchanged bytes, "
-            f"create-new, lock exclusion, and {invalid_count} invalid type/mode/length cases"
+            f"create-new, lock exclusion, {invalid_count} invalid type/mode/length cases, "
+            "exact-entry and repeated-descriptor rejection"
         )
 
 

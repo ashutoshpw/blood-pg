@@ -60,7 +60,13 @@ fn expected_fresh_snapshot(image: storage.linux_files.Snapshot) -> () fails { Dr
     }
 }
 
-fn fresh(root: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails {
+fn create_extra_entry(database: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = join(database, "unexpected")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600)?
+    defer std.sys.Fs.close(move fd)?
+}
+
+fn fresh(root: str, inject_extra: bool, repeat_control: bool) -> () needs { std.sys.Fs, std.sys.Stdio } fails {
     std.sys.IoError,
     storage.linux_files.Error,
     DriverFailure,
@@ -87,16 +93,53 @@ fn fresh(root: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails {
     let data_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(data_path), .ReadWriteCreateNew, 0o600)?
     defer std.sys.Fs.close(move data_fd)?
 
-    storage.linux_files.initialize_fresh_locked(database, lock_fd, control_fd, wal_fd, data_fd)?
-    let image = storage.linux_files.read_reopen_locked(lock_fd, control_fd, wal_fd, data_fd)?
+    if inject_extra { create_extra_entry(database)? }
+    if repeat_control {
+        storage.linux_files.initialize_fresh_locked(database, lock_fd, control_fd, control_fd, data_fd)?
+    } else {
+        storage.linux_files.initialize_fresh_locked(database, lock_fd, control_fd, wal_fd, data_fd)?
+    }
+    let image = storage.linux_files.read_reopen_locked(database, lock_fd, control_fd, wal_fd, data_fd)?
     expected_fresh_snapshot(image)?
 }
 
-fn reopen(root: str) -> bool needs { std.sys.Fs } fails {
+fn report_fresh_extra_rejection(root: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails {
     std.sys.IoError,
     storage.linux_files.Error,
     DriverFailure,
 } {
+    try { fresh(root, true, false)? } catch {
+        storage.linux_files.Error.InvalidDirectoryEntryCount { .. } =>
+            std.sys.Stdio.write_out(b"REJECTED InvalidDirectoryEntryCount\n")?,
+        _ => ?,
+    }
+}
+
+fn report_existing_fresh_rejection(root: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails {
+    std.sys.IoError,
+    storage.linux_files.Error,
+    DriverFailure,
+} {
+    try { fresh(root, false, false)? } catch {
+        std.sys.IoError { kind: .Exists, .. } =>
+            std.sys.Stdio.write_out(b"REJECTED Exists\n")?,
+        _ => ?,
+    }
+}
+
+fn report_fresh_repeat_rejection(root: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails {
+    std.sys.IoError,
+    storage.linux_files.Error,
+    DriverFailure,
+} {
+    try { fresh(root, false, true)? } catch {
+        storage.linux_files.Error.DuplicateFileIdentity { .. } =>
+            std.sys.Stdio.write_out(b"REJECTED DuplicateFileIdentity\n")?,
+        _ => ?,
+    }
+}
+
+fn reopen(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, storage.linux_files.Error } {
     storage.linux_files.validate_directory(root)?
     let database = join(root, storage.linux_files.DATABASE_DIR_NAME)
     storage.linux_files.validate_directory(database)?
@@ -120,8 +163,75 @@ fn reopen(root: str) -> bool needs { std.sys.Fs } fails {
     let data_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(data_path), .ReadWriteNoFollow, 0)?
     defer std.sys.Fs.close(move data_fd)?
 
-    let _image = storage.linux_files.read_reopen_locked(lock_fd, control_fd, wal_fd, data_fd)?
+    let _image = storage.linux_files.read_reopen_locked(database, lock_fd, control_fd, wal_fd, data_fd)?
     true
+}
+
+fn report_reopen(root: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails {
+    std.sys.IoError,
+    storage.linux_files.Error,
+} {
+    try {
+        if reopen(root)? {
+            std.sys.Stdio.write_out(b"REOPEN_OK\n")?
+        } else {
+            std.sys.Stdio.write_out(b"CONTENDED\n")?
+        }
+    } catch {
+        storage.linux_files.Error.InvalidDirectoryKind { .. } => std.sys.Stdio.write_out(b"REJECTED InvalidDirectoryKind\n")?,
+        storage.linux_files.Error.InvalidDirectoryMode { .. } => std.sys.Stdio.write_out(b"REJECTED InvalidDirectoryMode\n")?,
+        storage.linux_files.Error.InvalidDirectoryEntryCount { .. } => std.sys.Stdio.write_out(b"REJECTED InvalidDirectoryEntryCount\n")?,
+        storage.linux_files.Error.UnexpectedDirectoryEntry { .. } => std.sys.Stdio.write_out(b"REJECTED UnexpectedDirectoryEntry\n")?,
+        storage.linux_files.Error.InvalidDirectoryEntryKind { .. } => std.sys.Stdio.write_out(b"REJECTED InvalidDirectoryEntryKind\n")?,
+        storage.linux_files.Error.InvalidFileKind { .. } => std.sys.Stdio.write_out(b"REJECTED InvalidFileKind\n")?,
+        storage.linux_files.Error.InvalidFileMode { .. } => std.sys.Stdio.write_out(b"REJECTED InvalidFileMode\n")?,
+        storage.linux_files.Error.InvalidFileLength { .. } => std.sys.Stdio.write_out(b"REJECTED InvalidFileLength\n")?,
+        storage.linux_files.Error.MultipleHardLinks { .. } => std.sys.Stdio.write_out(b"REJECTED MultipleHardLinks\n")?,
+        storage.linux_files.Error.FileIdentityUnavailable { .. } => std.sys.Stdio.write_out(b"REJECTED FileIdentityUnavailable\n")?,
+        storage.linux_files.Error.DuplicateFileIdentity { .. } => std.sys.Stdio.write_out(b"REJECTED DuplicateFileIdentity\n")?,
+        storage.linux_files.Error.WalTooLarge { .. } => std.sys.Stdio.write_out(b"REJECTED WalTooLarge\n")?,
+        storage.linux_files.Error.ReadMadeNoProgress { .. } => std.sys.Stdio.write_out(b"REJECTED ReadMadeNoProgress\n")?,
+        storage.linux_files.Error.ReadCountExceededRequest { .. } => std.sys.Stdio.write_out(b"REJECTED ReadCountExceededRequest\n")?,
+        storage.linux_files.Error.WriteMadeNoProgress { .. } => std.sys.Stdio.write_out(b"REJECTED WriteMadeNoProgress\n")?,
+        storage.linux_files.Error.WriteCountExceededRequest { .. } => std.sys.Stdio.write_out(b"REJECTED WriteCountExceededRequest\n")?,
+        std.sys.IoError { kind: .IsDir, .. } => std.sys.Stdio.write_out(b"REJECTED IsDir\n")?,
+        std.sys.IoError { kind: .Other { code }, .. } if code == 40 => std.sys.Stdio.write_out(b"REJECTED ELOOP\n")?,
+        _ => ?,
+    }
+}
+
+fn reopen_with_repeated_control(root: str) -> () needs { std.sys.Fs } fails {
+    std.sys.IoError,
+    storage.linux_files.Error,
+} {
+    storage.linux_files.validate_directory(root)?
+    let database = join(root, storage.linux_files.DATABASE_DIR_NAME)
+    storage.linux_files.validate_directory(database)?
+    let lock_path = join(database, storage.linux_files.LOCK_FILE_NAME)
+    let lock_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteNoFollow, 0)?
+    defer std.sys.Fs.close(move lock_fd)?
+    storage.linux_files.validate_lock_fd(lock_fd)?
+    std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)?
+
+    let control_path = join(database, storage.linux_files.CONTROL_FILE_NAME)
+    let control_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(control_path), .ReadWriteNoFollow, 0)?
+    defer std.sys.Fs.close(move control_fd)?
+    let data_path = join(database, storage.linux_files.DATA_FILE_NAME)
+    let data_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(data_path), .ReadWriteNoFollow, 0)?
+    defer std.sys.Fs.close(move data_fd)?
+
+    let _image = storage.linux_files.read_reopen_locked(database, lock_fd, control_fd, control_fd, data_fd)?
+}
+
+fn report_repeated_control_rejection(root: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails {
+    std.sys.IoError,
+    storage.linux_files.Error,
+} {
+    try { reopen_with_repeated_control(root)? } catch {
+        storage.linux_files.Error.DuplicateFileIdentity { .. } =>
+            std.sys.Stdio.write_out(b"REJECTED DuplicateFileIdentity\n")?,
+        _ => ?,
+    }
 }
 
 fn hold(root: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails {
@@ -156,14 +266,24 @@ pub fn main() fails {
         let mode = args[0].clone()
         let root = args[1]
         if mode == "fresh" {
-            fresh(root)?
+            fresh(root, false, false)?
             std.sys.Stdio.write_out(b"FRESH_OK\n")?
+        } else if mode == "fresh-existing" {
+            report_existing_fresh_rejection(root)?
+        } else if mode == "fresh-extra" {
+            report_fresh_extra_rejection(root)?
+        } else if mode == "fresh-repeat" {
+            report_fresh_repeat_rejection(root)?
         } else if mode == "reopen" {
             if reopen(root)? {
                 std.sys.Stdio.write_out(b"REOPEN_OK\n")?
             } else {
                 std.sys.Stdio.write_out(b"CONTENDED\n")?
             }
+        } else if mode == "repeat-control" {
+            report_repeated_control_rejection(root)?
+        } else if mode == "reject-reopen" {
+            report_reopen(root)?
         } else if mode == "hold" {
             hold(root)?
             std.sys.Stdio.write_out(b"RELEASED\n")?
