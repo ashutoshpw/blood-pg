@@ -200,9 +200,10 @@ wire decoder does not validate UTF-8 or impose a client-encoding policy; encodin
 validation belong to a later layer after negotiation. These test vectors are byte-level policy
 checks, not a claim that every client encoding is UTF-8.
 
-This slice does not parse or execute SQL, loop over commands, own a socket, perform authentication,
-implement other frontend tags, or manage session/transaction state. The caller must handle the
-typed message and decide how to respond or close the connection.
+This simple-protocol slice does not parse or execute SQL, loop over commands, own a socket, perform
+authentication, implement other frontend tags, or manage session/transaction state. The additive
+extended-protocol subset below has the same boundaries. The caller must handle typed messages and
+decide how to respond or close the connection.
 
 ### PostgreSQL provenance
 
@@ -258,3 +259,84 @@ NUL-containing, and invalid UTF-8 ParameterStatus fields. These are offline byte
 they do not exercise a Blood listener, a live startup exchange, authentication, cancellation, or
 SSL negotiation. A reviewed private-socket startup/session adapter and a real libpq exchange are
 the next integration dependency.
+
+## M2 extended frontend decoder
+
+`decode_extended_frontend([u8])` and `finish_extended_frontend([u8])` are additive APIs. They do not
+change the simple `decode_frontend` or startup APIs. The decoder returns `NeedMore { minimum }`, one
+typed `Message { consumed, message }`, or a terminal error. It checks the header length before
+waiting for a body, validates the complete frame before returning a message or an unsupported
+feature, and copies only the accepted Parse query bytes. `consumed` is exactly one frame, so bytes
+after it can be passed back to the decoder. `finish_extended_frontend` turns only `NeedMore` into
+`IncompleteInput` after the transport reports EOF.
+
+The supported protocol 3.0 forms are:
+
+- Parse (`P`): empty statement name, raw query bytes, and zero parameter type OIDs.
+- Bind (`B`): empty portal and statement names, and zero parameter-format, parameter-value, and
+  result-format counts. The zero format counts select PostgreSQL's default text formats.
+- Describe (`D`): target kind `P` and an empty portal name.
+- Execute (`E`): empty portal name and maximum row count zero, which means no limit.
+- Sync (`S`): exactly the empty five-byte frame.
+
+The wire decoder does not validate query encoding, parse SQL, look up statements or portals, bind
+values, execute a query, or apply transaction and Sync behavior. Valid but unsupported names,
+counts, and options return `Unsupported` after their layouts are checked. Unknown tags return
+`Unsupported` after a valid bounded common frame is present. Invalid lengths, missing C-string
+terminators, truncated fields, bad format codes, invalid parameter lengths, and extra bytes return
+`Malformed` or `InvalidLength`. Thus callers can tell a valid request outside this slice from a
+broken frame.
+
+`MAX_EXTENDED_FRONTEND_MESSAGE_LENGTH` is a local limit of 1,000,000 bytes for the declared length
+field, which includes the four-byte length word and excludes the type byte. A complete frame can
+therefore be at most 1,000,001 bytes. Declared lengths below four or above the cap fail from the
+header before the decoder waits for a body. For valid lengths, `NeedMore.minimum` is 1 byte for an
+empty input, 5 bytes until the complete type and length header, then the total frame size.
+
+`encode_parse_complete` and `encode_bind_complete` return the empty backend `1` and `2` frames.
+They only construct bytes; they do not claim that a Parse or Bind operation succeeded.
+
+### Extended protocol provenance
+
+Layouts and field meanings were checked against PostgreSQL 18.6 in the read-only local reference
+tree `/tmp/bpg-ref/postgresql-18.6`: `doc/src/sgml/protocol.sgml` entries for Parse, ParseComplete,
+Bind, BindComplete, Describe, Execute, and Sync; `src/backend/tcop/postgres.c` message dispatch and
+`exec_bind_message`; and `src/backend/libpq/pqformat.c` `pq_getmsgint` integer decoding. The decoder
+also follows protocol 3.0 framing: the four-byte length includes itself and not the type byte.
+For Bind, the source rejects a parameter-format count greater than one unless it equals the
+parameter-value count; the decoder reports that relation as a typed malformed layout before
+classifying otherwise unsupported formats.
+PostgreSQL is distributed under the PostgreSQL License. These sources were consulted as behavior
+references only. No PostgreSQL or pgrust source, fixtures, tests, or generated translations were
+copied. Decoder logic and literal vectors are original BloodPG code.
+
+### Extended decoder evidence and exclusions
+
+Evidence collected on 2026-12-30 used Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`):
+
+- `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" check` passed from `src/wire`.
+- `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test` passed 51 tests (51 executed, 0 failed,
+  0 skipped, 0 refused), including 34 wire, 6 SQL, 9 storage, and 2 session tests.
+- The same uncached test command with `--release` passed the same 51 tests.
+- `BLOOD="$HOME/.blood/blood" PG_BIN=/tmp/bpg-ref/pg/bin BLOOD_NO_VERDICT_CACHE=1 scripts/check`
+  passed: 51 Blood tests, 22 oracle tests, 12 live PostgreSQL 18.6 fixtures, seven int4 response
+  comparisons, the nine-case simple-query replay, seven rejected-stream cases, and 31 benchmark
+  tests. The replay compares complete ErrorResponse frames after removing only PostgreSQL-specific
+  source file, line, and routine fields (`F`, `L`, and `R`); both SQL-error cases include their
+  stable severity, SQLSTATE, message, position, and terminator. The private PostgreSQL cluster was
+  stopped and removed. The benchmark checks validated synthetic input and did not connect to a
+  database or run a performance trial.
+
+Independent literal vectors cover all five supported frontend messages and both completion
+encoders. Negative vectors distinguish unsupported valid features from malformed layouts, including
+incomplete Parse OIDs, mismatched Bind format counts, invalid Bind format codes and parameter
+lengths, truncated parameter bytes, invalid Describe targets, and bad Sync framing. Matching
+format/value counts and one universal format code remain valid unsupported options. Tests also
+cover every pre-completion split for the five supported frames, exact consumed lengths across
+concatenated frames, raw non-UTF-8 query preservation, and acceptance of the exact 1,000,000-byte
+declared cap.
+
+This local one-megabyte cap is intentionally smaller than PostgreSQL's general protocol limits.
+The checks cover the existing simple-protocol live fixtures, not a live socket or libpq extended
+exchange. The next integration dependency is a reviewed session adapter that owns prepared
+statements, portals, execution, error recovery through Sync, and response ordering.

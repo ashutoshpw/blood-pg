@@ -19,6 +19,31 @@ fn raw_query(query: [u8]) -> Vec<u8> {
     bytes.into_vec()
 }
 
+fn every_extended_split_is_incomplete(frame: [u8]) -> bool {
+    for split in 0..frame.len() {
+        let expected = if split == 0 { 1 } else if split < 5 { 5 } else { frame.len() }
+        match bloodpg.wire.decode_extended_frontend(frame[..split]) {
+            .NeedMore { minimum } => {
+                if minimum != expected {
+                    return false
+                }
+            },
+            _ => return false,
+        }
+        match bloodpg.wire.finish_extended_frontend(frame[..split]) {
+            .Error {
+                error: .IncompleteInput { received, expected: minimum },
+            } => {
+                if received != split || minimum != expected {
+                    return false
+                }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn bytes_equal(left: [u8], right: [u8]) -> bool {
     std.bytes.cmp(left, right) == std.Ordering.Equal
 }
@@ -438,6 +463,363 @@ test "reports EOF for a partial frontend header or body" {
             received == 6 && expected == 9
         _ => false,
     }
+}
+
+test "decodes independent protocol 3.0 extended frontend vectors" {
+    let parse: [u8; 17] = b"P\x00\x00\x00\x10\x00SELECT 1\x00\x00\x00"
+    assert match bloodpg.wire.decode_extended_frontend(parse) {
+        .Message { consumed, message: .Parse { query } } =>
+            consumed == 17 && bytes_equal(query, b"SELECT 1")
+        _ => false,
+    }
+
+    let bind: [u8; 13] = b"B\x00\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert match bloodpg.wire.decode_extended_frontend(bind) {
+        .Message { consumed, message: .Bind } => consumed == 13
+        _ => false,
+    }
+
+    let describe_portal: [u8; 7] = b"D\x00\x00\x00\x06P\x00"
+    assert match bloodpg.wire.decode_extended_frontend(describe_portal) {
+        .Message { consumed, message: .DescribePortal } => consumed == 7
+        _ => false,
+    }
+
+    let execute_all: [u8; 10] = b"E\x00\x00\x00\x09\x00\x00\x00\x00\x00"
+    assert match bloodpg.wire.decode_extended_frontend(execute_all) {
+        .Message { consumed, message: .ExecutePortalAll } => consumed == 10
+        _ => false,
+    }
+
+    let sync: [u8; 5] = b"S\x00\x00\x00\x04"
+    assert match bloodpg.wire.decode_extended_frontend(sync) {
+        .Message { consumed, message: .Sync } => consumed == 5
+        _ => false,
+    }
+}
+
+test "preserves raw Parse bytes and rejects valid unsupported Parse options distinctly" {
+    let raw: [u8; 12] = b"P\x00\x00\x00\x0b\x00\xff\xc3\xa9\x00\x00\x00"
+    assert match bloodpg.wire.decode_extended_frontend(raw) {
+        .Message { message: .Parse { query }, .. } => bytes_equal(query, b"\xff\xc3\xa9")
+        _ => false,
+    }
+
+    let named: [u8; 22] = b"P\x00\x00\x00\x15named\x00SELECT 1\x00\x00\x00"
+    assert match bloodpg.wire.decode_extended_frontend(named) {
+        .Error {
+            error: .Unsupported {
+                tag: 'P',
+                feature: .NamedParseStatement,
+            },
+        } => true
+        _ => false,
+    }
+
+    let typed: [u8; 14] = b"P\x00\x00\x00\x0d\x00x\x00\x00\x01\x00\x00\x00\x17"
+    assert match bloodpg.wire.decode_extended_frontend(typed) {
+        .Error {
+            error: .Unsupported {
+                tag: 'P',
+                feature: .ParseParameterTypes,
+            },
+        } => true
+        _ => false,
+    }
+
+    let truncated_type: [u8; 12] = b"P\x00\x00\x00\x0b\x00\x00\x00\x01\x00\x00\x17"
+    assert match bloodpg.wire.decode_extended_frontend(truncated_type) {
+        .Error {
+            error: .Malformed {
+                tag: 'P',
+                issue: .TruncatedField { expected, remaining },
+                ..,
+            },
+        } => expected == 4 && remaining == 3
+        _ => false,
+    }
+
+    let missing_query: [u8; 9] = b"P\x00\x00\x00\x08\x00abc"
+    assert match bloodpg.wire.decode_extended_frontend(missing_query) {
+        .Error {
+            error: .Malformed { tag: 'P', issue: .MissingCStringTerminator, .. },
+        } => true
+        _ => false,
+    }
+}
+
+test "rejects malformed and unsupported Bind layouts without conflating them" {
+    let named_portal: [u8; 14] = b"B\x00\x00\x00\x0dp\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert match bloodpg.wire.decode_extended_frontend(named_portal) {
+        .Error {
+            error: .Unsupported { feature: .NamedBindPortal, .. },
+        } => true
+        _ => false,
+    }
+
+    let named_statement: [u8; 14] = b"B\x00\x00\x00\x0d\x00s\x00\x00\x00\x00\x00\x00\x00"
+    assert match bloodpg.wire.decode_extended_frontend(named_statement) {
+        .Error {
+            error: .Unsupported { feature: .NamedBindStatement, .. },
+        } => true
+        _ => false,
+    }
+
+    let parameter_format: [u8; 15] = b"B\x00\x00\x00\x0e\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+    assert match bloodpg.wire.decode_extended_frontend(parameter_format) {
+        .Error {
+            error: .Unsupported { feature: .BindParameterFormatCodes, .. },
+        } => true
+        _ => false,
+    }
+
+    let mismatched_format_count: [u8; 17] =
+        b"B\x00\x00\x00\x10\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert match bloodpg.wire.decode_extended_frontend(mismatched_format_count) {
+        .Error {
+            error: .Malformed {
+                issue: .BindParameterFormatCountMismatch { format_count, parameter_count },
+                ..,
+            },
+        } => format_count == 2 && parameter_count == 0
+        _ => false,
+    }
+
+    let matching_format_count: [u8; 25] =
+        b"B\x00\x00\x00\x18\x00\x00\x00\x02\x00\x00\x00\x01\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert match bloodpg.wire.decode_extended_frontend(matching_format_count) {
+        .Error {
+            error: .Unsupported { feature: .BindParameterFormatCodes, .. },
+        } => true
+        _ => false,
+    }
+
+    let universal_format_count: [u8; 23] =
+        b"B\x00\x00\x00\x16\x00\x00\x00\x01\x00\x01\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert match bloodpg.wire.decode_extended_frontend(universal_format_count) {
+        .Error {
+            error: .Unsupported { feature: .BindParameterFormatCodes, .. },
+        } => true
+        _ => false,
+    }
+
+    let parameter_value: [u8; 17] = b"B\x00\x00\x00\x10\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+    assert match bloodpg.wire.decode_extended_frontend(parameter_value) {
+        .Error {
+            error: .Unsupported { feature: .BindParameterValues, .. },
+        } => true
+        _ => false,
+    }
+
+    let result_format: [u8; 15] = b"B\x00\x00\x00\x0e\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00"
+    assert match bloodpg.wire.decode_extended_frontend(result_format) {
+        .Error {
+            error: .Unsupported { feature: .BindResultFormatCodes, .. },
+        } => true
+        _ => false,
+    }
+
+    let invalid_format: [u8; 15] = b"B\x00\x00\x00\x0e\x00\x00\x00\x01\x00\x02\x00\x00\x00\x00"
+    assert match bloodpg.wire.decode_extended_frontend(invalid_format) {
+        .Error {
+            error: .Malformed {
+                issue: .InvalidFormatCode { value },
+                ..,
+            },
+        } => value == 2
+        _ => false,
+    }
+
+    let invalid_parameter_length: [u8; 17] =
+        b"B\x00\x00\x00\x10\x00\x00\x00\x00\x00\x01\xff\xff\xff\xfe\x00\x00"
+    assert match bloodpg.wire.decode_extended_frontend(invalid_parameter_length) {
+        .Error {
+            error: .Malformed {
+                issue: .InvalidParameterLength { declared },
+                ..,
+            },
+        } => declared == -2
+        _ => false,
+    }
+
+    let truncated_value: [u8; 16] =
+        b"B\x00\x00\x00\x0f\x00\x00\x00\x00\x00\x01\x00\x00\x00\x02x"
+    assert match bloodpg.wire.decode_extended_frontend(truncated_value) {
+        .Error {
+            error: .Malformed {
+                issue: .TruncatedParameterValue { declared, remaining },
+                ..,
+            },
+        } => declared == 2 && remaining == 1
+        _ => false,
+    }
+
+    let trailing: [u8; 14] = b"B\x00\x00\x00\x0d\x00\x00\x00\x00\x00\x00\x00\x00x"
+    assert match bloodpg.wire.decode_extended_frontend(trailing) {
+        .Error {
+            error: .Malformed {
+                issue: .UnexpectedTrailingBytes { remaining },
+                ..,
+            },
+        } => remaining == 1
+        _ => false,
+    }
+}
+
+test "classifies Describe, Execute, Sync, and unknown extended frames" {
+    let statement: [u8; 7] = b"D\x00\x00\x00\x06S\x00"
+    assert match bloodpg.wire.decode_extended_frontend(statement) {
+        .Error {
+            error: .Unsupported { feature: .DescribeStatement, .. },
+        } => true
+        _ => false,
+    }
+
+    let named_portal: [u8; 8] = b"D\x00\x00\x00\x07Pq\x00"
+    assert match bloodpg.wire.decode_extended_frontend(named_portal) {
+        .Error {
+            error: .Unsupported { feature: .NamedDescribePortal, .. },
+        } => true
+        _ => false,
+    }
+
+    let bad_target: [u8; 7] = b"D\x00\x00\x00\x06X\x00"
+    assert match bloodpg.wire.decode_extended_frontend(bad_target) {
+        .Error {
+            error: .Malformed { issue: .InvalidDescribeTarget { target: 'X' }, .. },
+        } => true
+        _ => false,
+    }
+
+    let named_execute: [u8; 11] = b"E\x00\x00\x00\x0ap\x00\x00\x00\x00\x00"
+    assert match bloodpg.wire.decode_extended_frontend(named_execute) {
+        .Error {
+            error: .Unsupported { feature: .NamedExecutePortal, .. },
+        } => true
+        _ => false,
+    }
+
+    let limited_execute: [u8; 10] = b"E\x00\x00\x00\x09\x00\x00\x00\x00\x01"
+    assert match bloodpg.wire.decode_extended_frontend(limited_execute) {
+        .Error {
+            error: .Unsupported { feature: .ExecuteRowLimit, .. },
+        } => true
+        _ => false,
+    }
+
+    let missing_portal_end: [u8; 10] = b"E\x00\x00\x00\x09xxxxx"
+    assert match bloodpg.wire.decode_extended_frontend(missing_portal_end) {
+        .Error {
+            error: .Malformed { issue: .MissingCStringTerminator, .. },
+        } => true
+        _ => false,
+    }
+
+    let bad_sync: [u8; 6] = b"S\x00\x00\x00\x05x"
+    assert match bloodpg.wire.decode_extended_frontend(bad_sync) {
+        .Error {
+            error: .Malformed {
+                issue: .UnexpectedTrailingBytes { remaining: 1 },
+                ..,
+            },
+        } => true
+        _ => false,
+    }
+
+    let unknown: [u8; 5] = b"F\x00\x00\x00\x04"
+    assert match bloodpg.wire.decode_extended_frontend(unknown) {
+        .Error { error: .Unsupported { tag: 'F', feature: .Tag } } => true
+        _ => false,
+    }
+}
+
+test "bounds extended frames before body waits and accepts the exact cap" {
+    let short: [u8; 5] = b"P\x00\x00\x00\x03"
+    assert match bloodpg.wire.decode_extended_frontend(short) {
+        .Error { error: .InvalidLength { tag: 'P', declared: 3 } } => true
+        _ => false,
+    }
+
+    let above_limit: [u8; 5] = b"P\x00\x0f\x42\x41"
+    assert match bloodpg.wire.decode_extended_frontend(above_limit) {
+        .Error {
+            error: .InvalidLength { declared, .. },
+        } => declared == bloodpg.wire.MAX_EXTENDED_FRONTEND_MESSAGE_LENGTH + 1
+        _ => false,
+    }
+
+    let max_frame = std.bytes.Bytes.with_capacity(
+        bloodpg.wire.MAX_EXTENDED_FRONTEND_MESSAGE_LENGTH.to_u64() + 1,
+    )
+    max_frame.push_byte('P')
+    max_frame.push_u32_be(bloodpg.wire.MAX_EXTENDED_FRONTEND_MESSAGE_LENGTH)
+    max_frame.push_byte(0)
+    let query_length = bloodpg.wire.MAX_EXTENDED_FRONTEND_MESSAGE_LENGTH.to_u64() - 8
+    for _ in 0..query_length {
+        max_frame.push_byte('x')
+    }
+    max_frame.push_byte(0)
+    max_frame.push_u16_be(0)
+    let max_frame = max_frame.into_vec()
+    assert match bloodpg.wire.decode_extended_frontend(max_frame) {
+        .Message { consumed, message: .Parse { query } } =>
+            consumed == bloodpg.wire.MAX_EXTENDED_FRONTEND_MESSAGE_LENGTH.to_u64() + 1
+                && query.len() == query_length
+        _ => false,
+    }
+}
+
+test "requests exact incremental bytes and preserves concatenated extended frames" {
+    let parse: [u8; 17] = b"P\x00\x00\x00\x10\x00SELECT 1\x00\x00\x00"
+    let bind: [u8; 13] = b"B\x00\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x00"
+    let describe: [u8; 7] = b"D\x00\x00\x00\x06P\x00"
+    let execute: [u8; 10] = b"E\x00\x00\x00\x09\x00\x00\x00\x00\x00"
+    let sync: [u8; 5] = b"S\x00\x00\x00\x04"
+
+    assert every_extended_split_is_incomplete(parse)
+    assert every_extended_split_is_incomplete(bind)
+    assert every_extended_split_is_incomplete(describe)
+    assert every_extended_split_is_incomplete(execute)
+    assert every_extended_split_is_incomplete(sync)
+
+    let joined = std.bytes.Bytes.with_capacity(52)
+    joined.push_bytes(parse)
+    joined.push_bytes(bind)
+    joined.push_bytes(describe)
+    joined.push_bytes(execute)
+    joined.push_bytes(sync)
+    let joined = joined.into_vec()
+    let offset: u64 = 0
+    assert match bloodpg.wire.decode_extended_frontend(joined[offset..]) {
+        .Message { consumed, message: .Parse { query } } =>
+            consumed == parse.len() && bytes_equal(query, b"SELECT 1")
+        _ => false,
+    }
+    offset += parse.len()
+    assert match bloodpg.wire.decode_extended_frontend(joined[offset..]) {
+        .Message { consumed, message: .Bind } => consumed == bind.len()
+        _ => false,
+    }
+    offset += bind.len()
+    assert match bloodpg.wire.decode_extended_frontend(joined[offset..]) {
+        .Message { consumed, message: .DescribePortal } => consumed == describe.len()
+        _ => false,
+    }
+    offset += describe.len()
+    assert match bloodpg.wire.decode_extended_frontend(joined[offset..]) {
+        .Message { consumed, message: .ExecutePortalAll } => consumed == execute.len()
+        _ => false,
+    }
+    offset += execute.len()
+    assert match bloodpg.wire.decode_extended_frontend(joined[offset..]) {
+        .Message { consumed, message: .Sync } => consumed == sync.len()
+        _ => false,
+    }
+}
+
+test "encodes independent ParseComplete and BindComplete vectors" {
+    assert bytes_equal(bloodpg.wire.encode_parse_complete(), b"\x31\x00\x00\x00\x04")
+    assert bytes_equal(bloodpg.wire.encode_bind_complete(), b"\x32\x00\x00\x00\x04")
 }
 
 test "encodes independent int4 text RowDescription vectors" {

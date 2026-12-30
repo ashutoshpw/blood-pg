@@ -6,12 +6,19 @@ pub const MAX_STARTUP_PAYLOAD_LENGTH: u64 = 10_000
 pub const MAX_STARTUP_PACKET_LENGTH: u32 = 10_004
 /// The post-startup message length includes its four-byte length word and is an explicit local cap.
 pub const MAX_FRONTEND_MESSAGE_LENGTH: u32 = 1_000_000
+/// The extended frontend decoder uses the same local cap, independently of the simple decoder.
+pub const MAX_EXTENDED_FRONTEND_MESSAGE_LENGTH: u32 = 1_000_000
 /// Test-only ParameterStatus names use a local 63-byte bound.
 pub const MAX_TEST_PARAMETER_STATUS_NAME_BYTES: u64 = 63
 /// Test-only ParameterStatus values use a local 1 KiB bound.
 pub const MAX_TEST_PARAMETER_STATUS_VALUE_BYTES: u64 = 1_024
 pub const QUERY_MESSAGE_TAG: u8 = 'Q'
 pub const TERMINATE_MESSAGE_TAG: u8 = 'X'
+pub const PARSE_MESSAGE_TAG: u8 = 'P'
+pub const BIND_MESSAGE_TAG: u8 = 'B'
+pub const DESCRIBE_MESSAGE_TAG: u8 = 'D'
+pub const EXECUTE_MESSAGE_TAG: u8 = 'E'
+pub const SYNC_MESSAGE_TAG: u8 = 'S'
 pub const SSL_REQUEST_CODE: u32 = 80_877_103
 pub const PROTOCOL_3_0: u32 = 196_608
 
@@ -72,6 +79,65 @@ pub enum FrontendDecodeResult {
     /// `consumed` is one frame; trailing bytes remain for the caller.
     Message { consumed: u64, message: FrontendMessage }
     Error { error: FrontendDecodeError }
+}
+
+/// Extended protocol messages accepted by the stateless, bounded frontend decoder.
+pub enum ExtendedFrontendMessage {
+    /// An unnamed Parse request with raw query bytes and no declared parameter types.
+    Parse { pub query: Vec<u8> }
+    /// An unnamed Bind with default text formats and no parameter or result format values.
+    Bind
+    /// Describe the unnamed portal.
+    DescribePortal
+    /// Execute the unnamed portal without a row limit.
+    ExecutePortalAll
+    Sync
+}
+
+pub enum ExtendedFrontendUnsupported {
+    Tag
+    NamedParseStatement
+    ParseParameterTypes
+    NamedBindPortal
+    NamedBindStatement
+    BindParameterFormatCodes
+    BindParameterValues
+    BindResultFormatCodes
+    DescribeStatement
+    NamedDescribePortal
+    NamedExecutePortal
+    ExecuteRowLimit
+}
+
+pub enum ExtendedFrontendLayoutIssue {
+    MessageTooShort { minimum: u32, declared: u32 }
+    MissingCStringTerminator
+    TruncatedField { expected: u64, remaining: u64 }
+    TruncatedParameterValue { declared: u32, remaining: u64 }
+    InvalidDescribeTarget { target: u8 }
+    InvalidFormatCode { value: u16 }
+    BindParameterFormatCountMismatch { format_count: u16, parameter_count: u16 }
+    InvalidParameterLength { declared: i32 }
+    UnexpectedTrailingBytes { remaining: u64 }
+}
+
+pub enum ExtendedFrontendDecodeError {
+    InvalidLength { tag: u8, declared: u32 }
+    Malformed {
+        tag: u8,
+        offset: u64,
+        issue: ExtendedFrontendLayoutIssue,
+    }
+    Unsupported { tag: u8, feature: ExtendedFrontendUnsupported }
+    IncompleteInput { received: u64, expected: u64 }
+}
+
+pub enum ExtendedFrontendDecodeResult {
+    /// `minimum` is the total number of bytes needed in the current buffer.
+    NeedMore { minimum: u64 }
+    /// `consumed` is one complete frame; later bytes remain for the caller.
+    Message { consumed: u64, message: ExtendedFrontendMessage }
+    Error { error: ExtendedFrontendDecodeError }
 }
 
 /// PostgreSQL's maximum identifier length in a UTF-8 database, excluding its NUL terminator.
@@ -509,4 +575,398 @@ pub fn finish_frontend(input: [u8]) -> FrontendDecodeResult {
         .Message { consumed, message } => .Message { consumed, message },
         .Error { error } => .Error { error },
     }
+}
+
+fn find_cstring_terminator(input: [u8], start: u64, end: u64) -> Option<u64> {
+    let at = start
+    while at < end {
+        if input[at] == 0 {
+            return .Some(at)
+        }
+        at += 1
+    }
+    .None
+}
+
+fn extended_malformed(
+    tag: u8,
+    offset: u64,
+    move issue: ExtendedFrontendLayoutIssue,
+) -> ExtendedFrontendDecodeResult {
+    .Error {
+        error: .Malformed { tag, offset, issue },
+    }
+}
+
+fn extended_unsupported(
+    tag: u8,
+    move feature: ExtendedFrontendUnsupported,
+) -> ExtendedFrontendDecodeResult {
+    .Error { error: .Unsupported { tag, feature } }
+}
+
+/// Decode one bounded PostgreSQL protocol 3.0 extended frontend message.
+///
+/// Lengths are checked before waiting for a body or copying query bytes. The supported subset is
+/// unnamed Parse with zero parameter type OIDs, empty/default unnamed Bind, unnamed portal
+/// Describe, unlimited unnamed portal Execute, and empty Sync. Known layouts are validated before
+/// unsupported options are reported; unknown tags are rejected after their bounded common frame
+/// is present. This function owns no SQL or session state.
+pub fn decode_extended_frontend(input: [u8]) -> ExtendedFrontendDecodeResult {
+    if input.is_empty() {
+        return .NeedMore { minimum: 1 }
+    }
+    if input.len() < 5 {
+        return .NeedMore { minimum: 5 }
+    }
+
+    let tag = input[0]
+    let declared = read_u32_be(input, 1)
+    if declared < 4 || declared > MAX_EXTENDED_FRONTEND_MESSAGE_LENGTH {
+        return .Error { error: .InvalidLength { tag, declared } }
+    }
+
+    let minimum = match tag {
+        PARSE_MESSAGE_TAG => 8,
+        BIND_MESSAGE_TAG => 12,
+        DESCRIBE_MESSAGE_TAG => 6,
+        EXECUTE_MESSAGE_TAG => 9,
+        SYNC_MESSAGE_TAG => 4,
+        _ => 4,
+    }
+    if declared < minimum {
+        return extended_malformed(
+            tag,
+            1,
+            .MessageTooShort { minimum, declared },
+        )
+    }
+
+    let total = declared.to_u64() + 1
+    if input.len() < total {
+        return .NeedMore { minimum: total }
+    }
+
+    if tag != PARSE_MESSAGE_TAG
+        && tag != BIND_MESSAGE_TAG
+        && tag != DESCRIBE_MESSAGE_TAG
+        && tag != EXECUTE_MESSAGE_TAG
+        && tag != SYNC_MESSAGE_TAG
+    {
+        return extended_unsupported(tag, .Tag)
+    }
+
+    if tag == SYNC_MESSAGE_TAG {
+        if total != 5 {
+            return extended_malformed(
+                tag,
+                5,
+                .UnexpectedTrailingBytes { remaining: total - 5 },
+            )
+        }
+        return .Message { consumed: total, message: .Sync }
+    }
+
+    if tag == PARSE_MESSAGE_TAG {
+        let statement_start: u64 = 5
+        let .Some(statement_end) = find_cstring_terminator(input, statement_start, total) else {
+            return extended_malformed(tag, statement_start, .MissingCStringTerminator)
+        }
+        let query_start = statement_end + 1
+        let .Some(query_end) = find_cstring_terminator(input, query_start, total) else {
+            return extended_malformed(tag, query_start, .MissingCStringTerminator)
+        }
+        let count_at = query_end + 1
+        let remaining = total - count_at
+        if remaining < 2 {
+            return extended_malformed(
+                tag,
+                count_at,
+                .TruncatedField { expected: 2, remaining },
+            )
+        }
+        let type_count = std.bytes.load_u16_be(input, count_at).to_u64()
+        let type_bytes = type_count * 4
+        let types_at = count_at + 2
+        let types_remaining = total - types_at
+        if type_bytes > types_remaining {
+            return extended_malformed(
+                tag,
+                types_at,
+                .TruncatedField {
+                    expected: type_bytes,
+                    remaining: types_remaining,
+                },
+            )
+        }
+        if type_bytes < types_remaining {
+            return extended_malformed(
+                tag,
+                types_at + type_bytes,
+                .UnexpectedTrailingBytes { remaining: types_remaining - type_bytes },
+            )
+        }
+        if statement_end > statement_start {
+            return extended_unsupported(tag, .NamedParseStatement)
+        }
+        if type_count > 0 {
+            return extended_unsupported(tag, .ParseParameterTypes)
+        }
+        return .Message {
+            consumed: total,
+            message: .Parse { query: copy_range(input, query_start, query_end) },
+        }
+    }
+
+    if tag == BIND_MESSAGE_TAG {
+        let portal_start: u64 = 5
+        let .Some(portal_end) = find_cstring_terminator(input, portal_start, total) else {
+            return extended_malformed(tag, portal_start, .MissingCStringTerminator)
+        }
+        let statement_start = portal_end + 1
+        let .Some(statement_end) = find_cstring_terminator(input, statement_start, total) else {
+            return extended_malformed(tag, statement_start, .MissingCStringTerminator)
+        }
+
+        let format_count_at = statement_end + 1
+        let remaining = total - format_count_at
+        if remaining < 2 {
+            return extended_malformed(
+                tag,
+                format_count_at,
+                .TruncatedField { expected: 2, remaining },
+            )
+        }
+        let format_count_value = std.bytes.load_u16_be(input, format_count_at)
+        let format_count = format_count_value.to_u64()
+        let format_bytes = format_count * 2
+        let formats_at = format_count_at + 2
+        let formats_remaining = total - formats_at
+        if format_bytes > formats_remaining {
+            return extended_malformed(
+                tag,
+                formats_at,
+                .TruncatedField {
+                    expected: format_bytes,
+                    remaining: formats_remaining,
+                },
+            )
+        }
+        let format_index = 0
+        while format_index < format_count {
+            let value = std.bytes.load_u16_be(input, formats_at + format_index * 2)
+            if value > 1 {
+                return extended_malformed(
+                    tag,
+                    formats_at + format_index * 2,
+                    .InvalidFormatCode { value },
+                )
+            }
+            format_index += 1
+        }
+
+        let parameter_count_at = formats_at + format_bytes
+        let parameter_count_remaining = total - parameter_count_at
+        if parameter_count_remaining < 2 {
+            return extended_malformed(
+                tag,
+                parameter_count_at,
+                .TruncatedField { expected: 2, remaining: parameter_count_remaining },
+            )
+        }
+        let parameter_count_value = std.bytes.load_u16_be(input, parameter_count_at)
+        let parameter_count = parameter_count_value.to_u64()
+        let parameter_at = parameter_count_at + 2
+        let parameter_index = 0
+        while parameter_index < parameter_count {
+            let parameter_header_remaining = total - parameter_at
+            if parameter_header_remaining < 4 {
+                return extended_malformed(
+                    tag,
+                    parameter_at,
+                    .TruncatedField { expected: 4, remaining: parameter_header_remaining },
+                )
+            }
+            let parameter_length = std.bytes.load_i32_be(input, parameter_at)
+            parameter_at += 4
+            if parameter_length < -1 {
+                return extended_malformed(
+                    tag,
+                    parameter_at - 4,
+                    .InvalidParameterLength { declared: parameter_length },
+                )
+            }
+            if parameter_length >= 0 {
+                let value_length = parameter_length.to_u32().to_u64()
+                let value_remaining = total - parameter_at
+                if value_length > value_remaining {
+                    return extended_malformed(
+                        tag,
+                        parameter_at,
+                        .TruncatedParameterValue {
+                            declared: parameter_length.to_u32(),
+                            remaining: value_remaining,
+                        },
+                    )
+                }
+                parameter_at += value_length
+            }
+            parameter_index += 1
+        }
+
+        let result_count_remaining = total - parameter_at
+        if result_count_remaining < 2 {
+            return extended_malformed(
+                tag,
+                parameter_at,
+                .TruncatedField { expected: 2, remaining: result_count_remaining },
+            )
+        }
+        let result_count = std.bytes.load_u16_be(input, parameter_at).to_u64()
+        let result_formats_at = parameter_at + 2
+        let result_format_bytes = result_count * 2
+        let result_formats_remaining = total - result_formats_at
+        if result_format_bytes > result_formats_remaining {
+            return extended_malformed(
+                tag,
+                result_formats_at,
+                .TruncatedField {
+                    expected: result_format_bytes,
+                    remaining: result_formats_remaining,
+                },
+            )
+        }
+        let result_format_index = 0
+        while result_format_index < result_count {
+            let value = std.bytes.load_u16_be(input, result_formats_at + result_format_index * 2)
+            if value > 1 {
+                return extended_malformed(
+                    tag,
+                    result_formats_at + result_format_index * 2,
+                    .InvalidFormatCode { value },
+                )
+            }
+            result_format_index += 1
+        }
+        if result_format_bytes < result_formats_remaining {
+            return extended_malformed(
+                tag,
+                result_formats_at + result_format_bytes,
+                .UnexpectedTrailingBytes {
+                    remaining: result_formats_remaining - result_format_bytes,
+                },
+            )
+        }
+
+        if format_count > 1 && format_count != parameter_count {
+            return extended_malformed(
+                tag,
+                format_count_at,
+                .BindParameterFormatCountMismatch {
+                    format_count: format_count_value,
+                    parameter_count: parameter_count_value,
+                },
+            )
+        }
+        if portal_end > portal_start {
+            return extended_unsupported(tag, .NamedBindPortal)
+        }
+        if statement_end > statement_start {
+            return extended_unsupported(tag, .NamedBindStatement)
+        }
+        if format_count > 0 {
+            return extended_unsupported(tag, .BindParameterFormatCodes)
+        }
+        if parameter_count > 0 {
+            return extended_unsupported(tag, .BindParameterValues)
+        }
+        if result_count > 0 {
+            return extended_unsupported(tag, .BindResultFormatCodes)
+        }
+        return .Message { consumed: total, message: .Bind }
+    }
+
+    if tag == DESCRIBE_MESSAGE_TAG {
+        let target = input[5]
+        if target != 'P' && target != 'S' {
+            return extended_malformed(
+                tag,
+                5,
+                .InvalidDescribeTarget { target },
+            )
+        }
+        let name_start: u64 = 6
+        let .Some(name_end) = find_cstring_terminator(input, name_start, total) else {
+            return extended_malformed(tag, name_start, .MissingCStringTerminator)
+        }
+        if name_end + 1 < total {
+            return extended_malformed(
+                tag,
+                name_end + 1,
+                .UnexpectedTrailingBytes { remaining: total - (name_end + 1) },
+            )
+        }
+        if target == 'S' {
+            return extended_unsupported(tag, .DescribeStatement)
+        }
+        if name_end > name_start {
+            return extended_unsupported(tag, .NamedDescribePortal)
+        }
+        return .Message { consumed: total, message: .DescribePortal }
+    }
+
+    let portal_start: u64 = 5
+    let .Some(portal_end) = find_cstring_terminator(input, portal_start, total) else {
+        return extended_malformed(tag, portal_start, .MissingCStringTerminator)
+    }
+    let rows_at = portal_end + 1
+    let rows_remaining = total - rows_at
+    if rows_remaining < 4 {
+        return extended_malformed(
+            tag,
+            rows_at,
+            .TruncatedField { expected: 4, remaining: rows_remaining },
+        )
+    }
+    if rows_remaining > 4 {
+        return extended_malformed(
+            tag,
+            rows_at + 4,
+            .UnexpectedTrailingBytes { remaining: rows_remaining - 4 },
+        )
+    }
+    let max_rows = read_u32_be(input, rows_at)
+    if portal_end > portal_start {
+        return extended_unsupported(tag, .NamedExecutePortal)
+    }
+    if max_rows > 0 {
+        return extended_unsupported(tag, .ExecuteRowLimit)
+    }
+    .Message { consumed: total, message: .ExecutePortalAll }
+}
+
+/// Turn incomplete extended frontend input into an EOF error after transport closure.
+pub fn finish_extended_frontend(input: [u8]) -> ExtendedFrontendDecodeResult {
+    match decode_extended_frontend(input) {
+        .NeedMore { minimum } => .Error {
+            error: .IncompleteInput {
+                received: input.len(),
+                expected: minimum,
+            },
+        },
+        .Message { consumed, message } => .Message { consumed, message },
+        .Error { error } => .Error { error },
+    }
+}
+
+/// Encode the empty PostgreSQL ParseComplete backend frame.
+pub fn encode_parse_complete() -> Vec<u8> {
+    let frame = new_backend_frame('1', 6)
+    finish_backend_frame(mut frame)
+}
+
+/// Encode the empty PostgreSQL BindComplete backend frame.
+pub fn encode_bind_complete() -> Vec<u8> {
+    let frame = new_backend_frame('2', 6)
+    finish_backend_frame(mut frame)
 }
