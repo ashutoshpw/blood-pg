@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Build and run the bounded Blood protocol 3.0 client against private PostgreSQL 18.6."""
+"""Check both local peer modes and run the bounded PostgreSQL 18.6 client smoke."""
 
 from __future__ import annotations
 
 import os
 import re
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -19,7 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 class CheckError(Exception):
-    """An actionable failure in the isolated live smoke harness."""
+    """An actionable failure in the isolated offline or live smoke harness."""
 
 
 def fail(message: str) -> None:
@@ -71,13 +73,311 @@ def require_postgres_version(label: str, output: str) -> None:
         fail(f"{label} version guard rejected {actual or output!r}; required PostgreSQL {EXPECTED_POSTGRES}")
 
 
+def receive_exact(connection: socket.socket, length: int) -> bytes:
+    received = bytearray()
+    while len(received) < length:
+        chunk = connection.recv(length - len(received))
+        if not chunk:
+            fail(f"peer closed after {len(received)} of {length} expected bytes")
+        received.extend(chunk)
+    return bytes(received)
+
+
+def backend_frame(tag: bytes, payload: bytes) -> bytes:
+    if len(tag) != 1:
+        fail("backend frame tag must be one byte")
+    return tag + struct.pack(">I", len(payload) + 4) + payload
+
+
+def parameter_status(name: str, value: str) -> bytes:
+    return backend_frame(b"S", name.encode("utf-8") + b"\x00" + value.encode("utf-8") + b"\x00")
+
+
+def startup_response(
+    *,
+    authentication: int = 0,
+    server_version: str = "18.6",
+    server_encoding: str | None = "UTF8",
+    client_encoding: str | None = "UTF8",
+    backend_key: bool = False,
+    ready_status: bytes = b"I",
+) -> bytes:
+    frames = [backend_frame(b"R", struct.pack(">I", authentication))]
+    if authentication != 0:
+        return b"".join(frames)
+
+    statuses = [
+        ("server_version", server_version),
+        ("server_encoding", server_encoding),
+        ("client_encoding", client_encoding),
+        ("DateStyle", "ISO, MDY"),
+        ("TimeZone", "UTC"),
+        ("application_name", "bloodpg-client-smoke"),
+    ]
+    for name, value in statuses:
+        if value is not None:
+            frames.append(parameter_status(name, value))
+    if backend_key:
+        frames.append(backend_frame(b"K", b"\x00" * 8))
+    frames.append(backend_frame(b"Z", ready_status))
+    return b"".join(frames)
+
+
+def expected_startup_parameters(mode: str) -> bytes:
+    if mode == "reference":
+        pairs = [
+            ("user", "blood_client_smoke"),
+            ("database", "postgres"),
+            ("client_encoding", "UTF8"),
+            ("application_name", "bloodpg-client-smoke"),
+        ]
+    else:
+        pairs = [
+            ("user", "synthetic-user"),
+            ("database", "postgres"),
+            ("client_encoding", "UTF8"),
+            ("options", "-c TimeZone=UTC -c DateStyle=ISO,MDY"),
+            ("application_name", "bloodpg-client-smoke"),
+        ]
+    return b"".join(
+        key.encode("utf-8") + b"\x00" + value.encode("utf-8") + b"\x00"
+        for key, value in pairs
+    ) + b"\x00"
+
+
+def read_and_check_startup(connection: socket.socket, mode: str) -> None:
+    header = receive_exact(connection, 4)
+    length = struct.unpack(">I", header)[0]
+    if length < 8 or length > 4_096:
+        fail(f"{mode} client sent invalid StartupMessage length {length}")
+    packet = header + receive_exact(connection, length - 4)
+    if packet[4:8] != struct.pack(">I", 196_608):
+        fail(f"{mode} client did not request PostgreSQL protocol 3.0")
+    actual_parameters = packet[8:]
+    expected_parameters = expected_startup_parameters(mode)
+    if actual_parameters != expected_parameters:
+        fail(
+            f"{mode} StartupMessage parameters differ from the selected contract: "
+            f"expected {expected_parameters!r}, got {actual_parameters!r}"
+        )
+
+
+def read_frontend_frame(connection: socket.socket) -> bytes:
+    tag = receive_exact(connection, 1)
+    length_bytes = receive_exact(connection, 4)
+    length = struct.unpack(">I", length_bytes)[0]
+    if length < 4 or length > 1_024:
+        fail(f"client sent invalid frontend frame length {length}")
+    return tag + length_bytes + receive_exact(connection, length - 4)
+
+
+QUERY_RESPONSE = b"".join(
+    (
+        backend_frame(
+            b"T",
+            b"\x00\x01?column?\x00" + b"\x00" * 6 + b"\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00",
+        ),
+        backend_frame(b"D", b"\x00\x01\x00\x00\x00\x02" + b"42"),
+        backend_frame(b"C", b"SELECT 1\x00"),
+        backend_frame(b"Z", b"I"),
+    )
+)
+QUERY_42 = b"Q" + struct.pack(">I", 14) + b"SELECT 42\x00"
+TERMINATE = b"X\x00\x00\x00\x04"
+
+
+def run_fake_peer_case(
+    binary: Path,
+    environment: dict[str, str],
+    root: Path,
+    *,
+    name: str,
+    mode: str,
+    response: bytes,
+    succeeds: bool,
+    expected_error: str | None = None,
+) -> None:
+    socket_path = root / f"{name}.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    process: subprocess.Popen[str] | None = None
+    connection: socket.socket | None = None
+    try:
+        listener.bind(str(socket_path))
+        listener.listen(1)
+        listener.settimeout(5)
+        command = [str(binary)]
+        if mode == "synthetic":
+            command.append("--synthetic-peer")
+        command.append(str(socket_path))
+        process = subprocess.Popen(
+            command,
+            cwd=REPO_ROOT,
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        connection, _ = listener.accept()
+        connection.settimeout(5)
+        read_and_check_startup(connection, mode)
+        connection.sendall(response)
+
+        if succeeds:
+            if read_frontend_frame(connection) != QUERY_42:
+                fail(f"{name}: client did not send the exact SELECT 42 Query")
+            connection.sendall(QUERY_RESPONSE)
+            if read_frontend_frame(connection) != TERMINATE:
+                fail(f"{name}: client did not send the exact Terminate message")
+            connection.close()
+            connection = None
+        else:
+            try:
+                first_byte = connection.recv(1)
+            except ConnectionResetError:
+                first_byte = b""
+            if first_byte:
+                fail(f"{name}: client sent a query after a rejected startup transcript")
+            connection.close()
+            connection = None
+
+        try:
+            stdout, stderr = process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            fail(f"{name}: Blood client did not finish within ten seconds")
+        output = stdout + stderr
+        if succeeds:
+            if process.returncode != 0:
+                fail(f"{name}: Blood client failed ({process.returncode}):\n{output}")
+            if "SELECT 42" not in stdout or "Terminate" not in stdout:
+                fail(f"{name}: Blood client did not report query and termination completion: {output}")
+        else:
+            if process.returncode == 0:
+                fail(f"{name}: Blood client accepted a rejected startup transcript")
+            if expected_error and expected_error not in output:
+                fail(f"{name}: expected error {expected_error!r}, got:\n{output}")
+    except (OSError, socket.timeout) as error:
+        process_output = ""
+        if process is not None:
+            try:
+                stdout, stderr = process.communicate(timeout=1)
+                process_output = (stdout + stderr).strip()
+            except subprocess.TimeoutExpired:
+                process_output = "Blood client was still running after the peer error"
+        fail(f"{name}: offline peer exchange failed: {error}\n{process_output}")
+    finally:
+        if connection is not None:
+            connection.close()
+        listener.close()
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=2)
+
+
+def offline_regressions(binary: Path, environment: dict[str, str], root: Path) -> int:
+    cases = [
+        (
+            "reference_accepts_backend_key",
+            "reference",
+            startup_response(server_encoding=None, client_encoding=None, backend_key=True),
+            True,
+            None,
+        ),
+        (
+            "reference_requires_backend_key",
+            "reference",
+            startup_response(server_encoding=None, client_encoding=None),
+            False,
+            "startup did not finish authenticated, version-checked, and idle",
+        ),
+        (
+            "synthetic_accepts_contract_without_backend_key",
+            "synthetic",
+            startup_response(backend_key=False),
+            True,
+            None,
+        ),
+        (
+            "synthetic_rejects_backend_key",
+            "synthetic",
+            startup_response(backend_key=True),
+            False,
+            "synthetic peer sent forbidden BackendKeyData",
+        ),
+        (
+            "synthetic_requires_server_encoding",
+            "synthetic",
+            startup_response(server_encoding=None),
+            False,
+            "startup did not finish authenticated, version-checked, and idle",
+        ),
+        (
+            "synthetic_requires_client_encoding",
+            "synthetic",
+            startup_response(client_encoding=None),
+            False,
+            "startup did not finish authenticated, version-checked, and idle",
+        ),
+        (
+            "synthetic_requires_utf8_server_encoding",
+            "synthetic",
+            startup_response(server_encoding="LATIN1"),
+            False,
+            "synthetic peer did not report server_encoding=UTF8",
+        ),
+        (
+            "synthetic_requires_utf8_client_encoding",
+            "synthetic",
+            startup_response(client_encoding="LATIN1"),
+            False,
+            "synthetic peer did not report client_encoding=UTF8",
+        ),
+        (
+            "synthetic_requires_server_version_18_6",
+            "synthetic",
+            startup_response(server_version="18.5"),
+            False,
+            "server reported an unexpected PostgreSQL version",
+        ),
+        (
+            "synthetic_requires_authentication_ok",
+            "synthetic",
+            startup_response(authentication=3),
+            False,
+            "expected exactly one AuthenticationOk response",
+        ),
+        (
+            "synthetic_requires_idle_startup",
+            "synthetic",
+            startup_response(ready_status=b"T"),
+            False,
+            "startup did not finish authenticated, version-checked, and idle",
+        ),
+    ]
+    for name, mode, response, succeeds, expected_error in cases:
+        run_fake_peer_case(
+            binary,
+            environment,
+            root,
+            name=name,
+            mode=mode,
+            response=response,
+            succeeds=succeeds,
+            expected_error=expected_error,
+        )
+    return len(cases)
+
+
 def main() -> int:
-    configured_pg_bin = os.environ.get("PG_BIN")
-    if not configured_pg_bin:
-        fail("set PG_BIN to an unmodified PostgreSQL 18.6 bin directory")
-    pg_bin = Path(configured_pg_bin).expanduser().resolve()
-    if not pg_bin.is_dir():
-        fail(f"PG_BIN is not a directory: {pg_bin}")
+    arguments = sys.argv[1:]
+    if arguments not in ([], ["--offline"]):
+        fail("usage: tests/blood_client/check [--offline]")
+    offline_only = arguments == ["--offline"]
 
     configured_blood = os.environ.get("BLOOD", str(Path.home() / ".blood" / "blood"))
     blood = Path(configured_blood).expanduser().resolve()
@@ -88,17 +388,23 @@ def main() -> int:
     if actual_blood != EXPECTED_BLOOD:
         fail(f"Blood compiler pin mismatch: expected {EXPECTED_BLOOD!r}, got {actual_blood!r}")
 
-    tool_paths = {name: pg_bin / name for name in ("postgres", "initdb", "pg_ctl")}
-    for name, path in tool_paths.items():
-        require_executable(path, name)
-        require_postgres_version(name, run_tool([str(path), "--version"], environment))
+    pg_bin: Path | None = None
+    if not offline_only:
+        configured_pg_bin = os.environ.get("PG_BIN")
+        if not configured_pg_bin:
+            fail("set PG_BIN to an unmodified PostgreSQL 18.6 bin directory")
+        pg_bin = Path(configured_pg_bin).expanduser().resolve()
+        if not pg_bin.is_dir():
+            fail(f"PG_BIN is not a directory: {pg_bin}")
+
+        tool_paths = {name: pg_bin / name for name in ("postgres", "initdb", "pg_ctl")}
+        for name, path in tool_paths.items():
+            require_executable(path, name)
+            require_postgres_version(name, run_tool([str(path), "--version"], environment))
 
     with tempfile.TemporaryDirectory(prefix="bloodpg-client-", dir="/tmp") as temporary:
         root = Path(temporary)
         root.chmod(0o700)
-        data = root / "data"
-        sockets = root / "socket"
-        sockets.mkdir(mode=0o700)
         binary = root / "blood-client-smoke"
 
         run_tool(
@@ -107,6 +413,17 @@ def main() -> int:
             timeout=180,
         )
 
+        offline_count = offline_regressions(binary, environment, root)
+        if offline_only:
+            print(
+                f"blood client offline regressions passed: cases={offline_count}, "
+                "reference and synthetic modes, private Unix sockets"
+            )
+            return 0
+
+        data = root / "data"
+        sockets = root / "socket"
+        sockets.mkdir(mode=0o700)
         run_tool(
             [
                 str(tool_paths["initdb"]),
@@ -195,7 +512,8 @@ def main() -> int:
                 )
 
     print(
-        "blood client live smoke passed: Blood 0.0.26, PostgreSQL 18.6, "
+        f"blood client offline regressions passed: cases={offline_count}, reference and synthetic modes; "
+        "live smoke passed: Blood 0.0.26, PostgreSQL 18.6, "
         "private Unix socket, UTF8, AuthenticationOk, SELECT 42 int4, idle, Terminate, cluster removed"
     )
     return 0
