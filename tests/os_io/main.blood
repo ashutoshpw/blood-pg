@@ -1,0 +1,173 @@
+namespace os_io_probe
+
+@derive(Show)
+enum ProbeFailure {
+    Usage
+    CreateNewDidNotReject
+    CreateNewUnexpectedError { kind: std.sys.IoKind }
+    NoFollowDidNotReject
+    NoFollowUnexpectedError { kind: std.sys.IoKind }
+    TailWriteCount
+    HeadWriteCount
+    FullReadCount
+    FullReadBytes
+    ShortReadCount
+    ShortReadBytes
+    EofCount
+    EofBufferChanged
+    ExactShortReadAccepted
+    ExactShortReadWrongError { kind: std.sys.IoKind }
+    ExactEofAccepted
+    ExactEofWrongError { kind: std.sys.IoKind }
+    ReopenBytes
+}
+
+const EXPECTED: [u8; 6] = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60]
+
+fn fail_probe(message: str, reason: ProbeFailure) -> () needs { std.sys.Stdio } fails { ProbeFailure } {
+    std.sys.Stdio.eprintln(message)
+    fail reason
+}
+
+fn write_and_sync(path: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ProbeFailure } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close(move fd)?
+
+    let tail = std.sys.Fs.write_at(fd, 3, b"\x40\x50\x60")?
+    if tail != 3 {
+        fail_probe("tail positional write returned a short count", .TailWriteCount)?
+    }
+    let head = std.sys.Fs.write_at(fd, 0, b"\x10\x20\x30")?
+    if head != 3 {
+        fail_probe("head positional write returned a short count", .HeadWriteCount)?
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+fn require_create_new_collision(path: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ProbeFailure } {
+    let result = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)? }
+    match result {
+        .Err(error) => {
+            if error.kind != .Exists {
+                fail_probe("create-new collision returned ${error.kind}", .CreateNewUnexpectedError { kind: error.kind })?
+            }
+        },
+        .Ok(fd) => {
+            std.sys.Fs.close(move fd)?
+            fail_probe("create-new opened the existing payload", .CreateNewDidNotReject)?
+        },
+    }
+}
+
+fn require_nofollow_rejection(path: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ProbeFailure } {
+    let result = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadNonBlockNoFollow, 0)? }
+    match result {
+        .Err(error) => {
+            let is_symlink_loop = match error.kind {
+                .Other { code } => code == std.os.ELOOP
+                _ => false,
+            }
+            if !is_symlink_loop {
+                fail_probe("no-follow open returned ${error.kind}", .NoFollowUnexpectedError { kind: error.kind })?
+            }
+        },
+        .Ok(fd) => {
+            std.sys.Fs.close(move fd)?
+            fail_probe("no-follow open followed the payload symlink", .NoFollowDidNotReject)?
+        },
+    }
+}
+
+fn require_short_and_eof(fd: std.os.Fd) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ProbeFailure } {
+    let full = std.bytes.Bytes.with_capacity(EXPECTED.len())
+    let full_count = std.sys.Fs.read_at(fd, 0, EXPECTED.len(), mut full)?
+    if full_count != EXPECTED.len() || full.len() != EXPECTED.len() {
+        fail_probe("full positional read returned a short count", .FullReadCount)?
+    }
+    if std.bytes.cmp(full.view_of(), EXPECTED) != .Equal {
+        fail_probe("full positional read returned different bytes", .FullReadBytes)?
+    }
+
+    let tail = std.bytes.Bytes.with_capacity(4)
+    let short_count = std.sys.Fs.read_at(fd, 4, 4, mut tail)?
+    if short_count != 2 || tail.len() != short_count {
+        fail_probe("short positional read did not return two bytes before EOF", .ShortReadCount)?
+    }
+    if std.bytes.cmp(tail.view_of(), b"\x50\x60") != .Equal {
+        fail_probe("short positional read returned different bytes", .ShortReadBytes)?
+    }
+
+    let eof = std.bytes.Bytes.with_capacity(1)
+    eof.push_byte(0xaa)
+    let eof_count = std.sys.Fs.read_at(fd, EXPECTED.len(), 1, mut eof)?
+    if eof_count != 0 {
+        fail_probe("positional read at EOF returned a nonzero count", .EofCount)?
+    }
+    if eof.len() != 1 || eof.view_of()[0] != 0xaa {
+        fail_probe("positional read at EOF changed its output buffer", .EofBufferChanged)?
+    }
+
+    let exact_short = try { std.sys.Fs.read_exact_at(fd, 4, 4)? }
+    match exact_short {
+        .Err(error) => {
+            if error.kind != .UnexpectedEof {
+                fail_probe("exact short read returned ${error.kind}", .ExactShortReadWrongError { kind: error.kind })?
+            }
+        },
+        .Ok(_) => fail_probe("exact positional read accepted a request past EOF", .ExactShortReadAccepted)?,
+    }
+
+    let exact_eof = try { std.sys.Fs.read_exact_at(fd, EXPECTED.len(), 1)? }
+    match exact_eof {
+        .Err(error) => {
+            if error.kind != .UnexpectedEof {
+                fail_probe("exact EOF read returned ${error.kind}", .ExactEofWrongError { kind: error.kind })?
+            }
+        },
+        .Ok(_) => fail_probe("exact positional read accepted a request at EOF", .ExactEofAccepted)?,
+    }
+}
+
+fn require_reopen_bytes(path: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ProbeFailure } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadNonBlockNoFollow, 0)?
+    defer std.sys.Fs.close(move fd)?
+
+    require_short_and_eof(fd)?
+    let exact = std.sys.Fs.read_exact_at(fd, 0, EXPECTED.len())?
+    if std.bytes.cmp(exact, EXPECTED) != .Equal {
+        fail_probe("reopened payload bytes differ from the expected image", .ReopenBytes)?
+    }
+}
+
+fn sync_directory(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))?
+}
+
+pub fn main() fails { std.sys.IoError, ProbeFailure } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            fail_probe("probe requires one private temporary root path", .Usage)?
+        }
+
+        let root = args[0]
+        let parent = std.path.join(root, "parent")
+        let experiment = std.path.join(parent, "experiment")
+        let file = std.path.join(experiment, "payload.bin")
+        let link = std.path.join(experiment, "payload-link")
+
+        std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(parent), 0o700)?
+        sync_directory(root)?
+        std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(experiment), 0o700)?
+        sync_directory(parent)?
+
+        write_and_sync(file)?
+        require_create_new_collision(file)?
+        std.sys.Fs.symlink(file, link)?
+        require_nofollow_rejection(link)?
+
+        sync_directory(experiment)?
+        require_reopen_bytes(file)?
+        std.sys.Stdio.write_out("Blood OS I/O runtime preflight passed\n")?
+    }
+}
