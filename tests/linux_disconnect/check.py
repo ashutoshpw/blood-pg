@@ -104,6 +104,16 @@ def require_same_metadata(label: str, actual: Any, expected: Any) -> None:
         raise AssertionError(f"{label}: WAL bytes changed")
 
 
+def require_wal_extension(label: str, actual: bytes, previous: bytes) -> None:
+    if len(actual) <= len(previous):
+        raise AssertionError(
+            f"{label}: WAL did not grow (observed {len(actual)} bytes, "
+            f"previously {len(previous)} bytes)"
+        )
+    if not actual.startswith(previous):
+        raise AssertionError(f"{label}: WAL did not preserve the certified prefix")
+
+
 def drain_after_write_eof(
     scenario: Any, session: Any, request: bytes, *, label: str
 ) -> bytes:
@@ -111,13 +121,13 @@ def drain_after_write_eof(
     if request:
         session.request_bytes.extend(request)
         session.peer.sendall(request)
+    session.peer.shutdown(socket.SHUT_WR)
     scenario.event(
         "client_write_eof_sent",
         session=session.label,
         request_bytes=len(request),
         commit_ack_observed_before_eof=False,
     )
-    session.peer.shutdown(socket.SHUT_WR)
 
     raw = bytearray()
     deadline = time.monotonic() + SOCKET_TIMEOUT_SECONDS
@@ -134,19 +144,62 @@ def drain_after_write_eof(
         raw.extend(part)
         session.response_bytes.extend(part)
 
-    stdout, stderr = session.child.communicate(timeout=CHILD_TIMEOUT_SECONDS)
-    session.stdout = stdout
-    session.stderr = stderr
-    session.returncode = session.child.returncode
     session.peer.close()
     session.closed = True
     scenario.event(
         "socket_drained_to_eof",
         session=session.label,
         response_bytes=len(raw),
-        child_returncode=session.returncode,
+        child_reaped=False,
     )
     return bytes(raw)
+
+
+def collect_child_outcome(session: Any) -> None:
+    stdout, stderr = session.child.communicate(timeout=CHILD_TIMEOUT_SECONDS)
+    session.stdout = stdout
+    session.stderr = stderr
+    session.returncode = session.child.returncode
+
+
+def observe_commit_ack_before_child_reap(
+    scenario: Any, session: Any, raw: bytes, *, label: str
+) -> list[BackendFrame]:
+    frames = parse_backend_stream(raw)
+    record_complete_commit_ack(scenario, session.label, frames)
+    collect_child_outcome(session)
+    require_protocol_eof_exit(
+        session.returncode,
+        session.stdout or b"",
+        session.stderr or b"",
+        label,
+    )
+    return frames
+
+
+def record_complete_commit_ack(
+    scenario: Any, session_label: str, frames: list[BackendFrame]
+) -> None:
+    expected = socket_helpers.command_response(b"COMMIT", b"I")
+    socket_helpers.expect_frames("complete COMMIT reply drained after write EOF", frames, expected)
+    frame_records = [interrupt_helpers.frame_json(frame) for frame in frames]
+    scenario.acknowledgments.append(
+        {
+            "session": session_label,
+            "sql": "COMMIT",
+            "frames": frame_records,
+            "observed_before_write_eof": False,
+            "observed_while_draining_to_socket_eof": True,
+            "state_at_write_eof": "in-flight-until-complete-reply-was-read",
+        }
+    )
+    scenario.event(
+        "commit_ack_observed_during_eof_drain",
+        session=session_label,
+        frames=frame_records,
+        observed_before_write_eof=False,
+        observed_after_write_eof=True,
+    )
 
 
 def run_select_reopen(
@@ -174,10 +227,7 @@ def run_select_reopen(
         return actual
     finally:
         if not session.closed:
-            try:
-                session.peer.close()
-            except OSError:
-                pass
+            session.peer.close()
             session.closed = True
 
 
@@ -205,6 +255,7 @@ def run_staged_eof(scenario: Any, certified: Any) -> None:
 
     raw = drain_after_write_eof(scenario, session, b"", label="staged update EOF")
     require_empty_eof_response(raw, "staged update EOF")
+    collect_child_outcome(session)
     require_protocol_eof_exit(
         session.returncode, session.stdout or b"", session.stderr or b"", "staged update EOF"
     )
@@ -244,6 +295,7 @@ def run_truncated_commit_eof(scenario: Any, certified: Any) -> None:
         scenario, session, truncated_query, label="one-byte-short COMMIT EOF"
     )
     require_empty_eof_response(raw, "one-byte-short COMMIT EOF")
+    collect_child_outcome(session)
     require_protocol_eof_exit(
         session.returncode,
         session.stdout or b"",
@@ -284,38 +336,16 @@ def run_complete_commit_eof(scenario: Any, certified: Any) -> Any:
     raw = drain_after_write_eof(
         scenario, session, commit_query, label="complete COMMIT followed by write EOF"
     )
-    frames = parse_backend_stream(raw)
-    expected = socket_helpers.command_response(b"COMMIT", b"I")
-    socket_helpers.expect_frames("complete COMMIT reply drained after write EOF", frames, expected)
-    require_protocol_eof_exit(
-        session.returncode,
-        session.stdout or b"",
-        session.stderr or b"",
-        "complete COMMIT followed by write EOF",
+    frames = observe_commit_ack_before_child_reap(
+        scenario,
+        session,
+        raw,
+        label="complete COMMIT followed by write EOF",
     )
-    scenario.acknowledgments.append(
-        {
-            "session": session.label,
-            "sql": "COMMIT",
-            "frames": [interrupt_helpers.frame_json(frame) for frame in frames],
-            "observed_before_write_eof": False,
-            "observed_while_draining_to_socket_eof": True,
-            "state_at_write_eof": "in-flight-until-complete-reply-was-read",
-        }
-    )
-    scenario.event(
-        "commit_ack_observed_during_eof_drain",
-        session=session.label,
-        frames=[interrupt_helpers.frame_json(frame) for frame in frames],
-        observed_before_write_eof=False,
-        observed_after_write_eof=True,
-    )
-
     committed = scenario.record_layout("after-complete-commit-eof")
     if committed.control == certified.control:
         raise AssertionError("complete COMMIT reply arrived without changing certified control")
-    if committed.wal == certified.wal:
-        raise AssertionError("complete COMMIT reply arrived without appending certified WAL")
+    require_wal_extension("complete COMMIT", committed.wal, certified.wal)
     first = run_select_reopen(
         scenario,
         "reopen-after-complete-commit-1",

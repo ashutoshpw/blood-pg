@@ -54,7 +54,12 @@ checks that every drained byte belongs to a complete frame.
    `CommandComplete("COMMIT")` followed by `ReadyForQuery(I)`. The process then
    exits with the expected protocol EOF error. Two separate SQL processes both
    read `77`; their complete 65,536-byte data images, control files, and WAL
-   files must match byte-for-byte.
+   files must match byte-for-byte. The acknowledgment enters the ledger before
+   the controller waits for or validates the child outcome. An unexpected child
+   status remains fatal, and failure artifacts retain the already observed ack.
+
+After the complete COMMIT, the WAL must strictly grow while preserving the
+entire previously certified WAL prefix. A longer replacement WAL does not pass.
 
 The CLI reports the typed Blood error module, not its variant. The test expects
 exactly `blood failure: int4_probe.linux_socket.Error` for this path. In the
@@ -101,7 +106,7 @@ Environment: Linux 5.15.0-198-generic x86-64, pinned Blood 0.0.26
 | Check | Result |
 |---|---|
 | Private offline build of `int4_probe.linux_socket.main` | Built the original entry from this checkout. |
-| `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/linux_disconnect -p 'test_*.py' -v` | 11 tests passed, including frame truncation, error classification, and full-image drift controls. |
+| `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/linux_disconnect -p 'test_*.py' -v` | 13 tests passed, including frame truncation, error classification, retained-ack ordering, WAL-prefix, and full-image drift controls. |
 | `PYTHONDONTWRITEBYTECODE=1 python3 tests/linux_disconnect/check.py "$build_dir/probe"` | Passed all three half-close schedules, exact child outcomes, stable full data images, and 8 negative controls. |
 | `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check` | Passed the uncached shared suite, including 222 Blood tests and offline Linux, transaction, oracle, and benchmark checks. `PG_BIN` was unset, so live PostgreSQL checks were not run. |
 
