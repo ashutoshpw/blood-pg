@@ -79,6 +79,29 @@ pub struct RecoveryState {
     pub plan: storage.redo_plan.Plan,
 }
 
+/// Metadata identifying the candidate that passed publication validation.
+/// This is descriptive only; it does not mean the candidate is durable or
+/// eligible for a response.
+@derive(Copy, Eq)
+pub struct ReceiptMetadata {
+    pub transaction_id: u64,
+    pub terminal_lsn: u64,
+    pub wal_end: u64,
+}
+
+/// Pure pre-write result for one exact candidate transaction.
+///
+/// The caller may write the transaction at `append_offset`, then publish
+/// `control_slot` using the simulator's body and marker ordering. This result
+/// does not make the transaction visible or permit an acknowledgment.
+@derive(Eq)
+pub struct PreparedPublication {
+    pub append_offset: u64,
+    pub control_slot: storage.wal_control.PreparedSlot,
+    pub terminal_is_abort: bool,
+    pub receipt: ReceiptMetadata,
+}
+
 /// A barrier either copies the complete volatile file or reports EIO after
 /// persisting precisely the listed ranges. Ranges use absolute file offsets.
 @derive(Eq)
@@ -253,16 +276,18 @@ pub fn Simulator.volatile_snapshot(simulator: Simulator) -> Result<Snapshot, Rec
     .Ok(Snapshot { wal, control })
 }
 
-/// Validate a complete encoded transaction before mutation, then publish its
-/// exact prefix by WAL sync, control body sync, and marker-only sync.
-pub fn Simulator.publish(
-    mut simulator: Simulator,
+/// Validate existing control and WAL bytes, then prepare one prospective
+/// publication without mutating either input or implying durability.
+///
+/// Any WAL suffix after the currently certified end is treated as stale. The
+/// candidate is checked against the exact certified prefix and is assigned
+/// that end as its append offset.
+pub fn prepare(
+    control: [u8],
+    wal: [u8],
     transaction_bytes: [u8],
-    move hooks: FaultHooks,
-) -> Result<PublishOutcome, RejectError> {
-    if simulator.writer_fenced { return .Err(.Fenced) }
-
-    let current = match read_state(simulator.wal, simulator.control) {
+) -> Result<PreparedPublication, RejectError> {
+    let current = match validate_state(control, wal) {
         .Ok(state) => state,
         .Err(error) => return .Err(.CurrentState { error }),
     }
@@ -274,21 +299,13 @@ pub fn Simulator.publish(
         })
     }
     let prospective_end = current.certified_end + transaction_bytes.len()
-    let current_wal = match simulator.wal.read_at(0, simulator.wal.volatile_len()) {
-        .Ok(bytes) => bytes,
-        .Err(error) => return .Err(.CurrentState { error: .WalFile { error } }),
-    }
-    let current_control = match simulator.control.read_at(0, simulator.control.volatile_len()) {
-        .Ok(bytes) => bytes,
-        .Err(error) => return .Err(.CurrentState { error: .ControlFile { error } }),
-    }
     let prospective = std.bytes.Bytes.with_capacity(prospective_end)
-    prospective.push_bytes(current_wal[0..current.certified_end])
+    prospective.push_bytes(wal[0..current.certified_end])
     prospective.push_bytes(transaction_bytes)
     let prospective_wal = prospective.into_vec()
 
-    let prepared = match storage.wal_control.prepare_next(
-        current_control,
+    let prepared_slot = match storage.wal_control.prepare_next(
+        control,
         prospective_wal,
         prospective_end,
     ) {
@@ -307,6 +324,41 @@ pub fn Simulator.publish(
         .Some(is_abort) => is_abort,
         .None => return .Err(.MissingTerminal),
     }
+    let receipt = ReceiptMetadata {
+        transaction_id: prepared_slot.transaction_id,
+        terminal_lsn: prepared_slot.terminal_lsn,
+        wal_end: prepared_slot.wal_end,
+    }
+    .Ok(PreparedPublication {
+        append_offset: current.certified_end,
+        control_slot: prepared_slot,
+        terminal_is_abort,
+        receipt,
+    })
+}
+
+/// Validate a complete encoded transaction before mutation, then publish its
+/// exact prefix by WAL sync, control body sync, and marker-only sync.
+pub fn Simulator.publish(
+    mut simulator: Simulator,
+    transaction_bytes: [u8],
+    move hooks: FaultHooks,
+) -> Result<PublishOutcome, RejectError> {
+    if simulator.writer_fenced { return .Err(.Fenced) }
+
+    let current_wal = match simulator.wal.read_at(0, simulator.wal.volatile_len()) {
+        .Ok(bytes) => bytes,
+        .Err(error) => return .Err(.CurrentState { error: .WalFile { error } }),
+    }
+    let current_control = match simulator.control.read_at(0, simulator.control.volatile_len()) {
+        .Ok(bytes) => bytes,
+        .Err(error) => return .Err(.CurrentState { error: .ControlFile { error } }),
+    }
+    let preparation = match prepare(current_control, current_wal, transaction_bytes) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    let PreparedPublication { append_offset, control_slot, terminal_is_abort, receipt } = preparation
 
     let FaultHooks {
         wal_write_steps,
@@ -318,7 +370,7 @@ pub fn Simulator.publish(
         lose_reply,
     } = hooks
 
-    match write_all(mut simulator.wal, current.certified_end, transaction_bytes, wal_write_steps) {
+    match write_all(mut simulator.wal, append_offset, transaction_bytes, wal_write_steps) {
         .Ok(()) => (),
         .Err(failure) => {
             simulator.writer_fenced = true
@@ -335,8 +387,8 @@ pub fn Simulator.publish(
 
     match write_all(
         mut simulator.control,
-        prepared.slot_offset,
-        prepared.body,
+        control_slot.slot_offset,
+        control_slot.body,
         control_body_write_steps,
     ) {
         .Ok(()) => (),
@@ -354,7 +406,7 @@ pub fn Simulator.publish(
     }
 
     let marker: [u8] = [0xa5]
-    match write_all(mut simulator.control, prepared.marker_offset, marker, marker_write_steps) {
+    match write_all(mut simulator.control, control_slot.marker_offset, marker, marker_write_steps) {
         .Ok(()) => (),
         .Err(failure) => {
             simulator.writer_fenced = true
@@ -379,15 +431,15 @@ pub fn Simulator.publish(
     }
     if terminal_is_abort {
         .Ok(.Aborted {
-            transaction_id: prepared.transaction_id,
-            terminal_lsn: prepared.terminal_lsn,
-            wal_end: prepared.wal_end,
+            transaction_id: receipt.transaction_id,
+            terminal_lsn: receipt.terminal_lsn,
+            wal_end: receipt.wal_end,
         })
     } else {
         .Ok(.CommitEligible {
-            transaction_id: prepared.transaction_id,
-            terminal_lsn: prepared.terminal_lsn,
-            wal_end: prepared.wal_end,
+            transaction_id: receipt.transaction_id,
+            terminal_lsn: receipt.terminal_lsn,
+            wal_end: receipt.wal_end,
         })
     }
 }
@@ -404,6 +456,13 @@ fn read_state(
         .Ok(bytes) => bytes,
         .Err(error) => return .Err(.ControlFile { error }),
     }
+    validate_state(control, wal)
+}
+
+fn validate_state(
+    control: [u8],
+    wal: [u8],
+) -> Result<RecoveryState, RecoveryError> {
     let validation = match storage.wal_control.validate(control, wal) {
         .Ok(result) => result,
         .Err(error) => return .Err(.Control { error }),

@@ -7,13 +7,21 @@ I/O and makes no filesystem or hardware durability claim.
 
 ## API
 
+- `wal_publish.prepare(control, wal, transaction_bytes)` is a pure pre-write
+  check. It validates the current published history and redo plan, checks
+  capacity, then checks the exact candidate against the certified prefix. A
+  stale WAL suffix is ignored for validation and excluded from the candidate
+  prefix. The result carries the certified append offset, prepared control
+  slot, terminal abort flag, and receipt metadata for the candidate. It does
+  not write bytes, make a transaction visible, or establish response eligibility.
 - Simulator.new creates an empty WAL and an exact, preinitialized 65,536-byte
   control file. The control image is synced in the fault-file model.
 - Simulator.publish accepts one complete encoded transaction byte sequence and
-  FaultHooks. It validates the old boundary, prepares the exact prospective
-  boundary with wal_control, scans that prospective prefix, and builds its
-  redo plan before the first write. Invalid input returns RejectError without
-  changing either file or fencing the writer.
+  FaultHooks. It uses `prepare` for all pre-write validation, then writes the
+  candidate at the certified end and publishes the returned control slot.
+  Invalid input returns RejectError without changing either file or fencing
+  the writer. Reply eligibility still follows the WAL sync, control body sync,
+  and marker sync.
 - A successful committed transaction returns CommitEligible only after WAL
   sync, the next 32-byte control body write and sync, then the one-byte marker
   write and control sync. A successfully published abort returns Aborted and
@@ -44,33 +52,36 @@ commit response; it does not send one.
 
 ## Evidence
 
-The focused tests cover an initialized empty state; a valid catalog and heap
-commit; pre-mutation rejection of incomplete and invalid committed images;
-short writes retried in the WAL and body phases; zero progress; write errors
-in all three write phases; WAL sync failures with no, partial, and complete
+The focused tests cover pure preparation of an exact commit and its slot,
+receipt parity with simulated publication, invalid current and prospective
+histories, control and WAL bounds, abort metadata, and stale suffix handling.
+The simulator tests also cover an initialized empty state; a valid catalog and
+heap commit; pre-mutation rejection; short writes; zero progress; write errors
+in all three phases; WAL sync failures with no, partial, and complete
 transaction-byte persistence; torn and complete staged control bodies; retry
-over staged bytes;
-marker sync failure with either old or new marker persistence; lost reply;
-published abort; and a shorter retry over a longer stale suffix. Restart
-checks compare the certified end, publication count, and recovered heap value,
-and the stale-suffix case verifies that bytes after the new end are not scanned.
+over staged bytes; marker sync failure with either old or new marker
+persistence; lost reply; and a shorter retry over a longer stale suffix.
+Restart checks compare the certified end, publication count, and recovered
+heap value, and the stale-suffix case verifies that bytes after the new end
+are not scanned.
 
 Commands run in the assigned worktree:
 
     BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" check src/storage/wal_publish.blood
     BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test src/storage/wal_publish_tests.blood --show-output
-    BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" check
-    BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --show-output --slowest 10
-    BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --release --show-output --slowest 10
+    BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --show-output --slowest 10
+    BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --release --show-output --slowest 10
     BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 PG_BIN=/tmp/bpg-ref/pg/bin scripts/check
 
-The focused test command passed 12/12 tests. The full Blood check passed; the
-uncached normal and release suites each passed 176/176 tests. scripts/check
-passed with Blood 0.0.26 and PostgreSQL 18.6: 176 Blood tests, 44 oracle tests,
-12 live simple fixtures, 20 reference transaction queries, 3 extended
-exchanges, 13 transaction-comparator tests, 11 client peer regressions, both
-Blood client checks, and 31 benchmark contract checks. These are local results
-from this worktree and deterministic in-memory model checks for this slice.
+`blood guide std` and `blood map --in src/storage --sig --all` were consulted
+for pinned standard-library and package signatures. The focused test command
+passed 16/16 tests. The uncached normal and release suites each passed 220/220
+tests. `scripts/check` passed with Blood 0.0.26 and PostgreSQL 18.6: 220 Blood
+tests, 44 oracle tests, 12 live simple fixtures, 20 reference transaction
+queries, 3 extended exchanges, 13 transaction-comparator tests, 11 client peer
+regressions, both Blood client checks, and 31 benchmark contract checks. These
+are local results from this worktree and deterministic in-memory model checks
+for this slice.
 
 ## Limits and provenance
 
@@ -83,7 +94,8 @@ byte fixture for the parent recovery tests, not evidence about real storage.
 
 The three files in this slice are original BloodPG work. Their design follows
 the repository's ADR 0002 and the merged APIs in fault_file, wal_control,
-wal_scan, redo_plan, wal_codec, page_codec, int4_catalog, and int4_heap. No
-external code, data, fixtures, generated translations, or other worktree
-content was copied. The repository pins Blood 0.0.26 build 9278c48e with store
-vintage 33f2e756. Project licensing remains an owner decision under ADR 0001.
+wal_scan, redo_plan, wal_codec, page_codec, int4_catalog, and int4_heap. The
+new pure pre-write helper composes those APIs without OS calls. No external
+code, data, fixtures, generated translations, or other worktree content was
+copied. The repository pins Blood 0.0.26 build 9278c48e with store vintage
+33f2e756. Project licensing remains an owner decision under ADR 0001.

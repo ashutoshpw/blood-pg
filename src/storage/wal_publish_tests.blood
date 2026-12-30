@@ -142,6 +142,115 @@ fn assert_recovered(
     assert_heap_value(state, expected_heap)
 }
 
+test "pure preparation identifies the exact candidate without changing files" {
+    let simulator = new_simulator()
+    let before = snapshot(simulator)
+    let transaction = create_transaction()
+    let .Ok(prepared) = storage.wal_publish.prepare(
+        before.control,
+        before.wal,
+        transaction.clone(),
+    ) else { assert false }
+    assert prepared.append_offset == 0
+    assert prepared.control_slot.slot_index == 0
+    assert prepared.control_slot.generation == 1
+    assert prepared.control_slot.slot_offset == storage.wal_control.CONTROL_HEADER_BYTES
+    assert prepared.control_slot.marker_offset ==
+        storage.wal_control.CONTROL_HEADER_BYTES + storage.wal_control.CONTROL_SLOT_BYTES - 1
+    assert prepared.control_slot.body.len() == storage.wal_control.CONTROL_SLOT_BODY_BYTES
+    assert prepared.terminal_is_abort == false
+    assert prepared.receipt == storage.wal_publish.ReceiptMetadata {
+        transaction_id: 1,
+        terminal_lsn: 3,
+        wal_end: transaction.len(),
+    }
+    assert snapshot(simulator) == before
+
+    match simulator.publish(transaction.clone(), storage.wal_publish.FaultHooks.clean()) {
+        .Ok(.CommitEligible { transaction_id, terminal_lsn, wal_end }) => {
+            assert transaction_id == prepared.receipt.transaction_id
+            assert terminal_lsn == prepared.receipt.terminal_lsn
+            assert wal_end == prepared.receipt.wal_end
+        },
+        _ => assert false,
+    }
+    let after = snapshot(simulator)
+    assert after.wal[0..transaction.len()] == transaction
+    assert after.control[
+        prepared.control_slot.slot_offset..
+            prepared.control_slot.slot_offset + storage.wal_control.CONTROL_SLOT_BODY_BYTES
+    ] == prepared.control_slot.body
+    assert after.control[prepared.control_slot.marker_offset] == 0xa5
+}
+
+test "pure preparation rejects invalid current and prospective histories in order" {
+    let simulator = seeded_simulator()
+    let current = snapshot(simulator)
+    let invalid_control = std.bytes.Bytes.with_capacity(current.control.len())
+    invalid_control.push_bytes(current.control)
+    invalid_control.set(CONTROL_MARKER_OFFSET, 0x7f)
+    let too_large = Vec.filled<u8>(storage.wal_publish.WAL_CAPACITY + 1, 0)
+    match storage.wal_publish.prepare(invalid_control.into_vec(), current.wal.clone(), too_large) {
+        .Err(.CurrentState { error: .Control { error: .InvalidMarker { slot: 1, marker: 0x7f } } }) => (),
+        _ => assert false,
+    }
+
+    let corrupted_wal = std.bytes.Bytes.with_capacity(current.wal.len())
+    corrupted_wal.push_bytes(current.wal.clone())
+    corrupted_wal.set(0, 0x58)
+    match storage.wal_publish.prepare(current.control.clone(), corrupted_wal.into_vec(), too_large.clone()) {
+        .Err(.CurrentState { .. }) => (),
+        _ => assert false,
+    }
+
+    let empty = snapshot(new_simulator())
+    let incomplete = create_transaction()
+    match storage.wal_publish.prepare(
+        empty.control.clone(),
+        empty.wal.clone(),
+        incomplete[..incomplete.len() - 1],
+    ) {
+        .Err(.ProspectiveBoundary { .. }) => (),
+        _ => assert false,
+    }
+
+    let invalid_image = std.bytes.Bytes.new()
+    push_record(mut invalid_image, 1, 1, .PageImage { page_id: 1, image: Vec.filled<u8>(PAGE_BYTES, 0) })
+    push_record(mut invalid_image, 2, 1, .Commit)
+    match storage.wal_publish.prepare(empty.control, empty.wal, invalid_image.into_vec()) {
+        .Err(.ProspectivePlan { .. }) => (),
+        _ => assert false,
+    }
+}
+
+test "pure preparation rejects control and WAL bounds before candidate parsing" {
+    match storage.wal_publish.prepare([], [], []) {
+        .Err(.CurrentState { error: .Control { error: .InvalidControlLength { actual: 0 } } }) => (),
+        _ => assert false,
+    }
+    let empty = snapshot(new_simulator())
+    let too_large = Vec.filled<u8>(storage.wal_publish.WAL_CAPACITY + 1, 0)
+    match storage.wal_publish.prepare(empty.control.clone(), empty.wal.clone(), too_large) {
+        .Err(.WalCapacityExceeded {
+            certified_end: 0,
+            transaction_bytes,
+            maximum,
+        }) => {
+            assert transaction_bytes == storage.wal_publish.WAL_CAPACITY + 1
+            assert maximum == storage.wal_publish.WAL_CAPACITY
+        },
+        _ => assert false,
+    }
+    let overlong_wal = Vec.filled<u8>(storage.wal_publish.WAL_CAPACITY + 1, 0)
+    match storage.wal_publish.prepare(empty.control, overlong_wal, []) {
+        .Err(.CurrentState { error: .Control { error: .WalInputTooLarge { actual, maximum } } }) => {
+            assert actual == storage.wal_publish.WAL_CAPACITY + 1
+            assert maximum == storage.wal_publish.WAL_CAPACITY
+        },
+        _ => assert false,
+    }
+}
+
 test "empty simulator syncs an exact initialized control image" {
     let simulator = new_simulator()
     let stable = snapshot(simulator)
@@ -363,8 +472,23 @@ test "abort is certified but leaves the committed redo plan unchanged" {
     let simulator = seeded_simulator()
     let old_end = create_transaction().len()
     let transaction = heap_transaction(2, 4, 70, true)
+    let current = snapshot(simulator)
+    let .Ok(prepared) = storage.wal_publish.prepare(current.control, current.wal, transaction.clone()) else {
+        assert false
+    }
+    assert prepared.append_offset == old_end
+    assert prepared.terminal_is_abort
+    assert prepared.receipt == storage.wal_publish.ReceiptMetadata {
+        transaction_id: 2,
+        terminal_lsn: 5,
+        wal_end: old_end + transaction.len(),
+    }
     match simulator.publish(transaction.clone(), storage.wal_publish.FaultHooks.clean()) {
-        .Ok(.Aborted { transaction_id: 2, terminal_lsn: 5, wal_end }) => assert wal_end == old_end + transaction.len(),
+        .Ok(.Aborted { transaction_id, terminal_lsn, wal_end }) => {
+            assert transaction_id == prepared.receipt.transaction_id
+            assert terminal_lsn == prepared.receipt.terminal_lsn
+            assert wal_end == prepared.receipt.wal_end
+        },
         _ => assert false,
     }
     assert_recovered(snapshot(simulator), old_end + transaction.len(), 2, 10)
@@ -386,8 +510,18 @@ test "shorter retry overwrites from the certified end and ignores a stale suffix
 
     let short = heap_transaction(2, 4, 81, false)
     assert short.len() < long.len()
+    let stale = snapshot(simulator)
+    let .Ok(prepared) = storage.wal_publish.prepare(stale.control, stale.wal, short.clone()) else {
+        assert false
+    }
+    assert prepared.append_offset == old_end
+    assert prepared.receipt.wal_end == old_end + short.len()
     match simulator.publish(short.clone(), storage.wal_publish.FaultHooks.clean()) {
-        .Ok(.CommitEligible { wal_end, .. }) => assert wal_end == old_end + short.len(),
+        .Ok(.CommitEligible { transaction_id, terminal_lsn, wal_end }) => {
+            assert transaction_id == prepared.receipt.transaction_id
+            assert terminal_lsn == prepared.receipt.terminal_lsn
+            assert wal_end == prepared.receipt.wal_end
+        },
         _ => assert false,
     }
     let stable = snapshot(simulator)
