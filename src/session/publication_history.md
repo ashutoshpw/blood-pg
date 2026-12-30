@@ -80,11 +80,14 @@ license was imported for these files.
 
 The requested Blood 0.0.26 compiler and PostgreSQL 18.6 reference build passed:
 
-- The targeted test file passed 6/6 in normal mode.
-- `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test` passed 213/213.
-- `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --release` passed 213/213.
+- The targeted test file passed 7/7 in normal and release modes.
+- `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test` passed 214/214.
+- `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --release` passed 214/214.
+- A temporary release copy omitted the transaction 4 acknowledgment append. All
+  seven seed tests then failed at the exact-sequence assertion, as expected.
 - `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 PG_BIN=/tmp/bpg-ref/pg/bin scripts/check`
-  passed. It included 44 oracle checks, 20 live transaction-query responses,
+  passed with 214/214 Blood tests. It included 44 oracle checks, 20 live
+  transaction-query responses,
   12 live fixtures, 3 extended exchanges, 13 transaction comparator cases, the
   client and socket replays, and 31 benchmark contract checks.
 
