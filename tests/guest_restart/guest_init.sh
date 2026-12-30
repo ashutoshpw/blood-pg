@@ -53,6 +53,39 @@ run_probe() {
     [ "$status" -eq 0 ] || fail "probe-$name-exit-$status"
 }
 
+run_repair_interrupt() {
+    name=$1
+    printf 'BPG:INTERRUPT-BEGIN:%s\n' "$name"
+    /bin/busybox dd if=/dev/console of=/tmp/probe-input bs=1 count="$input_bytes" 2>/dev/null || fail "serial-input-$name"
+    : > /tmp/probe-output || fail interrupt-output-file
+    : > /tmp/probe-stderr || fail interrupt-stderr-file
+    /probe reopen /mnt/db/runtime after_repair_write \
+        < /tmp/probe-input > /tmp/probe-output 2> /tmp/probe-stderr &
+    probe_pid=$!
+    attempt=0
+    state=
+    while [ "$attempt" -lt 30 ]; do
+        [ -r "/proc/$probe_pid/status" ] || fail interrupt-probe-exited-before-stop
+        state=$(/bin/busybox awk '/^State:/ { print $2; exit }' "/proc/$probe_pid/status") || fail interrupt-probe-state
+        [ "$state" = T ] && break
+        /bin/busybox sleep 1 || fail interrupt-probe-wait
+        attempt=$((attempt + 1))
+    done
+    [ "$state" = T ] || fail interrupt-probe-did-not-stop
+    /bin/busybox kill -0 "$probe_pid" || fail interrupt-probe-not-live
+
+    state=$(/bin/busybox awk '/^State:/ { print $2; exit }' "/proc/$probe_pid/status") || fail interrupt-probe-final-state
+    [ "$state" = T ] || fail interrupt-probe-resumed
+    stdout_bytes=$(/bin/busybox wc -c < /tmp/probe-output | /bin/busybox tr -d '[:space:]') || fail interrupt-stdout-size
+    [ "$stdout_bytes" = 0 ] || fail interrupt-probe-emitted-sql
+    stderr_bytes=$(/bin/busybox wc -c < /tmp/probe-stderr | /bin/busybox tr -d '[:space:]') || fail interrupt-stderr-size
+    [ "$stderr_bytes" = 24 ] || fail interrupt-stop-marker-size
+    stop_text=$(/bin/busybox cat /tmp/probe-stderr) || fail interrupt-stop-marker-read
+    [ "$stop_text" = 'STOP after_repair_write' ] || fail interrupt-stop-marker-mismatch
+    printf 'BPG:INTERRUPT-STOPPED:after_repair_write:pid=%s:state=%s:stdout=%s:stderr=%s\n' \
+        "$probe_pid" "$state" "$stdout_bytes" "$stderr_bytes"
+}
+
 measure_data() {
     tag=$1
     data_hash=$(/bin/busybox sha256sum /mnt/db/runtime/database/data)
@@ -62,7 +95,7 @@ measure_data() {
 }
 
 case "$stage:$schedule" in
-    seed:synced-dirty-repair)
+    seed:synced-dirty-repair|seed:recovery-write-interrupt)
         [ ! -e /mnt/db/runtime ] || fail seed-root-exists
         /bin/busybox mkdir -m 0700 /mnt/db/runtime || fail make-root
         run_probe seed fresh
@@ -76,7 +109,7 @@ case "$stage:$schedule" in
         /bin/busybox mkdir -m 0700 /mnt/db/runtime || fail make-root
         run_probe seed fresh yes
         ;;
-    verify:synced-dirty-repair)
+    verify:synced-dirty-repair|verify:recovery-write-interrupt)
         [ -d /mnt/db/runtime/database ] || fail missing-recovery-root
         measure_data before
         run_probe reopen1 reopen
@@ -92,6 +125,13 @@ case "$stage:$schedule" in
         run_probe reopen2 reopen
         measure_data after2
         printf 'BPG:PHASE-COMPLETE:verify\n'
+        ;;
+    interrupt:recovery-write-interrupt)
+        [ -d /mnt/db/runtime/database ] || fail missing-recovery-root
+        measure_data before
+        run_repair_interrupt reopen1
+        measure_data intermediate
+        printf 'BPG:PHASE-COMPLETE:interrupt\n'
         ;;
     *)
         fail "unknown-stage-or-schedule-$stage-$schedule"

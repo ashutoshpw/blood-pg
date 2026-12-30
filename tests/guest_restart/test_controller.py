@@ -90,6 +90,68 @@ class GuestRestartControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(guest_restart.GuestRestartError, "lowercase SHA-256"):
             guest_restart.validate_recovery_image(first, second, "not-a-digest")
 
+    def test_interrupted_repair_records_dirty_input_and_exact_pre_sync_bytes(self) -> None:
+        before = guest_restart.DataMeasurement("before", guest_restart.ZERO_DATA_SHA256, guest_restart.DATA_BYTES)
+        intermediate = guest_restart.DataMeasurement(
+            "intermediate", guest_restart.EXPECTED_REOPEN_DATA_SHA256, guest_restart.DATA_BYTES
+        )
+        guest_restart.validate_interrupted_repair(before, intermediate)
+
+        wrong_image = "e37eafd44176c1d18f558d2bef47d6a75b183faf0e71aa9835902414f5254f2c"
+        with self.assertRaisesRegex(guest_restart.GuestRestartError, "all-zero"):
+            guest_restart.validate_interrupted_repair(
+                guest_restart.DataMeasurement("before", wrong_image, guest_restart.DATA_BYTES), intermediate
+            )
+        after1 = guest_restart.DataMeasurement(
+            "after1", guest_restart.EXPECTED_REOPEN_DATA_SHA256, guest_restart.DATA_BYTES
+        )
+        after2 = guest_restart.DataMeasurement(
+            "after2", guest_restart.EXPECTED_REOPEN_DATA_SHA256, guest_restart.DATA_BYTES
+        )
+        with self.assertRaisesRegex(guest_restart.GuestRestartError, "all-zero"):
+            guest_restart.validate_repair(
+                guest_restart.DataMeasurement("before", wrong_image, guest_restart.DATA_BYTES), after1, after2
+            )
+        with self.assertRaisesRegex(guest_restart.GuestRestartError, "post-write, pre-sync"):
+            guest_restart.validate_interrupted_repair(
+                before, guest_restart.DataMeasurement("intermediate", wrong_image, guest_restart.DATA_BYTES)
+            )
+        with self.assertRaisesRegex(guest_restart.GuestRestartError, "post-write data measurement"):
+            guest_restart.validate_interrupted_repair(
+                before, guest_restart.DataMeasurement("after1", intermediate.sha256, guest_restart.DATA_BYTES)
+            )
+
+    def test_interrupt_stop_requires_exact_event_stopped_state_and_no_sql_output(self) -> None:
+        marker_bytes = len(guest_restart.INTERRUPT_STOP_STDERR)
+        line = (
+            "BPG:INTERRUPT-STOPPED:after_repair_write:pid=42:state=T:stdout=0:"
+            f"stderr={marker_bytes}\n"
+        ).encode("ascii")
+        self.assertEqual(
+            guest_restart.validate_interrupt_stop(b"", line),
+            {"pid": 42, "state": "T", "stdout_bytes": 0, "stderr_bytes": marker_bytes},
+        )
+        with self.assertRaisesRegex(guest_restart.GuestRestartError, "SQL bytes"):
+            guest_restart.validate_interrupt_stop(b"C\x00\x00\x00", line)
+        for invalid in (
+            line.replace(b"after_repair_write", b"before_repair_write"),
+            line.replace(b"state=T", b"state=R"),
+            line.replace(b"stdout=0", b"stdout=1"),
+            line.replace(f"stderr={marker_bytes}".encode(), b"stderr=0"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(guest_restart.GuestRestartError):
+                guest_restart.validate_interrupt_stop(b"", invalid)
+
+    def test_interrupt_kill_stage_is_recorded_after_successful_direct_qemu_kill(self) -> None:
+        source = Path(guest_restart.__file__).read_text(encoding="utf-8")
+        request = source.index('set_stage("repair-interrupt-qemu-kill-requested")')
+        kill = source.index("interrupted.kill_direct_child(require_live=True)", request)
+        stop_evidence = source.index('evidence["repair_interrupt_qemu_stop"] = {', kill)
+        completed = source.index('set_stage("repair-interrupt-child-killed")', stop_evidence)
+        self.assertLess(request, kill)
+        self.assertLess(kill, stop_evidence)
+        self.assertLess(stop_evidence, completed)
+
     def test_seed_acknowledgment_is_parsed_before_guest_kill(self) -> None:
         operations = guest_restart.validate_seed_acknowledgment(committed_seed_replies())
         self.assertEqual(len(operations), 7)
@@ -186,6 +248,31 @@ class GuestRestartControllerTests(unittest.TestCase):
             guest_restart.COMMIT_STOP_SCHEDULE,
         )
         self.assertIn("guest_schedule=commit-stop", immediate[immediate.index("-append") + 1])
+        interrupted = guest_restart.qemu_command(
+            Path("/usr/bin/qemu-system-x86_64"),
+            Path("/tmp/kernel"),
+            Path("/tmp/interrupt-initramfs"),
+            Path("/tmp/private-ext4.img"),
+            Path("/tmp/bpg/interrupt.sock"),
+            "interrupt",
+            275,
+            guest_restart.RECOVERY_WRITE_INTERRUPT_SCHEDULE,
+        )
+        self.assertIn(
+            "guest_stage=interrupt guest_schedule=recovery-write-interrupt",
+            interrupted[interrupted.index("-append") + 1],
+        )
+        with self.assertRaisesRegex(guest_restart.GuestRestartError, "only valid"):
+            guest_restart.qemu_command(
+                Path("/usr/bin/qemu-system-x86_64"),
+                Path("/tmp/kernel"),
+                Path("/tmp/initramfs"),
+                Path("/tmp/private-ext4.img"),
+                Path("/tmp/bpg/interrupt.sock"),
+                "interrupt",
+                275,
+                guest_restart.DEFAULT_SCHEDULE,
+            )
         with self.assertRaisesRegex(guest_restart.GuestRestartError, "input length"):
             guest_restart.qemu_command(
                 Path("/usr/bin/qemu-system-x86_64"),
@@ -208,14 +295,33 @@ class GuestRestartControllerTests(unittest.TestCase):
             guest_restart._arguments([*required, "--schedule", "commit-stop"]).schedule,
             guest_restart.COMMIT_STOP_SCHEDULE,
         )
+        interrupted = guest_restart._arguments(
+            [
+                *required,
+                "--schedule",
+                "recovery-write-interrupt",
+                "--interrupt-probe",
+                "/tmp/probe-interrupt",
+            ]
+        )
+        self.assertEqual(interrupted.schedule, guest_restart.RECOVERY_WRITE_INTERRUPT_SCHEDULE)
+        self.assertEqual(interrupted.interrupt_probe, Path("/tmp/probe-interrupt"))
 
     def test_guest_init_keeps_default_dirty_sync_and_has_no_commit_stop_disk_work(self) -> None:
         init = Path(__file__).with_name("guest_init.sh").read_text(encoding="utf-8")
 
         def branch(name: str) -> str:
-            start = init.index(f"    {name})")
-            end = init.index("\n        ;;", start)
-            return init[start:end]
+            for line in init.splitlines():
+                if (
+                    line.startswith("    ")
+                    and line.endswith(")")
+                    and name in line[4:-1].split("|")
+                ):
+                    start = init.index(line)
+                    end = init.index("\n        ;;", start)
+                    return init[start:end]
+            self.fail(f"guest init has no case branch for {name}")
+            raise AssertionError("unreachable")
 
         immediate_seed = branch("seed:commit-stop")
         self.assertIn("run_probe seed fresh yes", immediate_seed)
@@ -230,14 +336,35 @@ class GuestRestartControllerTests(unittest.TestCase):
         )
 
         default_seed = branch("seed:synced-dirty-repair")
+        interrupted_seed = branch("seed:recovery-write-interrupt")
+        self.assertEqual(default_seed, interrupted_seed)
         self.assertLess(default_seed.index("run_probe seed fresh"), default_seed.index("/dev/zero"))
         self.assertLess(default_seed.index("/dev/zero"), default_seed.index("/bin/busybox sync"))
         self.assertLess(default_seed.index("/bin/busybox sync"), default_seed.index("measure_data dirty"))
+
+        interrupt_stage = branch("interrupt:recovery-write-interrupt")
+        self.assertLess(interrupt_stage.index("measure_data before"), interrupt_stage.index("run_repair_interrupt"))
+        self.assertLess(interrupt_stage.index("run_repair_interrupt"), interrupt_stage.index("measure_data intermediate"))
+        self.assertNotIn("sync", interrupt_stage)
+        interrupt_function = init.split("run_repair_interrupt() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("/probe reopen /mnt/db/runtime after_repair_write", interrupt_function)
+        self.assertIn("/proc/$probe_pid/status", interrupt_function)
+        self.assertIn('[ "$state" = T ]', interrupt_function)
+        self.assertIn("/tmp/probe-output", interrupt_function)
+        self.assertIn("[ \"$stdout_bytes\" = 0 ]", interrupt_function)
+        self.assertIn("/tmp/probe-stderr", interrupt_function)
 
         immediate_verify = branch("verify:commit-stop")
         self.assertNotIn("measure_data before", immediate_verify)
         self.assertLess(immediate_verify.index("run_probe reopen1"), immediate_verify.index("measure_data after1"))
         self.assertLess(immediate_verify.index("run_probe reopen2"), immediate_verify.index("measure_data after2"))
+
+        interrupted_verify = branch("verify:recovery-write-interrupt")
+        default_verify = branch("verify:synced-dirty-repair")
+        self.assertEqual(default_verify, interrupted_verify)
+        self.assertLess(default_verify.index("measure_data before"), default_verify.index("run_probe reopen1"))
+        self.assertLess(default_verify.index("run_probe reopen1"), default_verify.index("measure_data after1"))
+        self.assertLess(default_verify.index("run_probe reopen2"), default_verify.index("measure_data after2"))
 
     def test_guest_materializes_serial_input_to_a_regular_file_for_eof(self) -> None:
         init = Path(__file__).with_name("guest_init.sh").read_text(encoding="utf-8")

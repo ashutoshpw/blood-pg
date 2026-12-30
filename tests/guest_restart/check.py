@@ -39,6 +39,7 @@ MODULES_PACKAGE_SHA256 = "c56ec2803fb39d34365e2874cbebd2b9bcaaa1f9adb87f22c77e93
 KERNEL_IMAGE_SHA256 = "e674dce98d3b3f3bca3ffaca1d2a22ed50c36fa2ff530a74c0908867363cd001"
 VIRTIO_BLK_MODULE_SHA256 = "93d3e27adf5e303dec7c96a8a6162989a712ba35c1c05b6465d02a7bf1d2af84"
 PROBE_SHA256 = "be181405b0e37adbcfa0d735e8b2468053732d6b209ebcc7a6cefe68bb602401"
+INTERRUPT_PROBE_SHA256 = "0ee866a3e1e4ec9dbd28eca124b42d1c8a5554fbc4391cb6999e91765291cf9f"
 BUSYBOX_SHA256 = "b3c1009e1b5c927e537487c80639cdf404f69e3eb49371d9be5d841672be3ff9"
 QEMU_SHA256 = "55862c768c21fa7d3e72ca1b24797d8ab5b406eb5ef4c9ab9c2280f4e0b8f330"
 MKFS_EXT4_SHA256 = "a7c9ea9ecd5c143f911ff4d52e5770fb18288e14e902480782ea30b6b2f99689"
@@ -59,7 +60,10 @@ ZERO_DATA_SHA256 = hashlib.sha256(bytes(DATA_BYTES)).hexdigest()
 EXPECTED_REOPEN_DATA_SHA256 = "0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce"
 DEFAULT_SCHEDULE = "synced-dirty-repair"
 COMMIT_STOP_SCHEDULE = "commit-stop"
-SCHEDULES = (DEFAULT_SCHEDULE, COMMIT_STOP_SCHEDULE)
+RECOVERY_WRITE_INTERRUPT_SCHEDULE = "recovery-write-interrupt"
+SCHEDULES = (DEFAULT_SCHEDULE, COMMIT_STOP_SCHEDULE, RECOVERY_WRITE_INTERRUPT_SCHEDULE)
+INTERRUPT_EVENT = "after_repair_write"
+INTERRUPT_STOP_STDERR = b"STOP after_repair_write\n"
 
 
 class GuestRestartError(RuntimeError):
@@ -257,8 +261,11 @@ def _create_initramfs(
     busybox: Path,
     module: Path,
     cpio: Path,
+    name: str = "clean",
 ) -> Path:
-    root = workspace / "initramfs-root"
+    if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name):
+        raise GuestRestartError(f"invalid private initramfs name {name!r}")
+    root = workspace / f"initramfs-root-{name}"
     root.mkdir(mode=0o700)
     paths = (
         "bin",
@@ -302,7 +309,7 @@ def _create_initramfs(
         raise GuestRestartError(
             f"compressed initramfs size {len(initramfs_bytes)} is outside 1..{MAX_INITRAMFS_BYTES} bytes"
         )
-    target = workspace / "initramfs.cpio.gz"
+    target = workspace / f"initramfs-{name}.cpio.gz"
     target.write_bytes(initramfs_bytes)
     target.chmod(0o600)
     return target
@@ -412,10 +419,12 @@ def qemu_command(
     input_bytes: int,
     schedule: str = DEFAULT_SCHEDULE,
 ) -> list[str]:
-    if stage not in {"seed", "verify"}:
+    if stage not in {"seed", "interrupt", "verify"}:
         raise GuestRestartError(f"unsupported guest stage {stage!r}")
     if schedule not in SCHEDULES:
         raise GuestRestartError(f"unsupported guest schedule {schedule!r}")
+    if stage == "interrupt" and schedule != RECOVERY_WRITE_INTERRUPT_SCHEDULE:
+        raise GuestRestartError("the interrupt guest stage is only valid for the recovery-write-interrupt schedule")
     if not 0 < input_bytes <= MAX_INPUT_BYTES:
         raise GuestRestartError(f"guest input length {input_bytes} exceeds 1..{MAX_INPUT_BYTES} bytes")
     if len(os.fsencode(str(serial_socket))) > 100:
@@ -526,6 +535,51 @@ def validate_recovery_image(
                 f"{label} recovery reopen data SHA-256 {measurement.sha256} does not match "
                 f"the independent clean reference {expected_sha256}"
             )
+
+
+def validate_interrupted_repair(
+    before: DataMeasurement,
+    intermediate: DataMeasurement,
+    expected_sha256: str = EXPECTED_REOPEN_DATA_SHA256,
+) -> None:
+    if before.tag != "before" or before.size != DATA_BYTES:
+        raise GuestRestartError("interrupted repair is missing its exact pre-repair data measurement")
+    if before.sha256 != ZERO_DATA_SHA256:
+        raise GuestRestartError("interrupted repair did not start from the staged all-zero derived image")
+    if intermediate.tag != "intermediate" or intermediate.size != DATA_BYTES:
+        raise GuestRestartError("interrupted repair is missing its exact post-write data measurement")
+    if intermediate.sha256 != expected_sha256:
+        raise GuestRestartError(
+            "intermediate post-write, pre-sync data image does not match the independent clean reference"
+        )
+
+
+def validate_interrupt_stop(serial_gap: bytes, stop_line: bytes) -> dict[str, int | str]:
+    if serial_gap:
+        raise GuestRestartError(
+            f"interrupt probe emitted unexpected serial or SQL bytes before STOP: {serial_gap[:128]!r}"
+        )
+    try:
+        rendered = stop_line.decode("ascii")
+    except UnicodeDecodeError as error:
+        raise GuestRestartError("interrupt stop status is not ASCII") from error
+    match = re.fullmatch(
+        r"BPG:INTERRUPT-STOPPED:after_repair_write:pid=([1-9][0-9]{0,6}):"
+        r"state=T:stdout=0:stderr=([0-9]{1,3})\n",
+        rendered,
+    )
+    if match is None:
+        raise GuestRestartError(
+            f"interrupt guest did not report the exact stopped after_repair_write process: {rendered!r}"
+        )
+    pid_text, stderr_text = match.groups()
+    stderr_bytes = int(stderr_text)
+    if stderr_bytes != len(INTERRUPT_STOP_STDERR):
+        raise GuestRestartError(
+            f"interrupt process stderr marker length was {stderr_bytes}, "
+            f"expected {len(INTERRUPT_STOP_STDERR)}"
+        )
+    return {"pid": int(pid_text), "state": "T", "stdout_bytes": 0, "stderr_bytes": stderr_bytes}
 
 
 def validate_seed_acknowledgment(raw: bytes) -> tuple[ledger.OperationResponse, ...]:
@@ -833,6 +887,7 @@ def run_guest_restart(
     dpkg_deb: Path,
     schedule: str = DEFAULT_SCHEDULE,
     expected_reopen_data_sha256: str = EXPECTED_REOPEN_DATA_SHA256,
+    interrupt_probe: Path | None = None,
 ) -> None:
     if schedule not in SCHEDULES:
         raise GuestRestartError(f"unsupported guest schedule {schedule!r}")
@@ -849,6 +904,20 @@ def run_guest_restart(
     )
     probe = _resolve_file(probe, "Blood Linux probe", executable=True)
     _checked_hash(probe, "Blood Linux probe", PROBE_SHA256, 32 * 1024 * 1024)
+    if schedule == RECOVERY_WRITE_INTERRUPT_SCHEDULE:
+        if interrupt_probe is None:
+            raise GuestRestartError(
+                "the recovery-write-interrupt schedule requires the staged tests/linux_interrupt/build.py probe"
+            )
+        interrupt_probe = _resolve_file(interrupt_probe, "staged Linux interrupt probe", executable=True)
+        _checked_hash(
+            interrupt_probe,
+            "staged Linux interrupt probe",
+            INTERRUPT_PROBE_SHA256,
+            32 * 1024 * 1024,
+        )
+    elif interrupt_probe is not None:
+        raise GuestRestartError("--interrupt-probe is valid only for the recovery-write-interrupt schedule")
     busybox = _resolve_file(busybox, "static BusyBox", executable=True)
     _checked_hash(busybox, "static BusyBox", BUSYBOX_SHA256, 8 * 1024 * 1024)
     qemu = _resolve_file(qemu, "QEMU system emulator", executable=True)
@@ -876,6 +945,9 @@ def run_guest_restart(
         "stage": current_stage,
         "stage_history": [current_stage],
     }
+    if schedule == RECOVERY_WRITE_INTERRUPT_SCHEDULE:
+        evidence["interrupt_probe_sha256"] = INTERRUPT_PROBE_SHA256
+        evidence["interrupt_event"] = INTERRUPT_EVENT
 
     def set_stage(stage: str) -> None:
         nonlocal current_stage
@@ -924,6 +996,18 @@ def run_guest_restart(
             module=module,
             cpio=cpio,
         )
+        interrupt_initramfs: Path | None = None
+        if schedule == RECOVERY_WRITE_INTERRUPT_SCHEDULE:
+            if interrupt_probe is None:
+                raise GuestRestartError("staged interrupt probe was not retained after validation")
+            interrupt_initramfs = _create_initramfs(
+                workspace,
+                probe=interrupt_probe,
+                busybox=busybox,
+                module=module,
+                cpio=cpio,
+                name="interrupt",
+            )
         set_stage("format-private-ext4-image")
         image = _create_ext4_image(workspace, mkfs)
 
@@ -981,14 +1065,14 @@ def run_guest_restart(
                 ]
                 _write_private_json(workspace / "ledger.json", evidence)
                 print("seed guest: seven SQL responses matched; COMMIT C+Z acknowledgment verified")
-                set_stage("seed-derived-data-zero-and-sync")
+                set_stage("seed-wait-for-dirty-measurement")
                 dirty = seed.measurement("dirty")
                 if dirty.sha256 != ZERO_DATA_SHA256:
                     raise GuestRestartError("seed guest did not leave the expected all-zero derived data image")
                 evidence["seed_dirty_data_sha256"] = dirty.sha256
                 _write_private_json(workspace / "ledger.json", evidence)
                 seed.complete("seed")
-                set_stage("seed-sync-complete-before-qemu-kill")
+                set_stage("seed-dirty-measurement-validated-before-qemu-kill")
                 print(f"seed guest: derived data SHA-256 after guest-wide sync {dirty.sha256}")
                 seed_return_code = seed.kill_direct_child(require_live=True)
                 evidence["seed_stop"] = {
@@ -1001,6 +1085,84 @@ def run_guest_restart(
             cleanup_errors.extend(f"seed guest: {error}" for error in seed.cleanup())
         if cleanup_errors:
             raise GuestRestartError("QEMU cleanup failed: " + "; ".join(cleanup_errors))
+
+        if schedule == RECOVERY_WRITE_INTERRUPT_SCHEDULE:
+            if interrupt_initramfs is None:
+                raise GuestRestartError("the recovery-write-interrupt schedule is missing its staged initramfs")
+            set_stage("repair-interrupt-guest-boot")
+            interrupted = _run_guest_stage(
+                qemu=qemu,
+                kernel=kernel,
+                initramfs=interrupt_initramfs,
+                image=image,
+                workspace=workspace,
+                stage="interrupt",
+                input_bytes=len(recovery_input),
+                schedule=schedule,
+            )
+            try:
+                set_stage("repair-interrupt-dirty-input-measurement")
+                before_interrupt = interrupted.measurement("before")
+                evidence["interrupt_dirty_input"] = {
+                    "sha256": before_interrupt.sha256,
+                    "size": before_interrupt.size,
+                }
+                if before_interrupt.sha256 != ZERO_DATA_SHA256:
+                    raise GuestRestartError(
+                        "interrupt guest did not start recovery from the synced all-zero derived data image"
+                    )
+                _write_private_json(workspace / "ledger.json", evidence)
+
+                begin_marker = b"BPG:INTERRUPT-BEGIN:reopen1\n"
+                begin_end = interrupted.wait_for(begin_marker) + len(begin_marker)
+                set_stage("repair-interrupt-probe-running")
+                interrupted.send(recovery_input)
+                stop_prefix = b"BPG:INTERRUPT-STOPPED:"
+                stop_start = interrupted.wait_for(stop_prefix, start=begin_end)
+                stop_end = interrupted.wait_for(b"\n", start=stop_start) + 1
+                stopped = validate_interrupt_stop(
+                    bytes(interrupted.serial[begin_end:stop_start]),
+                    bytes(interrupted.serial[stop_start:stop_end]),
+                )
+                evidence["repair_interrupt_stop"] = stopped
+                set_stage("repair-interrupt-stop-validated")
+
+                intermediate = interrupted.measurement("intermediate")
+                evidence["repair_intermediate_data"] = {
+                    "sha256": intermediate.sha256,
+                    "size": intermediate.size,
+                    "point": "guest-visible after all repair pwrite bytes, before data fsync",
+                }
+                set_stage("repair-intermediate-image-measured")
+                validate_interrupted_repair(
+                    before_interrupt, intermediate, expected_reopen_data_sha256
+                )
+                set_stage("repair-intermediate-image-validated")
+                _write_private_json(workspace / "ledger.json", evidence)
+                interrupted.complete("interrupt")
+                print(
+                    "interrupt guest: targeted probe is stopped at after_repair_write; "
+                    "SQL stdout is empty"
+                )
+                print(
+                    f"interrupted repair bytes: {before_interrupt.sha256} -> {intermediate.sha256} "
+                    "(post-write, pre-sync guest-visible image matches the pinned clean reference)"
+                )
+                set_stage("repair-interrupt-qemu-kill-requested")
+                interrupted_return_code = interrupted.kill_direct_child(require_live=True)
+                evidence["repair_interrupt_qemu_stop"] = {
+                    "direct_qemu_return_code": interrupted_return_code,
+                    "target_process_state_at_stop": "T",
+                    "point": "after guest init confirmed target PID stopped at after_repair_write",
+                }
+                set_stage("repair-interrupt-child-killed")
+                print("interrupt guest: direct QEMU child received SIGKILL and exited with status -9")
+            finally:
+                cleanup_errors.extend(
+                    f"interrupt guest: {error}" for error in interrupted.cleanup()
+                )
+            if cleanup_errors:
+                raise GuestRestartError("QEMU cleanup failed: " + "; ".join(cleanup_errors))
 
         set_stage("recovery-guest-boot")
         verify = _run_guest_stage(
@@ -1015,11 +1177,20 @@ def run_guest_restart(
         )
         try:
             before: DataMeasurement | None = None
-            if schedule == DEFAULT_SCHEDULE:
+            if schedule in {DEFAULT_SCHEDULE, RECOVERY_WRITE_INTERRUPT_SCHEDULE}:
                 set_stage("recovery-before-measurement")
                 before = verify.measurement("before")
                 evidence["recovery_data_before_sha256"] = before.sha256
                 _write_private_json(workspace / "ledger.json", evidence)
+                if (
+                    schedule == RECOVERY_WRITE_INTERRUPT_SCHEDULE
+                    and before.sha256 != ZERO_DATA_SHA256
+                ):
+                    raise GuestRestartError(
+                        "third-guest repeat-repair witness requires the exact all-zero precondition; "
+                        "a writeback before measurement leaves the witness unavailable and is not "
+                        "by itself a database-correctness verdict"
+                    )
             set_stage("recovery-reopen1")
             first_raw = verify.exchange("reopen1", recovery_input)
             after1 = verify.measurement("after1")
@@ -1159,6 +1330,7 @@ def _arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--kernel-image-deb", required=True, type=Path)
     parser.add_argument("--kernel-modules-deb", required=True, type=Path)
     parser.add_argument("--probe", required=True, type=Path)
+    parser.add_argument("--interrupt-probe", type=Path)
     parser.add_argument("--schedule", choices=SCHEDULES, default=DEFAULT_SCHEDULE)
     parser.add_argument("--busybox", type=Path, default=Path("/usr/bin/busybox"))
     parser.add_argument("--qemu", type=Path, default=Path("/usr/bin/qemu-system-x86_64"))
@@ -1182,6 +1354,7 @@ def main(argv: list[str] | None = None) -> int:
             cpio=arguments.cpio,
             dpkg_deb=arguments.dpkg_deb,
             schedule=arguments.schedule,
+            interrupt_probe=arguments.interrupt_probe,
         )
     except (
         GuestRestartError,
