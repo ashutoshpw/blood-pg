@@ -1,0 +1,203 @@
+namespace storage.linux_publish
+
+pub const CONTROL_FILE_BYTES: u64 = storage.wal_control.CONTROL_FILE_BYTES
+pub const WAL_CAPACITY: u64 = storage.wal_publish.WAL_CAPACITY
+
+/// The operation whose failure must be reported to the caller for quarantine.
+@derive(Copy, Eq)
+pub enum Phase {
+    ControlStat,
+    WalStat,
+    DescriptorIdentity,
+    ControlSize,
+    ControlRead,
+    WalSize,
+    WalRead,
+    Prepare,
+    WalWrite,
+    WalSync,
+    ControlBodyWrite,
+    ControlBodySync,
+    MarkerWrite,
+    MarkerSync,
+}
+
+@derive(Copy, Eq)
+pub enum DescriptorRole {
+    Control,
+    Wal,
+}
+
+/// Receipt fields taken only from the candidate validated by `wal_publish.prepare`.
+@derive(Copy, Eq)
+pub struct Receipt {
+    pub transaction_id: u64,
+    pub terminal_lsn: u64,
+    pub wal_end: u64,
+}
+
+/// A successful publication distinguishes committed work from a certified abort.
+@derive(Eq)
+pub enum Outcome {
+    Committed { receipt: Receipt },
+    Aborted { receipt: Receipt },
+}
+
+/// Any error requires the caller to fence and quarantine the current run.
+pub enum PublishError {
+    Io { phase: Phase, error: std.sys.IoError },
+    FileIdentityUnavailable { phase: Phase, descriptor: DescriptorRole },
+    AliasedFileIdentity { phase: Phase },
+    InvalidControlLength { phase: Phase, actual: u64 },
+    WalTooLarge { phase: Phase, actual: u64, maximum: u64 },
+    PreparationRejected { phase: Phase, error: storage.wal_publish.RejectError },
+    ZeroWriteProgress { phase: Phase, offset: u64, remaining: u64 },
+    InvalidWriteCount { phase: Phase, offset: u64, requested: u64, reported: u64 },
+}
+
+/// Validate descriptors' current file contents and publish one exact transaction.
+///
+/// `control_fd` and `wal_fd` are borrowed. The caller opens the intended regular
+/// files, holds the exclusive writer lock for the entire call, owns descriptor
+/// close and lifecycle handling, and quarantines the run on every error. This
+/// function accepts no path or prepared metadata and never truncates either file.
+///
+/// The returned outcome is available only after all three Stable barriers succeed.
+pub fn publish(
+    control_fd: std.os.Fd,
+    wal_fd: std.os.Fd,
+    transaction_bytes: [u8],
+) -> Result<Outcome, PublishError> needs { std.sys.Fs } {
+    let control_stat_result = try { std.sys.Fs.stat_fd(control_fd)? }
+    let control_stat = match control_stat_result {
+        .Ok(stat) => stat,
+        .Err(error) => return .Err(.Io { phase: .ControlStat, error }),
+    }
+    let control_file_id = match control_stat.file_id() {
+        .Some(file_id) => file_id,
+        .None => return .Err(.FileIdentityUnavailable {
+            phase: .DescriptorIdentity,
+            descriptor: .Control,
+        }),
+    }
+
+    let wal_stat_result = try { std.sys.Fs.stat_fd(wal_fd)? }
+    let wal_stat = match wal_stat_result {
+        .Ok(stat) => stat,
+        .Err(error) => return .Err(.Io { phase: .WalStat, error }),
+    }
+    let wal_file_id = match wal_stat.file_id() {
+        .Some(file_id) => file_id,
+        .None => return .Err(.FileIdentityUnavailable {
+            phase: .DescriptorIdentity,
+            descriptor: .Wal,
+        }),
+    }
+    if control_file_id == wal_file_id {
+        return .Err(.AliasedFileIdentity { phase: .DescriptorIdentity })
+    }
+
+    let control_size_result = try { std.sys.Fs.size(control_fd)? }
+    let control_size = match control_size_result {
+        .Ok(size) => size,
+        .Err(error) => return .Err(.Io { phase: .ControlSize, error }),
+    }
+    if control_size != CONTROL_FILE_BYTES {
+        return .Err(.InvalidControlLength { phase: .ControlSize, actual: control_size })
+    }
+    let control_read = try { std.sys.Fs.read_exact_at(control_fd, 0, control_size)? }
+    let control = match control_read {
+        .Ok(bytes) => bytes,
+        .Err(error) => return .Err(.Io { phase: .ControlRead, error }),
+    }
+
+    let wal_size_result = try { std.sys.Fs.size(wal_fd)? }
+    let wal_size = match wal_size_result {
+        .Ok(size) => size,
+        .Err(error) => return .Err(.Io { phase: .WalSize, error }),
+    }
+    if wal_size > WAL_CAPACITY {
+        return .Err(.WalTooLarge { phase: .WalSize, actual: wal_size, maximum: WAL_CAPACITY })
+    }
+    let wal_read = try { std.sys.Fs.read_exact_at(wal_fd, 0, wal_size)? }
+    let wal = match wal_read {
+        .Ok(bytes) => bytes,
+        .Err(error) => return .Err(.Io { phase: .WalRead, error }),
+    }
+
+    let prepared = match storage.wal_publish.prepare(control, wal, transaction_bytes) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(.PreparationRejected { phase: .Prepare, error }),
+    }
+    let storage.wal_publish.PreparedPublication {
+        append_offset,
+        control_slot,
+        terminal_is_abort,
+        receipt,
+    } = prepared
+
+    write_all_at(wal_fd, append_offset, transaction_bytes, .WalWrite)?
+    stable_barrier(wal_fd, .WalSync)?
+
+    write_all_at(
+        control_fd,
+        control_slot.slot_offset,
+        control_slot.body,
+        .ControlBodyWrite,
+    )?
+    stable_barrier(control_fd, .ControlBodySync)?
+
+    let marker: [u8; 1] = [0xa5]
+    write_all_at(control_fd, control_slot.marker_offset, marker, .MarkerWrite)?
+    stable_barrier(control_fd, .MarkerSync)?
+
+    let receipt = Receipt {
+        transaction_id: receipt.transaction_id,
+        terminal_lsn: receipt.terminal_lsn,
+        wal_end: receipt.wal_end,
+    }
+    if terminal_is_abort {
+        .Ok(.Aborted { receipt })
+    } else {
+        .Ok(.Committed { receipt })
+    }
+}
+
+fn write_all_at(
+    fd: std.os.Fd,
+    offset: u64,
+    bytes: [u8],
+    phase: Phase,
+) -> Result<(), PublishError> needs { std.sys.Fs } {
+    let transferred = 0u64
+    while transferred < bytes.len() {
+        let remaining = bytes.len() - transferred
+        let at = offset + transferred
+        let write_result = try { std.sys.Fs.write_at(fd, at, bytes[transferred..])? }
+        let count = match write_result {
+            .Ok(count) => count,
+            .Err(error) => return .Err(.Io { phase, error }),
+        }
+        if count == 0 {
+            return .Err(.ZeroWriteProgress { phase, offset: at, remaining })
+        }
+        if count > remaining {
+            return .Err(.InvalidWriteCount {
+                phase,
+                offset: at,
+                requested: remaining,
+                reported: count,
+            })
+        }
+        transferred += count
+    }
+    .Ok(())
+}
+
+fn stable_barrier(fd: std.os.Fd, phase: Phase) -> Result<(), PublishError> needs { std.sys.Fs } {
+    let result = try { std.sys.Fs.sync(fd, .Stable)? }
+    match result {
+        .Ok(()) => .Ok(()),
+        .Err(error) => .Err(.Io { phase, error }),
+    }
+}
