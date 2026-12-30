@@ -96,3 +96,26 @@ ledger. Test incomplete tails, repeated recovery and failure during replay befor
 real filesystem I/O. Use the reference trace to constrain parser, catalog and heap work.
 M3 requires both paths to converge on a single writer that passes the failure gates
 in [testing](testing.md#failure-gates).
+
+### M3 integration evidence on 2026-12-30
+
+- [#29](https://github.com/ashutoshpw/blood-pg/pull/29) at `7d7c2bc` added a
+  [20-query reference session](../tests/oracle/README.md) with rollback and
+  failed-transaction recovery. The parent repeated it with a different relation
+  OID and confirmed that changing the OID mid-session fails comparison.
+- [#31](https://github.com/ashutoshpw/blood-pg/pull/31) at `75963c9` added the
+  [fault file](../src/storage/fault_file.md). Empty persistence selections preserve
+  stable EOF. A failed sync still fences the file.
+- [#30](https://github.com/ashutoshpw/blood-pg/pull/30) at
+  `4e2650047f730f0e8ec617433577f8135f448a88` added the
+  [WAL codec](../src/storage/wal_codec.md). It rejects impossible prefixes and
+  distinguishes partial header errors from a complete invalid header length.
+  The uncached live command above passed 93 Blood tests, 44 oracle regressions,
+  the M2 driver checks, the 20-query PostgreSQL trace and 31 benchmark checks.
+  [Hosted offline checks](https://github.com/ashutoshpw/blood-pg/actions/runs/52712253422) passed.
+
+The [paired WAL tests](../src/storage/wal_crash_tests.blood) exercise the codec
+and file together under the [bounded crash schedule](testing.md#paired-wal-crash-schedule).
+M3 remains open. Next design a recoverable durable boundary independent of the test
+ledger and exercise crashes during actual redo. The SQL parser and wire encoders
+can proceed separately against the merged reference trace.
