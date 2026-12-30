@@ -1,0 +1,6 @@
+Package {
+    name: "guest_stat_diag"
+    entry: "guest_stat_diag.main"
+    caps: [.Env, .Fs, .Stdio]
+    ffi: Ffi {}
+}

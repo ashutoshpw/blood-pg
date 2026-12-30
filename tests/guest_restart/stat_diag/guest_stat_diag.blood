@@ -1,0 +1,29 @@
+namespace guest_stat_diag
+
+pub fn main() needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let layout = std.sys.stat_layout()
+        let output = std.bytes.Bytes.new()
+        output.push_str("cpu=")
+        match std.os.host_cpu() {
+            std.os.CpuArch.X86_64 => output.push_str("x86_64"),
+            std.os.CpuArch.Aarch64 => output.push_str("aarch64"),
+        }
+        output.push_str(" atime=")
+        output.push_u64(layout.atime_at)
+        output.push_str(" mtime=")
+        output.push_u64(layout.mtime_at)
+        output.push_str(" ctime=")
+        output.push_u64(layout.ctime_at)
+        output.push_str("\n")
+        std.sys.Stdio.write_out(output.view_of())?
+
+        let args = std.os.args()
+        if args.len() > 1 {
+            let ignored = std.sys.Fs.lstat(args[1])?
+            let result = std.bytes.Bytes.new()
+            result.push_str("lstat=ok\n")
+            std.sys.Stdio.write_out(result.view_of())?
+        }
+    }
+}
