@@ -198,3 +198,32 @@ and file contents across ordinary process exits with the Linux kernel and
 page cache still running. This check is independent of the simulated restart
 replay and the synthetic controller tests. It does not kill a process or
 establish power-loss durability.
+
+## Linux process interruptions
+
+The Linux path in `scripts/check` runs the following checks after the clean
+restart schedules. To reproduce them separately from the repository root,
+use Bash with the pinned compiler.
+
+```sh
+(
+  set -eu
+  export BLOOD="${BLOOD:-$HOME/.blood/blood}" BLOOD_NO_VERDICT_CACHE=1
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  python3 -m unittest discover -s tests/process_ledger
+  python3 -m unittest discover -s tests/linux_interrupt
+  "$BLOOD" build int4_probe.linux.main -o "$tmp/linux-probe"
+  python3 tests/linux_interrupt/build.py "$tmp/interrupt-probe"
+  python3 tests/linux_interrupt/check.py "$tmp/interrupt-probe"
+  python3 tests/process_ledger/check_interrupt.py "$tmp/interrupt-probe" "$tmp/linux-probe"
+)
+```
+
+The [smoke check](../tests/linux_interrupt/README.md) verifies reply prefixes
+and empty repair output at 18 stops. The [supervisor](../tests/process_ledger/interrupt.md)
+runs fresh schedules separately. It kills only its own stopped children,
+checks actual SQL replies on two uninstrumented reopens and compares file
+images. A failed schedule prints the private evidence directory. Keep that
+directory for diagnosis. Neither test interrupts an individual write midway
+or resets the kernel. See the [recorded outcomes](plan.md#m3-linux-process-interruptions).
