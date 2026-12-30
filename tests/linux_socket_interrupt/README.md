@@ -56,10 +56,14 @@ SIGTERM process exits in place of the required direct SIGKILL result.
 ## Failure artifacts and limits
 
 Passing runs remove their private temporary workspace. A failing run keeps a
-private `0700` workspace and prints its `failure-artifacts` path. Artifacts use
-`0600` files and contain raw socket requests and responses, child stdout and
-stderr, child argv/status, controller events, the acknowledgment ledger, and
-bounded control/WAL/data snapshots. No process environment is serialized.
+private `0700` workspace and prints its path, plus the `failure-artifacts` path
+when that directory can be created. Artifacts use `0600` files and contain raw
+socket requests and responses, child stdout and stderr, child argv/status,
+controller events, the acknowledgment ledger, and bounded control/WAL/data
+snapshots. Cleanup timeouts, fallback-kill failures, unreaped children, and
+artifact-write failures are recorded alongside the original check failure.
+The original error and workspace location are printed even when artifact writes
+fail. No process environment is serialized.
 
 This is process-interruption evidence on the running Linux kernel. SIGKILL does
 not reset the kernel, page cache, filesystem, or storage device, so the result
@@ -78,8 +82,8 @@ Environment: Linux 5.15.0-198-generic x86-64, Python 3.14.5, and Blood 0.0.26
 | Check | Result |
 |---|---|
 | `BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" build int4_probe.linux_socket.main --offline -o "$build_dir/probe"` | Built the original entry directly from the checkout. |
-| `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/linux_socket_interrupt -p 'test_*.py' -v` | 6 tests passed, including partial/wrong acknowledgment, Ready status, exit status, and private-artifact controls. |
-| `python3 tests/linux_socket_interrupt/check.py "$build_dir/probe"` | Passed both connected direct-child SIGKILL cases, the exact COMMIT reply check, unchanged certified files after the uncommitted update, and two `99` reads after dirty-data repair. |
+| `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/linux_socket_interrupt -p 'test_*.py' -v` | 10 tests passed, including partial/wrong acknowledgment, Ready status, killed-child output, cleanup timeout/fallback/reap, artifact-write failure, and one-byte repair drift controls. |
+| `python3 tests/linux_socket_interrupt/check.py "$build_dir/probe"` | Passed both connected direct-child SIGKILL cases, the exact COMMIT reply check, unchanged certified files and data after the uncommitted update, and two byte-identical `99` reads after dirty-data repair. |
 | `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check` | Passed the uncached shared suite. `PG_BIN` was unset, so live PostgreSQL checks were not run. |
 
 The focused controller is standalone and is not added to the shared gate by

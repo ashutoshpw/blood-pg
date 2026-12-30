@@ -12,6 +12,7 @@ import shutil
 import signal
 import socket
 import stat
+import subprocess
 import sys
 import tempfile
 from typing import Any
@@ -56,6 +57,27 @@ def require_direct_sigkill(returncode: int | None) -> None:
         raise AssertionError(
             f"direct child exit was {returncode!r}; expected {-signal.SIGKILL} (SIGKILL)"
         )
+
+
+def require_killed_probe(returncode: int | None, stdout: bytes, stderr: bytes, label: str) -> None:
+    require_direct_sigkill(returncode)
+    if stdout or stderr:
+        raise AssertionError(
+            f"{label}: SIGKILLed child wrote output: stdout={stdout!r}, stderr={stderr!r}"
+        )
+
+
+def require_data_matches(label: str, actual: bytes, expected: bytes) -> None:
+    if actual == expected:
+        return
+    common = min(len(actual), len(expected))
+    mismatch = next(
+        (offset for offset in range(common) if actual[offset] != expected[offset]), common
+    )
+    raise AssertionError(
+        f"{label}: data image differs from expected at byte {mismatch} "
+        f"(observed {len(actual)} bytes, expected {len(expected)} bytes)"
+    )
 
 
 class RecordingPeer:
@@ -105,6 +127,8 @@ class Scenario:
         self.events: list[dict[str, Any]] = []
         self.acknowledgments: list[dict[str, Any]] = []
         self.snapshots: dict[str, Layout] = {}
+        self.cleanup_failures: list[dict[str, Any]] = []
+        self.artifact_failures: list[dict[str, str]] = []
         self.failure_path: Path | None = None
 
     def event(self, name: str, **fields: Any) -> None:
@@ -208,7 +232,7 @@ class Scenario:
         session.stdout = stdout
         session.stderr = stderr
         session.returncode = session.child.returncode
-        require_direct_sigkill(session.returncode)
+        require_killed_probe(session.returncode, stdout, stderr, label)
         trailing = session.peer.recv(1)
         session.response_bytes.extend(trailing)
         if trailing:
@@ -251,76 +275,150 @@ class Scenario:
 
     def close_success(self) -> None:
         self._reap_leftovers()
+        if self.cleanup_failures:
+            raise AssertionError(f"child cleanup reported failures: {self.cleanup_failures!r}")
+        if any(session.child.poll() is None for session in self.sessions):
+            raise AssertionError("child cleanup left a process unreaped")
         shutil.rmtree(self.workspace)
+
+    def report_failure(self, error: BaseException) -> None:
+        try:
+            self.preserve_failure(error)
+        except Exception as artifact_error:
+            self.artifact_failures.append(
+                {
+                    "path": str(self.workspace),
+                    "type": type(artifact_error).__name__,
+                    "message": str(artifact_error),
+                }
+            )
+        print(f"original failure: {type(error).__name__}: {error}", file=sys.stderr)
+        print(f"failure workspace preserved at {self.workspace}", file=sys.stderr)
+        if self.failure_path is not None and self.failure_path.is_dir():
+            print(f"failure artifacts: {self.failure_path}", file=sys.stderr)
+        for failure in self.cleanup_failures:
+            print(f"cleanup diagnostic: {failure}", file=sys.stderr)
+        for failure in self.artifact_failures:
+            print(f"artifact diagnostic: {failure}", file=sys.stderr)
 
     def preserve_failure(self, error: BaseException) -> Path:
         self._reap_leftovers()
         artifacts = self.workspace / "failure-artifacts"
-        artifacts.mkdir(mode=DIR_MODE, exist_ok=True)
-        os.chmod(artifacts, DIR_MODE)
-        (artifacts / "sessions").mkdir(mode=DIR_MODE, exist_ok=True)
-        (artifacts / "snapshots").mkdir(mode=DIR_MODE, exist_ok=True)
+        self.failure_path = artifacts
+        self._make_private_directory(artifacts)
+        self._make_private_directory(artifacts / "sessions")
+        self._make_private_directory(artifacts / "snapshots")
 
-        manifest = {
-            "schema": 1,
-            "failure": {"type": type(error).__name__, "message": str(error)},
-            "probe": str(self.probe),
-            "root": str(self.root),
-            "python": sys.version,
-            "platform": sys.platform,
-            "uname": list(os.uname()) if hasattr(os, "uname") else None,
-            "events": self.events,
-            "acknowledgments": self.acknowledgments,
-            "sessions": [self._session_metadata(session) for session in self.sessions],
-        }
-        write_private(artifacts / "scenario.json", json.dumps(manifest, indent=2).encode())
-        write_private(
+        self._write_artifact(
             artifacts / "failure.txt",
             f"{type(error).__name__}: {error}\n".encode("utf-8", errors="replace"),
         )
 
         for session in self.sessions:
             directory = artifacts / "sessions" / session.label
-            directory.mkdir(mode=DIR_MODE, exist_ok=True)
-            write_private(directory / "request.bin", bytes(session.request_bytes))
-            write_private(directory / "response.bin", bytes(session.response_bytes))
-            write_private(directory / "stdout.bin", session.stdout or b"")
-            write_private(directory / "stderr.bin", session.stderr or b"")
-            write_private(
+            self._make_private_directory(directory)
+            self._write_artifact(directory / "request.bin", bytes(session.request_bytes))
+            self._write_artifact(directory / "response.bin", bytes(session.response_bytes))
+            self._write_artifact(directory / "stdout.bin", session.stdout or b"")
+            self._write_artifact(directory / "stderr.bin", session.stderr or b"")
+            self._write_json(
                 directory / "status.json",
-                json.dumps(self._session_metadata(session), indent=2).encode(),
+                self._session_metadata(session),
             )
 
         snapshots = dict(self.snapshots)
         try:
             snapshots["failure-current"] = read_layout(self.root, allow_bad=True)
         except Exception as snapshot_error:
-            write_private(
+            self._write_artifact(
                 artifacts / "snapshot-error.txt",
                 f"{type(snapshot_error).__name__}: {snapshot_error}\n".encode(),
             )
         for label, layout in snapshots.items():
             directory = artifacts / "snapshots" / safe_name(label)
-            directory.mkdir(mode=DIR_MODE, exist_ok=True)
+            self._make_private_directory(directory)
             for name, content in (
                 ("control.bin", layout.control),
                 ("wal.bin", layout.wal),
                 ("data.bin", layout.data),
             ):
-                write_private(directory / name, content)
-            write_private(
+                self._write_artifact(directory / name, content)
+            self._write_json(
                 directory / "sizes.json",
-                json.dumps(
-                    {
-                        "control_bytes": len(layout.control),
-                        "wal_bytes": len(layout.wal),
-                        "data_bytes": len(layout.data),
-                    },
-                    indent=2,
-                ).encode(),
+                {
+                    "control_bytes": len(layout.control),
+                    "wal_bytes": len(layout.wal),
+                    "data_bytes": len(layout.data),
+                },
             )
-        self.failure_path = artifacts
+
+        self._write_json(
+            artifacts / "scenario.json",
+            {
+                "schema": 1,
+                "failure": {"type": type(error).__name__, "message": str(error)},
+                "workspace": str(self.workspace),
+                "probe": str(self.probe),
+                "root": str(self.root),
+                "python": sys.version,
+                "platform": sys.platform,
+                "uname": list(os.uname()) if hasattr(os, "uname") else None,
+                "events": self.events,
+                "acknowledgments": self.acknowledgments,
+                "cleanup_failures": self.cleanup_failures,
+                "artifact_failures": self.artifact_failures,
+                "sessions": [self._session_metadata(session) for session in self.sessions],
+            },
+        )
         return artifacts
+
+    def _record_cleanup_failure(self, session: ChildSession, stage: str, error: Exception) -> None:
+        self.cleanup_failures.append(
+            {
+                "session": session.label,
+                "pid": session.child.pid,
+                "stage": stage,
+                "type": type(error).__name__,
+                "message": str(error),
+            }
+        )
+
+    def _record_cleanup_state(self, session: ChildSession, stage: str, message: str) -> None:
+        self.cleanup_failures.append(
+            {
+                "session": session.label,
+                "pid": session.child.pid,
+                "stage": stage,
+                "type": "CleanupStateError",
+                "message": message,
+            }
+        )
+
+    def _record_artifact_failure(self, path: Path, error: Exception) -> None:
+        self.artifact_failures.append(
+            {"path": str(path), "type": type(error).__name__, "message": str(error)}
+        )
+
+    def _make_private_directory(self, path: Path) -> None:
+        try:
+            path.mkdir(mode=DIR_MODE, parents=True, exist_ok=True)
+            os.chmod(path, DIR_MODE)
+        except OSError as error:
+            self._record_artifact_failure(path, error)
+
+    def _write_artifact(self, path: Path, content: bytes) -> None:
+        try:
+            write_private(path, content)
+        except OSError as error:
+            self._record_artifact_failure(path, error)
+
+    def _write_json(self, path: Path, value: Any) -> None:
+        try:
+            content = json.dumps(value, indent=2).encode("utf-8")
+        except (TypeError, ValueError, UnicodeError) as error:
+            self._record_artifact_failure(path, error)
+            return
+        self._write_artifact(path, content)
 
     def _session_metadata(self, session: ChildSession) -> dict[str, Any]:
         return {
@@ -341,25 +439,58 @@ class Scenario:
                 try:
                     session.child.send_signal(signal.SIGKILL)
                     session.kill_signal = signal.SIGKILL
-                except BaseException:
-                    try:
-                        session.child.kill()
-                    except BaseException:
-                        pass
-            if session.stdout is None or session.stderr is None:
-                try:
-                    stdout, stderr = session.child.communicate(timeout=CHILD_TIMEOUT_SECONDS)
-                    session.stdout = stdout
-                    session.stderr = stderr
-                except BaseException:
-                    pass
+                except OSError as error:
+                    if session.child.poll() is None:
+                        self._record_cleanup_failure(session, "send_sigkill", error)
+                        self._fallback_kill(session)
+            collected = self._collect_child(session, "initial_wait")
+            if not collected:
+                self._fallback_kill(session)
+                collected = self._collect_child(session, "fallback_wait")
             session.returncode = session.child.poll()
+            if not collected or session.returncode is None:
+                self._record_cleanup_state(
+                    session,
+                    "unreaped_child",
+                    "child still has no exit status after cleanup attempts",
+                )
             if not session.closed:
                 try:
                     session.peer.close()
-                except OSError:
-                    pass
+                except OSError as error:
+                    self._record_cleanup_failure(session, "close_peer", error)
                 session.closed = True
+
+    def _fallback_kill(self, session: ChildSession) -> None:
+        try:
+            session.kill_signal = signal.SIGKILL
+            session.child.kill()
+        except OSError as error:
+            if session.child.poll() is None:
+                self._record_cleanup_failure(session, "fallback_kill", error)
+
+    def _collect_child(self, session: ChildSession, stage: str) -> bool:
+        if (
+            session.stdout is not None
+            and session.stderr is not None
+            and session.child.poll() is not None
+        ):
+            return True
+        try:
+            stdout, stderr = session.child.communicate(timeout=CHILD_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired as error:
+            self._record_cleanup_failure(session, f"{stage}_timeout", error)
+            if error.output is not None:
+                session.stdout = bytes(error.output)
+            if error.stderr is not None:
+                session.stderr = bytes(error.stderr)
+            return False
+        except OSError as error:
+            self._record_cleanup_failure(session, f"{stage}_communicate", error)
+            return False
+        session.stdout = stdout
+        session.stderr = stderr
+        return session.child.poll() is not None
 
 
 def frame_json(frame: BackendFrame) -> dict[str, str]:
@@ -367,7 +498,9 @@ def frame_json(frame: BackendFrame) -> dict[str, str]:
 
 
 def safe_name(label: str) -> str:
-    return "".join(character if character.isalnum() or character in "-_" else "_" for character in label)
+    return "".join(
+        character if character.isalnum() or character in "-_" else "_" for character in label
+    )
 
 
 def write_private(path: Path, content: bytes) -> None:
@@ -377,7 +510,9 @@ def write_private(path: Path, content: bytes) -> None:
     os.chmod(path, FILE_MODE)
 
 
-def read_bounded_file(path: Path, maximum: int, *, exact: int | None = None, allow_bad: bool = False) -> bytes:
+def read_bounded_file(
+    path: Path, maximum: int, *, exact: int | None = None, allow_bad: bool = False
+) -> bytes:
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode):
         raise AssertionError(f"not a regular database file: {path}")
@@ -466,7 +601,12 @@ def run_scenario(scenario: Scenario) -> None:
         socket_helpers.command_response(b"INSERT 0 1", b"I"),
         role="setup",
     )
-    scenario.query(fresh, "BEGIN", socket_helpers.command_response(b"BEGIN", b"T"), role="transaction-start")
+    scenario.query(
+        fresh,
+        "BEGIN",
+        socket_helpers.command_response(b"BEGIN", b"T"),
+        role="transaction-start",
+    )
     scenario.query(
         fresh,
         "UPDATE items SET value = 99 WHERE id = 7",
@@ -497,7 +637,12 @@ def run_scenario(scenario: Scenario) -> None:
     )
     first_read = scenario.record_layout("after-first-post-commit-read")
     require_same_certified_files("after first post-commit read", first_read, committed)
-    scenario.query(staged, "BEGIN", socket_helpers.command_response(b"BEGIN", b"T"), role="new-transaction")
+    scenario.query(
+        staged,
+        "BEGIN",
+        socket_helpers.command_response(b"BEGIN", b"T"),
+        role="new-transaction",
+    )
     staged_update = scenario.query(
         staged,
         "UPDATE items SET value = 55 WHERE id = 7",
@@ -519,6 +664,9 @@ def run_scenario(scenario: Scenario) -> None:
     scenario.kill_connected_child(staged, "after UPDATE 55+ReadyForQuery(T), without COMMIT or X")
     after_stage_kill = scenario.record_layout("after-uncommitted-child-kill")
     require_same_certified_files("after uncommitted child kill", after_stage_kill, committed)
+    require_data_matches(
+        "after uncommitted child kill", after_stage_kill.data, first_read.data
+    )
 
     dirty = seed_dirty_data(scenario.root)
     dirty_layout = scenario.record_layout("dirty-data-before-recovery")
@@ -530,9 +678,9 @@ def run_scenario(scenario: Scenario) -> None:
     recovered_first = run_clean_reopen(scenario, "dirty-repair-reopen-1", committed)
     if recovered_first.data == dirty or not any(recovered_first.data):
         raise AssertionError("first post-interruption SQL reopen did not repair dirty data")
+    require_data_matches("first dirty-data repair", recovered_first.data, first_read.data)
     recovered_second = run_clean_reopen(scenario, "dirty-repair-reopen-2", committed)
-    if recovered_second.data != recovered_first.data:
-        raise AssertionError("repeated SQL reopen changed the repaired data bytes")
+    require_data_matches("second dirty-data repair", recovered_second.data, first_read.data)
     if len(scenario.acknowledgments) != 1:
         raise AssertionError("uncommitted UPDATE was incorrectly counted as an acknowledgment")
     scenario.event(
@@ -540,7 +688,7 @@ def run_scenario(scenario: Scenario) -> None:
         read_count_after_uncommitted_kill=2,
         expected_row=[7, 99],
         first_reopen_repaired_dirty_data=recovered_first.data != dirty,
-        second_reopen_preserved_repaired_data=recovered_second.data == recovered_first.data,
+        both_reopens_match_first_read=True,
     )
 
 
@@ -556,12 +704,10 @@ def main(probe: Path) -> None:
         if stat.S_IMODE(root_info.st_mode) != DIR_MODE:
             raise AssertionError(f"private DB root has mode {stat.S_IMODE(root_info.st_mode):04o}")
         run_scenario(scenario)
-    except BaseException as error:
-        artifacts = scenario.preserve_failure(error)
-        print(f"failure artifacts preserved at {artifacts}", file=sys.stderr)
-        raise
-    else:
         scenario.close_success()
+    except BaseException as error:
+        scenario.report_failure(error)
+        raise
     print(
         "Linux interactive socket interruption passed: exact COMMIT+ReadyForQuery(I) "
         "survived direct SIGKILL; staged UPDATE+ReadyForQuery(T) did not change certified "
