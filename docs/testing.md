@@ -110,7 +110,9 @@ prefixes before the end of the image record and all 33 cuts from the start to
 the end of the commit record. A failed sync can still leave the full transaction
 present. Other cases cover out-of-order persistence, success before and after
 acknowledgment, abort, and checksummed terminals with the wrong transaction or
-sequence. Reopen twice for each case. Check every acknowledged image, page ID,
+sequence. The out-of-order case first reopens and independently verifies an intact
+commit and a page checksum failure. In every case, reopen twice for the ledger
+checks. Check every acknowledged image, page ID,
 sequence, transaction ID and terminal, and classify the second pair separately.
 
 The test knows the two record-pair offsets. It cannot infer a safe truncation

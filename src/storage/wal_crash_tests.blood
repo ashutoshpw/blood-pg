@@ -108,6 +108,17 @@ test "terminal writeback before image is invalid even with an intact commit reco
     let file = prepared_file(mut ledger, true)
     assert file.persist_range(PAIR + IMAGE, PAIR - IMAGE).is_ok()
     assert file.persist_range(PAIR, 512).is_ok()
+
+    // Pair inspection stops at the torn image. Verify the later commit independently.
+    assert file.power_loss_reopen().is_ok()
+    let .Ok(tail) = file.read_at(PAIR + IMAGE, PAIR - IMAGE) else { assert false }
+    let .Ok(.Record { consumed, record }) = storage.wal_codec.decode_one(tail) else { assert false }
+    assert consumed == PAIR - IMAGE
+    assert record.transaction_id == 2
+    assert record.lsn == 4
+    assert record.kind == .Commit
+    let .Ok(page) = file.read_at(PAIR, IMAGE) else { assert false }
+    let .Err(.ChecksumMismatch { .. }) = storage.wal_codec.decode_one(page) else { assert false }
     check_restart(mut file, ledger, .Invalid)
 }
 
