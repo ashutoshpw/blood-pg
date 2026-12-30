@@ -38,8 +38,10 @@ completion loop. The proposed adapter uses `Fs.sync_dir_os`; the direct
 `DirFd.sync` route would need its separate `Libc` service and `Errno` handling.
 
 These declarations establish available names and types, not syscall semantics,
-filesystem behavior, or persistence after a crash. A temporary API probe did
-not reach runtime, so the preflight below remains open. ADR 0001 already marks
+filesystem behavior, or persistence after a crash. An early temporary probe failed to compile.
+The [I/O probe](../../tests/os_io/README.md) and [lock probe](../../tests/os_lock/README.md)
+subsequently exercised the host APIs on Linux. They cover separate private
+test files. The combined database lifecycle still requires an adapter. ADR 0001 already marks
 file sync, directory sync, and partial I/O as experimental until probed
 ([ADR 0001](../../docs/adr/0001-foundations.md)).
 
