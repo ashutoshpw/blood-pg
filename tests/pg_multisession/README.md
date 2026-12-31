@@ -1,0 +1,236 @@
+# PostgreSQL multi-session oracle
+
+This directory exercises five bounded multi-session schedules against a fresh,
+private PostgreSQL 18.6 cluster. It uses only Python 3.10+ standard-library
+orchestration and raw protocol 3.0 over a private Unix socket. The TCP listener
+is disabled. The reference harness records PostgreSQL behavior only and makes
+no BloodPG concurrency claim.
+
+## Reproduction
+
+Run the offline assertion and mutation controls without PostgreSQL:
+
+```sh
+PG_BIN= PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s tests/pg_multisession -p 'test_*.py'
+PYTHONDONTWRITEBYTECODE=1 python3 tests/pg_multisession/check.py --offline
+```
+
+Run the live schedules with the unmodified PostgreSQL 18.6 tools:
+
+```sh
+PG_BIN=/tmp/bpg-ref/pg/bin \
+  PYTHONDONTWRITEBYTECODE=1 python3 tests/pg_multisession/check.py --live
+```
+
+The harness requires `PG_BIN` to identify `postgres`, `initdb`, `pg_ctl`, and
+`pg_config` reporting PostgreSQL 18.6. It filters inherited `PG*` variables,
+uses a disposable `initdb` cluster with local trust authentication and rejected
+host authentication, fixes UTF8/C/UTC settings, disables TCP, and uses three
+named connections: holder A, waiter B, and observer O. Its socket and query
+deadlines are finite. The server statement timeout is 15 seconds. The harness
+starts the pinned `postgres` binary in the foreground, retains its process
+handle before waiting for socket readiness, and bounds that readiness wait.
+Cleanup closes sessions, signals and reaps that process, checks that
+`postmaster.pid` is gone, and only then writes a success summary. It starts no
+ambient cluster and makes no network connection.
+
+Every live run creates a mode-0700 evidence directory under `/tmp` and keeps it
+on both success and failure. Pass `--evidence-dir PATH` to select a new path;
+the path must not already exist. The directory contains the stopped private
+cluster, PostgreSQL log, `manifest.json`, `trace.jsonl`, and either
+`summary.json` or `failure.json`. Each SQL response in the trace includes its
+raw backend frame hex, parsed message order, command tag or ErrorResponse, and
+ReadyForQuery status. Activity observations preserve the waiter PID, active SQL,
+wait event, and blocker set. Startup BackendKeyData frames are discarded and
+never written because they carry cancellation secrets.
+
+## Schedules
+
+The fixture has rows `(1, 10)` and `(2, 200)` in a private `bloodpg_multisession`
+schema. The schema name avoids PostgreSQL's reserved `pg_` prefix.
+
+1. **Disjoint-row control:** A updates row 1 and remains in its transaction. B
+   updates and commits row 2 before A releases. O confirms A is still idle in a
+   transaction and sees row 1's old committed value alongside B's committed
+   row 2. A then rolls back and O checks both final rows. B's completion before
+   A's release establishes that A did not block the disjoint update.
+2. **Read Committed predicate recheck after commit:** A changes row 1 from 10 to
+   11 without committing. B sends `UPDATE ... WHERE id = 1 AND value = 10`.
+   Before A releases, O requires B to be active on that exact SQL, waiting on a
+   `Lock`, with the exact direct blocker set `{A_pid}`. After A commits, B must
+   return `UPDATE 0`; the final value is 11.
+3. **Read Committed predicate recheck after rollback:** Repeat the same blocked
+   update after resetting the row. A rolls back. B must return `UPDATE 1` and
+   commit value 20.
+4. **No dirty reads:** Exercise both explicit `READ UNCOMMITTED` and explicit
+   `READ COMMITTED`. While A holds an uncommitted update, B must see the old
+   committed value. After A commits, B's next statement must see the new value.
+   PostgreSQL treats `READ UNCOMMITTED` as `READ COMMITTED`; this check verifies
+   the observed no-dirty-read behavior at both requested levels.
+5. **Repeatable Read snapshot and conflict:** A's first read fixes a snapshot at
+   value 10. B commits value 11. A must continue to read 10, and A's attempted
+   update must return SQLSTATE `40001`, the PostgreSQL serialization message,
+   ErrorResponse followed by ReadyForQuery `E`. A rolls back to `I`; the final
+   committed value is 11.
+
+The live checker validates the raw response frames through the existing
+`tests/oracle/check` parser, then checks tags, fields, row values, error fields,
+message order and transaction status. Each session has a unique
+`application_name` and backend PID. Blocked schedules require `pg_blocking_pids`
+to equal exactly `{A_pid}`, along with B's active query text and `Lock` wait.
+No post-completion empty blocker sample is used as proof for the disjoint-row
+control.
+
+Offline controls mutate PIDs, blocker sets, query text, wait type, tags, frame
+order, SQLSTATE, error message and ReadyForQuery status. A local socketpair
+control checks that deadline expiry returns and that session cleanup sends only
+Terminate before closing the owned socket. Fragmented-message controls send a
+ReadyForQuery frame one byte at a time: a slow stream must expire against one
+absolute monotonic deadline across its header and payload, while a timely stream
+must still parse successfully. Startup and query reads share this receive path,
+and startup applies one deadline across all startup messages.
+During server startup, structured ErrorResponse SQLSTATE `57P03` is retried
+within that same absolute deadline. Other startup SQLSTATEs remain fatal.
+Offline controls preserve the SQLSTATE from a synthetic ErrorResponse and use a
+manual monotonic clock to check success after `57P03`, deadline expiry, and
+immediate propagation of a different fatal SQLSTATE.
+
+With `PG_BIN` set, the unittest discovery command also runs three live
+lifecycle controls against private clusters. One starts PostgreSQL and then
+loses the readiness confirmation. Another substitutes a test launcher that
+waits six seconds before execing the pinned foreground `postgres`; the readiness
+deadline expires first, and cleanup must reap the owned launcher before it can
+exec. Both controls assert after reaping that the private `pg_ctl status` check
+reports stopped and `postmaster.pid` is absent. The third runs all five
+schedules and verifies that a success summary does not appear until private
+server shutdown has been verified. The delayed launcher and server use only the
+test's private data directory and Unix socket. Run the live unittest controls
+with:
+
+```sh
+PG_BIN=/tmp/bpg-ref/pg/bin PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s tests/pg_multisession -p 'test_*.py'
+```
+
+## Provenance and limits
+
+The behavior authority is PostgreSQL source release 18.6, distributed under
+the PostgreSQL License. Existing raw frame parsing is loaded from this
+repository's `tests/oracle/check`; this directory contains the concurrent
+session transport, schedules and assertions. No PostgreSQL implementation
+code, fixtures, pgrust code, generated translations, third-party packages,
+production data or secrets are used.
+
+These are deterministic reference schedules on one private local cluster. They
+do not test BloodPG, general isolation conformance, uniqueness races, deadlocks,
+cancellation, crashes, durability, randomized interleavings, vacuum, throughput
+or pgbench correctness. Successful private evidence remains in the printed
+`/tmp/bloodpg-multisession-*` directory for review.
+
+## Recorded validation
+
+On 2026-12-31, both focused commands passed 12 offline tests:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s tests/pg_multisession -p 'test_*.py'
+PYTHONDONTWRITEBYTECODE=1 python3 tests/pg_multisession/check.py --offline
+```
+
+The live command passed all five schedules against PostgreSQL 18.6 with three
+distinct backend PIDs:
+
+```sh
+PG_BIN=/tmp/bpg-ref/pg/bin \
+  PYTHONDONTWRITEBYTECODE=1 python3 tests/pg_multisession/check.py --live
+```
+
+The saved trace contains 149 ordered events, two exact blocker observations
+(`pg_blocking_pids(B) == {A_pid}`), `UPDATE 0` after holder commit, `UPDATE 1`
+after holder rollback, and the expected `40001` serialization error. A's
+disjoint-row transaction remained open across B's update and commit. The
+private cluster stopped successfully. Evidence is retained at
+`/tmp/bloodpg-multisession-8msncaik` with a mode-0700 directory and mode-0600
+manifest, summary, trace, and PostgreSQL log.
+
+Two earlier harness bring-up failures are also preserved for diagnosis:
+
+* `/tmp/bloodpg-multisession-9pbq4ltb` exposed a checker expectation for a
+  `SELECT` tag on a `SHOW` response.
+* `/tmp/bloodpg-multisession-j0p48fjp` exposed PostgreSQL's reserved `pg_`
+  schema prefix.
+
+Both were harness issues, fixed before the successful recorded run. The shared
+uncached full check also passed from the repository root:
+
+```sh
+PG_BIN=/tmp/bpg-ref/pg/bin BLOOD="$HOME/.blood/blood" \
+  BLOOD_NO_VERDICT_CACHE=1 scripts/check
+```
+
+It exited 0 with all 222 Blood checks passing, existing live PostgreSQL oracle
+checks passing, and the Linux/process/recovery checks completing. This shared
+gate remains independent of the standalone multi-session oracle. No performance
+trial was run.
+
+### Review follow-up on 2026-12-31
+
+After adding absolute receive deadlines and the owned foreground process
+lifecycle, the updated offline suite passed 15 tests with both the `test_check.py` unittest
+command and `check.py --offline`. With `PG_BIN=/tmp/bpg-ref/pg/bin`, unittest
+discovery passed all 18 tests, including the three live lifecycle controls.
+The delayed-launch control reaped its process before checking that the private
+server was stopped and `postmaster.pid` absent. The readiness-loss control
+stopped a real server after its startup confirmation was discarded. Their
+evidence is retained at `/tmp/bloodpg-ms-lifecycle-gxrjt2q4` and
+`/tmp/bloodpg-ms-lifecycle-0ss9khk6`; the success-summary ordering control
+retains its trace and summary at `/tmp/bloodpg-ms-lifecycle-w6n38und`.
+
+The five live schedules passed again against PostgreSQL 18.6. Evidence is
+retained at `/tmp/bloodpg-multisession-21789kjg`; the trace records two exact
+blocker observations, the commit and rollback predicate rechecks, and SQLSTATE
+`40001`. The uncached repository check below also exited 0 after running the
+live oracle, 222/222 Blood checks, Linux and process checks, and 31 benchmark
+contract tests:
+
+```sh
+BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 \
+  PG_BIN=/tmp/bpg-ref/pg/bin scripts/check
+```
+
+The benchmark contracts were validated, but no benchmark trial was run.
+
+### Startup-in-progress retry follow-up on 2026-12-31
+
+The startup parser now preserves ErrorResponse fields so readiness retries only
+SQLSTATE `57P03` (`database system is starting up`). The retry loop retains its
+original absolute deadline and returns all other startup SQLSTATEs immediately.
+The focused offline suite passed 19 tests. With `PG_BIN=/tmp/bpg-ref/pg/bin`,
+unittest discovery passed 22 tests, including all three private lifecycle
+controls. To exercise the startup race with 1 ms retry spacing while retaining
+the 15-second absolute readiness deadline:
+
+```sh
+PG_BIN=/tmp/bpg-ref/pg/bin PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, "tests/pg_multisession")
+import check
+
+check.SERVER_STARTUP_RETRY_SECONDS = 0.001
+evidence = Path(tempfile.mkdtemp(prefix="bloodpg-ms-startup-57p03-"))
+report = check.run_live(Path("/tmp/bpg-ref/pg/bin"), evidence)
+print(f"evidence: {evidence}")
+print(f"schedules: {report['schedule_count']}")
+PY
+```
+
+This live run passed all five schedules against PostgreSQL 18.6; evidence is
+retained at `/tmp/bloodpg-ms-startup-57p03-2fhpjv20`.
+
+The uncached repository check exited 0 with 222/222 Blood checks and the
+repository's PostgreSQL, Linux, process, and benchmark-contract checks passing.
+No benchmark trial was run.
