@@ -1,0 +1,124 @@
+# Concurrent session adapter
+
+`concurrent_session.blood` is a deterministic SQL adapter for two named peers
+that share one `row_scheduler.Scheduler`. It is pure dispatch code. It does not
+own a socket, a process loop, a filesystem, or a publication service.
+
+## Fixed scope
+
+The constructor accepts one descriptor and one initial row list. It builds the
+SQL binding, seeds it once, and takes the scheduler returned by that seed as the
+only live scheduler. The binding remains available for immutable SQL-to-row
+plans and result projection. Every later scheduler operation stores its
+returned successor in `Shared`; it never restores the scheduler saved inside
+the seed binding.
+
+The focused replay uses schema `bloodpg_multisession`, relation
+`items(id int4, value int4)`, relation OID `16400`, heap page `1`, and rows
+`(1,10)` and `(2,200)`. The schema and schedule SQL follow the repository's
+PostgreSQL 18.6 reference in `tests/pg_multisession/README.md`. The descriptor
+matches `concurrent_binding_tests.blood`.
+
+## API
+
+- `Shared.new(...)` creates one shared scheduler and both connected peer records.
+- `Shared.step(state, session, query)` parses, binds, and performs one SQL step.
+  A reply is a complete backend byte sequence using the existing wire encoders.
+  A row-lock wait or changed commit returns a token and no bytes.
+- `Shared.resume(state, session, token)` resumes only the correlated waiting
+  statement and runs the scheduler's predicate recheck.
+- `Shared.cancel_wait(...)` is a deterministic control operation with no SQL
+  response. The adapter returns a typed refusal from `cancellation_response()`
+  because this scope has no PostgreSQL cancellation reply frame.
+- `Shared.disconnect(...)` marks one peer gone and asks the scheduler to clean
+  up its transaction. While any publication is pending it retains both sides'
+  scheduler state; resolution or a later cleanup transition decides ownership.
+- `Shared.observe`, `Shared.session_status`, and `Shared.session_xid` expose
+  read-only scheduler and peer observations for tests.
+
+The SQL subset supports `BEGIN` at Read Uncommitted, Read Committed, or
+Repeatable Read, `COMMIT`, `ROLLBACK`, the bound one-column and ordered two-column
+`SELECT` forms, and the bound conditional int4 `UPDATE` forms. Read Uncommitted
+uses the scheduler's Read Committed visibility policy. A Repeatable Read write
+conflict returns `40001` and ReadyForQuery `E`. A later statement in that failed
+block returns `25P02`; `COMMIT` in the failed block performs rollback and emits
+the `ROLLBACK` tag with ReadyForQuery `I`. Supported statements are rejected
+before binding when the block has failed, including missing-key `SELECT` and
+`UPDATE` forms.
+
+Unsupported SQL or a binding refusal returns a typed adapter error. This
+bounded layer does not encode those cases as SQL ErrorResponse frames or mark
+the transaction failed for them.
+
+If an implicit statement has already opened a transaction when a scheduler or
+result-encoding error occurs, the adapter attempts rollback and clears the peer
+handle before returning the typed error. Focused resource controls cover lock
+table and active-transaction capacity refusals. The two-peer fixture cannot
+fill a positive wait queue with multiple waiters, so it does not claim direct
+queue-capacity coverage.
+
+## Publication boundary
+
+A changed explicit `COMMIT` and a changed implicit `UPDATE` return
+`PendingPublication` without a success response. The deferred response retains
+the original peer and command tag, so an implicit update resolves to `UPDATE n`
+and not `COMMIT`.
+
+`consume_publication_resolution` is private to this namespace. The focused
+tests explicitly call `Scheduler.resolve` with a simulated outcome and pass
+that exact transition to the consumer. `Committed` releases the saved response;
+`DefinitelyNotPublished` returns a typed `PublicationAborted` with no success
+bytes; `Uncertain` preserves the scheduler fence and returns a typed error.
+There is no public resolver shortcut and no durable or live publication claim.
+This consumer is the common transition handoff that a future certified
+publisher in the same namespace can use.
+
+## Focused evidence
+
+`concurrent_session_tests.blood` uses one seeded `Shared` value to replay the
+five reference schedules in order. It sends all six fixture reset pairs as
+twelve SQL `UPDATE` statements through the same adapter. The tests check:
+
+- disjoint writes while the other transaction remains open;
+- exact blocked token, waiter/blocker xids, wake, and predicate-recheck events
+  after holder commit and rollback;
+- no dirty reads at Read Uncommitted and Read Committed, and retained
+  Repeatable Read snapshots with `40001`, failed-block `25P02`, and rollback;
+- sourced relation descriptors, row values, command tags, and `I`, `T`, and `E`
+  ReadyForQuery bytes;
+- withheld implicit-update and explicit-commit replies until simulated
+  resolution, including explicit abort, uncertainty, token mismatch, publisher
+  disconnect, wait cancellation, stale tokens, and disconnect cleanup.
+
+Run the focused checks from the repository root:
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test src/session/concurrent_session_tests.blood
+BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --release src/session/concurrent_session_tests.blood
+```
+
+## Local run record
+
+On 2026-12-31 with Blood 0.0.26, the focused test file passed 6/6 cases in
+default and release builds. The uncached default and release suites each passed
+341/341 Blood tests. The full `scripts/check` run with
+`PG_BIN=/tmp/bpg-ref/pg/bin` passed, including 19 multi-session offline
+controls, 3 lifecycle controls, and all 5 live PostgreSQL 18.6 reference
+schedules. Those five live schedules exercised only PostgreSQL; the shared
+Blood adapter evidence above is in-memory simulation.
+
+The signature inventory was checked with `blood guide std` and
+`blood map src/session/concurrent_session.blood
+src/session/concurrent_session_tests.blood`. `blood check` passed after the
+adapter and tests were added.
+
+These are deterministic in-memory adapter tests. PostgreSQL reference results,
+transport behavior, certified publication, filesystem durability, crash
+recovery, and live concurrency remain separate evidence gates.
+
+## Provenance
+
+The implementation is original Blood code. No external engine code, generated
+translations, or third-party fixtures are used. The fixture and SQL schedule
+come from the repository's M4 plan and `tests/pg_multisession/README.md`; the
+descriptor values match the existing `concurrent_binding_tests.blood` fixture.
