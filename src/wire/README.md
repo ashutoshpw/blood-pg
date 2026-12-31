@@ -94,6 +94,10 @@ behavior:
   relation OID, and attribute numbers. It validates each name as non-empty, valid UTF-8, NUL-free,
   and at most 63 bytes. Attribute inputs must fit the nonnegative signed Int16 range (0 through
   32,767); OIDs accept the full unsigned 32-bit range.
+- `encode_int4_sourced_row_description` writes one text-format int4 field with caller-supplied source
+  metadata. It requires a nonzero `u32` relation OID and an attribute number from 1 through 32,767,
+  plus the same 1-to-63-byte UTF-8 and NUL-free name rules. It does not resolve or validate catalog
+  metadata.
 - `encode_int4_pair_data_row` writes exactly two non-NULL int4 values as decimal text. Both values
   are bounded by the `i32` input type.
 - `encode_ready_for_query` writes the `I`, `T`, or `E` transaction status.
@@ -101,12 +105,13 @@ behavior:
   at most 1,024 bytes, and an optional one-based character position. A present position must be
   from 1 through 4,294,967,295. Embedded NUL, malformed UTF-8, empty values, and over-limit inputs
   return typed errors before a frame is built.
-- `encode_error_response` writes the fixture's `42P01` missing-relation response or `25P02` failed-
-  transaction response. Missing relation names use the same 1-to-63-byte UTF-8 and NUL-free bound;
-  their supplied character position must be from 1 through 4,294,967,295. The failed-transaction
-  message is fixed and has no position. Both forms include severity, nonlocalized severity, SQLSTATE,
-  message, and the final terminator, omitting only PostgreSQL-specific source fields `F`, `L`, and
-  `R`.
+- `encode_error_response` writes one of three typed forms: `MissingRelation` (`42P01`),
+  `FailedTransaction` (`25P02`), or `ConcurrentUpdate` (`40001`). A missing-relation response
+  requires a 1-to-63-byte UTF-8, NUL-free name and a one-based character position from 1 through
+  4,294,967,295. `FailedTransaction` has a fixed message and no position. `ConcurrentUpdate` has
+  the fixed message `could not serialize access due to concurrent update` and no position. All three
+  forms include severity, nonlocalized severity, SQLSTATE, message, and the final terminator, while
+  omitting PostgreSQL-specific source fields `F`, `L`, and `R`.
 
 Every backend frame writes its length from the finished bounded payload. Row descriptions and
 diagnostic messages use UTF-8 only; client encoding negotiation is outside this package. Error
@@ -116,15 +121,17 @@ authentication mechanism, binary format, NULL DataRow, or extended-query executi
 
 ### Transaction-query response provenance
 
-The two-column RowDescription, two-value DataRow, command tags, and SQLSTATE error forms were
-implemented from PostgreSQL 18.6 `doc/src/sgml/protocol.sgml` sections “CommandComplete”, “DataRow”,
-“ErrorResponse”, and “RowDescription”. Exact expected bytes are independent literals checked against
-the reviewed raw protocol vectors in
+The two-column RowDescription, two-value DataRow, command tags, and original `42P01`
+missing-relation and `25P02` failed-transaction ErrorResponse forms were implemented from PostgreSQL
+18.6 `doc/src/sgml/protocol.sgml` sections “CommandComplete”, “DataRow”, “ErrorResponse”, and
+“RowDescription”. Exact expected bytes are independent literals checked against the reviewed raw
+protocol vectors in
 [`tests/oracle/transaction_query_fixtures.json`](../../tests/oracle/transaction_query_fixtures.json),
 captured by the standard-library client in the oracle's disposable private PostgreSQL 18.6 cluster.
-The ErrorResponse vectors omit only the `F`, `L`, and `R` field triples and recompute the frame
+Those two ErrorResponse vectors omit only the `F`, `L`, and `R` field triples and recompute the frame
 length. Tests also cover the unsigned 64-bit count limit, zero counts, full int4 signed boundaries,
 caller-varying OIDs and attributes, maximum names and positions, malformed UTF-8, and embedded NUL.
+The M4 `ConcurrentUpdate` case is documented separately below and is not part of that fixture file.
 
 PostgreSQL 18.6 source and protocol documents are covered by the PostgreSQL License. No PostgreSQL
 or pgrust implementation code, upstream fixture, test, or generated translation was copied. The
@@ -429,8 +436,10 @@ ErrorResponse frame. The caller owns transaction policy and ReadyForQuery orderi
 
 The response layouts were checked against PostgreSQL 18.6 in the read-only local source tree
 `/tmp/bpg-ref/postgresql-18.6`, especially `doc/src/sgml/protocol.sgml`'s RowDescription and
-ErrorResponse definitions. The live descriptor vector is from the private PostgreSQL 18.6
-multi-session trace at `/tmp/bloodpg-multisession-1qxnh6ho/trace.jsonl`. Its
+ErrorResponse definitions. This separate M4 trace supplies the sourced descriptor and
+`ConcurrentUpdate` evidence; it does not change the original fixture provenance above. The live
+descriptor vector is from the private PostgreSQL 18.6 multi-session trace at
+`/tmp/bloodpg-multisession-1qxnh6ho/trace.jsonl`. Its
 `SELECT value FROM bloodpg_multisession.items WHERE id = 1` result reports name `value`, relation
 OID 16385, attribute 2, type OID 23, size 4, modifier -1, and text format 0. Its raw RowDescription
 frame is `540000001e000176616c756500000040010002000000170004ffffffff0000`, asserted byte for byte.
