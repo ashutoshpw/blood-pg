@@ -543,14 +543,16 @@ def _validate_side(
             raise CandidateMismatch(
                 f"{side} {spec.operation}: completion sequence must follow its dispatch sequence"
             )
+        previous_completion = physical_completion[entry.session]
+        if entry.dispatch_sequence <= previous_completion:
+            raise CandidateMismatch(
+                f"{side} {spec.operation}: dispatch sequence {entry.dispatch_sequence} must follow "
+                f"previous completion sequence {previous_completion} on physical session {entry.session!r}"
+            )
         if spec.candidate_session is not None and side == "candidate":
             if physical_status[entry.session] != "I":
                 raise CandidateMismatch(
                     f"{side} {spec.operation}: logical observer role can reuse physical B only while B is idle"
-                )
-            if physical_completion[entry.session] >= entry.dispatch_sequence:
-                raise CandidateMismatch(
-                    f"{side} {spec.operation}: physical B must finish its prior response before verification dispatch"
                 )
         parsed = _parse_capture(entry.capture, f"{side} {spec.operation}")
         if spec.mapped_relation_fields:
@@ -586,8 +588,9 @@ def compare_paired_workloads(
 
     Each side supplies all 47 operations in contract order, with operation IDs
     attached at dispatch. Completion sequence values retain trace chronology and
-    may be out of order across sessions. The operation IDs and exact outcomes
-    are checked independently before normalized raw protocol frames are compared.
+    may be out of order across sessions. Dispatches on one physical session must
+    follow that session's prior response completion. The operation IDs and exact
+    outcomes are checked independently before normalized raw protocol frames are compared.
 
     On the candidate side only, the logical observer role for the seven fixed
     verification reads may use physical session B. The B session must be idle

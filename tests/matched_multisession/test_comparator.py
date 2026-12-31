@@ -146,20 +146,55 @@ def _changed(
     return changed
 
 
-def _with_trace_sequences(
+def _with_cross_session_chronology(
     workload: list[WorkloadResponse],
-    operation: str,
-    dispatch_sequence: int,
-    completion_sequence: int,
+    *,
+    release_response_first: bool,
 ) -> list[WorkloadResponse]:
-    changed = list(workload)
-    index = next(i for i, response in enumerate(changed) if response.operation == operation)
-    changed[index] = replace(
-        changed[index],
-        dispatch_sequence=dispatch_sequence,
-        completion_sequence=completion_sequence,
-    )
-    return changed
+    """Build a unique event chronology with both RC blocker/recheck races."""
+    rechecks = {
+        "rc_commit_recheck.a_commit": "rc_commit_recheck.b_recheck",
+        "rc_rollback_recheck.a_rollback": "rc_rollback_recheck.b_recheck",
+    }
+    sequences: dict[str, tuple[int, int]] = {}
+    sequence = 1
+    index = 0
+    while index < len(workload):
+        response = workload[index]
+        waiter_operation = rechecks.get(response.operation)
+        if waiter_operation is not None:
+            waiter = workload[index + 1]
+            if waiter.operation != waiter_operation:
+                raise AssertionError(f"{waiter_operation} must follow {response.operation}")
+
+            # B has already dispatched its blocked recheck before A's release.
+            waiter_dispatch = sequence
+            release_dispatch = sequence + 1
+            sequence += 2
+            if release_response_first:
+                release_completion = sequence
+                waiter_completion = sequence + 1
+            else:
+                waiter_completion = sequence
+                release_completion = sequence + 1
+            sequence += 2
+            sequences[response.operation] = (release_dispatch, release_completion)
+            sequences[waiter_operation] = (waiter_dispatch, waiter_completion)
+            index += 2
+            continue
+
+        sequences[response.operation] = (sequence, sequence + 1)
+        sequence += 2
+        index += 1
+
+    return [
+        replace(
+            response,
+            dispatch_sequence=sequences[response.operation][0],
+            completion_sequence=sequences[response.operation][1],
+        )
+        for response in workload
+    ]
 
 
 class MatchedMultisessionComparatorTests(unittest.TestCase):
@@ -227,7 +262,7 @@ class MatchedMultisessionComparatorTests(unittest.TestCase):
         changed = self.candidate.copy()
         index = next(i for i, item in enumerate(changed) if item.operation == verify.operation)
         changed[index] = replace(changed[index], dispatch_sequence=998, completion_sequence=999)
-        self.assert_rejected(candidate=changed, message="finish its prior response")
+        self.assert_rejected(candidate=changed, message="previous completion sequence")
 
     def test_out_of_order_cross_session_completions_keep_declared_operation_order(self) -> None:
         commit = "rc_commit_recheck.a_commit"
@@ -237,28 +272,19 @@ class MatchedMultisessionComparatorTests(unittest.TestCase):
 
         # The contract list remains A release then B recheck. Trace one records
         # each release response first; trace two records each B response first.
-        reference_one = self.reference
-        reference_one = _with_trace_sequences(reference_one, commit, 62, 63)
-        reference_one = _with_trace_sequences(reference_one, commit_recheck, 58, 64)
-        reference_one = _with_trace_sequences(reference_one, rollback, 83, 84)
-        reference_one = _with_trace_sequences(reference_one, rollback_recheck, 79, 85)
-
-        candidate_two = self.candidate
-        candidate_two = _with_trace_sequences(candidate_two, commit, 62, 64)
-        candidate_two = _with_trace_sequences(candidate_two, commit_recheck, 58, 63)
-        candidate_two = _with_trace_sequences(candidate_two, rollback, 83, 85)
-        candidate_two = _with_trace_sequences(candidate_two, rollback_recheck, 79, 84)
+        reference_one = _with_cross_session_chronology(self.reference, release_response_first=True)
+        candidate_two = _with_cross_session_chronology(self.candidate, release_response_first=False)
         report = compare_paired_workloads(reference_one, candidate_two)
         self.assertEqual(report.operation_count, 47)
-        for workload, expected in (
-            (reference_one, (63, 64, 84, 85)),
-            (candidate_two, (64, 63, 85, 84)),
-        ):
-            actual = tuple(
-                next(item.completion_sequence for item in workload if item.operation == operation)
-                for operation in (commit, commit_recheck, rollback, rollback_recheck)
-            )
-            self.assertEqual(actual, expected)
+        for workload, release_first in ((reference_one, True), (candidate_two, False)):
+            for release, recheck in ((commit, commit_recheck), (rollback, rollback_recheck)):
+                release_item = next(item for item in workload if item.operation == release)
+                recheck_item = next(item for item in workload if item.operation == recheck)
+                self.assertLess(recheck_item.dispatch_sequence, release_item.dispatch_sequence)
+                if release_first:
+                    self.assertLess(release_item.completion_sequence, recheck_item.completion_sequence)
+                else:
+                    self.assertLess(recheck_item.completion_sequence, release_item.completion_sequence)
 
         # Sorting by completion would violate the declared contract and must fail.
         arrival_ordered = candidate_two.copy()
@@ -269,6 +295,41 @@ class MatchedMultisessionComparatorTests(unittest.TestCase):
             arrival_ordered[release_index],
         )
         self.assert_rejected(candidate=arrival_ordered, message="expected 'rc_commit_recheck.a_commit'")
+
+    def test_rejects_reversed_or_overlapping_same_session_dispatches_on_both_sides(self) -> None:
+        for side in ("reference", "candidate"):
+            original = self.reference if side == "reference" else self.candidate
+            prior_operation = "disjoint.a_begin"
+            next_operation = "disjoint.a_update_row1"
+            prior_index = next(i for i, item in enumerate(original) if item.operation == prior_operation)
+            next_index = next(i for i, item in enumerate(original) if item.operation == next_operation)
+
+            reversed_dispatch = original.copy()
+            reversed_dispatch[prior_index] = replace(
+                reversed_dispatch[prior_index], dispatch_sequence=10, completion_sequence=20
+            )
+            reversed_dispatch[next_index] = replace(
+                reversed_dispatch[next_index], dispatch_sequence=1, completion_sequence=2
+            )
+
+            overlapping_dispatch = original.copy()
+            overlapping_dispatch[prior_index] = replace(
+                overlapping_dispatch[prior_index], dispatch_sequence=10, completion_sequence=20
+            )
+            overlapping_dispatch[next_index] = replace(
+                overlapping_dispatch[next_index], dispatch_sequence=15, completion_sequence=21
+            )
+
+            with self.subTest(side=side, chronology="reversed"):
+                if side == "reference":
+                    self.assert_rejected(reference=reversed_dispatch, message="previous completion sequence")
+                else:
+                    self.assert_rejected(candidate=reversed_dispatch, message="previous completion sequence")
+            with self.subTest(side=side, chronology="overlapping"):
+                if side == "reference":
+                    self.assert_rejected(reference=overlapping_dispatch, message="previous completion sequence")
+                else:
+                    self.assert_rejected(candidate=overlapping_dispatch, message="previous completion sequence")
 
     def test_rejects_duplicate_or_impossible_trace_sequences(self) -> None:
         changed = self.candidate.copy()

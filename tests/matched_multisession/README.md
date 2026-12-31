@@ -43,7 +43,12 @@ by response completion time: the release response and the waiting B recheck
 can arrive in either order across physical connections. The comparator accepts
 that chronology while still rejecting any reordered operation IDs. Sequence
 numbers must be positive, unique, and show that each completion followed its
-dispatch; they need not increase across the operation list.
+dispatch. For every physical session on both sides, the next scheduled
+dispatch must also occur strictly after that session's previous response
+completion. This catches reversed or overlapping requests on one connection,
+including the candidate B connection used by mapped observer reads. Sequences
+need not increase across the operation list when separate sessions are
+involved.
 
 Required operations, in order:
 
@@ -156,21 +161,24 @@ uniqueness, deadlocks, cancellation, crash recovery, durability, or performance.
 
 ## Recorded validation
 
-On 2026-12-31, the focused comparator suite passed 16 tests. The existing
+On 2026-12-31, the focused comparator suite passed 17 tests. The existing
 multi-session offline suite passed 19 tests. Both supplied private PostgreSQL
 18.6 traces were mapped by pairing each `query_sent` with its `query_result`
 within the same physical session, matching exact SQL, and collecting the
 records by the fixed operation-ID order. This avoids inferring operation order
 from cross-session response arrival order. Both reference-only traces passed
-all 47 fixed schedule outcomes with mapped relation OID 16385. In the commit
+all 47 fixed schedule outcomes and the per-session dispatch chronology check
+with mapped relation OID 16385. In the commit
 recheck, both traces recorded A's COMMIT response at sequence 63 and B's
 `UPDATE 0` at 64. In the rollback recheck, `/tmp/bloodpg-multisession-si_7xx11/trace.jsonl`
 recorded A's ROLLBACK at 84 then B's `UPDATE 1` at 85; the
 `/tmp/bloodpg-multisession-4dl144y_/trace.jsonl` trace recorded B's `UPDATE 1`
 at 84 then A's ROLLBACK at 85. Both are valid because the comparator list
 retains schedule order and each record carries its original completion
-sequence. These are PostgreSQL reference captures only, with no candidate
-output or BloodPG concurrency claim.
+sequence. The traces exercise physical A, B, and O chronology on PostgreSQL;
+synthetic coverage exercises the candidate's restricted O-to-idle-B mapping.
+These are PostgreSQL reference captures only, with no candidate output or
+BloodPG concurrency claim.
 
 The uncached repository check passed with 314/314 Blood checks and the
 repository's offline oracle, multi-session, Linux/process, and 31 benchmark
