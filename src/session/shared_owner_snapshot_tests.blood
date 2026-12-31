@@ -1,0 +1,587 @@
+namespace bloodpg.session.shared_owner_snapshot_tests
+
+const TEST_RELATION_OID: u32 = 16_384
+
+struct TestSession {
+    owner: bloodpg.session.shared_owner.Owner,
+    handle: bloodpg.session.shared_owner.SessionHandle,
+}
+
+struct StartedStatement {
+    owner: bloodpg.session.shared_owner.Owner,
+    context: bloodpg.session.shared_owner.StatementContext,
+}
+
+struct Seeded {
+    owner: bloodpg.session.shared_owner.Owner,
+    ids: Vec<bloodpg.session.shared_owner.RowId>,
+}
+
+fn row(first: i32, second: i32) -> storage.int4_heap.Row {
+    storage.int4_heap.Row { first, second }
+}
+
+fn owner(book_id: u64) -> bloodpg.session.shared_owner.Owner {
+    match bloodpg.session.shared_owner.Owner.new(
+        bloodpg.session.visibility.BookId { value: book_id },
+        TEST_RELATION_OID,
+        64,
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; owner(1) },
+    }
+}
+
+fn begin_legacy(move value: bloodpg.session.shared_owner.Owner) -> TestSession {
+    let transition = bloodpg.session.shared_owner.Owner.begin(move value)
+    let result = transition.result
+    let next_owner = transition.owner
+    let .Ok(handle) = result else { assert false }
+    TestSession { owner: next_owner, handle }
+}
+
+fn begin_explicit(
+    move value: bloodpg.session.shared_owner.Owner,
+    isolation: bloodpg.session.shared_owner.IsolationLevel,
+) -> TestSession {
+    let transition = bloodpg.session.shared_owner.Owner.begin_with_isolation(
+        move value,
+        isolation,
+    )
+    let result = transition.result
+    let next_owner = transition.owner
+    let .Ok(handle) = result else { assert false }
+    TestSession { owner: next_owner, handle }
+}
+
+fn begin_statement(
+    move value: bloodpg.session.shared_owner.Owner,
+    handle: bloodpg.session.shared_owner.SessionHandle,
+) -> StartedStatement {
+    let transition = bloodpg.session.shared_owner.Owner.begin_statement(move value, handle)
+    let result = transition.result
+    let next_owner = transition.owner
+    let context = match result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; begin_statement(next_owner, handle).context },
+    }
+    StartedStatement { owner: next_owner, context }
+}
+
+fn insert(
+    move value: bloodpg.session.shared_owner.Owner,
+    handle: bloodpg.session.shared_owner.SessionHandle,
+    item: storage.int4_heap.Row,
+) -> (bloodpg.session.shared_owner.Owner, bloodpg.session.shared_owner.RowId) {
+    let transition = bloodpg.session.shared_owner.Owner.insert(move value, handle, item)
+    let result = transition.result
+    let next_owner = transition.owner
+    let row_id = match result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; bloodpg.session.shared_owner.RowId {
+            book_id: handle.book_id,
+            value: 1,
+        } },
+    }
+    (next_owner, row_id)
+}
+
+fn must_read(
+    value: bloodpg.session.shared_owner.Owner,
+    handle: bloodpg.session.shared_owner.SessionHandle,
+    row_id: bloodpg.session.shared_owner.RowId,
+) -> bloodpg.session.shared_owner.VisibleRow {
+    match bloodpg.session.shared_owner.Owner.read(value, handle, row_id) {
+        .Ok(.Some(result)) => result,
+        _ => { assert false; bloodpg.session.shared_owner.VisibleRow {
+            relation_oid: TEST_RELATION_OID,
+            row_id,
+            version_id: bloodpg.session.shared_owner.VersionId {
+                book_id: row_id.book_id,
+                value: 1,
+            },
+            row: row(0, 0),
+        } },
+    }
+}
+
+fn must_recheck(
+    value: bloodpg.session.shared_owner.Owner,
+    handle: bloodpg.session.shared_owner.SessionHandle,
+    statement: bloodpg.session.shared_owner.StatementContext,
+    observed: bloodpg.session.shared_owner.VisibleRow,
+) -> bloodpg.session.shared_owner.RecheckedRow {
+    match bloodpg.session.shared_owner.Owner.recheck_after_wait(
+        value,
+        handle,
+        statement,
+        observed,
+    ) {
+        .Ok(.Some(result)) => result,
+        _ => { assert false; must_recheck(value, handle, statement, observed) },
+    }
+}
+
+fn must_update(
+    move value: bloodpg.session.shared_owner.Owner,
+    handle: bloodpg.session.shared_owner.SessionHandle,
+    observed: bloodpg.session.shared_owner.VisibleRow,
+    replacement: storage.int4_heap.Row,
+) -> bloodpg.session.shared_owner.Owner {
+    let transition = bloodpg.session.shared_owner.Owner.update(
+        move value,
+        handle,
+        observed,
+        replacement,
+    )
+    let result = transition.result
+    let next_owner = transition.owner
+    assert result.is_ok()
+    next_owner
+}
+
+fn must_delete(
+    move value: bloodpg.session.shared_owner.Owner,
+    handle: bloodpg.session.shared_owner.SessionHandle,
+    observed: bloodpg.session.shared_owner.VisibleRow,
+) -> bloodpg.session.shared_owner.Owner {
+    let transition = bloodpg.session.shared_owner.Owner.delete(move value, handle, observed)
+    let result = transition.result
+    let next_owner = transition.owner
+    assert result.is_ok()
+    next_owner
+}
+
+fn must_commit(
+    move value: bloodpg.session.shared_owner.Owner,
+    handle: bloodpg.session.shared_owner.SessionHandle,
+) -> bloodpg.session.shared_owner.Owner {
+    let prepared = bloodpg.session.shared_owner.Owner.prepare(move value, handle)
+    let result = prepared.result
+    let next_owner = prepared.owner
+    match result {
+        .Ok(.NoChange) => next_owner,
+        .Ok(.Pending { token }) => {
+            let resolved = bloodpg.session.shared_owner.Owner.resolve(
+                next_owner,
+                token,
+                .Committed,
+            )
+            let resolved_result = resolved.result
+            let resolved_owner = resolved.owner
+            assert resolved_result == .Ok(.Committed)
+            resolved_owner
+        },
+        .Err(_) => { assert false; next_owner },
+    }
+}
+
+fn must_rollback(
+    move value: bloodpg.session.shared_owner.Owner,
+    handle: bloodpg.session.shared_owner.SessionHandle,
+) -> bloodpg.session.shared_owner.Owner {
+    let transition = bloodpg.session.shared_owner.Owner.rollback(move value, handle)
+    let result = transition.result
+    let next_owner = transition.owner
+    assert result.is_ok()
+    next_owner
+}
+
+fn seed(book_id: u64, rows: [storage.int4_heap.Row]) -> Seeded {
+    let session = begin_legacy(owner(book_id))
+    let value = session.owner
+    let handle = session.handle
+    let ids: Vec<bloodpg.session.shared_owner.RowId> = []
+    let value = value
+    for item in rows {
+        let inserted = insert(value, handle, item)
+        value = inserted.0
+        ids.push(inserted.1)
+    }
+    Seeded { owner: must_commit(value, handle), ids }
+}
+
+test "explicit read committed requires statements and refreshes once per statement" {
+    let seeded = seed(301, [row(1, 10)])
+    let reader = begin_explicit(seeded.owner, .ReadCommitted)
+    assert bloodpg.session.shared_owner.Owner.read(
+        reader.owner,
+        reader.handle,
+        seeded.ids[0],
+    ) == .Err(.StatementRequired {
+        xid: bloodpg.session.shared_owner.SessionHandle.xid(reader.handle).value,
+    })
+    let insert_before_statement = bloodpg.session.shared_owner.Owner.insert(
+        reader.owner,
+        reader.handle,
+        row(2, 20),
+    )
+    assert insert_before_statement.result == .Err(.StatementRequired {
+        xid: bloodpg.session.shared_owner.SessionHandle.xid(reader.handle).value,
+    })
+
+    let first = begin_statement(insert_before_statement.owner, reader.handle)
+    let original = must_read(first.owner, reader.handle, seeded.ids[0])
+    assert original.row == row(1, 10)
+
+    let writer = begin_legacy(first.owner)
+    let writer_row = must_read(writer.owner, writer.handle, seeded.ids[0])
+    let changed = must_update(writer.owner, writer.handle, writer_row, row(1, 11))
+    let changed = must_commit(changed, writer.handle)
+    assert must_read(changed, reader.handle, seeded.ids[0]).row == row(1, 10)
+
+    let second = begin_statement(changed, reader.handle)
+    let fresh = must_read(second.owner, reader.handle, seeded.ids[0])
+    assert fresh.row == row(1, 11)
+    assert fresh.version_id != original.version_id
+    let staged = bloodpg.session.shared_owner.Owner.update(
+        second.owner,
+        reader.handle,
+        fresh,
+        row(1, 12),
+    )
+    assert staged.result == .Ok(.Staged)
+    assert must_read(staged.owner, reader.handle, seeded.ids[0]).row == row(1, 12)
+    let rolled_back = must_rollback(staged.owner, reader.handle)
+    let observer = begin_legacy(rolled_back)
+    assert must_read(observer.owner, observer.handle, seeded.ids[0]).row == row(1, 11)
+    let _ = must_commit(observer.owner, observer.handle)
+}
+
+test "explicit repeatable read captures at its first statement and retains that snapshot" {
+    let seeded = seed(302, [row(1, 10)])
+    let reader = begin_explicit(seeded.owner, .RepeatableRead)
+    assert bloodpg.session.shared_owner.Owner.scan(reader.owner, reader.handle) ==
+        .Err(.StatementRequired {
+            xid: bloodpg.session.shared_owner.SessionHandle.xid(reader.handle).value,
+        })
+
+    let writer = begin_legacy(reader.owner)
+    let before = must_read(writer.owner, writer.handle, seeded.ids[0])
+    let changed = must_update(writer.owner, writer.handle, before, row(1, 11))
+    let changed = must_commit(changed, writer.handle)
+
+    // The transaction's first data statement occurs after the commit, so its
+    // retained Repeatable Read snapshot includes value 11.
+    let first = begin_statement(changed, reader.handle)
+    let first_row = must_read(first.owner, reader.handle, seeded.ids[0])
+    assert first_row.row == row(1, 11)
+    let first_context = first.context
+
+    let next_writer = begin_legacy(first.owner)
+    let before_next = must_read(next_writer.owner, next_writer.handle, seeded.ids[0])
+    let changed_again = must_update(next_writer.owner, next_writer.handle, before_next, row(1, 12))
+    let changed_again = must_commit(changed_again, next_writer.handle)
+
+    let second = begin_statement(changed_again, reader.handle)
+    let retained = must_read(second.owner, reader.handle, seeded.ids[0])
+    assert retained.row == row(1, 11)
+    assert retained.version_id == first_row.version_id
+    assert second.context != first_context
+    let finished = must_commit(second.owner, reader.handle)
+    let observer = begin_legacy(finished)
+    assert must_read(observer.owner, observer.handle, seeded.ids[0]).row == row(1, 12)
+    let _ = must_commit(observer.owner, observer.handle)
+}
+
+test "read committed rechecks only the locked target and stages from its latest version" {
+    let seeded = seed(303, [row(1, 10), row(2, 200)])
+    let waiter = begin_explicit(seeded.owner, .ReadCommitted)
+    let statement = begin_statement(waiter.owner, waiter.handle)
+    let original_target = must_read(statement.owner, waiter.handle, seeded.ids[0])
+    let original_other = must_read(statement.owner, waiter.handle, seeded.ids[1])
+
+    let blocker = begin_legacy(statement.owner)
+    let target = must_read(blocker.owner, blocker.handle, seeded.ids[0])
+    let other = must_read(blocker.owner, blocker.handle, seeded.ids[1])
+    let changed = must_update(blocker.owner, blocker.handle, target, row(1, 11))
+    let changed = must_update(changed, blocker.handle, other, row(2, 201))
+    let changed = must_commit(changed, blocker.handle)
+
+    // Reads in the already-started statement still use its original snapshot.
+    let old_target = must_read(changed, waiter.handle, seeded.ids[0])
+    let old_other = must_read(changed, waiter.handle, seeded.ids[1])
+    assert old_target == original_target
+    assert old_other == original_other
+
+    let rechecked = must_recheck(changed, waiter.handle, statement.context, original_target)
+    let latest_target = bloodpg.session.shared_owner.RecheckedRow.visible(rechecked)
+    assert latest_target.row == row(1, 11)
+    assert latest_target.version_id != original_target.version_id
+    assert must_read(changed, waiter.handle, seeded.ids[1]) == original_other
+
+    let staged = bloodpg.session.shared_owner.Owner.update_rechecked(
+        changed,
+        waiter.handle,
+        statement.context,
+        rechecked,
+        row(1, 12),
+    )
+    assert staged.result == .Ok(.Staged)
+    assert must_read(staged.owner, waiter.handle, seeded.ids[0]).row == row(1, 12)
+    let concurrent_reader = begin_legacy(staged.owner)
+    assert must_read(concurrent_reader.owner, concurrent_reader.handle, seeded.ids[0]).row == row(1, 11)
+    let staged = must_commit(concurrent_reader.owner, concurrent_reader.handle)
+    let committed = must_commit(staged, waiter.handle)
+    let observer = begin_legacy(committed)
+    assert must_read(observer.owner, observer.handle, seeded.ids[0]).row == row(1, 12)
+    assert must_read(observer.owner, observer.handle, seeded.ids[1]).row == row(2, 201)
+    let _ = must_commit(observer.owner, observer.handle)
+}
+
+test "delete rechecked stages against the latest committed target" {
+    let seeded = seed(307, [row(1, 10)])
+    let waiter = begin_explicit(seeded.owner, .ReadCommitted)
+    let statement = begin_statement(waiter.owner, waiter.handle)
+    let original = must_read(statement.owner, waiter.handle, seeded.ids[0])
+
+    let blocker = begin_legacy(statement.owner)
+    let target = must_read(blocker.owner, blocker.handle, seeded.ids[0])
+    let changed = must_update(blocker.owner, blocker.handle, target, row(1, 11))
+    let changed = must_commit(changed, blocker.handle)
+    let rechecked = must_recheck(changed, waiter.handle, statement.context, original)
+    assert bloodpg.session.shared_owner.RecheckedRow.visible(rechecked).row == row(1, 11)
+
+    let deleted = bloodpg.session.shared_owner.Owner.delete_rechecked(
+        changed,
+        waiter.handle,
+        statement.context,
+        rechecked,
+    )
+    assert deleted.result.is_ok()
+    assert bloodpg.session.shared_owner.Owner.read(deleted.owner, waiter.handle, seeded.ids[0]) ==
+        .Ok(.None)
+    let committed = must_commit(deleted.owner, waiter.handle)
+    let observer = begin_legacy(committed)
+    assert bloodpg.session.shared_owner.Owner.read(observer.owner, observer.handle, seeded.ids[0]) ==
+        .Ok(.None)
+    let _ = must_commit(observer.owner, observer.handle)
+}
+
+test "repeatable read recheck conflicts after a commit and rollback preserves it" {
+    let seeded = seed(304, [row(1, 10)])
+    let reader = begin_explicit(seeded.owner, .RepeatableRead)
+    let statement = begin_statement(reader.owner, reader.handle)
+    let original = must_read(statement.owner, reader.handle, seeded.ids[0])
+
+    let writer = begin_legacy(statement.owner)
+    let current = must_read(writer.owner, writer.handle, seeded.ids[0])
+    let changed = must_update(writer.owner, writer.handle, current, row(1, 11))
+    let changed = must_commit(changed, writer.handle)
+
+    // The recheck call is required after both immediate lock grants and wakes.
+    assert match bloodpg.session.shared_owner.Owner.recheck_after_wait(
+        changed,
+        reader.handle,
+        statement.context,
+        original,
+    ) {
+        .Err(.WriteConflict { expected, found, .. }) =>
+            expected == .Some(original.version_id) && found.is_some() && found != expected,
+        _ => false,
+    }
+
+    let rolled_back = must_rollback(changed, reader.handle)
+    let observer = begin_legacy(rolled_back)
+    assert must_read(observer.owner, observer.handle, seeded.ids[0]).row == row(1, 11)
+    let _ = must_commit(observer.owner, observer.handle)
+}
+
+test "read committed predicate miss after holder commit stages no update" {
+    let seeded = seed(309, [row(1, 10)])
+    let waiter = begin_explicit(seeded.owner, .ReadCommitted)
+    let statement = begin_statement(waiter.owner, waiter.handle)
+    let original = must_read(statement.owner, waiter.handle, seeded.ids[0])
+    assert original.row.second == 10
+
+    let blocker = begin_legacy(statement.owner)
+    let target = must_read(blocker.owner, blocker.handle, seeded.ids[0])
+    let changed = must_update(blocker.owner, blocker.handle, target, row(1, 11))
+    let changed = must_commit(changed, blocker.handle)
+    let latest = bloodpg.session.shared_owner.RecheckedRow.visible(
+        must_recheck(changed, waiter.handle, statement.context, original),
+    )
+    // The test predicate was value = 10. The executor sees the latest target
+    // and declines to stage the UPDATE after the committed value became 11.
+    assert latest.row.second != 10
+    let prepared = bloodpg.session.shared_owner.Owner.prepare(changed, waiter.handle)
+    assert prepared.result == .Ok(.NoChange)
+    let observer = begin_legacy(prepared.owner)
+    assert must_read(observer.owner, observer.handle, seeded.ids[0]).row == row(1, 11)
+    let _ = must_commit(observer.owner, observer.handle)
+}
+
+test "read committed rechecks the unchanged head after holder rollback" {
+    let seeded = seed(310, [row(1, 10)])
+    let waiter = begin_explicit(seeded.owner, .ReadCommitted)
+    let statement = begin_statement(waiter.owner, waiter.handle)
+    let original = must_read(statement.owner, waiter.handle, seeded.ids[0])
+
+    let blocker = begin_legacy(statement.owner)
+    let target = must_read(blocker.owner, blocker.handle, seeded.ids[0])
+    let staged = must_update(blocker.owner, blocker.handle, target, row(1, 11))
+    let rolled_back = must_rollback(staged, blocker.handle)
+    let latest = must_recheck(rolled_back, waiter.handle, statement.context, original)
+    assert bloodpg.session.shared_owner.RecheckedRow.visible(latest) == original
+
+    let changed = bloodpg.session.shared_owner.Owner.update_rechecked(
+        rolled_back,
+        waiter.handle,
+        statement.context,
+        latest,
+        row(1, 20),
+    )
+    assert changed.result == .Ok(.Staged)
+    let committed = must_commit(changed.owner, waiter.handle)
+    let observer = begin_legacy(committed)
+    assert must_read(observer.owner, observer.handle, seeded.ids[0]).row == row(1, 20)
+    let _ = must_commit(observer.owner, observer.handle)
+}
+
+test "recheck reports deletion and stale or foreign contexts without owner mutation" {
+    let seeded = seed(305, [row(1, 10)])
+    let waiter = begin_explicit(seeded.owner, .ReadCommitted)
+    let first = begin_statement(waiter.owner, waiter.handle)
+    let original = must_read(first.owner, waiter.handle, seeded.ids[0])
+    let other_session = begin_explicit(first.owner, .ReadCommitted)
+    let other_statement = begin_statement(other_session.owner, other_session.handle)
+
+    assert bloodpg.session.shared_owner.Owner.recheck_after_wait(
+        other_statement.owner,
+        waiter.handle,
+        other_statement.context,
+        original,
+    ) == .Err(.WrongStatementOwner {
+        expected: bloodpg.session.shared_owner.SessionHandle.xid(waiter.handle).value,
+        found: bloodpg.session.shared_owner.SessionHandle.xid(other_session.handle).value,
+    })
+
+    let second = begin_statement(other_statement.owner, waiter.handle)
+    assert match bloodpg.session.shared_owner.Owner.recheck_after_wait(
+        second.owner,
+        waiter.handle,
+        first.context,
+        original,
+    ) {
+        .Err(.StaleStatementContext { expected, found }) =>
+            expected != found && found != 0,
+        _ => false,
+    }
+
+    let original_again = must_read(second.owner, waiter.handle, seeded.ids[0])
+    let deleter = begin_legacy(second.owner)
+    let deleted_row = must_read(deleter.owner, deleter.handle, seeded.ids[0])
+    let deleted = must_delete(deleter.owner, deleter.handle, deleted_row)
+    let deleted = must_commit(deleted, deleter.handle)
+
+    assert bloodpg.session.shared_owner.Owner.recheck_after_wait(
+        deleted,
+        waiter.handle,
+        second.context,
+        original_again,
+    ) == .Ok(.None)
+    let finished = must_commit(deleted, waiter.handle)
+    let observer = begin_legacy(finished)
+    assert bloodpg.session.shared_owner.Owner.read(observer.owner, observer.handle, seeded.ids[0]) ==
+        .Ok(.None)
+    let _ = must_commit(observer.owner, observer.handle)
+}
+
+test "wake recheck cannot discover a row absent from the statement snapshot" {
+    let seeded = seed(311, [])
+    let waiter = begin_explicit(seeded.owner, .ReadCommitted)
+    let statement = begin_statement(waiter.owner, waiter.handle)
+    let before = match bloodpg.session.shared_owner.Owner.scan(
+        statement.owner,
+        waiter.handle,
+    ) {
+        .Ok(rows) => rows,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.VisibleRow>() },
+    }
+    assert before.is_empty()
+
+    let blocker = begin_legacy(statement.owner)
+    let inserted = insert(blocker.owner, blocker.handle, row(9, 90))
+    let target = must_read(inserted.0, blocker.handle, inserted.1)
+    let committed = must_commit(inserted.0, blocker.handle)
+    assert bloodpg.session.shared_owner.Owner.recheck_after_wait(
+        committed,
+        waiter.handle,
+        statement.context,
+        target,
+    ) == .Err(.RowNotVisible { row_id: inserted.1.value })
+    assert bloodpg.session.shared_owner.Owner.read(committed, waiter.handle, inserted.1) ==
+        .Ok(.None)
+
+    let next = begin_statement(committed, waiter.handle)
+    assert must_read(next.owner, waiter.handle, inserted.1).row == row(9, 90)
+    let finished = must_commit(next.owner, waiter.handle)
+    let observer = begin_legacy(finished)
+    assert must_read(observer.owner, observer.handle, inserted.1).row == row(9, 90)
+    let _ = must_commit(observer.owner, observer.handle)
+}
+
+test "rechecked write fails atomically if its latest head changes before staging" {
+    let seeded = seed(306, [row(1, 10)])
+    let waiter = begin_explicit(seeded.owner, .ReadCommitted)
+    let statement = begin_statement(waiter.owner, waiter.handle)
+    let original = must_read(statement.owner, waiter.handle, seeded.ids[0])
+
+    let first_writer = begin_legacy(statement.owner)
+    let first = must_read(first_writer.owner, first_writer.handle, seeded.ids[0])
+    let changed = must_update(first_writer.owner, first_writer.handle, first, row(1, 11))
+    let changed = must_commit(changed, first_writer.handle)
+    let rechecked = must_recheck(changed, waiter.handle, statement.context, original)
+    let expected = bloodpg.session.shared_owner.RecheckedRow.visible(rechecked)
+
+    let second_writer = begin_legacy(changed)
+    let second = must_read(second_writer.owner, second_writer.handle, seeded.ids[0])
+    let changed_again = must_update(second_writer.owner, second_writer.handle, second, row(1, 12))
+    let changed_again = must_commit(changed_again, second_writer.handle)
+    let before_failed = changed_again.clone()
+    let failed = bloodpg.session.shared_owner.Owner.update_rechecked(
+        changed_again,
+        waiter.handle,
+        statement.context,
+        rechecked,
+        row(1, 13),
+    )
+    assert failed.owner == before_failed
+    assert match failed.result {
+        .Err(.WriteConflict { expected: base, found, .. }) =>
+            base == .Some(expected.version_id) && found.is_some() && found != base,
+        _ => false,
+    }
+    let rolled_back = must_rollback(failed.owner, waiter.handle)
+    let observer = begin_legacy(rolled_back)
+    assert must_read(observer.owner, observer.handle, seeded.ids[0]).row == row(1, 12)
+    let _ = must_commit(observer.owner, observer.handle)
+}
+
+test "read committed cannot capture a statement while publication is pending" {
+    let seeded = seed(308, [row(1, 10)])
+    let reader = begin_explicit(seeded.owner, .ReadCommitted)
+    let writer = begin_legacy(reader.owner)
+    let target = must_read(writer.owner, writer.handle, seeded.ids[0])
+    let changed = must_update(writer.owner, writer.handle, target, row(1, 11))
+    let prepared = bloodpg.session.shared_owner.Owner.prepare(changed, writer.handle)
+    let .Ok(.Pending { token }) = prepared.result else { assert false }
+
+    let blocked = bloodpg.session.shared_owner.Owner.begin_statement(
+        prepared.owner,
+        reader.handle,
+    )
+    assert blocked.result == .Err(.PublicationPending)
+    let resolved = bloodpg.session.shared_owner.Owner.resolve(
+        blocked.owner,
+        token,
+        .Committed,
+    )
+    assert resolved.result == .Ok(.Committed)
+    let next = begin_statement(resolved.owner, reader.handle)
+    assert must_read(next.owner, reader.handle, seeded.ids[0]).row == row(1, 11)
+    let finished = must_commit(next.owner, reader.handle)
+    let observer = begin_legacy(finished)
+    assert must_read(observer.owner, observer.handle, seeded.ids[0]).row == row(1, 11)
+    let _ = must_commit(observer.owner, observer.handle)
+}
