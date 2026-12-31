@@ -470,3 +470,48 @@ produced unsupported-feature warnings for both. The full-system TCG
 QMP `query-cpu-model-expansion` for `max` with type `full` also returned
 false for both. This explains the unsupported instruction in qemu-user.
 The incorrect offsets preceded SIGILL. Their cause remains open.
+
+## Guest interruption during recovery and COMMIT
+
+Follow the [full-system commands](../tests/guest_restart/README.md#reproduction)
+with a separate private image per invocation. Run the normal checks with
+`BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 PG_BIN="$PG_BIN" scripts/check`
+using the pinned PostgreSQL 18.6 bin directory. The normal checks include
+offline controller tests. Boot the guests separately.
+
+For `recovery-write-interrupt`, require a complete COMMIT reply in the seed
+guest and a synced zero image. In the next guest the probe must stop after
+the repair write, before its data sync, with empty SQL output. Compare the
+guest-visible image to the clean reference. Require a zero image again on
+the third boot to demonstrate a second repair. Earlier writeback can make
+that observation unavailable. Check the two ordinary SQL reopens and both
+resulting file hashes independently.
+
+For each `commit-interrupt` event require exactly six setup replies, zero
+COMMIT bytes and a stopped probe. After restart the old state is
+`items=(7,70)` and a missing `created` relation. The new state is
+`items=(7,80)` and `created=(9,90)`. Both reopens must agree on one complete
+state. Only `after_marker_write` permits either state. Use the decoded SQL
+result to choose the [native digest](../tests/guest_restart/README.md#clean-native-references)
+for both 65,536-byte images.
+
+To exercise the published outcome separately, extract a private copy with
+`git archive 4004d55 | tar -x -C "$control"` after setting
+`control=$(mktemp -d)`. In that copy's `tests/guest_restart/guest_init.sh`,
+insert `/bin/busybox sync || fail controlled-sync` immediately after
+`confirm_stopped_probe "$probe_pid" commit`. Run only `after_marker_write`
+from this copy. The extra sync changes the experiment. Keep its result
+separate from the unmodified run.
+
+For a separate malformed-marker control, start with another clean archive.
+In `verify_stop_marker`, immediately before the `expected_file` assignment,
+insert the following line in the private guest script.
+
+~~~sh
+printf '%s\000' "$expected_stop" > "$marker_file" || fail malformed-marker
+~~~
+
+Run `after_marker_write` and `recovery-write-interrupt`. Expect exit 1 and
+the complete lines `BPG:FAIL:commit-stop-marker-mismatch` and
+`BPG:FAIL:interrupt-stop-marker-mismatch` respectively. Retain the printed
+failure directories for the raw serial logs and stage evidence.

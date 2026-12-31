@@ -522,3 +522,30 @@ QEMU 6.2 TCG lacks AVX2 required by the default build. Keep the pinned
 generic build for guest runs. The earlier incorrect stat offsets remain
 unexplained. M3 stays open. Next interrupt a guest during recovery and
 check both the SQL results and applied file contents after restart.
+
+### M3 guest interruption during recovery and COMMIT
+
+On 2026-12-31 the parent reran the integrated cases on Linux with
+Blood 0.0.26, generic probes and QEMU 6.2 TCG. The
+[guest test procedure](testing.md#guest-interruption-during-recovery-and-commit)
+separates SQL responses from derived file measurements.
+
+| PR | Reviewed head | Merge | Observed result |
+|---|---|---|---|
+| [#101](https://github.com/ashutoshpw/blood-pg/pull/101) | `798f3f7` | `83e25bd` | A stopped recovery process had written the clean image before sync. The next guest saw zeros and repaired the file again. |
+| [#102](https://github.com/ashutoshpw/blood-pg/pull/102) | `78b7511` | `e2d4c50` | Before the marker write, both reopens returned the old state. After marker sync, both returned the new state. Neither stop produced a COMMIT reply. |
+| [#103](https://github.com/ashutoshpw/blood-pg/pull/103) | `3d61855` | `4004d55` | After the marker write and before sync, both reopens returned the old state. A separate control with an added guest sync returned the new state. |
+
+[Merged main at `4004d55`](https://github.com/ashutoshpw/blood-pg/actions/runs/52870650458)
+passed hosted CI. Local checks passed six full-system cases, 27 focused tests and
+222 Blood tests in both normal and release builds. With PostgreSQL 18.6,
+`scripts/check` passed 119 history replies, 93 DELETE queries and the
+libpq smoke test. Both malformed-marker controls failed as intended and
+reported the complete guest error. The fragmented failure handling and
+the controller's earlier reporting failures are documented in the
+[guest notes](../tests/guest_restart/README.md#result).
+
+M3 remains open. Next test an interrupted partial repair across guest
+restart. The existing [bounded writes](../tests/linux_partial/README.md)
+exercise process stops with the kernel running. These guest checks leave
+the host page cache intact and provide no power-loss evidence.
