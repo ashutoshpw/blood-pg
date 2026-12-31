@@ -668,11 +668,16 @@ outcomes and clean up clients and temporary clusters on every exit.
    deadlock victim cleanup. Exercise queue exhaustion and require no leaked
    holders or waiters. Keep unsupported isolation levels explicit.
 2. **Concurrent SQL and recovery.** After step 1 and the reference schedules,
-   drive two independent BloodPG connections to the same database with
-   overlapping open transactions. Compare rows, command tags, SQLSTATE,
-   transaction status and allowed outcomes to PostgreSQL. Record actual
-   owner wait events. Include a deadlock (`40P01`), failed blocks and
-   disconnects. Interrupt publication and repair with other sessions active.
+   replay every PostgreSQL 18.6 schedule against two independent BloodPG
+   connections to one database. Use the same initial rows, isolation levels,
+   SQL operations, transaction boundaries and release barriers. Prove overlap
+   and the same blocker relationship using BloodPG owner events in place of
+   PostgreSQL observer queries. Require the independent-row update to finish
+   while the other transaction remains open. Compare per-session replies,
+   rows, command tags, SQLSTATE, transaction status and final rows against
+   the reference. Predeclare allowed outcomes for nondeterministic schedules.
+   Add a deadlock (`40P01`), failed blocks and disconnects on both engines.
+   Interrupt BloodPG publication and repair with other sessions active.
    Reconcile each client's acknowledgments with two clean reopens and
    verified file images. Require zero lost acknowledged commits, no aborted
    effects and only whole outcomes for ambiguous replies.
@@ -692,10 +697,30 @@ outcomes and clean up clients and temporary clusters on every exit.
    contention, rollback, disconnect and vacuum cycles. Record high-water
    marks, progress and end counts. Require bounded growth, released resources,
    explicit capacity failures and clean restart. Respect the M3 WAL cap.
-6. **pgbench correctness.** Inventory missing SQL, prepared protocol and
-   storage capacity before execution. The current bounded heap and WAL cannot
-   support the [primary workload](benchmarks.md#predeclared-primary-experiment).
-   After those dependencies and steps 2–5 pass, run pgbench 18.6
+6. **pgbench correctness.** The current single-page heaps and bounded WAL
+   cannot support the [primary workload](benchmarks.md#predeclared-primary-experiment).
+   Track these prerequisites against the [manifest](../benchmarks/manifest.json).
+
+   * Capture the initialization and prepared execution exchanges on private
+     PostgreSQL 18.6. Use `pgbench --show-script=tpcb-like` to identify
+     statement shapes. Require support for the initializer's schema, data
+     loading, keys and maintenance commands. Verify balance arithmetic,
+     account reads and timestamped history inserts against the reference.
+   * After step 3, review a versioned storage migration for multi-page
+     relations, indexes and adequate WAL capacity. Verify upgrade from M3
+     images, recovery after interruption at each migration boundary and
+     refusal of incompatible formats. Require full scale-1 initialization
+     per database with 100,000 accounts, ten tellers, one branch and empty
+     history. Check counts, keys and balances again after restart. Before
+     reusing WAL, prove a durable checkpoint and safe replay across reuse.
+   * After step 2, connect prepared execution to the shared transaction
+     owner. Replay named Parse, parameterized Bind, Describe, Execute and
+     Sync with repeated binds and independent session lifetimes. Compare
+     parameter types, results, errors and recovery after Sync. Require
+     unmodified pgbench 18.6 to complete prepared transactions on BloodPG
+     using the initialized schema and verify committed effects on reopen.
+
+   Once these prerequisites and steps 2–5 pass, run pgbench 18.6
    against BloodPG with the declared workload. Reconcile accounts,
    tellers, branches and history against an independent client ledger and
    compare fixed semantic replay with PostgreSQL under the
