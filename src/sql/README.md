@@ -55,6 +55,54 @@ to an incomplete unary sign after a recognized literal `SELECT`; its typed
 `SqlDiagnostic` carries SQLSTATE `42601`, the English C-locale message, and the
 same one-based position. No second grammar pass is performed.
 
+## Concurrent statement API
+
+`parse_concurrent_statement` is an additive syntax-only API for bounded
+multi-session transaction schedules. It returns `ConcurrentStatement` and does
+not change the existing `Statement` AST or `parse_statement` behavior.
+
+The accepted forms are:
+
+```sql
+BEGIN
+BEGIN ISOLATION LEVEL READ UNCOMMITTED
+BEGIN ISOLATION LEVEL READ COMMITTED
+BEGIN ISOLATION LEVEL REPEATABLE READ
+COMMIT
+ROLLBACK
+SELECT column FROM [schema.]relation [WHERE column = int4] [ORDER BY column]
+SELECT first_column, second_column FROM [schema.]relation [WHERE column = int4] [ORDER BY column]
+UPDATE [schema.]relation SET column = int4 WHERE column = int4 [AND column = int4]
+```
+
+Names use the existing ASCII identifier, keyword, case-folding, 63-byte, and
+position rules. `QualifiedRelation` stores the optional schema and relation as
+separate `Identifier` values. `ConcurrentProjection` has bounded one- and
+two-column forms. `Int4ColumnValue` carries an identifier and signed int4
+literal. `ConcurrentSelect` carries an optional one-equality filter and one
+optional order column. `ConcurrentUpdate` carries one assignment and one or
+two equality predicates; only `AND` joins the predicates. `IsolationLevel`
+preserves the requested Read Uncommitted, Read Committed, or Repeatable Read
+spelling, leaving semantic normalization to a later layer.
+
+Only one optional final semicolon is accepted. `ORDER BY` accepts one bare
+column, with PostgreSQL's default ascending direction; explicit direction,
+multiple sort keys, `SELECT *`, aliases, quoted or non-ASCII names, comments,
+expressions, other comparisons, `OR`, more than two update predicates,
+unsupported isolation levels, multi-part qualification, and trailing or
+multiple statements are rejected as `Unsupported`. This API does not parse
+DDL or setup statements, resolve names, execute statements, or prove
+concurrency behavior. Its grammar is implemented in original Blood and its
+tests use varied names and values rather than copied schedule fixtures. The
+behavioral reference remains PostgreSQL 18.6 as recorded under Oracle evidence
+and provenance below.
+
+Run the focused parser tests from the repository root with:
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test -k 'sql.concurrent'
+```
+
 ## Local checks
 
 From the package directory, use the pinned Blood 0.0.26 compiler:
@@ -71,6 +119,37 @@ From the repository root, run:
 BLOOD="$HOME/.blood/blood" PG_BIN=/tmp/bpg-ref/pg/bin \
   BLOOD_NO_VERDICT_CACHE=1 scripts/check
 ```
+
+## Concurrent parser validation
+
+On 2026-12-31, using Blood 0.0.26, the additive parser passed these uncached
+checks:
+
+```sh
+cd src/sql
+BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" check
+```
+
+From the repository root:
+
+```sh
+"$HOME/.blood/blood" guide std
+"$HOME/.blood/blood" map src/sql/statement.blood --sig --kind fn --limit 35
+BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test -k 'sql.concurrent'
+BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test -k 'sql.'
+BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test
+BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --release
+BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 \
+  PG_BIN=/tmp/bpg-ref/pg/bin scripts/check
+```
+
+`blood check` passed. The concurrent parser selection passed 5/5 tests, all SQL
+tests passed 20/20, and the normal and release workspace suites each passed
+301/301. The uncached repository check exited 0 with all 301 Blood tests,
+PostgreSQL 18.6 oracle checks, all five PostgreSQL multi-session schedules,
+three multi-session lifecycle controls, and the existing Linux and benchmark
+contract checks passing. These results validate parser syntax and existing
+repository checks only; no concurrent BloodPG execution was exercised.
 
 On 2026-12-30, Linux x86-64 with Blood `0.0.26 (#9278c48e, store vintage
 #33f2e756)`, `blood check` passed, `blood test` and `blood test --release` each

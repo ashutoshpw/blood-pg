@@ -1,0 +1,373 @@
+namespace sql
+
+/// Isolation spelling requested by a concurrent SQL session.
+/// Read Uncommitted remains distinct from Read Committed in the syntax tree.
+pub enum IsolationLevel {
+    ReadUncommitted,
+    ReadCommitted,
+    RepeatableRead,
+}
+
+/// A relation name with an optional schema qualifier.
+pub struct QualifiedRelation {
+    pub schema: Option<Identifier>,
+    pub name: Identifier,
+}
+
+/// One or two named columns in a bounded SELECT list.
+pub enum ConcurrentProjection {
+    One(Identifier),
+    Two { first: Identifier, second: Identifier },
+}
+
+/// A column paired with an int4 literal in this grammar's equality forms.
+pub struct Int4ColumnValue {
+    pub column: Identifier,
+    pub value: Int4Literal,
+}
+
+pub struct ConcurrentSelect {
+    pub projection: ConcurrentProjection,
+    pub relation: QualifiedRelation,
+    pub predicate: Option<Int4ColumnValue>,
+    pub order_by: Option<Identifier>,
+}
+
+pub struct ConcurrentUpdate {
+    pub relation: QualifiedRelation,
+    pub assignment: Int4ColumnValue,
+    pub first_predicate: Int4ColumnValue,
+    pub second_predicate: Option<Int4ColumnValue>,
+}
+
+/// Typed syntax used by bounded multi-session SQL schedules.
+pub enum ConcurrentStatement {
+    Begin { isolation: Option<IsolationLevel> },
+    Commit,
+    Rollback,
+    Select(ConcurrentSelect),
+    Update(ConcurrentUpdate),
+}
+
+fn parse_qualified_relation(query: str, from: u64) -> Result<(QualifiedRelation, u64), ParseError> {
+    let (first, next) = expect_identifier(query, from)?
+    let separator = token_at(query, next)
+    if is_symbol(separator, 46) {
+        let (name, after_name) = expect_identifier(query, separator.end)?
+        .Ok((QualifiedRelation { schema: .Some(first), name }, after_name))
+    } else {
+        .Ok((QualifiedRelation { schema: .None, name: first }, next))
+    }
+}
+
+fn parse_int4_column_value(query: str, from: u64) -> Result<(Int4ColumnValue, u64), ParseError> {
+    let (column, next) = expect_identifier(query, from)?
+    let at = expect_symbol(query, next, 61)?
+    let (value, after_value) = parse_int4_value(query, at)?
+    .Ok((Int4ColumnValue { column, value }, after_value))
+}
+
+fn parse_concurrent_begin(query: str, from: u64) -> Result<ConcurrentStatement, ParseError> {
+    let next = token_at(query, from)
+    if is_end(next) || is_symbol(next, 59) {
+        finish_statement(query, from)?
+        return .Ok(ConcurrentStatement.Begin { isolation: .None })
+    }
+
+    let at = expect_keyword(query, from, "isolation")?
+    at = expect_keyword(query, at, "level")?
+    let first_level = token_at(query, at)
+    let (isolation, after_level) = if is_word(first_level, "read") {
+        let second_level = token_at(query, first_level.end)
+        if is_word(second_level, "uncommitted") {
+            (IsolationLevel.ReadUncommitted, second_level.end)
+        } else if is_word(second_level, "committed") {
+            (IsolationLevel.ReadCommitted, second_level.end)
+        } else {
+            return .Err(reject_unsupported(query, second_level.position))
+        }
+    } else if is_word(first_level, "repeatable") {
+        let second_level = token_at(query, first_level.end)
+        if !is_word(second_level, "read") {
+            return .Err(reject_unsupported(query, second_level.position))
+        }
+        (IsolationLevel.RepeatableRead, second_level.end)
+    } else {
+        return .Err(reject_unsupported(query, first_level.position))
+    }
+    finish_statement(query, after_level)?
+    .Ok(ConcurrentStatement.Begin { isolation: .Some(isolation) })
+}
+
+fn parse_concurrent_select(query: str, from: u64) -> Result<ConcurrentStatement, ParseError> {
+    let (first_projection, after_first) = expect_identifier(query, from)?
+    let separator = token_at(query, after_first)
+    let (projection, after_projection) = if is_symbol(separator, 44) {
+        let (second_projection, after_second) = expect_identifier(query, separator.end)?
+        (
+            ConcurrentProjection.Two { first: first_projection, second: second_projection },
+            after_second,
+        )
+    } else {
+        (ConcurrentProjection.One(first_projection), after_first)
+    }
+    let at = expect_keyword(query, after_projection, "from")?
+    let (relation, after_relation) = parse_qualified_relation(query, at)?
+
+    let predicate: Option<Int4ColumnValue> = .None
+    let order_by: Option<Identifier> = .None
+    at = after_relation
+    let next_clause = token_at(query, at)
+    if is_word(next_clause, "where") {
+        at = expect_keyword(query, at, "where")?
+        let (parsed_predicate, after_predicate) = parse_int4_column_value(query, at)?
+        predicate = .Some(parsed_predicate)
+        at = after_predicate
+    }
+
+    let order_clause = token_at(query, at)
+    if is_word(order_clause, "order") {
+        at = expect_keyword(query, at, "order")?
+        at = expect_keyword(query, at, "by")?
+        let (column, after_column) = expect_identifier(query, at)?
+        order_by = .Some(column)
+        at = after_column
+    }
+
+    finish_statement(query, at)?
+    .Ok(ConcurrentStatement.Select(ConcurrentSelect {
+        projection,
+        relation,
+        predicate,
+        order_by,
+    }))
+}
+
+fn parse_concurrent_update(query: str, from: u64) -> Result<ConcurrentStatement, ParseError> {
+    let (relation, next) = parse_qualified_relation(query, from)?
+    let at = expect_keyword(query, next, "set")?
+    let (assignment, next) = parse_int4_column_value(query, at)?
+    at = expect_keyword(query, next, "where")?
+    let (first_predicate, next) = parse_int4_column_value(query, at)?
+    let second_predicate: Option<Int4ColumnValue> = .None
+    let conjunction = token_at(query, next)
+    if is_word(conjunction, "and") {
+        at = expect_keyword(query, next, "and")?
+        let (second, after_second) = parse_int4_column_value(query, at)?
+        second_predicate = .Some(second)
+        at = after_second
+    } else {
+        at = next
+    }
+    finish_statement(query, at)?
+    .Ok(ConcurrentStatement.Update(ConcurrentUpdate {
+        relation,
+        assignment,
+        first_predicate,
+        second_predicate,
+    }))
+}
+
+/// Parse one statement from the bounded concurrent-session SQL subset.
+/// Parsing returns syntax only and does not resolve or execute the statement.
+pub fn parse_concurrent_statement(query: str) -> Result<ConcurrentStatement, ParseError> {
+    let first = token_at(query, 0)
+    let first_position = first.position
+    let after_command = first.end
+    let command = match first.kind {
+        .Word(word) => word,
+        _ => return .Err(reject_unsupported(query, first_position)),
+    }
+
+    if command == "begin" {
+        return parse_concurrent_begin(query, after_command)
+    }
+    if command == "commit" {
+        finish_statement(query, after_command)?
+        return .Ok(ConcurrentStatement.Commit)
+    }
+    if command == "rollback" {
+        finish_statement(query, after_command)?
+        return .Ok(ConcurrentStatement.Rollback)
+    }
+    if command == "select" {
+        return parse_concurrent_select(query, after_command)
+    }
+    if command == "update" {
+        return parse_concurrent_update(query, after_command)
+    }
+    .Err(reject_unsupported(query, first_position))
+}
+
+fn expect_concurrent_unsupported(query: str, position: u64) {
+    match parse_concurrent_statement(query) {
+        .Err(error) => {
+            assert error.position == position
+            assert match error.kind {
+                RejectKind.Unsupported => true,
+                RejectKind.Syntax => false,
+            }
+            assert error.diagnostic.is_none()
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "concurrent transaction controls preserve isolation spelling" {
+    assert match parse_concurrent_statement(" BEGIN ;\n")? {
+        ConcurrentStatement.Begin { isolation: .None } => true,
+        _ => false,
+    }
+    assert match parse_concurrent_statement("begin isolation level read uncommitted")? {
+        ConcurrentStatement.Begin { isolation: .Some(IsolationLevel.ReadUncommitted) } => true,
+        _ => false,
+    }
+    assert match parse_concurrent_statement("BEGIN ISOLATION LEVEL READ COMMITTED;")? {
+        ConcurrentStatement.Begin { isolation: .Some(IsolationLevel.ReadCommitted) } => true,
+        _ => false,
+    }
+    assert match parse_concurrent_statement("begin isolation level repeatable read")? {
+        ConcurrentStatement.Begin { isolation: .Some(IsolationLevel.RepeatableRead) } => true,
+        _ => false,
+    }
+    assert match parse_concurrent_statement("COMMIT;")? {
+        ConcurrentStatement.Commit => true,
+        _ => false,
+    }
+    assert match parse_concurrent_statement("rollback")? {
+        ConcurrentStatement.Rollback => true,
+        _ => false,
+    }
+}
+
+test "concurrent select parses one or two projections, qualifier, filter, and order" {
+    let filtered = parse_concurrent_statement(
+        "SELECT amount FROM Ledger.entries WHERE key = -9 ORDER BY amount",
+    )?
+    match filtered {
+        ConcurrentStatement.Select(selected) => {
+            match selected.relation.schema {
+                .Some(schema) => assert schema.name == "ledger" && schema.position == 20,
+                .None => assert false,
+            }
+            assert selected.relation.name.name == "entries"
+            assert selected.relation.name.position == 27
+            assert match selected.projection {
+                ConcurrentProjection.One(column) => column.name == "amount" && column.position == 8,
+                _ => false,
+            }
+            match selected.predicate {
+                .Some(predicate) => {
+                    assert predicate.column.name == "key"
+                    assert predicate.column.position == 41
+                    assert predicate.value.value == -9
+                    assert predicate.value.position == 48
+                },
+                .None => assert false,
+            }
+            match selected.order_by {
+                .Some(column) => assert column.name == "amount" && column.position == 59,
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let ordered = parse_concurrent_statement("select id, amount from Ledger.entries order by id;")?
+    match ordered {
+        ConcurrentStatement.Select(selected) => {
+            assert match selected.projection {
+                ConcurrentProjection.Two { first, second } =>
+                    first.name == "id" && second.name == "amount",
+                _ => false,
+            }
+            assert selected.predicate.is_none()
+            assert match selected.order_by {
+                .Some(column) => column.name == "id",
+                .None => false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let unqualified = parse_concurrent_statement("SELECT value FROM entries")?
+    match unqualified {
+        ConcurrentStatement.Select(selected) => {
+            assert selected.relation.schema.is_none()
+            assert selected.relation.name.name == "entries"
+            assert selected.predicate.is_none()
+            assert selected.order_by.is_none()
+        },
+        _ => assert false,
+    }
+}
+
+test "concurrent update parses one or two AND equalities" {
+    let one = parse_concurrent_statement("UPDATE Ledger.entries SET amount = 8 WHERE key = 4")?
+    match one {
+        ConcurrentStatement.Update(updated) => {
+            match updated.relation.schema {
+                .Some(schema) => assert schema.name == "ledger" && schema.position == 8,
+                .None => assert false,
+            }
+            assert updated.relation.name.name == "entries"
+            assert updated.assignment.column.name == "amount"
+            assert updated.assignment.value.value == 8
+            assert updated.first_predicate.column.name == "key"
+            assert updated.first_predicate.value.value == 4
+            assert updated.second_predicate.is_none()
+        },
+        _ => assert false,
+    }
+
+    let two = parse_concurrent_statement("update t set v = -5 where id = 2 and v = 3;")?
+    match two {
+        ConcurrentStatement.Update(updated) => {
+            assert updated.relation.schema.is_none()
+            assert updated.relation.name.name == "t"
+            assert updated.assignment.value.value == -5
+            assert updated.first_predicate.column.name == "id"
+            assert updated.first_predicate.value.value == 2
+            match updated.second_predicate {
+                .Some(predicate) => {
+                    assert predicate.column.name == "v"
+                    assert predicate.value.value == 3
+                },
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "concurrent parser rejects unsupported clauses and trailing input" {
+    expect_concurrent_unsupported("BEGIN ISOLATION LEVEL SERIALIZABLE", 23)
+    expect_concurrent_unsupported("BEGIN ISOLATION LEVEL READ ONLY", 28)
+    expect_concurrent_unsupported("BEGIN ISOLATION LEVEL READ COMMITTED; COMMIT", 39)
+    expect_concurrent_unsupported("SELECT a FROM x.y.z", 18)
+    expect_concurrent_unsupported("SELECT value FROM public.", 26)
+    expect_concurrent_unsupported("SELECT value FROM café", 22)
+    expect_concurrent_unsupported("SELECT a, b, c FROM t", 12)
+    expect_concurrent_unsupported("SELECT a FROM t WHERE id = 1 OR id = 2", 30)
+    expect_concurrent_unsupported("SELECT a FROM t ORDER BY id DESC", 29)
+    expect_concurrent_unsupported("UPDATE t SET v = 1 WHERE id > 2", 29)
+    expect_concurrent_unsupported("UPDATE t SET v = 1 WHERE id = 2 AND v = 3 AND id = 4", 43)
+    expect_concurrent_unsupported("UPDATE t SET v = 2147483648 WHERE id = 1", 18)
+    expect_concurrent_unsupported("SELECT * FROM t", 8)
+    expect_concurrent_unsupported("SELECT a FROM \"t\"", 15)
+    expect_concurrent_unsupported("COMMIT; ROLLBACK", 9)
+    expect_concurrent_unsupported("CREATE TABLE t (a int4, b int4)", 1)
+    expect_concurrent_unsupported("SELECT a FROM t -- comment", 17)
+}
+
+test "concurrent identifiers retain the existing int4 identifier boundary" {
+    let relation63 = std.text.repeat("r", 63)
+    let accepted = parse_concurrent_statement("SELECT value FROM ${relation63}")?
+    match accepted {
+        ConcurrentStatement.Select(selected) => assert selected.relation.name.name.len() == 63,
+        _ => assert false,
+    }
+
+    let relation64 = std.text.repeat("r", 64)
+    expect_concurrent_unsupported("SELECT value FROM ${relation64}", 19)
+}
