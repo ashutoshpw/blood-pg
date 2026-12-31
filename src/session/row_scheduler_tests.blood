@@ -1,0 +1,255 @@
+namespace bloodpg.session.row_scheduler_tests
+
+const TEST_BOOK_ID: u64 = 501
+const TEST_RELATION_OID: u32 = 16_400
+
+fn row(first: i32, second: i32) -> storage.int4_heap.Row {
+    storage.int4_heap.Row { first, second }
+}
+
+fn relation(
+    name: str,
+    first_column: str,
+    second_column: str,
+    relation_oid: u32,
+    heap_page_id: u64,
+) -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: name.clone(),
+        first_column: first_column.clone(),
+        second_column: second_column.clone(),
+        relation_oid,
+        heap_page_id,
+    }
+}
+
+fn lock_limits(
+    active: u64,
+    keys: u64,
+    waits: u64,
+) -> bloodpg.session.row_locks.Limits {
+    bloodpg.session.row_locks.Limits {
+        active_transactions: active,
+        live_keys: keys,
+        queued_requests: waits,
+    }
+}
+
+fn good_relation() -> storage.int4_catalog.Relation {
+    relation("items", "id", "value", TEST_RELATION_OID, 1)
+}
+
+fn scheduler(
+    book_id: u64,
+    descriptor: storage.int4_catalog.Relation,
+    history_capacity: u64,
+    configured: bloodpg.session.row_locks.Limits,
+) -> bloodpg.session.row_scheduler.Scheduler {
+    match bloodpg.session.row_scheduler.Scheduler.new(
+        bloodpg.session.visibility.BookId { value: book_id },
+        descriptor,
+        history_capacity,
+        configured,
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; scheduler(
+            TEST_BOOK_ID,
+            good_relation(),
+            64,
+            lock_limits(4, 8, 4),
+        ) },
+    }
+}
+
+fn standard_scheduler() -> bloodpg.session.row_scheduler.Scheduler {
+    scheduler(TEST_BOOK_ID, good_relation(), 64, lock_limits(4, 8, 4))
+}
+
+test "constructor retains only a catalog-validated fixed descriptor" {
+    let value = standard_scheduler()
+    assert bloodpg.session.row_scheduler.Scheduler.relation(value) == good_relation()
+    assert bloodpg.session.row_scheduler.Scheduler.lookup_relation(value, "items") ==
+        .Some(good_relation())
+    assert bloodpg.session.row_scheduler.Scheduler.lookup_relation(value, "missing").is_none()
+
+    assert bloodpg.session.row_scheduler.Scheduler.new(
+        bloodpg.session.visibility.BookId { value: TEST_BOOK_ID },
+        relation("Items", "id", "value", TEST_RELATION_OID, 1),
+        64,
+        lock_limits(4, 8, 4),
+    ) == .Err(.Catalog {
+        error: .InvalidIdentifier { field: .RelationName },
+    })
+    assert bloodpg.session.row_scheduler.Scheduler.new(
+        bloodpg.session.visibility.BookId { value: TEST_BOOK_ID },
+        relation("items", "id", "id", TEST_RELATION_OID, 1),
+        64,
+        lock_limits(4, 8, 4),
+    ) == .Err(.Catalog { error: .DuplicateColumnNames })
+    assert bloodpg.session.row_scheduler.Scheduler.new(
+        bloodpg.session.visibility.BookId { value: TEST_BOOK_ID },
+        relation("items", "id", "value", storage.int4_catalog.MIN_RELATION_OID - 1, 1),
+        64,
+        lock_limits(4, 8, 4),
+    ) == .Err(.Catalog {
+        error: .InvalidRelationOid { relation_oid: storage.int4_catalog.MIN_RELATION_OID - 1 },
+    })
+    assert bloodpg.session.row_scheduler.Scheduler.new(
+        bloodpg.session.visibility.BookId { value: TEST_BOOK_ID },
+        relation("items", "id", "value", TEST_RELATION_OID, 0),
+        64,
+        lock_limits(4, 8, 4),
+    ) == .Err(.Catalog { error: .InvalidHeapPageId { heap_page_id: 0 } })
+}
+
+test "constructor reports invalid owner and lock bounds without creating partial state" {
+    assert bloodpg.session.row_scheduler.Scheduler.new(
+        bloodpg.session.visibility.BookId { value: 0 },
+        good_relation(),
+        64,
+        lock_limits(4, 8, 4),
+    ) == .Err(.Owner {
+        error: .Visibility { error: .InvalidBookId { value: 0 } },
+    })
+    assert bloodpg.session.row_scheduler.Scheduler.new(
+        bloodpg.session.visibility.BookId { value: TEST_BOOK_ID },
+        good_relation(),
+        0,
+        lock_limits(4, 8, 4),
+    ) == .Err(.Owner {
+        error: .Visibility { error: .InvalidCapacity { requested: 0, maximum: 1_024 } },
+    })
+    assert bloodpg.session.row_scheduler.Scheduler.new(
+        bloodpg.session.visibility.BookId { value: TEST_BOOK_ID },
+        good_relation(),
+        64,
+        lock_limits(0, 8, 4),
+    ) == .Err(.Locks { error: .InvalidLimits })
+    assert bloodpg.session.row_scheduler.Scheduler.new(
+        bloodpg.session.visibility.BookId { value: TEST_BOOK_ID },
+        good_relation(),
+        64,
+        lock_limits(4, bloodpg.session.row_locks.MAX_LIVE_KEYS + 1, 4),
+    ) == .Err(.Locks { error: .InvalidLimits })
+    assert bloodpg.session.row_scheduler.Scheduler.new(
+        bloodpg.session.visibility.BookId { value: TEST_BOOK_ID },
+        good_relation(),
+        64,
+        lock_limits(4, 8, 0),
+    ) == .Err(.Locks { error: .InvalidLimits })
+}
+
+test "bounded seed uses stable owner identities and keeps duplicate values distinct" {
+    let seeded = bloodpg.session.row_scheduler.Scheduler.seed(
+        standard_scheduler(),
+        [row(1, 10), row(1, 10), row(-2_147_483_648, 2_147_483_647)],
+    )
+    let state = seeded.scheduler
+    let ids = match seeded.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.RowId>() },
+    }
+    assert ids.len() == 3
+    assert ids[0].book_id.value == TEST_BOOK_ID
+    assert ids[1].book_id.value == TEST_BOOK_ID
+    assert ids[2].book_id.value == TEST_BOOK_ID
+    assert ids[0].value == 1
+    assert ids[1].value == 2
+    assert ids[2].value == 3
+    assert ids[0].value != ids[1].value
+    assert ids[1].value != ids[2].value
+    assert bloodpg.session.row_scheduler.Scheduler.seeded_row_ids(state) == ids
+
+    let first_key = bloodpg.session.row_scheduler.Scheduler.row_key(state, ids[0])
+    let second_key = bloodpg.session.row_scheduler.Scheduler.row_key(state, ids[1])
+    assert first_key.is_ok()
+    assert second_key.is_ok()
+    let .Ok(first_key) = first_key else { assert false }
+    let .Ok(second_key) = second_key else { assert false }
+    assert first_key != second_key
+
+    let observation = bloodpg.session.row_scheduler.Scheduler.observe(state)
+    assert observation.active_transactions == 0
+    assert observation.live_keys == 0
+    assert observation.queued_requests == 0
+    assert observation.wait_edges.is_empty()
+    assert observation.seeded_rows == 3
+}
+
+test "seed preflight failure is atomic and leaves all scheduler books empty" {
+    let state = standard_scheduler()
+    let before = state.clone()
+    let too_many: Vec<storage.int4_heap.Row> =
+        Vec.with_capacity(bloodpg.session.row_scheduler.MAX_SEED_ROWS + 1)
+    let index = 0u64
+    while index <= bloodpg.session.row_scheduler.MAX_SEED_ROWS {
+        too_many.push(row(index.to_i32(), index.to_i32()))
+        index += 1
+    }
+    let failed = bloodpg.session.row_scheduler.Scheduler.seed(state, too_many.view_of())
+    assert failed.result == .Err(.SeedTooLarge {
+        requested: bloodpg.session.row_scheduler.MAX_SEED_ROWS + 1,
+        maximum: bloodpg.session.row_scheduler.MAX_SEED_ROWS,
+    })
+    assert failed.scheduler == before
+    assert bloodpg.session.row_scheduler.Scheduler.seeded_row_ids(failed.scheduler).is_empty()
+    let observation = bloodpg.session.row_scheduler.Scheduler.observe(failed.scheduler)
+    assert observation.active_transactions == 0
+    assert observation.live_keys == 0
+    assert observation.queued_requests == 0
+    assert observation.wait_edges.is_empty()
+    assert observation.seeded_rows == 0
+}
+
+test "seed refuses a second batch and scoped key conversion rejects foreign or fabricated IDs" {
+    let seeded = bloodpg.session.row_scheduler.Scheduler.seed(
+        standard_scheduler(),
+        [row(7, 70)],
+    )
+    let state = seeded.scheduler
+    let ids = match seeded.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.RowId>() },
+    }
+    let before = state.clone()
+    let repeated = bloodpg.session.row_scheduler.Scheduler.seed(state, [row(8, 80)])
+    assert repeated.result == .Err(.SeedAlreadyComplete)
+    assert repeated.scheduler == before
+
+    let foreign = bloodpg.session.shared_owner.RowId {
+        book_id: bloodpg.session.visibility.BookId { value: TEST_BOOK_ID + 1 },
+        value: ids[0].value,
+    }
+    assert bloodpg.session.row_scheduler.Scheduler.row_key(repeated.scheduler, foreign) ==
+        .Err(.ForeignRowBook { expected: TEST_BOOK_ID, found: TEST_BOOK_ID + 1 })
+    let fabricated = bloodpg.session.shared_owner.RowId {
+        book_id: bloodpg.session.visibility.BookId { value: TEST_BOOK_ID },
+        value: bloodpg.session.row_scheduler.MAX_SEED_ROWS + 100,
+    }
+    assert bloodpg.session.row_scheduler.Scheduler.row_key(repeated.scheduler, fabricated) ==
+        .Err(.UnknownSeededRow { row_id: fabricated.value })
+    assert repeated.scheduler == before
+    let observation = bloodpg.session.row_scheduler.Scheduler.observe(repeated.scheduler)
+    assert observation.active_transactions == 0
+    assert observation.live_keys == 0
+    assert observation.queued_requests == 0
+    assert observation.wait_edges.is_empty()
+    assert observation.seeded_rows == 1
+}
+
+test "empty fixture seed is terminal and still refuses a second seed" {
+    let seeded = bloodpg.session.row_scheduler.Scheduler.seed(standard_scheduler(), [])
+    let state = seeded.scheduler
+    assert seeded.result == .Ok(Vec.new<bloodpg.session.shared_owner.RowId>())
+    assert bloodpg.session.row_scheduler.Scheduler.seeded_row_ids(state).is_empty()
+    let observation = bloodpg.session.row_scheduler.Scheduler.observe(state)
+    assert observation.active_transactions == 0
+    assert observation.live_keys == 0
+    assert observation.queued_requests == 0
+    assert observation.wait_edges.is_empty()
+    assert observation.seeded_rows == 0
+
+    let repeated = bloodpg.session.row_scheduler.Scheduler.seed(state, [row(1, 1)])
+    assert repeated.result == .Err(.SeedAlreadyComplete)
+    assert bloodpg.session.row_scheduler.Scheduler.observe(repeated.scheduler) == observation
+}
