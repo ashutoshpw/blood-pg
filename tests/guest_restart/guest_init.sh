@@ -106,7 +106,7 @@ run_repair_interrupt() {
 run_commit_interrupt() {
     event=$1
     case "$event" in
-        before_marker_write|after_marker_sync) ;;
+        before_marker_write|after_marker_write|after_marker_sync) ;;
         *) fail invalid-commit-event ;;
     esac
     printf 'BPG:COMMIT-INTERRUPT-BEGIN:%s\n' "$event"

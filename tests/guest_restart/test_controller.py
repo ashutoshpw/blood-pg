@@ -45,6 +45,85 @@ def commit_stop_line(event: str, prefix: bytes | None = None) -> bytes:
     ).encode("ascii")
 
 
+def frame(kind: bytes, payload: bytes) -> bytes:
+    return kind + struct.pack("!I", len(payload) + 4) + payload
+
+
+def select_response(table_oid: int, first: int, second: int) -> bytes:
+    descriptor = bytearray(struct.pack("!H", 2))
+    for name, attribute in ((b"id", 1), (b"amount", 2)):
+        descriptor.extend(name + b"\0")
+        descriptor.extend(struct.pack("!IhIhih", table_oid, attribute, 23, 4, -1, 0))
+    row = bytearray(struct.pack("!H", 2))
+    for value in (str(first).encode("ascii"), str(second).encode("ascii")):
+        row.extend(struct.pack("!i", len(value)))
+        row.extend(value)
+    return (
+        frame(b"T", bytes(descriptor))
+        + frame(b"D", bytes(row))
+        + frame(b"C", b"SELECT 1\0")
+        + frame(b"Z", b"I")
+    )
+
+
+def recovery_observation(state: guest_restart.ledger.RecoveryState) -> guest_restart.ledger.RecoveryObservation:
+    if state is guest_restart.ledger.RecoveryState.PUBLISHED:
+        return guest_restart.ledger.RecoveryObservation(
+            items=select_response(16_384, 7, 80),
+            created=select_response(16_385, 9, 90),
+        )
+    missing_created = (
+        b"SERROR\0VERROR\0C42P01\0Mrelation \"created\" does not exist\0P15\0\0"
+    )
+    return guest_restart.ledger.RecoveryObservation(
+        items=select_response(16_384, 7, 70),
+        created=frame(b"E", missing_created) + frame(b"Z", b"I"),
+    )
+
+
+def uncertain_operations() -> tuple[guest_restart.ledger.OperationResponse, ...]:
+    setup = (
+        ("CREATE TABLE", "I"),
+        ("INSERT 0 1", "I"),
+        ("BEGIN", "T"),
+        ("UPDATE 1", "T"),
+        ("CREATE TABLE", "T"),
+        ("INSERT 0 1", "T"),
+    )
+    return tuple(
+        guest_restart.ledger.OperationResponse(name, command_reply(command, status))
+        for name, (command, status) in zip(guest_restart.ledger.OPERATION_PREFIX, setup, strict=True)
+    ) + (guest_restart.ledger.OperationResponse("commit", b"", disconnected_after=True),)
+
+
+def uncertain_ledger_report(
+    first: guest_restart.ledger.RecoveryState,
+    second: guest_restart.ledger.RecoveryState,
+) -> guest_restart.ledger.LedgerReport:
+    return guest_restart.ledger.evaluate_process_run(
+        guest_restart.ledger.ProcessRun(
+            guest_restart.ledger.Outcome.MARKER_UNCERTAIN,
+            uncertain_operations(),
+            (recovery_observation(first), recovery_observation(second)),
+        )
+    )
+
+
+def fake_guest_with_reads(*chunks: bytes) -> guest_restart.QemuGuest:
+    guest = object.__new__(guest_restart.QemuGuest)
+    guest.serial = bytearray()
+    remaining = iter(chunks)
+
+    def read_more() -> None:
+        try:
+            guest.serial.extend(next(remaining))
+        except StopIteration as error:
+            raise guest_restart.GuestRestartError("test serial stream closed") from error
+
+    guest._read_more = read_more
+    return guest
+
+
 class GuestRestartControllerTests(unittest.TestCase):
     def test_busybox_cmp_rejects_nul_instead_of_stop_marker_newline(self) -> None:
         busybox = shutil.which("busybox")
@@ -105,7 +184,7 @@ class GuestRestartControllerTests(unittest.TestCase):
             )
             self.assertEqual(rejected.returncode, 1, rejected.stderr)
 
-    def test_commit_interrupt_accepts_exact_pre_marker_and_post_sync_stops(self) -> None:
+    def test_commit_interrupt_accepts_exact_pre_marker_after_write_and_post_sync_stops(self) -> None:
         for event in guest_restart.COMMIT_INTERRUPT_EVENTS:
             with self.subTest(event=event):
                 operations, stopped = guest_restart.validate_commit_interrupt_stop(
@@ -154,6 +233,62 @@ class GuestRestartControllerTests(unittest.TestCase):
                     extended, commit_stop_line(event, extended), event
                 )
 
+    def test_marker_uncertain_ledger_accepts_both_states_and_uses_sql_state_for_image(self) -> None:
+        for state, expected_digest in (
+            (
+                guest_restart.ledger.RecoveryState.UNPUBLISHED,
+                guest_restart.EXPECTED_UNPUBLISHED_DATA_SHA256,
+            ),
+            (
+                guest_restart.ledger.RecoveryState.PUBLISHED,
+                guest_restart.EXPECTED_REOPEN_DATA_SHA256,
+            ),
+        ):
+            with self.subTest(state=state):
+                report = uncertain_ledger_report(state, state)
+                self.assertIs(report.outcome, guest_restart.ledger.Outcome.MARKER_UNCERTAIN)
+                self.assertIs(report.recovered_state, state)
+                self.assertFalse(report.commit_acknowledged)
+                self.assertEqual(report.recovery_pass_count, 2)
+                first = guest_restart.DataMeasurement("after1", expected_digest, guest_restart.DATA_BYTES)
+                second = guest_restart.DataMeasurement("after2", expected_digest, guest_restart.DATA_BYTES)
+                selected = guest_restart.validate_commit_interrupt_image(report.recovered_state, first, second)
+                self.assertEqual(selected, expected_digest)
+
+                wrong = "e37eafd44176c1d18f558d2bef47d6a75b183faf0e71aa9835902414f5254f2c"
+                for bad_first, bad_second, label in (
+                    (wrong, expected_digest, "first recovery reopen"),
+                    (expected_digest, wrong, "second recovery reopen"),
+                ):
+                    with self.subTest(state=state, label=label), self.assertRaisesRegex(
+                        guest_restart.GuestRestartError, label
+                    ):
+                        guest_restart.validate_commit_interrupt_image(
+                            report.recovered_state,
+                            guest_restart.DataMeasurement("after1", bad_first, guest_restart.DATA_BYTES),
+                            guest_restart.DataMeasurement("after2", bad_second, guest_restart.DATA_BYTES),
+                        )
+
+    def test_marker_uncertain_ledger_rejects_partial_and_drifting_reopens(self) -> None:
+        published = guest_restart.ledger.RecoveryState.PUBLISHED
+        unpublished = guest_restart.ledger.RecoveryState.UNPUBLISHED
+        with self.assertRaisesRegex(guest_restart.ledger.LedgerMismatch, "repeated recovery changed"):
+            uncertain_ledger_report(published, unpublished)
+
+        partial = recovery_observation(published)
+        partial = guest_restart.ledger.RecoveryObservation(
+            items=partial.items,
+            created=recovery_observation(unpublished).created,
+        )
+        with self.assertRaisesRegex(guest_restart.ledger.LedgerMismatch, "partial cross-table visibility"):
+            guest_restart.ledger.evaluate_process_run(
+                guest_restart.ledger.ProcessRun(
+                    guest_restart.ledger.Outcome.MARKER_UNCERTAIN,
+                    uncertain_operations(),
+                    (partial, partial),
+                )
+            )
+
     def test_commit_interrupt_kills_only_after_stop_and_prefix_validation(self) -> None:
         class FakeGuest:
             killed = False
@@ -193,6 +328,36 @@ class GuestRestartControllerTests(unittest.TestCase):
         reply = b"\x00Z\n\xff\x00"
         serial = b"kernel\nBPG:SQL-BEGIN:reopen1\n" + reply + b"BPG:SQL-END:reopen1:0\n"
         self.assertEqual(guest_restart.extract_phase(serial, "reopen1"), reply)
+
+    def test_wait_for_reports_complete_fragmented_failure_line(self) -> None:
+        guest = fake_guest_with_reads(
+            b"BPG:FAIL:comm",
+            b"it-stop-marker\n",
+            b"BPG:PHASE-COMPLETE:seed\n",
+        )
+        with self.assertRaisesRegex(
+            guest_restart.GuestRestartError,
+            "guest init reported BPG:FAIL:commit-stop-marker",
+        ):
+            guest.wait_for(b"BPG:PHASE-COMPLETE:seed\n")
+
+    def test_wait_for_fails_closed_when_truncated_failure_precedes_success_marker(self) -> None:
+        for later_success in (b"BPG:PHASE-COMPLETE:seed\n", b"BPG:COMMIT-STOPPED:"):
+            with self.subTest(later_success=later_success):
+                guest = fake_guest_with_reads(b"BPG:FAIL:comm", later_success)
+                with self.assertRaisesRegex(
+                    guest_restart.GuestRestartError,
+                    "failure line was truncated before a later success marker",
+                ):
+                    guest.wait_for(later_success)
+
+    def test_wait_for_fails_closed_when_fragmented_failure_line_truncates(self) -> None:
+        guest = fake_guest_with_reads(b"BPG:FAIL:comm")
+        with self.assertRaisesRegex(
+            guest_restart.GuestRestartError,
+            "failure line was truncated",
+        ):
+            guest.wait_for(b"BPG:PHASE-COMPLETE:seed\n")
 
     def test_extract_phase_rejects_nonzero_probe_exit(self) -> None:
         serial = b"BPG:SQL-BEGIN:seed\nBPG:SQL-END:seed:1\n"
@@ -436,6 +601,21 @@ class GuestRestartControllerTests(unittest.TestCase):
             "guest_event=before_marker_write",
             commit_interrupted[commit_interrupted.index("-append") + 1],
         )
+        after_marker_write = guest_restart.qemu_command(
+            Path("/usr/bin/qemu-system-x86_64"),
+            Path("/tmp/kernel"),
+            Path("/tmp/interrupt-initramfs"),
+            Path("/tmp/private-ext4.img"),
+            Path("/tmp/bpg/seed.sock"),
+            "seed",
+            275,
+            guest_restart.COMMIT_INTERRUPT_SCHEDULE,
+            "after_marker_write",
+        )
+        self.assertIn(
+            "guest_event=after_marker_write",
+            after_marker_write[after_marker_write.index("-append") + 1],
+        )
         with self.assertRaisesRegex(guest_restart.GuestRestartError, "requires a supported marker event"):
             guest_restart.qemu_command(
                 Path("/usr/bin/qemu-system-x86_64"),
@@ -531,6 +711,9 @@ class GuestRestartControllerTests(unittest.TestCase):
         self.assertIn('run_commit_interrupt "$event"', commit_interrupted_seed)
         for forbidden in ("/dev/zero", "sync", "measure_data", "BPG:DATA:"):
             self.assertNotIn(forbidden, commit_interrupted_seed)
+        commit_function = init.split("run_commit_interrupt() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("before_marker_write|after_marker_write|after_marker_sync", commit_function)
+        self.assertNotIn("/bin/busybox sync", commit_function)
         commit_interrupted_verify = branch("verify:commit-interrupt")
         self.assertLess(
             commit_interrupted_verify.index("measure_data before"),
@@ -541,7 +724,6 @@ class GuestRestartControllerTests(unittest.TestCase):
             commit_interrupted_verify.index("run_probe reopen2"),
         )
         self.assertNotIn("/bin/busybox sync", commit_interrupted_verify)
-        commit_function = init.split("run_commit_interrupt() {", 1)[1].split("\n}\n", 1)[0]
         self.assertIn('confirm_stopped_probe "$probe_pid" commit', commit_function)
         self.assertIn("/tmp/probe-output", commit_function)
         self.assertIn("/tmp/probe-stderr", commit_function)
