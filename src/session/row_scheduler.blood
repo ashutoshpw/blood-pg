@@ -104,6 +104,10 @@ pub enum Event {
         token: bloodpg.session.row_locks.WaitToken,
         row_id: u64,
     },
+    RecheckConflict {
+        token: bloodpg.session.row_locks.WaitToken,
+        row_id: u64,
+    },
     WaitCancelled { token: bloodpg.session.row_locks.WaitToken },
     DeadlockVictim { transaction: bloodpg.session.row_locks.TxnRef },
     TransactionTerminal {
@@ -570,6 +574,18 @@ pub fn Scheduler.update_where(
                             events: [],
                         }
                     },
+                    .WriteAlreadyStaged { .. } => {
+                        let reason = FailureReason.StatementError
+                        scheduler.sessions[index].phase = .Failed { reason }
+                        Transition {
+                            scheduler,
+                            result: .Err(.TransactionFailed {
+                                xid: bloodpg.session.row_locks.runtime_xid(transaction).value,
+                                reason,
+                            }),
+                            events: [],
+                        }
+                    },
                     .PublicationPending => Transition {
                         scheduler: before,
                         result: .Err(.PublicationPending),
@@ -700,32 +716,7 @@ pub fn Scheduler.resume(
             events: [],
         },
         .Err(.WriteConflict { row_id, expected, found }) => {
-            let resolved = match bloodpg.session.row_locks.finish_wake_recheck(
-                scheduler.locks.clone(),
-                token,
-                true,
-            ) {
-                .Ok(value) => value,
-                .Err(error) => return Transition {
-                    scheduler: before,
-                    result: .Err(.Locks { error }),
-                    events: [],
-                },
-            }
-            let reason = FailureReason.SerializationConflict { row_id, expected, found }
-            scheduler.locks = resolved.book
-            scheduler.sessions[index].pending = .None
-            scheduler.sessions[index].phase = .Failed { reason }
-            Transition {
-                scheduler,
-                result: .Err(.TransactionFailed {
-                    xid: bloodpg.session.row_locks.runtime_xid(
-                        scheduler.sessions[index].transaction,
-                    ).value,
-                    reason,
-                }),
-                events: [.RecheckAccepted { token, row_id }],
-            }
+            reject_conflicting_recheck(scheduler, index, token, row_id, expected, found)
         },
         .Err(error) => Transition {
             scheduler: before,
@@ -1392,27 +1383,73 @@ fn reject_recheck(
     token: bloodpg.session.row_locks.WaitToken,
 ) -> Transition<UpdateResult> {
     let before = scheduler.clone()
+    let rejected = match finish_rejected_wake(scheduler, index, token) {
+        .Ok(value) => value,
+        .Err(error) => return Transition {
+            scheduler: before,
+            result: .Err(error),
+            events: [],
+        },
+    }
+    Transition {
+        scheduler: rejected.0,
+        result: .Ok(.NoMatch),
+        events: append_events(
+            [.RecheckRejected { token, row_id: pending.original.row_id.value }],
+            rejected.1,
+        ),
+    }
+}
+
+fn reject_conflicting_recheck(
+    move scheduler: Scheduler,
+    index: u64,
+    token: bloodpg.session.row_locks.WaitToken,
+    row_id: u64,
+    expected: Option<bloodpg.session.shared_owner.VersionId>,
+    found: Option<bloodpg.session.shared_owner.VersionId>,
+) -> Transition<UpdateResult> {
+    let before = scheduler.clone()
+    let rejected = match finish_rejected_wake(scheduler, index, token) {
+        .Ok(value) => value,
+        .Err(error) => return Transition {
+            scheduler: before,
+            result: .Err(error),
+            events: [],
+        },
+    }
+    let scheduler = rejected.0
+    let reason = FailureReason.SerializationConflict { row_id, expected, found }
+    scheduler.sessions[index].phase = .Failed { reason }
+    let xid = bloodpg.session.row_locks.runtime_xid(scheduler.sessions[index].transaction).value
+    Transition {
+        scheduler,
+        result: .Err(.TransactionFailed { xid, reason }),
+        events: append_events(
+            [.RecheckConflict { token, row_id }],
+            rejected.1,
+        ),
+    }
+}
+
+fn finish_rejected_wake(
+    move scheduler: Scheduler,
+    index: u64,
+    token: bloodpg.session.row_locks.WaitToken,
+) -> Result<(Scheduler, Vec<Event>), Error> {
     let rejected = match bloodpg.session.row_locks.finish_wake_recheck(
         scheduler.locks.clone(),
         token,
         false,
     ) {
         .Ok(value) => value,
-        .Err(error) => return Transition {
-            scheduler: before,
-            result: .Err(.Locks { error }),
-            events: [],
-        },
+        .Err(error) => return .Err(.Locks { error }),
     }
     let wake = match rejected.kind {
         .Rejected { wake } => wake,
-        .Accepted => return Transition {
-            scheduler: before,
-            result: .Err(.WakeWithoutPendingSession {
-                ticket: bloodpg.session.row_locks.wait_ticket(token),
-            }),
-            events: [],
-        },
+        .Accepted => return .Err(.WakeWithoutPendingSession {
+            ticket: bloodpg.session.row_locks.wait_ticket(token),
+        }),
     }
     scheduler.locks = rejected.book
     scheduler.sessions[index].pending = .None
@@ -1423,16 +1460,9 @@ fn reject_recheck(
     }
     let marked = match mark_wakes(scheduler, wakes.view_of()) {
         .Ok(value) => value,
-        .Err(error) => return Transition { scheduler: before, result: .Err(error), events: [] },
+        .Err(error) => return .Err(error),
     }
-    Transition {
-        scheduler: marked.0,
-        result: .Ok(.NoMatch),
-        events: append_events(
-            [.RecheckRejected { token, row_id: pending.original.row_id.value }],
-            marked.1,
-        ),
-    }
+    .Ok(marked)
 }
 
 fn finish_terminal(

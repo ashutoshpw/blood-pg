@@ -663,6 +663,188 @@ test "repeatable read keeps its first statement and stays failed until rollback"
     assert bloodpg.session.row_scheduler.Scheduler.observe(state).tracked_sessions == 0
 }
 
+test "repeatable read conflict rejects its handoff and wakes the next FIFO waiter" {
+    let (state, ids) = must_seed([row(1, 10)])
+    let (state, holder) = must_begin(state, .ReadCommitted)
+    let (state, repeatable) = must_begin(state, .RepeatableRead)
+    let initial = bloodpg.session.row_scheduler.Scheduler.read(state, repeatable, ids[0])
+    let state = initial.scheduler
+    let .Ok(.Some(original)) = initial.result else { assert false }
+    assert original.row == row(1, 10)
+    let (state, next_waiter) = must_begin(state, .ReadCommitted)
+
+    let (state, held) = must_update(
+        state,
+        holder,
+        ids[0],
+        predicate(.Some(1), .Some(10)),
+        assignment(.Second, 11),
+    )
+    assert held is .Staged { stage: .Staged, .. }
+
+    let blocked_repeatable = bloodpg.session.row_scheduler.Scheduler.update_where(
+        state,
+        repeatable,
+        ids[0],
+        predicate(.Some(1), .Some(10)),
+        assignment(.Second, 20),
+    )
+    let state = blocked_repeatable.scheduler
+    let .Ok(.Waiting { token: repeatable_token, ticket: repeatable_ticket, .. }) =
+        blocked_repeatable.result else { assert false }
+    let blocked_next = bloodpg.session.row_scheduler.Scheduler.update_where(
+        state,
+        next_waiter,
+        ids[0],
+        predicate(.Some(1), .None),
+        assignment(.Second, 12),
+    )
+    let state = blocked_next.scheduler
+    let .Ok(.Waiting { token: next_token, ticket: next_ticket, .. }) =
+        blocked_next.result else { assert false }
+    assert repeatable_ticket < next_ticket
+
+    let (state, holder_commit) = must_commit(state, holder)
+    let .PublicationPending { token: publication } = holder_commit else { assert false }
+    let (state, outcome) = must_resolve(state, publication, .Committed)
+    assert outcome == .Committed
+
+    let conflict = bloodpg.session.row_scheduler.Scheduler.resume(
+        state,
+        repeatable,
+        repeatable_token,
+    )
+    assert conflict.result is .Err(.TransactionFailed {
+        reason: .SerializationConflict { row_id, .. },
+        ..
+    }) && row_id == ids[0].value
+    assert conflict.events.contains(.RecheckConflict {
+        token: repeatable_token,
+        row_id: ids[0].value,
+    })
+    assert conflict.events.contains(.WakePendingRecheck {
+        token: next_token,
+        transaction: bloodpg.session.row_locks.wait_transaction(next_token),
+    })
+    assert !conflict.events.contains(.RecheckAccepted {
+        token: repeatable_token,
+        row_id: ids[0].value,
+    })
+    let state = conflict.scheduler
+
+    let observation = bloodpg.session.row_scheduler.Scheduler.observe(state)
+    assert observation.failed_sessions == 1
+    assert observation.pending_rechecks == 1
+    assert observation.waiting_sessions == 0
+    assert observation.live_keys == 1
+    assert observation.queued_requests == 0
+    assert observation.wait_edges.len() == 0
+
+    let stale = bloodpg.session.row_scheduler.Scheduler.resume(
+        state.clone(),
+        repeatable,
+        repeatable_token,
+    )
+    assert stale.result is .Err(.TransactionFailed {
+        reason: .SerializationConflict { .. },
+        ..
+    })
+    assert stale.scheduler == state
+    let failed_commit = bloodpg.session.row_scheduler.Scheduler.commit(
+        state.clone(),
+        repeatable,
+    )
+    assert failed_commit.result is .Err(.TransactionFailed { .. })
+    assert failed_commit.scheduler == state
+
+    let next = bloodpg.session.row_scheduler.Scheduler.resume(state, next_waiter, next_token)
+    let state = next.scheduler
+    assert next.result is .Ok(.Staged { row_id, stage: .Staged }) && row_id == ids[0]
+    assert next.events.contains(.RecheckAccepted { token: next_token, row_id: ids[0].value })
+    assert !next.events.contains(.RecheckAccepted {
+        token: repeatable_token,
+        row_id: ids[0].value,
+    })
+
+    let rolled_back = bloodpg.session.row_scheduler.Scheduler.rollback(state, repeatable)
+    assert rolled_back.result.is_ok()
+    let (state, next_commit) = must_commit(rolled_back.scheduler, next_waiter)
+    let .PublicationPending { token: next_publication } = next_commit else { assert false }
+    let (state, next_outcome) = must_resolve(state, next_publication, .Committed)
+    assert next_outcome == .Committed
+    let (state, observer) = must_begin(state, .ReadCommitted)
+    let final_read = bloodpg.session.row_scheduler.Scheduler.read(state, observer, ids[0])
+    let state = final_read.scheduler
+    let .Ok(.Some(visible)) = final_read.result else { assert false }
+    assert visible.row == row(1, 12)
+    let (state, observer_commit) = must_commit(state, observer)
+    assert observer_commit == .CommittedNoChange
+    let final_observation = bloodpg.session.row_scheduler.Scheduler.observe(state)
+    assert final_observation.tracked_sessions == 0
+    assert final_observation.active_transactions == 0
+    assert final_observation.live_keys == 0
+    assert final_observation.queued_requests == 0
+}
+
+test "repeated write fails the transaction and rollback removes the earlier stage" {
+    let (state, ids) = must_seed([row(1, 10)])
+    let (state, writer) = must_begin(state, .ReadCommitted)
+    let (state, first) = must_update(
+        state,
+        writer,
+        ids[0],
+        predicate(.Some(1), .Some(10)),
+        assignment(.Second, 11),
+    )
+    assert first is .Staged { stage: .Staged, .. }
+
+    let failed = bloodpg.session.row_scheduler.Scheduler.update_where(
+        state,
+        writer,
+        ids[0],
+        predicate(.Some(1), .Some(11)),
+        assignment(.Second, 12),
+    )
+    assert failed.result is .Err(.TransactionFailed { reason: .StatementError, .. })
+    let state = failed.scheduler
+    let failed_observation = bloodpg.session.row_scheduler.Scheduler.observe(state)
+    assert failed_observation.failed_sessions == 1
+    assert failed_observation.active_transactions == 1
+    assert failed_observation.live_keys == 1
+    assert failed_observation.queued_requests == 0
+
+    let blocked_read = bloodpg.session.row_scheduler.Scheduler.read(state.clone(), writer, ids[0])
+    assert blocked_read.result is .Err(.TransactionFailed { reason: .StatementError, .. })
+    assert blocked_read.scheduler == state
+    let blocked_update = bloodpg.session.row_scheduler.Scheduler.update_where(
+        state.clone(),
+        writer,
+        ids[0],
+        predicate(.Some(1), .Some(11)),
+        assignment(.Second, 13),
+    )
+    assert blocked_update.result is .Err(.TransactionFailed { reason: .StatementError, .. })
+    assert blocked_update.scheduler == state
+    let blocked_commit = bloodpg.session.row_scheduler.Scheduler.commit(state.clone(), writer)
+    assert blocked_commit.result is .Err(.TransactionFailed { reason: .StatementError, .. })
+    assert blocked_commit.scheduler == state
+
+    let rolled_back = bloodpg.session.row_scheduler.Scheduler.rollback(state, writer)
+    assert rolled_back.result.is_ok()
+    let (state, observer) = must_begin(rolled_back.scheduler, .ReadCommitted)
+    let final_read = bloodpg.session.row_scheduler.Scheduler.read(state, observer, ids[0])
+    let state = final_read.scheduler
+    let .Ok(.Some(visible)) = final_read.result else { assert false }
+    assert visible.row == row(1, 10)
+    let (state, observer_commit) = must_commit(state, observer)
+    assert observer_commit == .CommittedNoChange
+    let observation = bloodpg.session.row_scheduler.Scheduler.observe(state)
+    assert observation.tracked_sessions == 0
+    assert observation.active_transactions == 0
+    assert observation.live_keys == 0
+    assert observation.queued_requests == 0
+}
+
 test "deadlock selects the greatest xid, aborts its write set, and wakes the survivor" {
     let (state, ids) = must_seed([row(1, 10), row(2, 20)])
     let (state, first) = must_begin(state, .ReadCommitted)

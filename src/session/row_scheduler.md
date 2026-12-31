@@ -45,7 +45,10 @@ lock key. Values, ordinals, and heap positions are never lock identities.
   emits `Event.Blocked`. Once a lock is handed off,
   `Event.WakePendingRecheck` makes the wake observable. `resume` and
   `cancel_wait` require the same session and exact token. A wake is not
-  accepted until `resume` rechecks the original target and predicate.
+  accepted until `resume` rechecks the original target and predicate. A
+  Repeatable Read version conflict rejects the handoff, emits
+  `Event.RecheckConflict`, passes the key to the next FIFO waiter, and leaves
+  the conflicting session failed until rollback or disconnect.
 - `commit` prepares the write set. No-change commits clean up immediately. A
   changed write set returns the owner's exact in-memory publication token and
   retains every lock. `resolve` releases locks and emits wakes only after the
@@ -77,10 +80,13 @@ disjoint commit does not replace another transaction's change.
 Each public operation computes against replacement values. Preflight errors,
 stale tokens, wrong-session tokens, and queue-capacity errors return the input
 scheduler without a partial owner or lock transition. Owner write conflicts
-and bounded owner errors put that transaction in the failed state. Rollback
-then removes its private write set and releases its locks. Ticket, xid,
-version, snapshot-history, write-set, row, and version bounds remain checked by
-their owning modules; counters do not wrap.
+and `WriteAlreadyStaged` failures during an update put that transaction in the
+failed state. Rollback then removes its private write set and releases its
+locks. In particular, a second update of a row already staged by the same
+transaction is a statement failure; it cannot publish the earlier write until
+the whole transaction is rolled back. Ticket, xid, version, snapshot-history,
+write-set, row, and version bounds remain checked by their owning modules;
+counters do not wrap.
 
 A pending publication blocks new statements and lock transitions that could
 hand a key to another waiter. Matching definite resolution updates the owner
@@ -97,7 +103,8 @@ commit acknowledgment.
   and queued requests at 16. Callers may configure smaller limits. Owner
   snapshot-history, row-version, and write-set bounds remain in force.
 - The owner allows one staged write intent per stable row in a transaction;
-  updating that same row again is an owner error. Writes to separate rows are
+  updating that same row again fails the transaction with `StatementError`.
+  Rollback discards its earlier staged writes. Writes to separate rows are
   supported within the owner write-set bound.
 - Scheduler calls are deterministic value transitions. They report waits and
   wakes; they do not block or schedule threads.
@@ -124,21 +131,22 @@ The focused suite checks descriptor and seed validation; unsupported isolation;
 Read Uncommitted aliasing; disjoint commits; field preservation; no dirty
 reads; exact blocker, key, ticket, and wake tokens; commit and rollback
 predicate rechecks; Repeatable Read conflict failure; failed-state blocking;
-deadlock victim cleanup; queued and pending cancellation and disconnect;
-stale and cross-session tokens; queue and active-session capacity; no-match
-lock avoidance; terminal cleanup; and fencing on uncertain or mismatched
-publication outcomes. `tests/pg_multisession` remains a separate PostgreSQL
-reference and is not evidence that this model implements SQL.
+FIFO handoff after a Repeatable Read conflict; repeat-write failure and atomic
+rollback; deadlock victim cleanup; queued and pending cancellation and
+disconnect; stale and cross-session tokens; queue and active-session capacity;
+no-match lock avoidance; terminal cleanup; and fencing on uncertain or
+mismatched publication outcomes. `tests/pg_multisession` remains a separate
+PostgreSQL reference and is not evidence that this model implements SQL.
 
 ## Local results
 
 On 2026-12-31 with Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`), the
-focused scheduler suite passed 19/19 tests in normal mode and 19/19 in release
-mode. `blood check`, `blood map --in src/session --sig --all`, and
-`git diff --check` passed. The uncached `scripts/check` passed 294 Blood tests,
+focused scheduler suite passed 21/21 tests in normal mode and 21/21 in release
+mode. `blood check`, `blood map --in src/session/row_scheduler.blood --sig --all`, and
+`git diff --check` passed. The uncached `scripts/check` passed 296 Blood tests,
 19 offline multi-session controls, the 12 offline oracle fixtures, 3 extended
 exchanges, 20 transaction checks, 44 protocol regressions, local Linux and
-process checks, and 31 benchmark contract checks. `PG_BIN` was unset, so live
+process checks, and 31 benchmark contract checks. `PG_BIN` was empty, so live
 PostgreSQL schedules were not run in this command. No performance trial was
 run.
 
