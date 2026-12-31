@@ -1,0 +1,625 @@
+namespace bloodpg.session.row_locks
+
+/// Maximum live transactions in one prototype lock book.
+pub const MAX_ACTIVE_TRANSACTIONS: u64 = 16
+/// Maximum distinct row keys with a holder or queued request.
+pub const MAX_LIVE_KEYS: u64 = 512
+/// Maximum requests that remain in per-key FIFO queues across the whole book.
+pub const MAX_QUEUED_REQUESTS: u64 = 16
+
+/// A runtime xid paired with the lifetime of the visibility book that issued it.
+/// Fields are private so every operation can reject tokens from another book.
+@derive(Copy, Eq)
+pub struct TxnRef {
+    book_id: bloodpg.session.visibility.BookId,
+    xid: bloodpg.session.visibility.RuntimeXid,
+}
+
+pub fn TxnRef.new(
+    book_id: bloodpg.session.visibility.BookId,
+    xid: bloodpg.session.visibility.RuntimeXid,
+) -> Result<TxnRef, Error> {
+    if book_id.value == 0 { return .Err(.InvalidBookId { value: book_id.value }) }
+    if xid.value == 0 { return .Err(.InvalidRuntimeXid { value: xid.value }) }
+    if xid.value == std.u64.MAX { return .Err(.RuntimeXidExhausted) }
+    .Ok(TxnRef { book_id, xid })
+}
+
+/// Return the runtime xid so the owner can coordinate visibility transitions.
+pub fn runtime_xid(transaction: TxnRef) -> bloodpg.session.visibility.RuntimeXid {
+    transaction.xid
+}
+
+pub fn transaction_book_id(transaction: TxnRef) -> bloodpg.session.visibility.BookId {
+    transaction.book_id
+}
+
+/// A catalog relation identity scoped to one database/book lifetime.
+@derive(Copy, Eq)
+pub struct RelationId {
+    book_id: bloodpg.session.visibility.BookId,
+    oid: u32,
+}
+
+pub fn RelationId.new(
+    book_id: bloodpg.session.visibility.BookId,
+    oid: u32,
+) -> Result<RelationId, Error> {
+    if book_id.value == 0 { return .Err(.InvalidBookId { value: book_id.value }) }
+    if oid == 0 { return .Err(.InvalidRelationOid { value: oid }) }
+    .Ok(RelationId { book_id, oid })
+}
+
+/// Stable row identity scoped to one database/book lifetime. Owners must keep
+/// it across updates and must not reuse it for a deleted row while old work can
+/// still refer to it.
+@derive(Copy, Eq)
+pub struct StableRowId {
+    book_id: bloodpg.session.visibility.BookId,
+    value: u64,
+}
+
+pub fn StableRowId.new(
+    book_id: bloodpg.session.visibility.BookId,
+    value: u64,
+) -> Result<StableRowId, Error> {
+    if book_id.value == 0 { return .Err(.InvalidBookId { value: book_id.value }) }
+    if value == 0 { return .Err(.InvalidStableRowId { value }) }
+    .Ok(StableRowId { book_id, value })
+}
+
+/// Opaque lock identity. It contains no heap ordinal or value-key fields.
+@derive(Copy, Eq)
+pub struct RowKey {
+    relation: RelationId,
+    row: StableRowId,
+}
+
+pub fn RowKey.new(relation: RelationId, row: StableRowId) -> Result<RowKey, Error> {
+    if relation.book_id.value != row.book_id.value {
+        return .Err(.ForeignBook {
+            expected: relation.book_id.value,
+            found: row.book_id.value,
+        })
+    }
+    .Ok(RowKey { relation, row })
+}
+
+/// Recover the opaque key carried by a wake token so an owner can re-read it.
+pub fn wait_key(token: WaitToken) -> RowKey { token.key }
+
+pub fn wait_transaction(token: WaitToken) -> TxnRef { token.transaction }
+
+pub fn wait_ticket(token: WaitToken) -> u64 { token.ticket }
+
+/// Caller-selected finite resource limits, each checked against the prototype cap.
+@derive(Copy, Eq)
+pub struct Limits {
+    pub active_transactions: u64,
+    pub live_keys: u64,
+    pub queued_requests: u64,
+}
+
+@derive(Eq)
+struct Holder {
+    transaction: TxnRef,
+    pending_recheck: Option<WaitToken>,
+}
+
+@derive(Eq)
+struct Waiter {
+    token: WaitToken,
+}
+
+@derive(Eq)
+struct LockEntry {
+    key: RowKey,
+    holder: Holder,
+    waiters: Vec<Waiter>,
+}
+
+/// Unique identity for one blocked request. The counter never wraps or reuses
+/// a ticket during this book lifetime.
+@derive(Copy, Eq)
+pub struct WaitToken {
+    transaction: TxnRef,
+    key: RowKey,
+    ticket: u64,
+}
+
+@derive(Copy, Eq)
+pub struct WaitEdge {
+    pub waiter: TxnRef,
+    pub blocker: TxnRef,
+    pub key: RowKey,
+    pub ticket: u64,
+}
+
+@derive(Eq)
+pub enum AcquireKind {
+    Acquired { already_held: bool },
+    Waiting {
+        token: WaitToken,
+        blocker: TxnRef,
+        deadlock_victim: Option<TxnRef>,
+    },
+}
+
+@derive(Eq)
+pub struct AcquireResult {
+    pub book: Book,
+    pub kind: AcquireKind,
+}
+
+@derive(Eq)
+pub enum RecheckKind {
+    Accepted,
+    Rejected { wake: Option<WaitToken> },
+}
+
+@derive(Eq)
+pub struct RecheckResult {
+    pub book: Book,
+    pub kind: RecheckKind,
+}
+
+@derive(Eq)
+pub struct CleanupResult {
+    pub book: Book,
+    /// One wake token per key handed to its oldest remaining waiter.
+    pub wakes: Vec<WaitToken>,
+}
+
+@derive(Copy, Eq)
+enum TokenLocation {
+    Queued { lock_index: u64, waiter_index: u64 },
+    PendingRecheck { lock_index: u64 },
+}
+
+/// Bounded exclusive row-lock state for exactly one visibility-book lifetime.
+/// Runtime xids are supplied by the owner; this module never allocates xids.
+@derive(Eq)
+pub struct Book {
+    book_id: bloodpg.session.visibility.BookId,
+    limits: Limits,
+    last_registered_xid: bloodpg.session.visibility.RuntimeXid,
+    next_ticket: u64,
+    active: Vec<TxnRef>,
+    locks: Vec<LockEntry>,
+    queued_requests: u64,
+}
+
+@derive(Eq)
+pub enum Error {
+    InvalidBookId { value: u64 },
+    InvalidRuntimeXid { value: u64 },
+    RuntimeXidExhausted,
+    InvalidRelationOid { value: u32 },
+    InvalidStableRowId { value: u64 },
+    InvalidLimits,
+    ForeignBook { expected: u64, found: u64 },
+    XidNotIncreasing { previous: u64, found: u64 },
+    TransactionNotActive { xid: u64 },
+    ActiveTransactionsFull { capacity: u64 },
+    LockTableFull { capacity: u64 },
+    WaitQueueFull { capacity: u64 },
+    WaitTicketExhausted,
+    TransactionAlreadyWaiting { xid: u64 },
+    TransactionNeedsPredicateRecheck { xid: u64 },
+    InvalidWaitToken { ticket: u64 },
+}
+
+pub fn Book.new(
+    book_id: bloodpg.session.visibility.BookId,
+    limits: Limits,
+) -> Result<Book, Error> {
+    if book_id.value == 0 { return .Err(.InvalidBookId { value: book_id.value }) }
+    if limits.active_transactions == 0 ||
+        limits.active_transactions > MAX_ACTIVE_TRANSACTIONS ||
+        limits.live_keys == 0 || limits.live_keys > MAX_LIVE_KEYS ||
+        limits.queued_requests == 0 || limits.queued_requests > MAX_QUEUED_REQUESTS {
+        return .Err(.InvalidLimits)
+    }
+    .Ok(Book {
+        book_id,
+        limits,
+        last_registered_xid: bloodpg.session.visibility.RuntimeXid { value: 0 },
+        next_ticket: 1,
+        active: Vec.with_capacity<TxnRef>(limits.active_transactions),
+        locks: Vec.with_capacity<LockEntry>(limits.live_keys),
+        queued_requests: 0,
+    })
+}
+
+/// Register every xid when its visibility owner begins it. IDs must strictly
+/// increase within the book and are never reused after finish.
+pub fn register_transaction(book: Book, transaction: TxnRef) -> Result<Book, Error> {
+    validate_transaction_scope(book, transaction)?
+    if transaction.xid.value <= book.last_registered_xid.value {
+        return .Err(.XidNotIncreasing {
+            previous: book.last_registered_xid.value,
+            found: transaction.xid.value,
+        })
+    }
+    if book.active.len() >= book.limits.active_transactions {
+        return .Err(.ActiveTransactionsFull { capacity: book.limits.active_transactions })
+    }
+    let updated = book.clone()
+    updated.active.push(transaction)
+    updated.last_registered_xid = transaction.xid
+    .Ok(updated)
+}
+
+/// Acquire one exclusive row key, or queue the request in FIFO order.
+/// The returned blocker is observable state, not a scheduled wait.
+pub fn acquire_exclusive(
+    book: Book,
+    transaction: TxnRef,
+    key: RowKey,
+) -> Result<AcquireResult, Error> {
+    validate_active(book, transaction)?
+    validate_key_scope(book, key)?
+    if pending_token_for(book, transaction).is_some() {
+        return .Err(.TransactionNeedsPredicateRecheck { xid: transaction.xid.value })
+    }
+    if queued_token_for(book, transaction).is_some() {
+        return .Err(.TransactionAlreadyWaiting { xid: transaction.xid.value })
+    }
+
+    match lock_index(book, key) {
+        .Some(index) => {
+            let lock = book.locks[index]
+            if lock.holder.transaction == transaction {
+                return .Ok(AcquireResult {
+                    book: book.clone(),
+                    kind: .Acquired { already_held: true },
+                })
+            }
+            if book.queued_requests >= book.limits.queued_requests {
+                return .Err(.WaitQueueFull { capacity: book.limits.queued_requests })
+            }
+            if book.next_ticket == std.u64.MAX { return .Err(.WaitTicketExhausted) }
+            let blocker = if lock.waiters.is_empty() {
+                lock.holder.transaction
+            } else {
+                lock.waiters[lock.waiters.len() - 1].token.transaction
+            }
+
+            let token = WaitToken {
+                transaction,
+                key,
+                ticket: book.next_ticket,
+            }
+            let updated = book.clone()
+            updated.locks[index].waiters.push(Waiter { token })
+            updated.queued_requests += 1
+            updated.next_ticket += 1
+            let victim = deadlock_victim(updated.clone())
+            .Ok(AcquireResult {
+                book: updated,
+                kind: .Waiting {
+                    token,
+                    blocker,
+                    deadlock_victim: victim,
+                },
+            })
+        },
+        .None => {
+            if book.locks.len() >= book.limits.live_keys {
+                return .Err(.LockTableFull { capacity: book.limits.live_keys })
+            }
+            let updated = book.clone()
+            updated.locks.push(LockEntry {
+                key,
+                holder: Holder { transaction, pending_recheck: .None },
+                waiters: Vec.new<Waiter>(),
+            })
+            .Ok(AcquireResult {
+                book: updated,
+                kind: .Acquired { already_held: false },
+            })
+        },
+    }
+}
+
+/// Complete the owner-required predicate recheck after a queued grant.
+/// The lock is unusable until this operation accepts the owner's result.
+pub fn finish_wake_recheck(
+    book: Book,
+    token: WaitToken,
+    predicate_matches: bool,
+) -> Result<RecheckResult, Error> {
+    validate_transaction_scope(book, token.transaction)?
+    validate_key_scope(book, token.key)?
+    validate_active(book, token.transaction)?
+    let index = match lock_index(book, token.key) {
+        .Some(value) => value,
+        .None => return .Err(.InvalidWaitToken { ticket: token.ticket }),
+    }
+    let holder = book.locks[index].holder
+    if holder.transaction != token.transaction || holder.pending_recheck != .Some(token) {
+        return .Err(.InvalidWaitToken { ticket: token.ticket })
+    }
+
+    let updated = book.clone()
+    if predicate_matches {
+        updated.locks[index].holder.pending_recheck = .None
+        return .Ok(RecheckResult { book: updated, kind: .Accepted })
+    }
+    let wake = handoff_or_remove(mut updated, index)
+    .Ok(RecheckResult { book: updated, kind: .Rejected { wake } })
+}
+
+/// Cancel one queued request or a handed-off request awaiting predicate recheck.
+/// A fully accepted lock remains held until finish_transaction.
+pub fn cancel_wait(book: Book, token: WaitToken) -> Result<CleanupResult, Error> {
+    validate_transaction_scope(book, token.transaction)?
+    validate_key_scope(book, token.key)?
+    validate_active(book, token.transaction)?
+    let location = match locate_token(book, token) {
+        .Some(value) => value,
+        .None => return .Err(.InvalidWaitToken { ticket: token.ticket }),
+    }
+
+    let updated = book.clone()
+    match location {
+        .Queued { lock_index, waiter_index } => {
+            let lock = updated.locks[lock_index]
+            let waiters: Vec<Waiter> = []
+            let index = 0u64
+            while index < lock.waiters.len() {
+                if index != waiter_index { waiters.push(lock.waiters[index].clone()) }
+                index += 1
+            }
+            updated.locks[lock_index].waiters = waiters
+            updated.queued_requests -= 1
+            .Ok(CleanupResult { book: updated, wakes: Vec.new<WaitToken>() })
+        },
+        .PendingRecheck { lock_index } => {
+            let wake = handoff_or_remove(mut updated, lock_index)
+            let wakes: Vec<WaitToken> = []
+            match wake {
+                .Some(next) => wakes.push(next),
+                .None => (),
+            }
+            .Ok(CleanupResult { book: updated, wakes })
+        },
+    }
+}
+
+/// Release all locks and requests for a known terminal transaction outcome.
+/// Disconnect cleanup has the same lock effect as abort. Do not call while the
+/// external publisher's outcome is uncertain.
+pub fn finish_transaction(book: Book, transaction: TxnRef) -> Result<CleanupResult, Error> {
+    validate_active(book, transaction)?
+    let updated = book.clone()
+    let locks: Vec<LockEntry> = []
+    let wakes: Vec<WaitToken> = []
+    let queued_requests = 0u64
+
+    for lock in book.locks {
+        let remaining: Vec<Waiter> = []
+        for waiter in lock.waiters {
+            if waiter.token.transaction != transaction { remaining.push(waiter.clone()) }
+        }
+
+        if lock.holder.transaction == transaction {
+            if remaining.is_empty() {
+                continue
+            }
+            let wake = remaining[0].token
+            let tail: Vec<Waiter> = []
+            let index = 1u64
+            while index < remaining.len() {
+                tail.push(remaining[index].clone())
+                index += 1
+            }
+            queued_requests += tail.len()
+            locks.push(LockEntry {
+                key: lock.key,
+                holder: Holder { transaction: wake.transaction, pending_recheck: .Some(wake) },
+                waiters: tail,
+            })
+            wakes.push(wake)
+        } else {
+            queued_requests += remaining.len()
+            locks.push(LockEntry { key: lock.key, holder: lock.holder, waiters: remaining })
+        }
+    }
+
+    let active: Vec<TxnRef> = []
+    for current in book.active {
+        if current != transaction { active.push(current) }
+    }
+    updated.active = active
+    updated.locks = locks
+    updated.queued_requests = queued_requests
+    .Ok(CleanupResult { book: updated, wakes })
+}
+
+/// Current wait-for graph: queue heads point to holders and later waiters point
+/// to their immediate FIFO predecessor, in stable lock-table order.
+pub fn wait_edges(book: Book) -> Vec<WaitEdge> {
+    let edges: Vec<WaitEdge> = []
+    for lock in book.locks {
+        let blocker = lock.holder.transaction
+        for waiter in lock.waiters {
+            edges.push(WaitEdge {
+                waiter: waiter.token.transaction,
+                blocker,
+                key: lock.key,
+                ticket: waiter.token.ticket,
+            })
+            blocker = waiter.token.transaction
+        }
+    }
+    edges
+}
+
+/// Choose the greatest xid that belongs to a cycle. Acyclic transactions that
+/// merely feed into a cycle are never selected by this policy.
+pub fn deadlock_victim(book: Book) -> Option<TxnRef> {
+    let edges = wait_edges(book)
+    let victim: Option<TxnRef> = .None
+    for edge in edges {
+        let path: Vec<TxnRef> = []
+        let current = edge.waiter
+        let finished = false
+        while !finished {
+            match path_index(path, current) {
+                .Some(cycle_start) => {
+                    let index = cycle_start
+                    while index < path.len() {
+                        let candidate = path[index]
+                        match victim {
+                            .Some(prior) => {
+                                if candidate.xid.value > prior.xid.value { victim = .Some(candidate) }
+                            },
+                            .None => victim = .Some(candidate),
+                        }
+                        index += 1
+                    }
+                    finished = true
+                },
+                .None => {
+                    path.push(current)
+                    match edge_for_waiter(edges, current) {
+                        .Some(next) => current = next.blocker,
+                        .None => finished = true,
+                    }
+                },
+            }
+        }
+    }
+    victim
+}
+
+pub fn active_count(book: Book) -> u64 { book.active.len() }
+pub fn live_key_count(book: Book) -> u64 { book.locks.len() }
+pub fn queued_request_count(book: Book) -> u64 { book.queued_requests }
+
+fn validate_transaction_scope(book: Book, transaction: TxnRef) -> Result<(), Error> {
+    if transaction.book_id.value == 0 { return .Err(.InvalidBookId { value: transaction.book_id.value }) }
+    if transaction.book_id.value != book.book_id.value {
+        return .Err(.ForeignBook { expected: book.book_id.value, found: transaction.book_id.value })
+    }
+    if transaction.xid.value == 0 { return .Err(.InvalidRuntimeXid { value: transaction.xid.value }) }
+    if transaction.xid.value == std.u64.MAX { return .Err(.RuntimeXidExhausted) }
+    .Ok(())
+}
+
+fn validate_key_scope(book: Book, key: RowKey) -> Result<(), Error> {
+    if key.relation.book_id.value != book.book_id.value {
+        return .Err(.ForeignBook { expected: book.book_id.value, found: key.relation.book_id.value })
+    }
+    if key.row.book_id.value != book.book_id.value {
+        return .Err(.ForeignBook { expected: book.book_id.value, found: key.row.book_id.value })
+    }
+    .Ok(())
+}
+
+fn validate_active(book: Book, transaction: TxnRef) -> Result<(), Error> {
+    validate_transaction_scope(book, transaction)?
+    if !book.active.contains(transaction) {
+        return .Err(.TransactionNotActive { xid: transaction.xid.value })
+    }
+    .Ok(())
+}
+
+fn lock_index(book: Book, key: RowKey) -> Option<u64> {
+    let index = 0u64
+    while index < book.locks.len() {
+        if book.locks[index].key == key { return .Some(index) }
+        index += 1
+    }
+    .None
+}
+
+fn pending_token_for(book: Book, transaction: TxnRef) -> Option<WaitToken> {
+    for lock in book.locks {
+        if lock.holder.transaction == transaction {
+            match lock.holder.pending_recheck {
+                .Some(token) => return .Some(token),
+                .None => (),
+            }
+        }
+    }
+    .None
+}
+
+fn queued_token_for(book: Book, transaction: TxnRef) -> Option<WaitToken> {
+    for lock in book.locks {
+        for waiter in lock.waiters {
+            if waiter.token.transaction == transaction { return .Some(waiter.token) }
+        }
+    }
+    .None
+}
+
+fn locate_token(book: Book, token: WaitToken) -> Option<TokenLocation> {
+    let index = 0u64
+    while index < book.locks.len() {
+        let lock = book.locks[index]
+        if lock.key == token.key {
+            if lock.holder.transaction == token.transaction &&
+                lock.holder.pending_recheck == .Some(token) {
+                return .Some(.PendingRecheck { lock_index: index })
+            }
+            let waiter_index = 0u64
+            while waiter_index < lock.waiters.len() {
+                if lock.waiters[waiter_index].token == token {
+                    return .Some(.Queued { lock_index: index, waiter_index })
+                }
+                waiter_index += 1
+            }
+            return .None
+        }
+        index += 1
+    }
+    .None
+}
+
+fn handoff_or_remove(mut book: Book, lock_index: u64) -> Option<WaitToken> {
+    let lock = book.locks[lock_index]
+    if lock.waiters.is_empty() {
+        let remaining: Vec<LockEntry> = []
+        let index = 0u64
+        while index < book.locks.len() {
+            if index != lock_index { remaining.push(book.locks[index].clone()) }
+            index += 1
+        }
+        book.locks = remaining
+        return .None
+    }
+
+    let token = lock.waiters[0].token
+    let tail: Vec<Waiter> = []
+    let index = 1u64
+    while index < lock.waiters.len() {
+        tail.push(lock.waiters[index].clone())
+        index += 1
+    }
+    book.locks[lock_index] = LockEntry {
+        key: lock.key,
+        holder: Holder { transaction: token.transaction, pending_recheck: .Some(token) },
+        waiters: tail,
+    }
+    book.queued_requests -= 1
+    .Some(token)
+}
+
+fn path_index(path: [TxnRef], transaction: TxnRef) -> Option<u64> {
+    let index = 0u64
+    while index < path.len() {
+        if path[index] == transaction { return .Some(index) }
+        index += 1
+    }
+    .None
+}
+
+fn edge_for_waiter(edges: [WaitEdge], transaction: TxnRef) -> Option<WaitEdge> {
+    for edge in edges {
+        if edge.waiter == transaction { return .Some(edge) }
+    }
+    .None
+}
