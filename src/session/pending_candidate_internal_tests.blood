@@ -1,0 +1,103 @@
+namespace bloodpg.session.row_scheduler
+
+const TEST_BOOK_ID: u64 = 706
+const TEST_RELATION_OID: u32 = 16_406
+
+fn row(first: i32, second: i32) -> storage.int4_heap.Row {
+    storage.int4_heap.Row { first, second }
+}
+
+fn descriptor() -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: "items",
+        first_column: "id",
+        second_column: "value",
+        relation_oid: TEST_RELATION_OID,
+        heap_page_id: 1,
+    }
+}
+
+fn new_scheduler() -> Scheduler {
+    let created = Scheduler.new(
+        bloodpg.session.visibility.BookId { value: TEST_BOOK_ID },
+        descriptor(),
+        64,
+        bloodpg.session.row_locks.Limits {
+            active_transactions: 8,
+            live_keys: 8,
+            queued_requests: 8,
+        },
+    )
+    let .Ok(scheduler) = created else { assert false }
+    scheduler
+}
+
+test "post-resolution terminal cleanup failure fences and preserves locks" {
+    let seeded = Scheduler.seed(new_scheduler(), [row(1, 10)])
+    let scheduler = seeded.scheduler
+    let ids = match seeded.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.RowId>() },
+    }
+
+    let holder_started = Scheduler.begin(scheduler, .ReadCommitted)
+    let scheduler = holder_started.scheduler
+    let .Ok(holder) = holder_started.result else { assert false }
+    let holder_update = Scheduler.update_where(
+        scheduler,
+        holder,
+        ids[0],
+        Predicate { first_equals: .Some(1), second_equals: .Some(10) },
+        Assignment { column: .Second, value: 11 },
+    )
+    let scheduler = holder_update.scheduler
+    assert holder_update.result is .Ok(.Staged { stage: .Staged, .. })
+
+    let waiter_started = Scheduler.begin(scheduler, .ReadCommitted)
+    let scheduler = waiter_started.scheduler
+    let .Ok(waiter) = waiter_started.result else { assert false }
+    let waiter_update = Scheduler.update_where(
+        scheduler,
+        waiter,
+        ids[0],
+        Predicate { first_equals: .Some(1), second_equals: .Some(10) },
+        Assignment { column: .Second, value: 12 },
+    )
+    let scheduler = waiter_update.scheduler
+    let wait_ticket = match waiter_update.result {
+        .Ok(.Waiting { token, .. }) => bloodpg.session.row_locks.wait_ticket(token),
+        _ => { assert false; 0u64 },
+    }
+
+    let committed = Scheduler.commit(scheduler, holder)
+    let scheduler = committed.scheduler
+    let .Ok(.PublicationPending { token }) = committed.result else { assert false }
+
+    // Break only the scheduler's private waiter association. The lock book
+    // still has a real queue entry, so successful cleanup would hand it off.
+    let waiter_index = 0u64
+    while waiter_index < scheduler.sessions.len() {
+        if scheduler.sessions[waiter_index].handle == waiter {
+            scheduler.sessions[waiter_index].pending = .None
+            break
+        }
+        waiter_index += 1
+    }
+    assert waiter_index < scheduler.sessions.len()
+    let before_resolve = scheduler.clone()
+
+    let resolved = Scheduler.resolve(scheduler, token, .Committed)
+    assert resolved.result == .Err(.WakeWithoutPendingSession {
+        ticket: wait_ticket,
+    })
+    assert resolved.events == [.PublicationFenced { token }]
+    assert resolved.scheduler.fenced
+    assert resolved.scheduler.publication == before_resolve.publication
+    assert resolved.scheduler.locks == before_resolve.locks
+    let observation = Scheduler.observe(resolved.scheduler)
+    assert observation.fenced
+    assert observation.publication_pending_sessions == 1
+    assert observation.active_transactions == 2
+    assert observation.live_keys == 1
+    assert observation.queued_requests == 1
+}

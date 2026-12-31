@@ -1,0 +1,298 @@
+namespace bloodpg.session.pending_candidate_tests
+
+const TEST_RELATION_OID: u32 = 16_384
+
+fn row(first: i32, second: i32) -> storage.int4_heap.Row {
+    storage.int4_heap.Row { first, second }
+}
+
+fn seed(
+    book_id: u64,
+    rows: [storage.int4_heap.Row],
+) -> (
+    bloodpg.session.shared_owner.Owner,
+    Vec<bloodpg.session.shared_owner.RowId>,
+    bloodpg.session.shared_owner.PublicationToken,
+) {
+    let created = bloodpg.session.shared_owner.Owner.new(
+        bloodpg.session.visibility.BookId { value: book_id },
+        TEST_RELATION_OID,
+        64,
+    )
+    let .Ok(owner) = created else { assert false }
+    let started = bloodpg.session.shared_owner.Owner.begin(owner)
+    let owner = started.owner
+    let .Ok(session) = started.result else { assert false }
+    let ids: Vec<bloodpg.session.shared_owner.RowId> = []
+    for item in rows {
+        let inserted = bloodpg.session.shared_owner.Owner.insert(owner, session, item)
+        owner = inserted.owner
+        match inserted.result {
+            .Ok(id) => ids.push(id),
+            .Err(_) => assert false,
+        }
+    }
+    let prepared = bloodpg.session.shared_owner.Owner.prepare(owner, session)
+    let owner = prepared.owner
+    let .Ok(.Pending { token }) = prepared.result else { assert false }
+    let resolved = bloodpg.session.shared_owner.Owner.resolve(
+        owner,
+        token,
+        .Committed,
+    )
+    assert resolved.result == .Ok(.Committed)
+    (resolved.owner, ids, token)
+}
+
+fn begin(
+    move owner: bloodpg.session.shared_owner.Owner,
+) -> (
+    bloodpg.session.shared_owner.Owner,
+    bloodpg.session.shared_owner.SessionHandle,
+) {
+    let started = bloodpg.session.shared_owner.Owner.begin(move owner)
+    let owner = started.owner
+    let .Ok(session) = started.result else { assert false }
+    (owner, session)
+}
+
+fn read(
+    owner: bloodpg.session.shared_owner.Owner,
+    session: bloodpg.session.shared_owner.SessionHandle,
+    row_id: bloodpg.session.shared_owner.RowId,
+) -> bloodpg.session.shared_owner.VisibleRow {
+    match bloodpg.session.shared_owner.Owner.read(owner, session, row_id) {
+        .Ok(.Some(visible)) => visible,
+        _ => { assert false; read(owner, session, row_id) },
+    }
+}
+
+fn update(
+    move owner: bloodpg.session.shared_owner.Owner,
+    session: bloodpg.session.shared_owner.SessionHandle,
+    observed: bloodpg.session.shared_owner.VisibleRow,
+    replacement: storage.int4_heap.Row,
+) -> bloodpg.session.shared_owner.Owner {
+    let changed = bloodpg.session.shared_owner.Owner.update(
+        move owner,
+        session,
+        observed,
+        replacement,
+    )
+    assert changed.result.is_ok()
+    changed.owner
+}
+
+test "pending image keeps stable row IDs and excludes deleted and private rows" {
+    let (owner, ids, _) = seed(701, [row(30, 300), row(10, 100), row(20, 200)])
+    let (owner, unrelated) = begin(owner)
+    let private_insert = bloodpg.session.shared_owner.Owner.insert(owner, unrelated, row(400, 400))
+    let owner = private_insert.owner
+    let .Ok(private_id) = private_insert.result else { assert false }
+
+    let (owner, writer) = begin(owner)
+    let first = read(owner, writer, ids[0])
+    let owner = update(owner, writer, first, row(900, 301))
+    let third = read(owner, writer, ids[2])
+    let owner = update(owner, writer, third, row(-900, 201))
+    let second = read(owner, writer, ids[1])
+    let deleted = bloodpg.session.shared_owner.Owner.delete(owner, writer, second)
+    assert deleted.result.is_ok()
+    let prepared = bloodpg.session.shared_owner.Owner.prepare(deleted.owner, writer)
+    let owner = prepared.owner
+    let .Ok(.Pending { token }) = prepared.result else { assert false }
+
+    let before_export = owner.clone()
+    let exported = bloodpg.session.shared_owner.Owner.pending_candidate(owner, token)
+    let .Ok(image) = exported else { assert false }
+    assert owner == before_export
+    assert bloodpg.session.shared_owner.PendingCandidate.token(image) == token
+    assert bloodpg.session.shared_owner.PendingCandidate.relation_oid(image) == TEST_RELATION_OID
+
+    let candidate = bloodpg.session.shared_owner.PendingCandidate.rows(image)
+    assert candidate.len() == 2
+    assert bloodpg.session.shared_owner.CandidateRow.row_id(candidate[0]) == ids[0]
+    assert bloodpg.session.shared_owner.CandidateRow.row(candidate[0]) == row(900, 301)
+    assert bloodpg.session.shared_owner.CandidateRow.row_id(candidate[1]) == ids[2]
+    assert bloodpg.session.shared_owner.CandidateRow.row(candidate[1]) == row(-900, 201)
+    assert bloodpg.session.shared_owner.CandidateRow.row_id(candidate[0]).value <
+        bloodpg.session.shared_owner.CandidateRow.row_id(candidate[1]).value
+    assert bloodpg.session.shared_owner.CandidateRow.row_id(candidate[0]) != private_id
+    assert bloodpg.session.shared_owner.CandidateRow.row_id(candidate[1]) != private_id
+
+    let baseline = bloodpg.session.shared_owner.PendingCandidate.committed_baseline(image)
+    assert baseline.len() == 3
+    assert bloodpg.session.shared_owner.CandidateRow.row_id(baseline[0]) == ids[0]
+    assert bloodpg.session.shared_owner.CandidateRow.row(baseline[0]) == row(30, 300)
+    assert bloodpg.session.shared_owner.CandidateRow.row_id(baseline[1]) == ids[1]
+    assert bloodpg.session.shared_owner.CandidateRow.row(baseline[1]) == row(10, 100)
+    assert bloodpg.session.shared_owner.CandidateRow.row_id(baseline[2]) == ids[2]
+    assert bloodpg.session.shared_owner.CandidateRow.row(baseline[2]) == row(20, 200)
+    assert bloodpg.session.shared_owner.CandidateRow.row_id(baseline[0]) != private_id
+    assert bloodpg.session.shared_owner.CandidateRow.row_id(baseline[1]) != private_id
+    assert bloodpg.session.shared_owner.CandidateRow.row_id(baseline[2]) != private_id
+
+    let repeated = bloodpg.session.shared_owner.Owner.pending_candidate(owner, token)
+    assert repeated == .Ok(image.clone())
+    let resolved = bloodpg.session.shared_owner.Owner.resolve(owner, token, .Committed)
+    assert resolved.result == .Ok(.Committed)
+    assert bloodpg.session.shared_owner.PendingCandidate.rows(image) == candidate
+    assert bloodpg.session.shared_owner.Owner.pending_candidate(resolved.owner, token) ==
+        .Err(.StalePublicationToken)
+}
+
+test "disjoint commits in reverse start order retain both latest changes" {
+    let (owner, ids, _) = seed(702, [row(10, 100), row(20, 200)])
+    let (owner, started_first) = begin(owner)
+    let (owner, committed_first) = begin(owner)
+    let first = read(owner, started_first, ids[0])
+    let owner = update(owner, started_first, first, row(10, 101))
+    let second = read(owner, committed_first, ids[1])
+    let owner = update(owner, committed_first, second, row(20, 202))
+
+    let first_prepared = bloodpg.session.shared_owner.Owner.prepare(owner, committed_first)
+    let .Ok(.Pending { token: first_token }) = first_prepared.result else { assert false }
+    let first_resolved = bloodpg.session.shared_owner.Owner.resolve(
+        first_prepared.owner,
+        first_token,
+        .Committed,
+    )
+    assert first_resolved.result == .Ok(.Committed)
+
+    let second_prepared = bloodpg.session.shared_owner.Owner.prepare(
+        first_resolved.owner,
+        started_first,
+    )
+    let second_owner = second_prepared.owner
+    let .Ok(.Pending { token: second_token }) = second_prepared.result else { assert false }
+    let image_result = bloodpg.session.shared_owner.Owner.pending_candidate(second_owner, second_token)
+    let .Ok(image) = image_result else { assert false }
+    let rows = bloodpg.session.shared_owner.PendingCandidate.rows(image)
+    assert rows.len() == 2
+    assert bloodpg.session.shared_owner.CandidateRow.row_id(rows[0]) == ids[0]
+    assert bloodpg.session.shared_owner.CandidateRow.row(rows[0]) == row(10, 101)
+    assert bloodpg.session.shared_owner.CandidateRow.row_id(rows[1]) == ids[1]
+    assert bloodpg.session.shared_owner.CandidateRow.row(rows[1]) == row(20, 202)
+    let resolved = bloodpg.session.shared_owner.Owner.resolve(second_owner, second_token, .Committed)
+    assert resolved.result == .Ok(.Committed)
+}
+
+test "exact, wrong, replayed, absent, and fenced tokens are read-only errors" {
+    let (owner, ids, old_token) = seed(703, [row(10, 100), row(20, 200)])
+    let (owner, writer) = begin(owner)
+    let first = read(owner, writer, ids[0])
+    let owner = update(owner, writer, first, row(10, 101))
+    let prepared = bloodpg.session.shared_owner.Owner.prepare(owner, writer)
+    let owner = prepared.owner
+    let .Ok(.Pending { token }) = prepared.result else { assert false }
+
+    assert bloodpg.session.shared_owner.Owner.pending_candidate(owner, token).is_ok()
+    let wrong = bloodpg.session.shared_owner.Owner.pending_candidate(owner, old_token)
+    assert wrong == .Err(.MismatchedPublicationToken)
+    assert bloodpg.session.shared_owner.Owner.pending_candidate(owner, token).is_ok()
+
+    let resolved = bloodpg.session.shared_owner.Owner.resolve(owner, token, .Committed)
+    assert resolved.result == .Ok(.Committed)
+    assert bloodpg.session.shared_owner.Owner.pending_candidate(resolved.owner, token) ==
+        .Err(.StalePublicationToken)
+
+    let (owner, writer) = begin(resolved.owner)
+    let second = read(owner, writer, ids[1])
+    let owner = update(owner, writer, second, row(20, 201))
+    let prepared = bloodpg.session.shared_owner.Owner.prepare(owner, writer)
+    let owner = prepared.owner
+    let .Ok(.Pending { token: uncertain_token }) = prepared.result else { assert false }
+    let uncertain = bloodpg.session.shared_owner.Owner.resolve(owner, uncertain_token, .Uncertain)
+    assert uncertain.result == .Err(.UncertainPublication)
+    assert bloodpg.session.shared_owner.Owner.pending_candidate(uncertain.owner, uncertain_token) ==
+        .Err(.OwnerFenced)
+}
+
+test "equal value updates create no pending candidate" {
+    let (owner, ids, old_token) = seed(704, [row(10, 100)])
+    let (owner, writer) = begin(owner)
+    let observed = read(owner, writer, ids[0])
+    let unchanged = bloodpg.session.shared_owner.Owner.update(owner, writer, observed, observed.row)
+    assert unchanged.result == .Ok(.NoChange)
+    let prepared = bloodpg.session.shared_owner.Owner.prepare(unchanged.owner, writer)
+    assert prepared.result == .Ok(.NoChange)
+    assert bloodpg.session.shared_owner.Owner.pending_candidate(prepared.owner, old_token) ==
+        .Err(.StalePublicationToken)
+}
+
+fn relation() -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: "items",
+        first_column: "id",
+        second_column: "value",
+        relation_oid: TEST_RELATION_OID,
+        heap_page_id: 1,
+    }
+}
+
+test "scheduler export is read-only and pending disconnect retains locks" {
+    let created = bloodpg.session.row_scheduler.Scheduler.new(
+        bloodpg.session.visibility.BookId { value: 705 },
+        relation(),
+        64,
+        bloodpg.session.row_locks.Limits {
+            active_transactions: 8,
+            live_keys: 8,
+            queued_requests: 8,
+        },
+    )
+    let .Ok(scheduler) = created else { assert false }
+    let seeded = bloodpg.session.row_scheduler.Scheduler.seed(scheduler, [row(1, 10)])
+    let scheduler = seeded.scheduler
+    let ids = match seeded.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.RowId>() },
+    }
+    let started = bloodpg.session.row_scheduler.Scheduler.begin(scheduler, .ReadCommitted)
+    let scheduler = started.scheduler
+    let .Ok(session) = started.result else { assert false }
+    let updated = bloodpg.session.row_scheduler.Scheduler.update_where(
+        scheduler,
+        session,
+        ids[0],
+        bloodpg.session.row_scheduler.Predicate {
+            first_equals: .Some(1),
+            second_equals: .Some(10),
+        },
+        bloodpg.session.row_scheduler.Assignment { column: .Second, value: 11 },
+    )
+    let scheduler = updated.scheduler
+    assert updated.result is .Ok(.Staged { stage: .Staged, .. })
+    let committed = bloodpg.session.row_scheduler.Scheduler.commit(scheduler, session)
+    let scheduler = committed.scheduler
+    let .Ok(.PublicationPending { token }) = committed.result else { assert false }
+
+    let before_export = scheduler.clone()
+    let exported = bloodpg.session.row_scheduler.Scheduler.pending_candidate(scheduler, token)
+    let .Ok(image) = exported else { assert false }
+    assert scheduler == before_export
+    assert bloodpg.session.shared_owner.PendingCandidate.token(image) == token
+    let rows = bloodpg.session.shared_owner.PendingCandidate.rows(image)
+    assert rows.len() == 1
+    assert bloodpg.session.shared_owner.CandidateRow.row_id(rows[0]) == ids[0]
+    assert bloodpg.session.shared_owner.CandidateRow.row(rows[0]) == row(1, 11)
+
+    let before_disconnect = scheduler.clone()
+    let disconnect = bloodpg.session.row_scheduler.Scheduler.disconnect(scheduler, session)
+    assert disconnect.result == .Err(.PublicationPending)
+    assert disconnect.events.is_empty()
+    assert disconnect.scheduler == before_disconnect
+    let retained = bloodpg.session.row_scheduler.Scheduler.observe(disconnect.scheduler)
+    assert retained.publication_pending_sessions == 1
+    assert retained.active_transactions == 1
+    assert retained.live_keys == 1
+
+    let resolved = bloodpg.session.row_scheduler.Scheduler.resolve(
+        disconnect.scheduler,
+        token,
+        .Committed,
+    )
+    assert resolved.result == .Ok(.Committed)
+    assert bloodpg.session.row_scheduler.Scheduler.pending_candidate(resolved.scheduler, token) ==
+        .Err(.PublicationNotPending)
+}

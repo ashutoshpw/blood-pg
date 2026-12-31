@@ -98,6 +98,15 @@ or uncertain outcome fences the owner. DefinitelyNotPublished aborts the
 transaction and discards the candidate. A no-op/read-only finish calls
 visibility.finish_unchanged and has no token.
 
+`Owner.pending_candidate(owner, token)` is a read-only export for the exact
+current pending token. It returns a detached `PendingCandidate` containing the
+candidate's current live rows and the corresponding committed baseline. Each
+list is sorted by monotone RowId allocation order; row values and SQL keys do
+not determine order. The image carries the fixed relation OID and exact token,
+and exposes no internal row-version records. A mismatched token, stale token,
+missing pending state, or fenced owner returns an error without changing the
+owner. Repeated exports remain valid until the caller resolves the exact token.
+
 While a token is pending, the owner refuses new transaction snapshots, new
 statements for every isolation level, writes, prepares, and rollbacks. Existing
 statement contexts can still read the old committed versions. Legacy and
