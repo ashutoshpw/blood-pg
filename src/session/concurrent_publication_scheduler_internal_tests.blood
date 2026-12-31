@@ -1,0 +1,241 @@
+namespace bloodpg.session.row_scheduler
+
+const PUBLICATION_TEST_BOOK_ID: u64 = 822
+const PUBLICATION_TEST_RELATION_OID: u32 = 16_485
+
+fn publication_test_row(first: i32, second: i32) -> storage.int4_heap.Row {
+    storage.int4_heap.Row { first, second }
+}
+
+fn publication_test_relation() -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: "items",
+        first_column: "id",
+        second_column: "value",
+        relation_oid: PUBLICATION_TEST_RELATION_OID,
+        heap_page_id: 1,
+    }
+}
+
+fn publication_test_empty_heap() -> storage.int4_heap.Heap {
+    match storage.int4_heap.new(PUBLICATION_TEST_RELATION_OID) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; publication_test_empty_heap() },
+    }
+}
+
+fn publication_test_snapshot(
+    simulator: storage.wal_publish.Simulator,
+) -> storage.wal_publish.Snapshot {
+    match simulator.stable_snapshot() {
+        .Ok(value) => value,
+        .Err(_) => { assert false; storage.wal_publish.Snapshot { wal: [], control: [] } },
+    }
+}
+
+fn publication_test_end(snapshot: storage.wal_publish.Snapshot) -> u64 {
+    match storage.wal_control.validate(snapshot.control, snapshot.wal) {
+        .Ok(value) => value.certified_end,
+        .Err(_) => { assert false; 0 },
+    }
+}
+
+fn publication_test_fixture() -> (
+    Scheduler,
+    bloodpg.session.shared_owner.RowId,
+    storage.wal_publish.Simulator,
+) {
+    let created = Scheduler.new(
+        bloodpg.session.visibility.BookId { value: PUBLICATION_TEST_BOOK_ID },
+        publication_test_relation(),
+        64,
+        bloodpg.session.row_locks.Limits {
+            active_transactions: 8,
+            live_keys: 8,
+            queued_requests: 8,
+        },
+    )
+    let scheduler = match created {
+        .Ok(value) => value,
+        .Err(_) => { assert false; publication_test_fixture().0 },
+    }
+    let seeded = Scheduler.seed(scheduler, [publication_test_row(1, 10)])
+    let scheduler = seeded.scheduler
+    let row_id = match seeded.result {
+        .Ok(ids) => ids[0],
+        .Err(_) => { assert false; seeded.scheduler.seeded_rows[0] },
+    }
+    let simulator = match storage.wal_publish.Simulator.new() {
+        .Ok(value) => value,
+        .Err(_) => { assert false; publication_test_fixture().2 },
+    }
+    let initial = match simulator.stable_snapshot() {
+        .Ok(value) => value,
+        .Err(_) => { assert false; storage.wal_publish.Snapshot { wal: [], control: [] } },
+    }
+    let created_catalog = storage.int4_catalog.create(
+        storage.int4_catalog.empty(),
+        publication_test_relation(),
+    )
+    let catalog = match created_catalog {
+        .Ok(value) => value,
+        .Err(_) => { assert false; storage.int4_catalog.empty() },
+    }
+    let heap = publication_test_empty_heap()
+    let heap = match storage.int4_heap.insert(heap, publication_test_row(1, 10)) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; heap },
+    }
+    let bytes = match storage.int4_delta.build(initial.control, initial.wal, catalog, [heap]) {
+        .Ok(.Changed { transaction_bytes, .. }) => transaction_bytes,
+        _ => { assert false; Vec.new<u8>() },
+    }
+    assert match storage.wal_publish.Simulator.publish(
+        mut simulator,
+        bytes,
+        storage.wal_publish.FaultHooks.clean(),
+    ) {
+        .Ok(.CommitEligible { .. }) => true,
+        _ => false,
+    }
+    (scheduler, row_id, simulator)
+}
+
+fn publication_test_token() -> bloodpg.session.shared_owner.PublicationToken {
+    let (scheduler, row_id, _) = publication_test_fixture()
+    let started = Scheduler.begin(scheduler, .ReadCommitted)
+    let session = match started.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; publication_test_token() },
+    }
+    let updated = Scheduler.update_where(
+        started.scheduler,
+        session,
+        row_id,
+        Predicate { first_equals: .Some(1), second_equals: .Some(10) },
+        Assignment { column: .Second, value: 11 },
+    )
+    let committed = Scheduler.commit(updated.scheduler, session)
+    match committed.result {
+        .Ok(.PublicationPending { token }) => token,
+        _ => { assert false; publication_test_token() },
+    }
+}
+
+fn publication_test_prepared(
+    scheduler: Scheduler,
+    token: bloodpg.session.shared_owner.PublicationToken,
+    simulator: storage.wal_publish.Simulator,
+) -> bloodpg.session.concurrent_publication.Prepared {
+    let snapshot = publication_test_snapshot(simulator)
+    let result = bloodpg.session.concurrent_publication.prepare(
+        scheduler.clone(),
+        token,
+        publication_test_end(snapshot.clone()),
+        snapshot.control,
+        snapshot.wal,
+    )
+    match result.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; publication_test_prepared(scheduler, token, simulator) },
+    }
+}
+
+test "receipt-approved resolution failure preserves the scheduler successor and events" {
+    let (scheduler, row_id, simulator) = publication_test_fixture()
+    let holder_started = Scheduler.begin(scheduler, .ReadCommitted)
+    let scheduler = holder_started.scheduler
+    let holder = match holder_started.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; holder_started.scheduler.sessions[0].handle },
+    }
+    let holder_update = Scheduler.update_where(
+        scheduler,
+        holder,
+        row_id,
+        Predicate { first_equals: .Some(1), second_equals: .Some(10) },
+        Assignment { column: .Second, value: 11 },
+    )
+    assert holder_update.result is .Ok(.Staged { stage: .Staged, .. })
+
+    let waiter_started = Scheduler.begin(holder_update.scheduler, .ReadCommitted)
+    let scheduler = waiter_started.scheduler
+    let waiter = match waiter_started.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; scheduler.sessions[0].handle },
+    }
+    let waiter_update = Scheduler.update_where(
+        scheduler,
+        waiter,
+        row_id,
+        Predicate { first_equals: .Some(1), second_equals: .Some(10) },
+        Assignment { column: .Second, value: 12 },
+    )
+    let scheduler = waiter_update.scheduler
+    let wait_ticket = match waiter_update.result {
+        .Ok(.Waiting { token, .. }) => bloodpg.session.row_locks.wait_ticket(token),
+        _ => { assert false; 0u64 },
+    }
+    let committed = Scheduler.commit(scheduler, holder)
+    let scheduler = committed.scheduler
+    let token = match committed.result {
+        .Ok(.PublicationPending { token }) => token,
+        _ => { assert false; publication_test_token() },
+    }
+    let prepared = publication_test_prepared(scheduler.clone(), token, simulator)
+
+    // Break only the scheduler's private waiter association. The lock book
+    // retains its queue entry, so committed cleanup must fence on this error.
+    let waiter_index = 0u64
+    while waiter_index < scheduler.sessions.len() {
+        if scheduler.sessions[waiter_index].handle == waiter {
+            scheduler.sessions[waiter_index].pending = .None
+            break
+        }
+        waiter_index += 1
+    }
+    assert waiter_index < scheduler.sessions.len()
+    let before_resolve = scheduler.clone()
+    let submitted_bytes = bloodpg.session.concurrent_publication.Prepared.transaction_bytes(prepared.clone())
+    let outcome = storage.wal_publish.Simulator.publish(
+        mut simulator,
+        submitted_bytes.clone(),
+        storage.wal_publish.FaultHooks.clean(),
+    )
+    let evidence = match outcome {
+        .Ok(.CommitEligible { transaction_id, terminal_lsn, wal_end }) =>
+            bloodpg.session.concurrent_publication.PublicationEvidence.Completed {
+                submitted_bytes,
+                outcome: .Committed {
+                    receipt: storage.linux_publish.Receipt { transaction_id, terminal_lsn, wal_end },
+                },
+            },
+        _ => { assert false; bloodpg.session.concurrent_publication.PublicationEvidence.Uncertain },
+    }
+    let resolved = bloodpg.session.concurrent_publication.resolve(
+        scheduler,
+        prepared.clone(),
+        evidence,
+    )
+    assert resolved.result == .Err(.SchedulerResolution {
+        error: .WakeWithoutPendingSession { ticket: wait_ticket },
+    })
+    assert resolved.events == [.PublicationFenced { token }]
+    assert resolved.scheduler.fenced
+    assert resolved.scheduler.publication == before_resolve.publication
+    assert resolved.scheduler.locks == before_resolve.locks
+    let observation = Scheduler.observe(resolved.scheduler)
+    assert observation.publication_pending_sessions == 1
+    assert observation.active_transactions == 2
+    assert observation.live_keys == 1
+    assert observation.queued_requests == 1
+    let retry_state = resolved.scheduler.clone()
+    let retry = bloodpg.session.concurrent_publication.resolve(
+        resolved.scheduler,
+        prepared,
+        .Uncertain,
+    )
+    assert retry.result == .Err(.Scheduler { error: .OwnerFenced })
+    assert retry.events.is_empty()
+    assert retry.scheduler == retry_state
+}

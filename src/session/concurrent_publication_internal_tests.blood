@@ -1,0 +1,18 @@
+namespace bloodpg.session.concurrent_publication
+
+test "the changed-delta gate rejects an unexpected unchanged proposal" {
+    assert require_changed(.Unchanged) == .Err(.UnexpectedNoChange)
+    assert require_changed(.Changed {
+        transaction_id: 17,
+        first_lsn: 31,
+        terminal_lsn: 32,
+        wal_end: 4_200,
+        transaction_bytes: [1, 2, 3],
+    }) == .Ok(ChangedDelta {
+        transaction_id: 17,
+        first_lsn: 31,
+        terminal_lsn: 32,
+        wal_end: 4_200,
+        transaction_bytes: [1, 2, 3],
+    })
+}
