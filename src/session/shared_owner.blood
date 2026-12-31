@@ -1,0 +1,898 @@
+namespace bloodpg.session.shared_owner
+
+/// Maximum private write intents held by one active transaction.
+pub const MAX_WRITE_SET: u64 = 64
+/// Maximum committed and pending row versions retained by one owner lifetime.
+pub const MAX_VERSION_HISTORY: u64 = 4_096
+
+/// A logical row identity, independent of key values and heap positions.
+@derive(Copy, Eq)
+pub struct RowId {
+    pub book_id: bloodpg.session.visibility.BookId,
+    pub value: u64,
+}
+
+/// One immutable logical row version, distinct from RowId and heap order.
+@derive(Copy, Eq)
+pub struct VersionId {
+    pub book_id: bloodpg.session.visibility.BookId,
+    pub value: u64,
+}
+
+/// Opaque session handle. Mutable transaction state remains in Owner.
+@derive(Copy, Eq)
+pub struct SessionHandle {
+    pub book_id: bloodpg.session.visibility.BookId,
+    pub xid: bloodpg.session.visibility.RuntimeXid,
+}
+
+/// Stable future lock-queue key. The queue is deliberately not implemented here.
+@derive(Copy, Eq)
+pub struct LockTarget {
+    pub book_id: bloodpg.session.visibility.BookId,
+    pub relation_oid: u32,
+    pub row_id: RowId,
+}
+
+/// Exact identity of one in-memory publication preflight.
+/// It is a model token, not a WAL or durable receipt.
+@derive(Copy, Eq)
+pub struct PublicationToken {
+    pub book_id: bloodpg.session.visibility.BookId,
+    pub xid: bloodpg.session.visibility.RuntimeXid,
+    pub generation: u64,
+    pub publication_order: bloodpg.session.visibility.PublicationOrder,
+}
+
+@derive(Copy, Eq)
+pub enum PublicationOutcome {
+    Committed,
+    DefinitelyNotPublished,
+    Uncertain,
+}
+
+@derive(Copy, Eq)
+pub enum StageResult {
+    Staged,
+    NoChange,
+}
+
+@derive(Copy, Eq)
+pub enum PrepareResult {
+    NoChange,
+    Pending { token: PublicationToken },
+}
+
+@derive(Copy, Eq)
+pub enum ResolveResult {
+    Committed,
+    Aborted,
+}
+
+/// One row returned under the session's retained snapshot or its own overlay.
+@derive(Copy, Eq)
+pub struct VisibleRow {
+    pub relation_oid: u32,
+    pub row_id: RowId,
+    pub version_id: VersionId,
+    pub row: storage.int4_heap.Row,
+}
+
+/// A state transition returns the authoritative owner, including errors that
+/// fence it. Callers must thread this owner through every operation.
+@derive(Eq)
+pub struct Transition<T> {
+    pub owner: Owner,
+    pub result: Result<T, Error>,
+}
+
+@derive(Eq)
+pub enum Error {
+    Visibility { error: bloodpg.session.visibility.Error },
+    InvalidRelationOid { relation_oid: u32 },
+    WrongBook { expected: u64, found: u64 },
+    InvalidRowId { value: u64 },
+    InvalidVersionId { value: u64 },
+    UnknownSession { xid: u64 },
+    TransactionFinished { xid: u64 },
+    OwnerFenced,
+    PublicationPending,
+    NoPendingPublication,
+    StalePublicationToken,
+    MismatchedPublicationToken,
+    UncertainPublication,
+    WrongRelation { expected: u32, found: u32 },
+    RowNotVisible { row_id: u64 },
+    InvalidObservedRow { row_id: u64 },
+    WriteConflict {
+        row_id: u64,
+        expected: Option<VersionId>,
+        found: Option<VersionId>,
+    },
+    WriteAlreadyStaged { row_id: u64 },
+    WriteSetFull { capacity: u64 },
+    RowCapacity { capacity: u64 },
+    VersionCapacity { capacity: u64 },
+    RowIdExhausted,
+    VersionIdExhausted,
+    GenerationExhausted,
+    PublicationOrderExhausted,
+    InconsistentVisibleVersions { row_id: u64 },
+    InconsistentCurrentHeads { row_id: u64 },
+}
+
+@derive(Copy, Eq)
+enum WriteAction {
+    Insert { row: storage.int4_heap.Row, version_id: VersionId },
+    Update { row: storage.int4_heap.Row, version_id: VersionId },
+    Delete,
+}
+
+@derive(Copy, Eq)
+struct WriteIntent {
+    row_id: RowId,
+    expected_version: Option<VersionId>,
+    command_id: bloodpg.session.visibility.CommandId,
+    action: WriteAction,
+}
+
+@derive(Copy, Eq)
+struct RowVersion {
+    row_id: RowId,
+    version_id: VersionId,
+    row: storage.int4_heap.Row,
+    tuple: bloodpg.session.visibility.TupleVersion,
+    current: bool,
+}
+
+@derive(Eq)
+struct TransactionRecord {
+    xid: bloodpg.session.visibility.RuntimeXid,
+    snapshot: bloodpg.session.visibility.Snapshot,
+    command_id: bloodpg.session.visibility.CommandId,
+    writes: Vec<WriteIntent>,
+    finished: bool,
+}
+
+@derive(Eq)
+struct PendingPublication {
+    token: PublicationToken,
+    candidate: Vec<RowVersion>,
+}
+
+/// One fixed-relation shared owner for original, bounded int4 row values.
+@derive(Eq)
+pub struct Owner {
+    book_id: bloodpg.session.visibility.BookId,
+    relation_oid: u32,
+    book: bloodpg.session.visibility.Book,
+    transactions: Vec<TransactionRecord>,
+    versions: Vec<RowVersion>,
+    next_row_id: u64,
+    next_version_id: u64,
+    last_publication_order: u64,
+    generation: u64,
+    pending: Option<PendingPublication>,
+    fenced: bool,
+}
+
+/// Create an empty owner. Seed rows should be inserted and committed through
+/// the same low-level transaction API as later rows.
+pub fn Owner.new(
+    book_id: bloodpg.session.visibility.BookId,
+    relation_oid: u32,
+    history_capacity: u64,
+) -> Result<Owner, Error> {
+    if relation_oid < storage.int4_catalog.MIN_RELATION_OID {
+        return .Err(.InvalidRelationOid { relation_oid })
+    }
+    let book = match bloodpg.session.visibility.Book.new(book_id, history_capacity) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(.Visibility { error }),
+    }
+    .Ok(Owner {
+        book_id,
+        relation_oid,
+        book,
+        transactions: Vec.new<TransactionRecord>(),
+        versions: Vec.new<RowVersion>(),
+        next_row_id: 1,
+        next_version_id: 1,
+        last_publication_order: 0,
+        generation: 0,
+        pending: .None,
+        fenced: false,
+    })
+}
+
+/// Start one transaction and retain its immutable visibility snapshot.
+/// Snapshot capture is closed while a publication token is pending.
+pub fn Owner.begin(move owner: Owner) -> Transition<SessionHandle> {
+    match ready_error(owner) {
+        .Some(error) => return Transition { owner, result: .Err(error) },
+        .None => (),
+    }
+    let next_generation = match checked_generation(owner.generation) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let started = match bloodpg.session.visibility.begin(owner.book) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(.Visibility { error }) },
+    }
+    let snapshot = match bloodpg.session.visibility.capture_snapshot(started.book, started.xid) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(.Visibility { error }) },
+    }
+    let handle = SessionHandle { book_id: owner.book_id, xid: started.xid }
+    owner.book = started.book
+    owner.transactions.push(TransactionRecord {
+        xid: started.xid,
+        snapshot,
+        command_id: bloodpg.session.visibility.CommandId { value: 0 },
+        writes: Vec.new<WriteIntent>(),
+        finished: false,
+    })
+    owner.generation = next_generation
+    Transition { owner, result: .Ok(handle) }
+}
+
+/// Insert one private row and allocate stable row/version IDs immediately.
+/// Aborting the transaction leaves ID gaps; identifiers are never reused.
+pub fn Owner.insert(
+    move owner: Owner,
+    session: SessionHandle,
+    row: storage.int4_heap.Row,
+) -> Transition<RowId> {
+    match ready_error(owner) {
+        .Some(error) => return Transition { owner, result: .Err(error) },
+        .None => (),
+    }
+    let index = match transaction_index(owner, session) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let record = owner.transactions[index].clone()
+    if record.writes.len() >= MAX_WRITE_SET {
+        return Transition { owner, result: .Err(.WriteSetFull { capacity: MAX_WRITE_SET }) }
+    }
+    let next_command = match bloodpg.session.visibility.next_command_id(record.command_id) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(.Visibility { error }) },
+    }
+    let next_generation = match checked_generation(owner.generation) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let (row_value, next_row_id) = match allocate_id(owner.next_row_id, true) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let (version_value, next_version_id) = match allocate_id(owner.next_version_id, false) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let row_id = RowId { book_id: owner.book_id, value: row_value }
+    let version_id = VersionId { book_id: owner.book_id, value: version_value }
+    owner.transactions[index].writes.push(WriteIntent {
+        row_id,
+        expected_version: .None,
+        command_id: record.command_id,
+        action: .Insert { row, version_id },
+    })
+    owner.transactions[index].command_id = next_command
+    owner.next_row_id = next_row_id
+    owner.next_version_id = next_version_id
+    owner.generation = next_generation
+    Transition { owner, result: .Ok(row_id) }
+}
+
+/// Stage a replacement against the exact row version visible to this session.
+/// Commit preflight compares that base with the latest committed head.
+pub fn Owner.update(
+    move owner: Owner,
+    session: SessionHandle,
+    observed: VisibleRow,
+    replacement: storage.int4_heap.Row,
+) -> Transition<StageResult> {
+    match ready_error(owner) {
+        .Some(error) => return Transition { owner, result: .Err(error) },
+        .None => (),
+    }
+    let index = match transaction_index(owner, session) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    if observed.relation_oid != owner.relation_oid {
+        return Transition {
+            owner,
+            result: .Err(.WrongRelation { expected: owner.relation_oid, found: observed.relation_oid }),
+        }
+    }
+    match validate_ids(owner, observed.row_id, .Some(observed.version_id)) {
+        .Ok(()) => (),
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let record = owner.transactions[index].clone()
+    if has_write(record.writes, observed.row_id) {
+        return Transition {
+            owner,
+            result: .Err(.WriteAlreadyStaged { row_id: observed.row_id.value }),
+        }
+    }
+    let visible = match visible_committed(owner, record, observed.row_id) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let current = match visible {
+        .Some(value) => value,
+        .None => return Transition {
+            owner,
+            result: .Err(.RowNotVisible { row_id: observed.row_id.value }),
+        },
+    }
+    if current != observed {
+        return Transition {
+            owner,
+            result: .Err(.InvalidObservedRow { row_id: observed.row_id.value }),
+        }
+    }
+    let next_command = match bloodpg.session.visibility.next_command_id(record.command_id) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(.Visibility { error }) },
+    }
+    let next_generation = match checked_generation(owner.generation) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    if current.row == replacement {
+        owner.transactions[index].command_id = next_command
+        owner.generation = next_generation
+        return Transition { owner, result: .Ok(.NoChange) }
+    }
+    if record.writes.len() >= MAX_WRITE_SET {
+        return Transition { owner, result: .Err(.WriteSetFull { capacity: MAX_WRITE_SET }) }
+    }
+    let (version_value, next_version_id) = match allocate_id(owner.next_version_id, false) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let version_id = VersionId { book_id: owner.book_id, value: version_value }
+    owner.transactions[index].writes.push(WriteIntent {
+        row_id: observed.row_id,
+        expected_version: .Some(observed.version_id),
+        command_id: record.command_id,
+        action: .Update { row: replacement, version_id },
+    })
+    owner.transactions[index].command_id = next_command
+    owner.next_version_id = next_version_id
+    owner.generation = next_generation
+    Transition { owner, result: .Ok(.Staged) }
+}
+
+/// Stage deletion against the exact row version visible to this session.
+pub fn Owner.delete(
+    move owner: Owner,
+    session: SessionHandle,
+    observed: VisibleRow,
+) -> Transition<()> {
+    match ready_error(owner) {
+        .Some(error) => return Transition { owner, result: .Err(error) },
+        .None => (),
+    }
+    let index = match transaction_index(owner, session) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    if observed.relation_oid != owner.relation_oid {
+        return Transition {
+            owner,
+            result: .Err(.WrongRelation { expected: owner.relation_oid, found: observed.relation_oid }),
+        }
+    }
+    match validate_ids(owner, observed.row_id, .Some(observed.version_id)) {
+        .Ok(()) => (),
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let record = owner.transactions[index].clone()
+    if has_write(record.writes, observed.row_id) {
+        return Transition {
+            owner,
+            result: .Err(.WriteAlreadyStaged { row_id: observed.row_id.value }),
+        }
+    }
+    let visible = match visible_committed(owner, record, observed.row_id) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let current = match visible {
+        .Some(value) => value,
+        .None => return Transition {
+            owner,
+            result: .Err(.RowNotVisible { row_id: observed.row_id.value }),
+        },
+    }
+    if current != observed {
+        return Transition {
+            owner,
+            result: .Err(.InvalidObservedRow { row_id: observed.row_id.value }),
+        }
+    }
+    if record.writes.len() >= MAX_WRITE_SET {
+        return Transition { owner, result: .Err(.WriteSetFull { capacity: MAX_WRITE_SET }) }
+    }
+    let next_command = match bloodpg.session.visibility.next_command_id(record.command_id) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(.Visibility { error }) },
+    }
+    let next_generation = match checked_generation(owner.generation) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    owner.transactions[index].writes.push(WriteIntent {
+        row_id: observed.row_id,
+        expected_version: .Some(observed.version_id),
+        command_id: record.command_id,
+        action: .Delete,
+    })
+    owner.transactions[index].command_id = next_command
+    owner.generation = next_generation
+    Transition { owner, result: .Ok(()) }
+}
+
+/// Read one logical row through the retained snapshot and then the owner's
+/// private write set. Reads remain available during a pending publication;
+/// they cannot capture a newer snapshot until that publication resolves.
+pub fn Owner.read(
+    owner: Owner,
+    session: SessionHandle,
+    row_id: RowId,
+) -> Result<Option<VisibleRow>, Error> {
+    if owner.fenced { return .Err(.OwnerFenced) }
+    let index = transaction_index(owner, session)?
+    validate_ids(owner, row_id, .None)?
+    let record = owner.transactions[index]
+    if write_for(record.writes, row_id) is .Some(intent) {
+        match intent.action {
+            .Insert { row, version_id } | .Update { row, version_id } =>
+                return .Ok(.Some(VisibleRow { relation_oid: owner.relation_oid, row_id, version_id, row })),
+            .Delete => return .Ok(.None),
+        }
+    }
+    visible_committed(owner, record, row_id)
+}
+
+/// Scan visible rows in stable RowId allocation order. Deleted rows disappear
+/// from the result without changing any surviving identity.
+pub fn Owner.scan(owner: Owner, session: SessionHandle) -> Result<Vec<VisibleRow>, Error> {
+    if owner.fenced { return .Err(.OwnerFenced) }
+    let index = transaction_index(owner, session)?
+    let record = owner.transactions[index]
+    let ids: Vec<RowId> = []
+    for version in owner.versions {
+        if !ids.contains(version.row_id) { ids.push(version.row_id) }
+    }
+    for intent in record.writes {
+        if !ids.contains(intent.row_id) { ids.push(intent.row_id) }
+    }
+    let rows: Vec<VisibleRow> = []
+    for row_id in ids {
+        match Owner.read(owner, session, row_id)? {
+            .Some(row) => rows.push(row),
+            .None => (),
+        }
+    }
+    .Ok(rows)
+}
+
+/// Return the future lock identity for one stable row. No queue or wait policy
+/// is implemented by this module.
+pub fn Owner.lock_target(owner: Owner, row_id: RowId) -> Result<LockTarget, Error> {
+    validate_ids(owner, row_id, .None)?
+    .Ok(LockTarget { book_id: owner.book_id, relation_oid: owner.relation_oid, row_id })
+}
+
+/// Validate every write against latest heads, build a detached candidate, and
+/// reserve one in-memory publication token. Nothing becomes visible yet.
+pub fn Owner.prepare(move owner: Owner, session: SessionHandle) -> Transition<PrepareResult> {
+    match ready_error(owner) {
+        .Some(error) => return Transition { owner, result: .Err(error) },
+        .None => (),
+    }
+    let index = match transaction_index(owner, session) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let record = owner.transactions[index].clone()
+    let next_generation = match checked_generation(owner.generation) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let changed = match validate_write_set(owner, record) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    if !changed {
+        let book = match bloodpg.session.visibility.finish_unchanged(owner.book, session.xid) {
+            .Ok(value) => value,
+            .Err(error) => return Transition { owner, result: .Err(.Visibility { error }) },
+        }
+        owner.book = book
+        finish_record(mut owner.transactions, session.xid)
+        owner.generation = next_generation
+        return Transition { owner, result: .Ok(.NoChange) }
+    }
+
+    let publication_order = match next_publication_order(owner.last_publication_order) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let order = bloodpg.session.visibility.PublicationOrder { value: publication_order }
+    match bloodpg.session.visibility.validate_published_change(owner.book, session.xid, order) {
+        .Ok(()) => (),
+        .Err(error) => return Transition { owner, result: .Err(.Visibility { error }) },
+    }
+    let candidate = match apply_write_set(owner, record) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    if candidate.len() > MAX_VERSION_HISTORY {
+        return Transition {
+            owner,
+            result: .Err(.VersionCapacity { capacity: MAX_VERSION_HISTORY }),
+        }
+    }
+    let live_count = count_current(candidate.view_of())
+    if live_count > storage.int4_heap.MAX_ROWS {
+        return Transition {
+            owner,
+            result: .Err(.RowCapacity { capacity: storage.int4_heap.MAX_ROWS }),
+        }
+    }
+    let token = PublicationToken {
+        book_id: owner.book_id,
+        xid: session.xid,
+        generation: owner.generation,
+        publication_order: order,
+    }
+    owner.pending = .Some(PendingPublication { token, candidate })
+    Transition { owner, result: .Ok(.Pending { token }) }
+}
+
+/// Resolve one exact modeled token. A mismatched token or uncertain outcome
+/// fences the owner until a separately defined recovery path exists.
+pub fn Owner.resolve(
+    move owner: Owner,
+    token: PublicationToken,
+    outcome: PublicationOutcome,
+) -> Transition<ResolveResult> {
+    if owner.fenced {
+        return Transition { owner, result: .Err(.OwnerFenced) }
+    }
+    let pending = match owner.pending.clone() {
+        .Some(value) => value,
+        .None => {
+            let error = if token.book_id.value != owner.book_id.value {
+                Error.WrongBook { expected: owner.book_id.value, found: token.book_id.value }
+            } else {
+                Error.StalePublicationToken
+            }
+            return Transition { owner, result: .Err(error) }
+        },
+    }
+    if pending.token != token {
+        owner.fenced = true
+        return Transition { owner, result: .Err(.MismatchedPublicationToken) }
+    }
+    let next_generation = match checked_generation(owner.generation) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    match outcome {
+        .Uncertain => {
+            owner.fenced = true
+            Transition { owner, result: .Err(.UncertainPublication) }
+        },
+        .DefinitelyNotPublished => {
+            let book = match bloodpg.session.visibility.abort(owner.book, token.xid) {
+                .Ok(value) => value,
+                .Err(error) => {
+                    owner.fenced = true
+                    return Transition { owner, result: .Err(.Visibility { error }) }
+                },
+            }
+            owner.book = book
+            owner.pending = .None
+            finish_record(mut owner.transactions, token.xid)
+            owner.generation = next_generation
+            Transition { owner, result: .Ok(.Aborted) }
+        },
+        .Committed => {
+            let book = match bloodpg.session.visibility.record_published_change(owner.book, token.xid, token.publication_order) {
+                .Ok(value) => value,
+                .Err(error) => {
+                    owner.fenced = true
+                    return Transition { owner, result: .Err(.Visibility { error }) }
+                },
+            }
+            owner.versions = pending.candidate
+            owner.book = book
+            owner.last_publication_order = token.publication_order.value
+            owner.pending = .None
+            finish_record(mut owner.transactions, token.xid)
+            owner.generation = next_generation
+            Transition { owner, result: .Ok(.Committed) }
+        },
+    }
+}
+
+/// Abort one active transaction without publishing its private write set.
+pub fn Owner.rollback(move owner: Owner, session: SessionHandle) -> Transition<()> {
+    match ready_error(owner) {
+        .Some(error) => return Transition { owner, result: .Err(error) },
+        .None => (),
+    }
+    match transaction_index(owner, session) {
+        .Ok(_) => (),
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let next_generation = match checked_generation(owner.generation) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let book = match bloodpg.session.visibility.abort(owner.book, session.xid) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(.Visibility { error }) },
+    }
+    owner.book = book
+    finish_record(mut owner.transactions, session.xid)
+    owner.generation = next_generation
+    Transition { owner, result: .Ok(()) }
+}
+
+fn ready_error(owner: Owner) -> Option<Error> {
+    if owner.fenced { return .Some(.OwnerFenced) }
+    if owner.pending.is_some() { return .Some(.PublicationPending) }
+    .None
+}
+
+fn checked_generation(current: u64) -> Result<u64, Error> {
+    if current == std.u64.MAX { return .Err(.GenerationExhausted) }
+    .Ok(current + 1)
+}
+
+fn allocate_id(current: u64, row: bool) -> Result<(u64, u64), Error> {
+    if current == 0 || current == std.u64.MAX {
+        return if row { .Err(.RowIdExhausted) } else { .Err(.VersionIdExhausted) }
+    }
+    .Ok((current, current + 1))
+}
+
+fn next_publication_order(last: u64) -> Result<u64, Error> {
+    if last == std.u64.MAX { return .Err(.PublicationOrderExhausted) }
+    .Ok(last + 1)
+}
+
+fn transaction_index(owner: Owner, session: SessionHandle) -> Result<u64, Error> {
+    if session.book_id.value != owner.book_id.value {
+        return .Err(.WrongBook { expected: owner.book_id.value, found: session.book_id.value })
+    }
+    if session.xid.value == 0 { return .Err(.UnknownSession { xid: session.xid.value }) }
+    let index = 0u64
+    while index < owner.transactions.len() {
+        if owner.transactions[index].xid.value == session.xid.value {
+            if owner.transactions[index].finished {
+                return .Err(.TransactionFinished { xid: session.xid.value })
+            }
+            return .Ok(index)
+        }
+        index += 1
+    }
+    .Err(.UnknownSession { xid: session.xid.value })
+}
+
+fn validate_ids(
+    owner: Owner,
+    row_id: RowId,
+    version_id: Option<VersionId>,
+) -> Result<(), Error> {
+    if row_id.book_id.value != owner.book_id.value {
+        return .Err(.WrongBook { expected: owner.book_id.value, found: row_id.book_id.value })
+    }
+    if row_id.value == 0 { return .Err(.InvalidRowId { value: row_id.value }) }
+    match version_id {
+        .Some(value) => {
+            if value.book_id.value != owner.book_id.value {
+                return .Err(.WrongBook { expected: owner.book_id.value, found: value.book_id.value })
+            }
+            if value.value == 0 { return .Err(.InvalidVersionId { value: value.value }) }
+        },
+        .None => (),
+    }
+    .Ok(())
+}
+
+fn has_write(writes: [WriteIntent], row_id: RowId) -> bool {
+    for write in writes {
+        if write.row_id == row_id { return true }
+    }
+    false
+}
+
+fn write_for(writes: [WriteIntent], row_id: RowId) -> Option<WriteIntent> {
+    for write in writes {
+        if write.row_id == row_id { return .Some(write) }
+    }
+    .None
+}
+
+fn visible_committed(
+    owner: Owner,
+    transaction: TransactionRecord,
+    row_id: RowId,
+) -> Result<Option<VisibleRow>, Error> {
+    let found: Option<VisibleRow> = .None
+    for version in owner.versions {
+        if version.row_id == row_id {
+            let visible = match bloodpg.session.visibility.tuple_visible(
+                owner.book,
+                transaction.snapshot,
+                transaction.command_id,
+                version.tuple,
+            ) {
+                .Ok(value) => value,
+                .Err(error) => return .Err(.Visibility { error }),
+            }
+            if visible {
+                if found.is_some() {
+                    return .Err(.InconsistentVisibleVersions { row_id: row_id.value })
+                }
+                found = .Some(VisibleRow {
+                    relation_oid: owner.relation_oid,
+                    row_id: version.row_id,
+                    version_id: version.version_id,
+                    row: version.row,
+                })
+            }
+        }
+    }
+    .Ok(found)
+}
+
+fn current_head(
+    relation_oid: u32,
+    versions: [RowVersion],
+    row_id: RowId,
+) -> Result<Option<VisibleRow>, Error> {
+    let found: Option<VisibleRow> = .None
+    for version in versions {
+        if version.row_id == row_id && version.current {
+            if found.is_some() {
+                return .Err(.InconsistentCurrentHeads { row_id: row_id.value })
+            }
+            found = .Some(VisibleRow {
+                relation_oid,
+                row_id: version.row_id,
+                version_id: version.version_id,
+                row: version.row,
+            })
+        }
+    }
+    .Ok(found)
+}
+
+fn validate_write_set(owner: Owner, record: TransactionRecord) -> Result<bool, Error> {
+    let changed = false
+    for intent in record.writes {
+        let latest = current_head(owner.relation_oid, owner.versions.view_of(), intent.row_id)?
+        match (intent.expected_version, latest) {
+            (.None, .None) => (),
+            (.Some(expected), .Some(found)) if expected == found.version_id => (),
+            (expected, found) => return .Err(.WriteConflict {
+                row_id: intent.row_id.value,
+                expected,
+                found: match found { .Some(value) => .Some(value.version_id), .None => .None },
+            }),
+        }
+        match intent.action {
+            .Insert { .. } | .Delete => changed = true,
+            .Update { row, .. } => match latest {
+                .Some(current) if current.row != row => changed = true,
+                .Some(_) => (),
+                .None => return .Err(.WriteConflict {
+                    row_id: intent.row_id.value,
+                    expected: intent.expected_version,
+                    found: .None,
+                }),
+            },
+        }
+    }
+    .Ok(changed)
+}
+
+fn apply_write_set(owner: Owner, record: TransactionRecord) -> Result<Vec<RowVersion>, Error> {
+    let versions = owner.versions.clone()
+    for intent in record.writes {
+        match current_head(owner.relation_oid, versions.view_of(), intent.row_id)? {
+            .Some(current) => match intent.action {
+                .Update { row, version_id } if current.row == row => (),
+                .Update { row, version_id } => {
+                    close_current(mut versions, current, record.xid, intent.command_id)?
+                    versions.push(RowVersion {
+                        row_id: intent.row_id,
+                        version_id,
+                        row,
+                        tuple: bloodpg.session.visibility.TupleVersion {
+                            inserted: bloodpg.session.visibility.CommandRef { xid: record.xid, command_id: intent.command_id },
+                            deleted: .None,
+                        },
+                        current: true,
+                    })
+                },
+                .Delete => close_current(mut versions, current, record.xid, intent.command_id)?,
+                .Insert { .. } => return .Err(.WriteConflict {
+                    row_id: intent.row_id.value,
+                    expected: .None,
+                    found: .Some(current.version_id),
+                }),
+            },
+            .None => match intent.action {
+                .Insert { row, version_id } => versions.push(RowVersion {
+                    row_id: intent.row_id,
+                    version_id,
+                    row,
+                    tuple: bloodpg.session.visibility.TupleVersion {
+                        inserted: bloodpg.session.visibility.CommandRef { xid: record.xid, command_id: intent.command_id },
+                        deleted: .None,
+                    },
+                    current: true,
+                }),
+                .Update { .. } | .Delete => return .Err(.WriteConflict {
+                    row_id: intent.row_id.value,
+                    expected: intent.expected_version,
+                    found: .None,
+                }),
+            },
+        }
+    }
+    .Ok(versions)
+}
+
+fn close_current(
+    mut versions: Vec<RowVersion>,
+    current: VisibleRow,
+    xid: bloodpg.session.visibility.RuntimeXid,
+    command_id: bloodpg.session.visibility.CommandId,
+) -> Result<(), Error> {
+    let index = 0u64
+    while index < versions.len() {
+        if versions[index].row_id == current.row_id && versions[index].version_id == current.version_id {
+            if !versions[index].current {
+                return .Err(.InconsistentCurrentHeads { row_id: current.row_id.value })
+            }
+            versions[index].current = false
+            versions[index].tuple.deleted = .Some(bloodpg.session.visibility.CommandRef { xid, command_id })
+            return .Ok(())
+        }
+        index += 1
+    }
+    .Err(.InconsistentCurrentHeads { row_id: current.row_id.value })
+}
+
+fn count_current(versions: [RowVersion]) -> u64 {
+    let count = 0u64
+    for version in versions {
+        if version.current { count += 1 }
+    }
+    count
+}
+
+fn finish_record(mut transactions: Vec<TransactionRecord>, xid: bloodpg.session.visibility.RuntimeXid) {
+    for transaction in mut transactions {
+        if transaction.xid.value == xid.value {
+            transaction.finished = true
+            transaction.writes.clear()
+            return
+        }
+    }
+}
