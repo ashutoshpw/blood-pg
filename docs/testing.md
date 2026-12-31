@@ -546,18 +546,24 @@ returned `items=(7,70)` and SQLSTATE `42P01` for `created`, and rebuilt the
 
 ### Negative controls in disposable archives
 
-Use a separate `control=$(mktemp -d)` and
-`git archive "$head" | tar -x -C "$control"` for each experiment.
-Only modify the extracted copy.
+Run these commands from the repository root. Modify only the extracted
+copies and run each guest command from its corresponding directory.
 
-* At `f22f228`, set byte 65,535 of data to 1 after the native reopens
+~~~sh
+repair_control=$(mktemp -d)
+git archive f22f22819361250a0222b4898d1771aef4abf0b8 | tar -x -C "$repair_control"
+publication_control=$(mktemp -d)
+git archive fb645b6a4c4e3747183a90d8077529676d65ac37 | tar -x -C "$publication_control"
+~~~
+
+* In `$repair_control`, set byte 65,535 of data to 1 after each native reopen
   before `native_clean_reference` reads the layout, and before each guest
   `measure_data after1` and `after2` in `verify:recovery-partial-write)`.
   Run `recovery-partial-write`. The initial implementation accepted matching
   corruption. The reviewed version rejected the native digest
   `e37eafd44176c1d18f558d2bef47d6a75b183faf0e71aa9835902414f5254f2c`
   before the guest comparison.
-* At `fb645b6`, insert the line below at the start of the shared partial
+* In `$publication_control`, insert the line below at the start of the shared partial
   publication verification arm in `tests/guest_restart/guest_init.sh`.
   Run only `--schedule partial-publication-sync-control --partial-event partial_wal_write`.
 
