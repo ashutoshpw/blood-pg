@@ -700,6 +700,28 @@ def validate_partial_repair_prefix(
     return candidates
 
 
+def validate_partial_repair_reopens(
+    restart_input: bytes,
+    after1: bytes,
+    after2: bytes,
+    clean_reference: bytes,
+) -> dict[str, bool | str]:
+    if any(len(image) != DATA_BYTES for image in (restart_input, after1, after2, clean_reference)):
+        raise GuestRestartError(f"partial-repair images must each be exactly {DATA_BYTES} bytes")
+    if after1 != clean_reference:
+        raise GuestRestartError("first clean recovery reopen did not produce the exact native reference image")
+    if after2 != clean_reference:
+        raise GuestRestartError("second clean recovery reopen did not produce the exact native reference image")
+
+    input_was_clean = restart_input == clean_reference
+    return {
+        "classification": "already_clean_unchanged" if input_was_clean else "observed_repair_transition",
+        "restart_input_matches_clean_reference": input_was_clean,
+        "first_reopen_changed_restart_input": not input_was_clean,
+        "both_reopens_match_clean_reference": True,
+    }
+
+
 def integer_ranges(values: tuple[int, ...]) -> tuple[tuple[int, int], ...]:
     if not values:
         return ()
@@ -715,8 +737,14 @@ def integer_ranges(values: tuple[int, ...]) -> tuple[tuple[int, int], ...]:
     return tuple(ranges)
 
 
-def native_clean_reference(probe: Path, parent: Path) -> tuple[bytes, dict[str, object]]:
+def native_clean_reference(
+    probe: Path,
+    parent: Path,
+    expected_sha256: str = EXPECTED_REOPEN_DATA_SHA256,
+) -> tuple[bytes, dict[str, object]]:
     """Capture an exact data image and SQL ledger from two clean native reopens."""
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise GuestRestartError("expected native clean reference is not a lowercase SHA-256 digest")
     root = parent / "native-clean-reference"
     try:
         check_linux._create_empty_root(root)
@@ -747,6 +775,12 @@ def native_clean_reference(probe: Path, parent: Path) -> tuple[bytes, dict[str, 
         raise GuestRestartError(f"native clean reference failed independent SQL validation: {error}") from error
     if clean_data is None or len(clean_data) != DATA_BYTES:
         raise GuestRestartError("native clean reference did not produce the exact full data image")
+    clean_sha256 = sha256_bytes(clean_data)
+    if clean_sha256 != expected_sha256:
+        raise GuestRestartError(
+            f"native clean reference data SHA-256 {clean_sha256} does not match "
+            f"the expected clean image {expected_sha256}"
+        )
     if (
         report.recovered_state is not ledger.RecoveryState.PUBLISHED
         or not report.commit_acknowledged
@@ -754,7 +788,8 @@ def native_clean_reference(probe: Path, parent: Path) -> tuple[bytes, dict[str, 
     ):
         raise GuestRestartError(f"native clean reference ledger did not confirm two published reopens: {report}")
     return clean_data, {
-        "sha256": sha256_bytes(clean_data),
+        "sha256": clean_sha256,
+        "expected_sha256": expected_sha256,
         "size": len(clean_data),
         "outcome": report.outcome.value,
         "recovered_state": report.recovered_state.value,
@@ -1332,7 +1367,9 @@ def run_guest_restart(
             set_stage("native-clean-reference")
             if partial_probe is None:
                 raise GuestRestartError("staged partial probe was not retained after validation")
-            native_data_reference, native_reference_evidence = native_clean_reference(probe, workspace)
+            native_data_reference, native_reference_evidence = native_clean_reference(
+                probe, workspace, expected_reopen_data_sha256
+            )
             evidence["native_clean_reference"] = native_reference_evidence
             _write_private_json(workspace / "ledger.json", evidence)
 
@@ -1839,10 +1876,9 @@ def run_guest_restart(
                     or after2_image is None
                 ):
                     raise GuestRestartError("partial-repair schedule is missing an exact data image")
-                if after1_image != native_data_reference or after2_image != native_data_reference:
-                    raise GuestRestartError(
-                        "one or both clean recovery reopens did not apply the exact full native reference image"
-                    )
+                transition = validate_partial_repair_reopens(
+                    restart_input_image, after1_image, after2_image, native_data_reference
+                )
                 evidence["new_boot_recovery_input"] = {
                     "sha256": sha256_bytes(restart_input_image),
                     "size": len(restart_input_image),
@@ -1855,16 +1891,23 @@ def run_guest_restart(
                     "second_reopen_exact_match": True,
                     "matched_reopen_count": 2,
                 }
+                evidence["partial_repair_transition"] = transition
                 set_stage("partial-repair-final-image-validated")
                 print(
                     "new-boot input image: "
                     f"{sha256_bytes(restart_input_image)} "
                     f"(clean-reference match={str(restart_input_image == native_data_reference).lower()})"
                 )
-                print(
-                    "applied repair: two independent SQL reopens returned ledger-validated published rows; "
-                    "both full data images exactly match the clean native reference"
-                )
+                if transition["classification"] == "already_clean_unchanged":
+                    print(
+                        "new-boot data was already the exact clean native reference; "
+                        "two independent SQL reopens preserved that full image unchanged"
+                    )
+                else:
+                    print(
+                        "observed repair transition: new-boot input differed from the clean native reference; "
+                        "the first of two independent SQL reopens produced the exact full reference image"
+                    )
             else:
                 if before is None:
                     raise GuestRestartError("dirty-repair schedule is missing its pre-reopen measurement")

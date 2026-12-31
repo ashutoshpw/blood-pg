@@ -88,6 +88,9 @@ process. There is no handshake ordering the controller's COMMIT validation
 relative to the guest's zero-and-sync work. Separately, the controller runs
 the clean generic probe on a private native root, checks two SQL reopens with
 the process ledger, and retains that exact 65,536-byte image as the reference.
+Its SHA-256 must also equal the pinned expected clean-image digest before the
+controller uses it; matching native reopen bytes alone do not establish that
+the reference is clean.
 
 The second guest captures the pre-write bytes, then runs the staged probe with
 `partial_repair_write`. The builder caps each data repair write request at
@@ -108,7 +111,10 @@ two independent ordinary SQL reopens. Both replies must satisfy the process
 ledger, and the complete 65,536-byte data image after each reopen must equal
 the native reference byte-for-byte. This checks the observed intermediate
 guest bytes, bytes visible on the new boot, and the image applied by recovery
-as separate observations.
+as separate observations. If the new-boot input already equals the native
+reference, evidence classifies the image as `already_clean_unchanged` and does
+not claim a repair. If it differs and the first reopen produces the exact
+reference, evidence classifies an `observed_repair_transition`.
 
 `--schedule commit-interrupt --commit-event before_marker_write`,
 `--commit-event after_marker_write`, and `--commit-event after_marker_sync`
@@ -215,7 +221,9 @@ image measured as the all-zero hash
 not match the intermediate image. Two independent recovery processes returned
 ledger-validated published rows. After each process, the complete data bytes
 exactly matched the clean native reference, whose hash was
-`0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`.
+`0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`. The
+controller classified this as an observed repair transition because the
+measured new-boot input was zero and differed from that clean image.
 
 Both `commit-interrupt` cases passed on separate fresh private images. At
 `before_marker_write`, the staged PID was confirmed in state `T`; its captured
@@ -780,13 +788,19 @@ license is asserted here because this checkout has no project `LICENSE`,
   byte count. The direct QEMU child was stopped without an extra guest-wide
   sync. The next boot measured a separate all-zero input image, and two clean
   SQL reopens both returned published rows and produced exact full-image byte
-  matches to the independent native reference.
+  matches to the independent native reference. Since that observed input was
+  zero and differed from the clean reference, this run recorded an observed
+  repair transition.
 - The clean native reference command above passed twice with the hash-pinned
   generic probe; both reopen hashes were
   `0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`.
-- The controller rejected a controlled stable-but-wrong repair digest and
-  retained its private disk, stage, ledger, serial, and stderr evidence.
-- Thirty-two focused `tests/guest_restart/test_controller.py` tests passed,
+- An offline false-pass regression supplies the same stable but wrong 65,536-byte
+  image after both simulated native SQL reopens. The native reference rejects
+  its SHA-256 against the pinned clean digest before that image can be used as
+  the comparison target. Separate offline cases classify an already-clean
+  restart input as unchanged and a different input followed by the exact
+  reference image as an observed repair transition.
+- Thirty-four focused `tests/guest_restart/test_controller.py` tests passed,
   including invalid or incomplete COMMIT, wrong recovery images, dirty and
   intermediate image controls, malformed or output-bearing stop reports,
   exact pre-marker, post-write, and post-sync stop controls, six-response
@@ -798,9 +812,16 @@ license is asserted here because this checkout has no project `LICENSE`,
   the task branch. Blood passed 222/222, the process-ledger suite passed 44/44,
   offline oracle checks passed 12 fixtures, 3 extended exchanges, 20
   transaction queries and 44 protocol regressions, and benchmark contracts
-  passed 31/31. The guest-restart suite passed 32/32. Linux interruption
+  passed 31/31. The guest-restart suite passed 34/34. Linux interruption
   smoke passed all 18 staged stops. `PG_BIN` was unset, so live PostgreSQL
   checks did not run.
+
+Reproduce the focused offline regressions with:
+
+~~~bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s tests/guest_restart -p 'test_*.py'
+~~~
 
 The default schedule deliberately zeros the derived data file and syncs before
 QEMU stop; its first reopen repairs that test input. The commit-stop schedule

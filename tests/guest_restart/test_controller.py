@@ -7,6 +7,8 @@ import shutil
 import struct
 import subprocess
 import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
 import unittest
 
 import check as guest_restart
@@ -199,6 +201,46 @@ class GuestRestartControllerTests(unittest.TestCase):
             ((88, 90), (1021, 1021)),
         )
         self.assertEqual(guest_restart.integer_ranges(()), ())
+
+    def test_partial_repair_reopens_distinguish_unchanged_clean_input_from_repair(self) -> None:
+        clean = bytes((index % 239) + 1 for index in range(guest_restart.DATA_BYTES))
+        zero = bytes(guest_restart.DATA_BYTES)
+
+        unchanged = guest_restart.validate_partial_repair_reopens(clean, clean, clean, clean)
+        self.assertEqual(unchanged["classification"], "already_clean_unchanged")
+        self.assertTrue(unchanged["restart_input_matches_clean_reference"])
+        self.assertFalse(unchanged["first_reopen_changed_restart_input"])
+
+        repaired = guest_restart.validate_partial_repair_reopens(zero, clean, clean, clean)
+        self.assertEqual(repaired["classification"], "observed_repair_transition")
+        self.assertFalse(repaired["restart_input_matches_clean_reference"])
+        self.assertTrue(repaired["first_reopen_changed_restart_input"])
+
+    def test_native_clean_reference_rejects_stable_wrong_data_across_both_reopens(self) -> None:
+        wrong_data = bytes(guest_restart.DATA_BYTES)
+        layout = SimpleNamespace(control=b"stable-control", wal=b"stable-wal", data=wrong_data)
+        published = recovery_observation(guest_restart.ledger.RecoveryState.PUBLISHED)
+        reopen_responses = published.items + published.created
+
+        with tempfile.TemporaryDirectory() as temporary:
+            with (
+                patch.object(guest_restart.check_linux, "_create_empty_root"),
+                patch.object(
+                    guest_restart.check_linux,
+                    "run_child",
+                    side_effect=(committed_seed_replies(), reopen_responses, reopen_responses),
+                ),
+                patch.object(guest_restart.check_linux, "read_layout", side_effect=(layout, layout, layout)),
+            ):
+                with self.assertRaisesRegex(
+                    guest_restart.GuestRestartError,
+                    "native clean reference data SHA-256 .* does not match the expected clean image",
+                ):
+                    guest_restart.native_clean_reference(
+                        Path("/private/pinned-probe"),
+                        Path(temporary),
+                        guest_restart.EXPECTED_REOPEN_DATA_SHA256,
+                    )
 
     def test_data_image_measurement_rejects_mismatched_captured_bytes(self) -> None:
         image = bytes(guest_restart.DATA_BYTES)
