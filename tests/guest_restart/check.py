@@ -62,21 +62,28 @@ EXPECTED_UNPUBLISHED_DATA_SHA256 = "a65ea7a1542f4404591259940b3ba25014ce24a45f62
 DEFAULT_SCHEDULE = "synced-dirty-repair"
 COMMIT_STOP_SCHEDULE = "commit-stop"
 RECOVERY_WRITE_INTERRUPT_SCHEDULE = "recovery-write-interrupt"
+PARTIAL_REPAIR_RESTART_SCHEDULE = "recovery-partial-write"
 COMMIT_INTERRUPT_SCHEDULE = "commit-interrupt"
 SCHEDULES = (
     DEFAULT_SCHEDULE,
     COMMIT_STOP_SCHEDULE,
     RECOVERY_WRITE_INTERRUPT_SCHEDULE,
+    PARTIAL_REPAIR_RESTART_SCHEDULE,
     COMMIT_INTERRUPT_SCHEDULE,
 )
 INTERRUPT_EVENT = "after_repair_write"
 INTERRUPT_STOP_STDERR = b"STOP after_repair_write\n"
+PARTIAL_REPAIR_EVENT = "partial_repair_write"
+PARTIAL_REPAIR_WRITE_REQUEST_CAP = 1021
+PARTIAL_REPAIR_STOP_STDERR = b"STOP partial_repair_write\n"
+PARTIAL_PROBE_SHA256 = "952badefc399c26098ebfc9de548e99ce62ae24d7dca6fe73a28fa97add6bb44"
 COMMIT_INTERRUPT_EVENTS = (
     "before_marker_write",
     "after_marker_write",
     "after_marker_sync",
 )
 COMMIT_INTERRUPT_STOP_PREFIX = b"BPG:COMMIT-STOPPED:"
+PARTIAL_REPAIR_STOP_PREFIX = b"BPG:PARTIAL-REPAIR-STOPPED:"
 GUEST_FAILURE_PREFIX = b"BPG:FAIL:"
 
 
@@ -97,6 +104,10 @@ def sha256_file(path: Path) -> str:
         while chunk := handle.read(1024 * 1024):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 def _resolve_file(value: Path, label: str, *, executable: bool = False) -> Path:
@@ -438,8 +449,11 @@ def qemu_command(
         raise GuestRestartError(f"unsupported guest stage {stage!r}")
     if schedule not in SCHEDULES:
         raise GuestRestartError(f"unsupported guest schedule {schedule!r}")
-    if stage == "interrupt" and schedule != RECOVERY_WRITE_INTERRUPT_SCHEDULE:
-        raise GuestRestartError("the interrupt guest stage is only valid for the recovery-write-interrupt schedule")
+    if stage == "interrupt" and schedule not in {
+        RECOVERY_WRITE_INTERRUPT_SCHEDULE,
+        PARTIAL_REPAIR_RESTART_SCHEDULE,
+    }:
+        raise GuestRestartError("the interrupt guest stage is only valid for a recovery-write interruption schedule")
     if schedule == COMMIT_INTERRUPT_SCHEDULE and stage == "seed":
         if commit_event not in COMMIT_INTERRUPT_EVENTS:
             raise GuestRestartError("commit-interrupt seed stage requires a supported marker event")
@@ -593,6 +607,195 @@ def validate_interrupted_repair(
         raise GuestRestartError(
             "intermediate post-write, pre-sync data image does not match the independent clean reference"
         )
+
+
+def decode_data_hex(raw: bytes, tag: str) -> bytes:
+    try:
+        rendered = raw.decode("ascii")
+    except UnicodeDecodeError as error:
+        raise GuestRestartError(f"guest data image {tag} is not ASCII hex") from error
+    if any(character not in "0123456789abcdefABCDEF \t\r\n" for character in rendered):
+        raise GuestRestartError(f"guest data image {tag} contains non-hex output")
+    try:
+        data = bytes.fromhex(rendered)
+    except ValueError as error:
+        raise GuestRestartError(f"guest data image {tag} has malformed hex") from error
+    if len(data) != DATA_BYTES:
+        raise GuestRestartError(f"guest data image {tag} has {len(data)} bytes, expected {DATA_BYTES}")
+    return data
+
+
+def validate_data_image(measurement: DataMeasurement, data: bytes, context: str) -> None:
+    if measurement.size != DATA_BYTES or len(data) != DATA_BYTES:
+        raise GuestRestartError(f"{context}: expected a {DATA_BYTES}-byte measured and captured image")
+    observed = sha256_bytes(data)
+    if measurement.sha256 != observed:
+        raise GuestRestartError(
+            f"{context}: captured image SHA-256 {observed} differs from guest measurement {measurement.sha256}"
+        )
+
+
+def validate_partial_repair_stop(
+    serial_gap: bytes,
+    stop_line: bytes,
+) -> dict[str, int | str]:
+    if serial_gap:
+        raise GuestRestartError(
+            f"partial-repair probe emitted unexpected serial or SQL bytes before STOP: {serial_gap[:128]!r}"
+        )
+    try:
+        rendered = stop_line.decode("ascii")
+    except UnicodeDecodeError as error:
+        raise GuestRestartError("partial-repair stop status is not ASCII") from error
+    match = re.fullmatch(
+        r"BPG:PARTIAL-REPAIR-STOPPED:partial_repair_write:pid=([1-9][0-9]{0,6}):"
+        r"state=T:stdout=0:stderr=([0-9]{1,3})\n",
+        rendered,
+    )
+    if match is None:
+        raise GuestRestartError(
+            f"guest did not report the exact stopped partial_repair_write event: {rendered!r}"
+        )
+    pid_text, stderr_text = match.groups()
+    stderr_bytes = int(stderr_text)
+    if stderr_bytes != len(PARTIAL_REPAIR_STOP_STDERR):
+        raise GuestRestartError(
+            f"partial-repair stop marker length was {stderr_bytes}, "
+            f"expected {len(PARTIAL_REPAIR_STOP_STDERR)}"
+        )
+    return {
+        "event": PARTIAL_REPAIR_EVENT,
+        "pid": int(pid_text),
+        "state": "T",
+        "stdout_bytes": 0,
+        "stderr_bytes": stderr_bytes,
+    }
+
+
+def validate_partial_repair_prefix(
+    before: bytes,
+    intermediate: bytes,
+    clean_reference: bytes,
+    cap: int = PARTIAL_REPAIR_WRITE_REQUEST_CAP,
+) -> tuple[int, ...]:
+    """Return image-equivalent clean prefix lengths, not an observed syscall count."""
+    if any(len(image) != DATA_BYTES for image in (before, intermediate, clean_reference)):
+        raise GuestRestartError(f"partial-repair images must each be exactly {DATA_BYTES} bytes")
+    if cap <= 0 or cap >= DATA_BYTES:
+        raise GuestRestartError(f"invalid partial-repair write cap {cap}")
+    if intermediate == before:
+        raise GuestRestartError("intermediate image has no data-byte change after the stopped repair write")
+    if intermediate == clean_reference:
+        raise GuestRestartError("intermediate image is complete, not a strict capped prefix image")
+    candidates = tuple(
+        count
+        for count in range(1, cap + 1)
+        if intermediate == clean_reference[:count] + before[count:]
+    )
+    if not candidates:
+        raise GuestRestartError(
+            f"intermediate image is not a nonempty clean-reference prefix of at most {cap} bytes "
+            "followed by the unchanged pre-write suffix"
+        )
+    return candidates
+
+
+def validate_partial_repair_reopens(
+    restart_input: bytes,
+    after1: bytes,
+    after2: bytes,
+    clean_reference: bytes,
+) -> dict[str, bool | str]:
+    if any(len(image) != DATA_BYTES for image in (restart_input, after1, after2, clean_reference)):
+        raise GuestRestartError(f"partial-repair images must each be exactly {DATA_BYTES} bytes")
+    if after1 != clean_reference:
+        raise GuestRestartError("first clean recovery reopen did not produce the exact native reference image")
+    if after2 != clean_reference:
+        raise GuestRestartError("second clean recovery reopen did not produce the exact native reference image")
+
+    input_was_clean = restart_input == clean_reference
+    return {
+        "classification": "already_clean_unchanged" if input_was_clean else "observed_repair_transition",
+        "restart_input_matches_clean_reference": input_was_clean,
+        "first_reopen_changed_restart_input": not input_was_clean,
+        "both_reopens_match_clean_reference": True,
+    }
+
+
+def integer_ranges(values: tuple[int, ...]) -> tuple[tuple[int, int], ...]:
+    if not values:
+        return ()
+    ranges: list[tuple[int, int]] = []
+    start = previous = values[0]
+    for value in values[1:]:
+        if value == previous + 1:
+            previous = value
+            continue
+        ranges.append((start, previous))
+        start = previous = value
+    ranges.append((start, previous))
+    return tuple(ranges)
+
+
+def native_clean_reference(
+    probe: Path,
+    parent: Path,
+    expected_sha256: str = EXPECTED_REOPEN_DATA_SHA256,
+) -> tuple[bytes, dict[str, object]]:
+    """Capture an exact data image and SQL ledger from two clean native reopens."""
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise GuestRestartError("expected native clean reference is not a lowercase SHA-256 digest")
+    root = parent / "native-clean-reference"
+    try:
+        check_linux._create_empty_root(root)
+        seed_raw = check_linux.run_child(
+            probe, "fresh", root, check_linux.QUERY_PREFIX + ("COMMIT",)
+        )
+        operations = validate_seed_acknowledgment(seed_raw)
+        committed = check_linux.read_layout(root)
+        observations: list[ledger.RecoveryObservation] = []
+        clean_data: bytes | None = None
+        for pass_number in (1, 2):
+            raw = check_linux.run_child(probe, "reopen", root, check_linux.RECOVERY_QUERIES)
+            replies = check_linux.split_at_ready(raw, 2, f"native clean reference reopen {pass_number}")
+            after = check_linux.read_layout(root)
+            if after.control != committed.control or after.wal != committed.wal:
+                raise GuestRestartError(
+                    f"native clean reference control or WAL changed during reopen {pass_number}"
+                )
+            if clean_data is None:
+                clean_data = after.data
+            elif after.data != clean_data:
+                raise GuestRestartError("native clean reference data changed between independent reopens")
+            observations.append(ledger.RecoveryObservation(replies[0], replies[1]))
+        report = ledger.evaluate_process_run(
+            ledger.ProcessRun(ledger.Outcome.CLEAN, operations, tuple(observations))
+        )
+    except (check_linux.CheckError, ledger.LedgerMismatch) as error:
+        raise GuestRestartError(f"native clean reference failed independent SQL validation: {error}") from error
+    if clean_data is None or len(clean_data) != DATA_BYTES:
+        raise GuestRestartError("native clean reference did not produce the exact full data image")
+    clean_sha256 = sha256_bytes(clean_data)
+    if clean_sha256 != expected_sha256:
+        raise GuestRestartError(
+            f"native clean reference data SHA-256 {clean_sha256} does not match "
+            f"the expected clean image {expected_sha256}"
+        )
+    if (
+        report.recovered_state is not ledger.RecoveryState.PUBLISHED
+        or not report.commit_acknowledged
+        or report.recovery_pass_count != 2
+    ):
+        raise GuestRestartError(f"native clean reference ledger did not confirm two published reopens: {report}")
+    return clean_data, {
+        "sha256": clean_sha256,
+        "expected_sha256": expected_sha256,
+        "size": len(clean_data),
+        "outcome": report.outcome.value,
+        "recovered_state": report.recovered_state.value,
+        "commit_acknowledged": report.commit_acknowledged,
+        "recovery_pass_count": report.recovery_pass_count,
+    }
 
 
 def validate_interrupt_stop(serial_gap: bytes, stop_line: bytes) -> dict[str, int | str]:
@@ -896,6 +1099,13 @@ class QemuGuest:
         line = b"BPG:DATA:" + tag.encode("ascii") + b":" + bytes(self.serial[start:line_end])
         return parse_data_measurement(line, tag)
 
+    def data_image(self, tag: str) -> bytes:
+        begin = f"BPG:DATA-HEX-BEGIN:{tag}\n".encode("ascii")
+        end = f"BPG:DATA-HEX-END:{tag}\n".encode("ascii")
+        begin_end = self.wait_for(begin) + len(begin)
+        end_start = self.wait_for(end, start=begin_end)
+        return decode_data_hex(bytes(self.serial[begin_end:end_start]), tag)
+
     def complete(self, stage: str) -> None:
         self.wait_for(f"BPG:PHASE-COMPLETE:{stage}\n".encode("ascii"))
 
@@ -1015,6 +1225,7 @@ def run_guest_restart(
     schedule: str = DEFAULT_SCHEDULE,
     expected_reopen_data_sha256: str = EXPECTED_REOPEN_DATA_SHA256,
     interrupt_probe: Path | None = None,
+    partial_probe: Path | None = None,
     commit_event: str | None = None,
 ) -> None:
     if schedule not in SCHEDULES:
@@ -1047,6 +1258,22 @@ def run_guest_restart(
     elif interrupt_probe is not None:
         raise GuestRestartError(
             "--interrupt-probe is valid only for recovery-write-interrupt or commit-interrupt"
+        )
+    if schedule == PARTIAL_REPAIR_RESTART_SCHEDULE:
+        if partial_probe is None:
+            raise GuestRestartError(
+                "the recovery-partial-write schedule requires the staged tests/linux_partial/build.py probe"
+            )
+        partial_probe = _resolve_file(partial_probe, "staged capped partial-write probe", executable=True)
+        _checked_hash(
+            partial_probe,
+            "staged capped partial-write probe",
+            PARTIAL_PROBE_SHA256,
+            32 * 1024 * 1024,
+        )
+    elif partial_probe is not None:
+        raise GuestRestartError(
+            "--partial-probe is valid only for the recovery-partial-write schedule"
         )
     if schedule == COMMIT_INTERRUPT_SCHEDULE:
         if commit_event not in COMMIT_INTERRUPT_EVENTS:
@@ -1087,6 +1314,10 @@ def run_guest_restart(
     if schedule == RECOVERY_WRITE_INTERRUPT_SCHEDULE:
         evidence["interrupt_probe_sha256"] = INTERRUPT_PROBE_SHA256
         evidence["interrupt_event"] = INTERRUPT_EVENT
+    elif schedule == PARTIAL_REPAIR_RESTART_SCHEDULE:
+        evidence["partial_probe_sha256"] = PARTIAL_PROBE_SHA256
+        evidence["partial_repair_event"] = PARTIAL_REPAIR_EVENT
+        evidence["partial_repair_write_request_cap"] = PARTIAL_REPAIR_WRITE_REQUEST_CAP
     elif schedule == COMMIT_INTERRUPT_SCHEDULE:
         evidence["interrupt_probe_sha256"] = INTERRUPT_PROBE_SHA256
         evidence["commit_interrupt_event"] = commit_event
@@ -1130,6 +1361,18 @@ def run_guest_restart(
         )
         _checked_hash(kernel, "extracted guest kernel", KERNEL_IMAGE_SHA256, 16 * 1024 * 1024)
         _checked_hash(module, "extracted virtio_blk module", VIRTIO_BLK_MODULE_SHA256, 2 * 1024 * 1024)
+        native_data_reference: bytes | None = None
+        partial_intermediate_image: bytes | None = None
+        if schedule == PARTIAL_REPAIR_RESTART_SCHEDULE:
+            set_stage("native-clean-reference")
+            if partial_probe is None:
+                raise GuestRestartError("staged partial probe was not retained after validation")
+            native_data_reference, native_reference_evidence = native_clean_reference(
+                probe, workspace, expected_reopen_data_sha256
+            )
+            evidence["native_clean_reference"] = native_reference_evidence
+            _write_private_json(workspace / "ledger.json", evidence)
+
         set_stage("build-private-initramfs")
         initramfs = _create_initramfs(
             workspace,
@@ -1149,6 +1392,18 @@ def run_guest_restart(
                 module=module,
                 cpio=cpio,
                 name=("commit-interrupt" if schedule == COMMIT_INTERRUPT_SCHEDULE else "interrupt"),
+            )
+        partial_initramfs: Path | None = None
+        if schedule == PARTIAL_REPAIR_RESTART_SCHEDULE:
+            if partial_probe is None:
+                raise GuestRestartError("staged partial probe was not retained after validation")
+            partial_initramfs = _create_initramfs(
+                workspace,
+                probe=partial_probe,
+                busybox=busybox,
+                module=module,
+                cpio=cpio,
+                name="partial-repair",
             )
         set_stage("format-private-ext4-image")
         image = _create_ext4_image(workspace, mkfs)
@@ -1351,6 +1606,106 @@ def run_guest_restart(
             if cleanup_errors:
                 raise GuestRestartError("QEMU cleanup failed: " + "; ".join(cleanup_errors))
 
+        if schedule == PARTIAL_REPAIR_RESTART_SCHEDULE:
+            if partial_initramfs is None or native_data_reference is None:
+                raise GuestRestartError("the recovery-partial-write schedule is missing its staged inputs")
+            set_stage("partial-repair-interrupt-guest-boot")
+            interrupted = _run_guest_stage(
+                qemu=qemu,
+                kernel=kernel,
+                initramfs=partial_initramfs,
+                image=image,
+                workspace=workspace,
+                stage="interrupt",
+                input_bytes=len(recovery_input),
+                schedule=schedule,
+            )
+            try:
+                set_stage("partial-repair-before-image-measurement")
+                before_measurement = interrupted.measurement("before")
+                before_image = interrupted.data_image("before")
+                validate_data_image(before_measurement, before_image, "partial-repair pre-write image")
+                if before_image != bytes(DATA_BYTES):
+                    raise GuestRestartError(
+                        "partial repair did not start from the exact synced all-zero derived image"
+                    )
+                evidence["partial_repair_before_image"] = {
+                    "sha256": sha256_bytes(before_image),
+                    "size": len(before_image),
+                    "all_zero": True,
+                }
+
+                begin_marker = b"BPG:PARTIAL-REPAIR-BEGIN:reopen1\n"
+                begin_end = interrupted.wait_for(begin_marker) + len(begin_marker)
+                set_stage("partial-repair-probe-running")
+                interrupted.send(recovery_input)
+                stop_start = interrupted.wait_for(PARTIAL_REPAIR_STOP_PREFIX, start=begin_end)
+                stop_end = interrupted.wait_for(b"\n", start=stop_start) + 1
+                stopped = validate_partial_repair_stop(
+                    bytes(interrupted.serial[begin_end:stop_start]),
+                    bytes(interrupted.serial[stop_start:stop_end]),
+                )
+                evidence["partial_repair_stop"] = stopped
+                set_stage("partial-repair-stop-validated")
+
+                intermediate_measurement = interrupted.measurement("intermediate")
+                intermediate_image = interrupted.data_image("intermediate")
+                partial_intermediate_image = intermediate_image
+                validate_data_image(
+                    intermediate_measurement,
+                    intermediate_image,
+                    "partial-repair intermediate image",
+                )
+                prefix_candidates = validate_partial_repair_prefix(
+                    before_image,
+                    intermediate_image,
+                    native_data_reference,
+                )
+                evidence["partial_repair_intermediate_image"] = {
+                    "sha256": sha256_bytes(intermediate_image),
+                    "size": len(intermediate_image),
+                    "point": "guest-visible after the first capped data pwrite and before repair sync",
+                    "image_equivalent_prefix_length_ranges": [
+                        list(bounds) for bounds in integer_ranges(prefix_candidates)
+                    ],
+                    "image_equivalent_prefix_length_count": len(prefix_candidates),
+                    "actual_syscall_byte_count": "not measured by this image comparison",
+                    "write_request_cap": PARTIAL_REPAIR_WRITE_REQUEST_CAP,
+                    "clean_native_reference_sha256": sha256_bytes(native_data_reference),
+                }
+                set_stage("partial-repair-intermediate-image-validated")
+                _write_private_json(workspace / "ledger.json", evidence)
+                interrupted.complete("interrupt")
+                print(
+                    "partial-repair guest: event=partial_repair_write state=T stdout_bytes=0; "
+                    "exact stop marker validated"
+                )
+                print(
+                    f"intermediate guest image: SHA-256 {sha256_bytes(intermediate_image)}; "
+                    "image-equivalent clean-reference prefix lengths: "
+                    f"{integer_ranges(prefix_candidates)} "
+                    f"({len(prefix_candidates)} lengths; cap={PARTIAL_REPAIR_WRITE_REQUEST_CAP}; "
+                    "actual syscall byte count not measured)"
+                )
+                set_stage("partial-repair-qemu-kill-requested")
+                interrupted_return_code = interrupted.kill_direct_child(require_live=True)
+                evidence["partial_repair_qemu_stop"] = {
+                    "direct_qemu_return_code": interrupted_return_code,
+                    "target_process_state_at_stop": "T",
+                    "point": "after exact intermediate image capture; no extra guest-wide sync",
+                }
+                set_stage("partial-repair-interrupt-child-killed")
+                print(
+                    "partial-repair guest: direct QEMU child received SIGKILL (-9) "
+                    "without an extra guest-wide sync"
+                )
+            finally:
+                cleanup_errors.extend(
+                    f"partial-repair guest: {error}" for error in interrupted.cleanup()
+                )
+            if cleanup_errors:
+                raise GuestRestartError("QEMU cleanup failed: " + "; ".join(cleanup_errors))
+
         set_stage("recovery-guest-boot")
         verify = _run_guest_stage(
             qemu=qemu,
@@ -1364,6 +1719,9 @@ def run_guest_restart(
         )
         try:
             before: DataMeasurement | None = None
+            restart_input_image: bytes | None = None
+            after1_image: bytes | None = None
+            after2_image: bytes | None = None
             if schedule in {
                 DEFAULT_SCHEDULE,
                 RECOVERY_WRITE_INTERRUPT_SCHEDULE,
@@ -1382,9 +1740,26 @@ def run_guest_restart(
                         "a writeback before measurement leaves the witness unavailable and is not "
                         "by itself a database-correctness verdict"
                     )
+            if schedule == PARTIAL_REPAIR_RESTART_SCHEDULE:
+                restart_input = verify.measurement("restart_input")
+                restart_input_image = verify.data_image("restart_input")
+                validate_data_image(restart_input, restart_input_image, "new-boot pre-recovery image")
+                evidence["new_boot_recovery_input"] = {
+                    "sha256": sha256_bytes(restart_input_image),
+                    "size": len(restart_input_image),
+                    "matches_clean_native_reference": (
+                        restart_input_image == native_data_reference
+                        if native_data_reference is not None
+                        else False
+                    ),
+                }
+                _write_private_json(workspace / "ledger.json", evidence)
             set_stage("recovery-reopen1")
             first_raw = verify.exchange("reopen1", recovery_input)
             after1 = verify.measurement("after1")
+            if schedule == PARTIAL_REPAIR_RESTART_SCHEDULE:
+                after1_image = verify.data_image("after1")
+                validate_data_image(after1, after1_image, "first clean recovery reopen image")
             evidence["recovery_reopen1"] = {
                 "response_hex": first_raw.hex(),
                 "data_sha256": after1.sha256,
@@ -1393,6 +1768,9 @@ def run_guest_restart(
             set_stage("recovery-reopen2")
             second_raw = verify.exchange("reopen2", recovery_input)
             after2 = verify.measurement("after2")
+            if schedule == PARTIAL_REPAIR_RESTART_SCHEDULE:
+                after2_image = verify.data_image("after2")
+                validate_data_image(after2, after2_image, "second clean recovery reopen image")
             evidence["recovery_reopen2"] = {
                 "response_hex": second_raw.hex(),
                 "data_sha256": after2.sha256,
@@ -1489,6 +1867,47 @@ def run_guest_restart(
                     f"{after1.sha256} -> {after2.sha256} "
                     "(both final images match the pinned native clean reference)"
                 )
+            elif schedule == PARTIAL_REPAIR_RESTART_SCHEDULE:
+                if (
+                    native_data_reference is None
+                    or partial_intermediate_image is None
+                    or restart_input_image is None
+                    or after1_image is None
+                    or after2_image is None
+                ):
+                    raise GuestRestartError("partial-repair schedule is missing an exact data image")
+                transition = validate_partial_repair_reopens(
+                    restart_input_image, after1_image, after2_image, native_data_reference
+                )
+                evidence["new_boot_recovery_input"] = {
+                    "sha256": sha256_bytes(restart_input_image),
+                    "size": len(restart_input_image),
+                    "matches_interrupted_guest_image": restart_input_image == partial_intermediate_image,
+                    "matches_clean_native_reference": restart_input_image == native_data_reference,
+                }
+                evidence["recovery_image_validation"] = {
+                    "expected_sha256": sha256_bytes(native_data_reference),
+                    "first_reopen_exact_match": True,
+                    "second_reopen_exact_match": True,
+                    "matched_reopen_count": 2,
+                }
+                evidence["partial_repair_transition"] = transition
+                set_stage("partial-repair-final-image-validated")
+                print(
+                    "new-boot input image: "
+                    f"{sha256_bytes(restart_input_image)} "
+                    f"(clean-reference match={str(restart_input_image == native_data_reference).lower()})"
+                )
+                if transition["classification"] == "already_clean_unchanged":
+                    print(
+                        "new-boot data was already the exact clean native reference; "
+                        "two independent SQL reopens preserved that full image unchanged"
+                    )
+                else:
+                    print(
+                        "observed repair transition: new-boot input differed from the clean native reference; "
+                        "the first of two independent SQL reopens produced the exact full reference image"
+                    )
             else:
                 if before is None:
                     raise GuestRestartError("dirty-repair schedule is missing its pre-reopen measurement")
@@ -1558,6 +1977,7 @@ def _arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--kernel-modules-deb", required=True, type=Path)
     parser.add_argument("--probe", required=True, type=Path)
     parser.add_argument("--interrupt-probe", type=Path)
+    parser.add_argument("--partial-probe", type=Path)
     parser.add_argument("--schedule", choices=SCHEDULES, default=DEFAULT_SCHEDULE)
     parser.add_argument("--commit-event", choices=COMMIT_INTERRUPT_EVENTS)
     parser.add_argument("--busybox", type=Path, default=Path("/usr/bin/busybox"))
@@ -1583,6 +2003,7 @@ def main(argv: list[str] | None = None) -> int:
             dpkg_deb=arguments.dpkg_deb,
             schedule=arguments.schedule,
             interrupt_probe=arguments.interrupt_probe,
+            partial_probe=arguments.partial_probe,
             commit_event=arguments.commit_event,
         )
     except (
