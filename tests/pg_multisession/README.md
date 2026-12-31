@@ -90,6 +90,11 @@ ReadyForQuery frame one byte at a time: a slow stream must expire against one
 absolute monotonic deadline across its header and payload, while a timely stream
 must still parse successfully. Startup and query reads share this receive path,
 and startup applies one deadline across all startup messages.
+During server startup, structured ErrorResponse SQLSTATE `57P03` is retried
+within that same absolute deadline. Other startup SQLSTATEs remain fatal.
+Offline controls preserve the SQLSTATE from a synthetic ErrorResponse and use a
+manual monotonic clock to check success after `57P03`, deadline expiry, and
+immediate propagation of a different fatal SQLSTATE.
 
 With `PG_BIN` set, the unittest discovery command also runs three live
 lifecycle controls against private clusters. One starts PostgreSQL and then
@@ -195,3 +200,37 @@ BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 \
 ```
 
 The benchmark contracts were validated, but no benchmark trial was run.
+
+### Startup-in-progress retry follow-up on 2026-12-31
+
+The startup parser now preserves ErrorResponse fields so readiness retries only
+SQLSTATE `57P03` (`database system is starting up`). The retry loop retains its
+original absolute deadline and returns all other startup SQLSTATEs immediately.
+The focused offline suite passed 19 tests. With `PG_BIN=/tmp/bpg-ref/pg/bin`,
+unittest discovery passed 22 tests, including all three private lifecycle
+controls. To exercise the startup race with 1 ms retry spacing while retaining
+the 15-second absolute readiness deadline:
+
+```sh
+PG_BIN=/tmp/bpg-ref/pg/bin PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, "tests/pg_multisession")
+import check
+
+check.SERVER_STARTUP_RETRY_SECONDS = 0.001
+evidence = Path(tempfile.mkdtemp(prefix="bloodpg-ms-startup-57p03-"))
+report = check.run_live(Path("/tmp/bpg-ref/pg/bin"), evidence)
+print(f"evidence: {evidence}")
+print(f"schedules: {report['schedule_count']}")
+PY
+```
+
+This live run passed all five schedules against PostgreSQL 18.6; evidence is
+retained at `/tmp/bloodpg-ms-startup-57p03-2fhpjv20`.
+
+The uncached repository check exited 0 with 222/222 Blood checks and the
+repository's PostgreSQL, Linux, process, and benchmark-contract checks passing.
+No benchmark trial was run.

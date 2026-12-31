@@ -49,6 +49,15 @@ class HarnessError(Exception):
     """A deterministic oracle harness failure."""
 
 
+class PostgresStartupError(HarnessError):
+    """A structured ErrorResponse received during PostgreSQL startup."""
+
+    def __init__(self, session: str, fields: dict[str, str]) -> None:
+        self.fields = dict(fields)
+        self.sqlstate = self.fields.get("sqlstate")
+        super().__init__(f"{session}: PostgreSQL startup error: {self.fields}")
+
+
 def fail(message: str) -> None:
     raise HarnessError(message)
 
@@ -227,7 +236,7 @@ class Session:
             elif kind == b"N":
                 continue
             elif kind == b"E":
-                fail(f"{self.name}: PostgreSQL startup error: {oracle.parse_error(payload)}")
+                raise PostgresStartupError(self.name, oracle.parse_error(payload))
             elif kind == b"Z":
                 status = oracle.parse_ready_status(payload, f"{self.name} startup")
                 if status != "I":
@@ -825,6 +834,10 @@ def wait_for_postgres_ready(
             )
         except OSError as error:
             last_error = f"{type(error).__name__}: {error}"
+        except PostgresStartupError as error:
+            if error.sqlstate != "57P03":
+                raise
+            last_error = str(error)
         except HarnessError as error:
             message = str(error)
             transient = (

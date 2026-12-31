@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import check
 
@@ -19,6 +20,25 @@ def send_fragments(peer: socket.socket, frame: bytes, interval: float) -> None:
             return
         if offset + 1 < len(frame):
             time.sleep(interval)
+
+
+class ManualClock:
+    def __init__(self, start: float) -> None:
+        self.now = start
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+class RunningProcess:
+    @staticmethod
+    def poll() -> None:
+        return None
 
 
 class BlockerValidationTests(unittest.TestCase):
@@ -220,6 +240,85 @@ class DeadlineAndCleanupTests(unittest.TestCase):
             sender.join(timeout=1.0)
             peer.close()
         self.assertFalse(sender.is_alive(), "startup-fragment sender did not exit")
+
+    def test_startup_error_response_preserves_sqlstate(self) -> None:
+        client, peer = socket.socketpair()
+        fields = b"SERROR\0C57P03\0Mdatabase system is starting up\0"
+        payload = fields + b"\0"
+        peer.sendall(b"E" + struct.pack("!I", len(payload) + 4) + payload)
+        session = object.__new__(check.Session)
+        session.name = "startup-sqlstate-control"
+        session.connection = client
+        try:
+            with self.assertRaises(check.PostgresStartupError) as raised:
+                session._read_startup(time.monotonic() + 1.0)
+            self.assertEqual(raised.exception.sqlstate, "57P03")
+            self.assertEqual(raised.exception.fields["message"], "database system is starting up")
+        finally:
+            client.close()
+            peer.close()
+
+    def test_readiness_retries_only_startup_in_progress_and_returns_when_ready(self) -> None:
+        clock = ManualClock(100.0)
+        ready_session = object()
+        startup_in_progress = check.PostgresStartupError(
+            "O", {"sqlstate": "57P03", "message": "database system is starting up"}
+        )
+        with (
+            mock.patch.object(check, "time", clock),
+            mock.patch.object(check, "SERVER_STARTUP_TIMEOUT_SECONDS", 1.0),
+            mock.patch.object(check, "SERVER_STARTUP_RETRY_SECONDS", 0.05),
+            mock.patch.object(
+                check, "Session", side_effect=[startup_in_progress, ready_session]
+            ) as session_factory,
+        ):
+            result = check.wait_for_postgres_ready(
+                Path("/private/socket"), "user", None, RunningProcess(), Path("/private/postgres.log")
+            )
+
+        self.assertIs(result, ready_session)
+        self.assertEqual(session_factory.call_count, 2)
+        self.assertEqual(clock.sleeps, [0.05])
+
+    def test_readiness_retry_stops_at_absolute_deadline(self) -> None:
+        clock = ManualClock(200.0)
+        startup_in_progress = check.PostgresStartupError(
+            "O", {"sqlstate": "57P03", "message": "database system is starting up"}
+        )
+        with (
+            mock.patch.object(check, "time", clock),
+            mock.patch.object(check, "SERVER_STARTUP_TIMEOUT_SECONDS", 0.12),
+            mock.patch.object(check, "SERVER_STARTUP_RETRY_SECONDS", 0.05),
+            mock.patch.object(check, "Session", side_effect=startup_in_progress) as session_factory,
+        ):
+            with self.assertRaisesRegex(check.HarnessError, "did not become ready"):
+                check.wait_for_postgres_ready(
+                    Path("/private/socket"), "user", None, RunningProcess(), Path("/private/postgres.log")
+                )
+
+        self.assertEqual(session_factory.call_count, 3)
+        self.assertAlmostEqual(clock.now, 200.12)
+        self.assertAlmostEqual(sum(clock.sleeps), 0.12)
+
+    def test_readiness_does_not_retry_other_fatal_startup_errors(self) -> None:
+        clock = ManualClock(300.0)
+        fatal_error = check.PostgresStartupError(
+            "O", {"sqlstate": "28P01", "message": "password authentication failed"}
+        )
+        with (
+            mock.patch.object(check, "time", clock),
+            mock.patch.object(check, "SERVER_STARTUP_TIMEOUT_SECONDS", 1.0),
+            mock.patch.object(check, "Session", side_effect=fatal_error) as session_factory,
+        ):
+            with self.assertRaises(check.PostgresStartupError) as raised:
+                check.wait_for_postgres_ready(
+                    Path("/private/socket"), "user", None, RunningProcess(), Path("/private/postgres.log")
+                )
+
+        self.assertIs(raised.exception, fatal_error)
+        self.assertEqual(raised.exception.sqlstate, "28P01")
+        self.assertEqual(session_factory.call_count, 1)
+        self.assertEqual(clock.sleeps, [])
 
     def test_socket_read_expires_at_its_deadline(self) -> None:
         client, peer = socket.socketpair()
