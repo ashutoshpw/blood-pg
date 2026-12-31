@@ -558,29 +558,55 @@ test "rechecked write fails atomically if its latest head changes before staging
     let _ = must_commit(observer.owner, observer.handle)
 }
 
-test "read committed cannot capture a statement while publication is pending" {
+test "pending publication blocks new statements for every isolation level" {
     let seeded = seed(308, [row(1, 10)])
-    let reader = begin_explicit(seeded.owner, .ReadCommitted)
+    let legacy = begin_legacy(seeded.owner)
+    let legacy_started = begin_statement(legacy.owner, legacy.handle)
+    let repeatable = begin_explicit(legacy_started.owner, .RepeatableRead)
+    let repeatable_started = begin_statement(repeatable.owner, repeatable.handle)
+    let reader = begin_explicit(repeatable_started.owner, .ReadCommitted)
     let writer = begin_legacy(reader.owner)
     let target = must_read(writer.owner, writer.handle, seeded.ids[0])
     let changed = must_update(writer.owner, writer.handle, target, row(1, 11))
     let prepared = bloodpg.session.shared_owner.Owner.prepare(changed, writer.handle)
     let .Ok(.Pending { token }) = prepared.result else { assert false }
 
-    let blocked = bloodpg.session.shared_owner.Owner.begin_statement(
+    let blocked_read_committed = bloodpg.session.shared_owner.Owner.begin_statement(
         prepared.owner,
         reader.handle,
     )
-    assert blocked.result == .Err(.PublicationPending)
+    assert blocked_read_committed.result == .Err(.PublicationPending)
+    let blocked_repeatable_read = bloodpg.session.shared_owner.Owner.begin_statement(
+        blocked_read_committed.owner,
+        repeatable.handle,
+    )
+    assert blocked_repeatable_read.result == .Err(.PublicationPending)
+    let blocked_legacy = bloodpg.session.shared_owner.Owner.begin_statement(
+        blocked_repeatable_read.owner,
+        legacy.handle,
+    )
+    assert blocked_legacy.result == .Err(.PublicationPending)
+
+    let retained_legacy = must_read(blocked_legacy.owner, legacy.handle, seeded.ids[0])
+    let retained_repeatable = must_read(blocked_legacy.owner, repeatable.handle, seeded.ids[0])
+    assert retained_legacy.row == row(1, 10)
+    assert retained_legacy.version_id == target.version_id
+    assert retained_repeatable.row == row(1, 10)
+    assert retained_repeatable.version_id == target.version_id
+
     let resolved = bloodpg.session.shared_owner.Owner.resolve(
-        blocked.owner,
+        blocked_legacy.owner,
         token,
         .Committed,
     )
     assert resolved.result == .Ok(.Committed)
     let next = begin_statement(resolved.owner, reader.handle)
     assert must_read(next.owner, reader.handle, seeded.ids[0]).row == row(1, 11)
+    assert must_read(next.owner, legacy.handle, seeded.ids[0]).row == row(1, 10)
+    assert must_read(next.owner, repeatable.handle, seeded.ids[0]).row == row(1, 10)
     let finished = must_commit(next.owner, reader.handle)
+    let finished = must_commit(finished, repeatable.handle)
+    let finished = must_commit(finished, legacy.handle)
     let observer = begin_legacy(finished)
     assert must_read(observer.owner, observer.handle, seeded.ids[0]).row == row(1, 11)
     let _ = must_commit(observer.owner, observer.handle)

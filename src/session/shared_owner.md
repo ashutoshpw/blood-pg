@@ -98,13 +98,14 @@ or uncertain outcome fences the owner. DefinitelyNotPublished aborts the
 transaction and discards the candidate. A no-op/read-only finish calls
 visibility.finish_unchanged and has no token.
 
-While a token is pending, the owner refuses new transaction snapshots, writes,
-prepares, and rollbacks. Existing statement contexts can still read the old
-committed versions. RepeatableRead and legacy sessions can begin another
-statement by reusing their retained snapshot. ReadCommitted cannot begin a
-fresh statement until publication resolves. This slice models no int4_delta
-output, WAL fields, file publication, durable receipt, recovery, or SQL
-response eligibility.
+While a token is pending, the owner refuses new transaction snapshots, new
+statements for every isolation level, writes, prepares, and rollbacks. Existing
+statement contexts can still read the old committed versions. Legacy and
+RepeatableRead sessions must wait to begin another statement even though they
+would reuse their retained snapshot. ReadCommitted also waits until publication
+resolves before capturing a fresh statement snapshot. This slice models no
+int4_delta output, WAL fields, file publication, durable receipt, recovery, or
+SQL response eligibility.
 
 ## Bounds and limits
 
@@ -145,11 +146,15 @@ conflict with an unrelated write in the same set, legacy retained snapshots,
 explicit ReadCommitted statement refresh and RepeatableRead retention from its
 first data statement, target-only current-head recheck, changed and deleted
 targets, rows absent from the statement snapshot, stale and foreign statement
-contexts, private write visibility, rollback, pending snapshot gating, stale
-and mismatched publication tokens,
-uncertain and definite nonpublication, no-op publication order, visibility,
-write-set, live-row, retained-version, and counter-sentinel bounds. Capacity
-failures are followed by reads and rollback checks that preserve prior state.
+contexts, private write visibility, rollback, pending snapshot gating for every
+isolation level, preservation of existing reader snapshots during pending
+publication, stale and mismatched publication tokens, uncertain and definite
+nonpublication, no-op publication order, visibility, write-set, live-row,
+retained-version, and counter-sentinel bounds. The generation boundary case
+checks committed, definitely-not-published, and uncertain resolution after
+retained readers are blocked from taking the generation reserved for resolve.
+Capacity failures are followed by reads and rollback checks that preserve
+prior state.
 
 ## Provenance and evidence
 
@@ -164,8 +169,8 @@ Environment: Linux x86-64, Blood 0.0.26 (#9278c48e, store vintage #33f2e756).
 
 - blood check passed from the repository root.
 - The uncached focused normal and release runs each passed 22/22 public
-  shared-owner tests, including 11 snapshot/recheck tests, and 1/1 internal
-  counter test.
+  shared-owner tests, including 11 snapshot/recheck tests, and 2/2 internal
+  counter and pending-generation tests.
 - blood map --in src/session --sig --all passed and included the shared-owner
   API, including the additive isolation and recheck signatures; legacy public
   method signatures remain unchanged.

@@ -341,16 +341,18 @@ pub fn Owner.begin_with_isolation(
     Transition { owner, result: .Ok(handle) }
 }
 
-/// Begin one statement for an explicit-isolation session. Read Committed
-/// captures a fresh snapshot; Repeatable Read installs its retained snapshot
-/// at the first statement and reuses it thereafter. Legacy begin sessions keep
-/// their original snapshot when this additive method is used.
+/// Begin one statement for an active session when no publication is pending.
+/// Read Committed captures a fresh snapshot; Repeatable Read installs its
+/// retained snapshot at the first statement and reuses it thereafter. Legacy
+/// begin sessions keep their original snapshot when this additive method is
+/// used. Existing statements remain readable while publication is pending.
 pub fn Owner.begin_statement(
     move owner: Owner,
     session: SessionHandle,
 ) -> Transition<StatementContext> {
-    if owner.fenced {
-        return Transition { owner, result: .Err(.OwnerFenced) }
+    match ready_error(owner) {
+        .Some(error) => return Transition { owner, result: .Err(error) },
+        .None => (),
     }
     let index = match transaction_index(owner, session) {
         .Ok(value) => value,
@@ -368,9 +370,6 @@ pub fn Owner.begin_statement(
 
     let snapshot = match record.isolation {
         .Some(.ReadCommitted) => {
-            if owner.pending.is_some() {
-                return Transition { owner, result: .Err(.PublicationPending) }
-            }
             match bloodpg.session.visibility.select_snapshot(
                 owner.book,
                 session.xid,
@@ -390,9 +389,6 @@ pub fn Owner.begin_statement(
                 .Err(error) => return Transition { owner, result: .Err(.Visibility { error }) },
             },
             .None => {
-                if owner.pending.is_some() {
-                    return Transition { owner, result: .Err(.PublicationPending) }
-                }
                 match bloodpg.session.visibility.select_snapshot(
                     owner.book,
                     session.xid,

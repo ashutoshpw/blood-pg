@@ -1,5 +1,117 @@
 namespace bloodpg.session.shared_owner
 
+const TEST_RELATION_OID: u32 = 16_384
+
+struct PendingFixture {
+    owner: Owner,
+    token: PublicationToken,
+    legacy: SessionHandle,
+    repeatable: SessionHandle,
+    row_id: RowId,
+}
+
+fn test_row(first: i32, second: i32) -> storage.int4_heap.Row {
+    storage.int4_heap.Row { first, second }
+}
+
+fn pending_fixture(book_id: u64) -> PendingFixture {
+    let created = Owner.new(
+        bloodpg.session.visibility.BookId { value: book_id },
+        TEST_RELATION_OID,
+        64,
+    )
+    let .Ok(owner) = created else { assert false }
+
+    let seed_started = Owner.begin(owner)
+    let seed_owner = seed_started.owner
+    let .Ok(seed_handle) = seed_started.result else { assert false }
+    let seeded_row = Owner.insert(seed_owner, seed_handle, test_row(1, 10))
+    let seed_owner = seeded_row.owner
+    let .Ok(row_id) = seeded_row.result else { assert false }
+    let seed_prepared = Owner.prepare(seed_owner, seed_handle)
+    let seed_owner = seed_prepared.owner
+    let .Ok(.Pending { token: seed_token }) = seed_prepared.result else { assert false }
+    let seed_resolved = Owner.resolve(seed_owner, seed_token, .Committed)
+    assert seed_resolved.result == .Ok(.Committed)
+
+    let legacy_started = Owner.begin(seed_resolved.owner)
+    let legacy_owner = legacy_started.owner
+    let .Ok(legacy) = legacy_started.result else { assert false }
+    let legacy_statement = Owner.begin_statement(legacy_owner, legacy)
+    assert legacy_statement.result.is_ok()
+
+    let repeatable_started = Owner.begin_with_isolation(legacy_statement.owner, .RepeatableRead)
+    let repeatable_owner = repeatable_started.owner
+    let .Ok(repeatable) = repeatable_started.result else { assert false }
+    let repeatable_statement = Owner.begin_statement(repeatable_owner, repeatable)
+    assert repeatable_statement.result.is_ok()
+
+    let writer_started = Owner.begin(repeatable_statement.owner)
+    let writer_owner = writer_started.owner
+    let .Ok(writer) = writer_started.result else { assert false }
+    let inserted = Owner.insert(writer_owner, writer, test_row(2, 20))
+    let pending_owner = match inserted.result {
+        .Ok(_) => inserted.owner,
+        .Err(_) => { assert false; inserted.owner },
+    }
+    pending_owner.generation = std.u64.MAX - 1
+    let prepared = Owner.prepare(pending_owner, writer)
+    let .Ok(.Pending { token }) = prepared.result else { assert false }
+    assert prepared.owner.generation == std.u64.MAX - 1
+
+    PendingFixture {
+        owner: prepared.owner,
+        token,
+        legacy,
+        repeatable,
+        row_id,
+    }
+}
+
+fn check_pending_generation_resolution(book_id: u64, outcome: PublicationOutcome) {
+    let fixture = pending_fixture(book_id)
+    let legacy_blocked = Owner.begin_statement(fixture.owner, fixture.legacy)
+    assert legacy_blocked.result == .Err(.PublicationPending)
+    assert legacy_blocked.owner.generation == std.u64.MAX - 1
+
+    let repeatable_blocked = Owner.begin_statement(legacy_blocked.owner, fixture.repeatable)
+    assert repeatable_blocked.result == .Err(.PublicationPending)
+    assert repeatable_blocked.owner.generation == std.u64.MAX - 1
+
+    assert match Owner.read(repeatable_blocked.owner, fixture.legacy, fixture.row_id) {
+        .Ok(.Some(visible)) => visible.row == test_row(1, 10),
+        _ => false,
+    }
+    assert match Owner.read(repeatable_blocked.owner, fixture.repeatable, fixture.row_id) {
+        .Ok(.Some(visible)) => visible.row == test_row(1, 10),
+        _ => false,
+    }
+
+    let resolved = Owner.resolve(repeatable_blocked.owner, fixture.token, outcome)
+    match outcome {
+        .Committed => {
+            assert resolved.result == .Ok(.Committed)
+            assert resolved.owner.fenced == false
+            assert resolved.owner.pending.is_some() == false
+            assert resolved.owner.generation == std.u64.MAX
+            assert resolved.owner.versions.len() == 2
+        },
+        .DefinitelyNotPublished => {
+            assert resolved.result == .Ok(.Aborted)
+            assert resolved.owner.fenced == false
+            assert resolved.owner.pending.is_some() == false
+            assert resolved.owner.generation == std.u64.MAX
+            assert resolved.owner.versions.len() == 1
+        },
+        .Uncertain => {
+            assert resolved.result == .Err(.UncertainPublication)
+            assert resolved.owner.fenced == true
+            assert resolved.owner.pending.is_some()
+            assert resolved.owner.generation == std.u64.MAX - 1
+        },
+    }
+}
+
 test "checked ID, generation, and publication counters stop at the u64 sentinel" {
     assert allocate_id(0, true) == .Err(.RowIdExhausted)
     assert allocate_id(0, false) == .Err(.VersionIdExhausted)
@@ -12,4 +124,10 @@ test "checked ID, generation, and publication counters stop at the u64 sentinel"
     assert checked_generation(std.u64.MAX) == .Err(.GenerationExhausted)
     assert next_publication_order(std.u64.MAX - 1) == .Ok(std.u64.MAX)
     assert next_publication_order(std.u64.MAX) == .Err(.PublicationOrderExhausted)
+}
+
+test "pending retained readers cannot consume the generation reserved for resolution" {
+    check_pending_generation_resolution(401, .Committed)
+    check_pending_generation_resolution(402, .DefinitelyNotPublished)
+    check_pending_generation_resolution(403, .Uncertain)
 }
