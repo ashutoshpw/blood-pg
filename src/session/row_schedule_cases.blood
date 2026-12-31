@@ -1,0 +1,1183 @@
+namespace bloodpg.session.row_schedule_cases
+
+const BASE_BOOK_ID: u64 = 8_100
+const REFERENCE_RELATION_OID: u32 = 16_400
+const REFERENCE_HEAP_PAGE_ID: u64 = 1
+
+struct Fixture {
+    scheduler: bloodpg.session.row_scheduler.Scheduler,
+    row_ids: Vec<bloodpg.session.shared_owner.RowId>,
+}
+
+struct WaitState {
+    scheduler: bloodpg.session.row_scheduler.Scheduler,
+    waiter: bloodpg.session.shared_owner.SessionHandle,
+    token: bloodpg.session.row_locks.WaitToken,
+    blocker: bloodpg.session.row_locks.TxnRef,
+    key: bloodpg.session.row_locks.RowKey,
+    ticket: u64,
+}
+
+fn row(first: i32, second: i32) -> storage.int4_heap.Row {
+    storage.int4_heap.Row { first, second }
+}
+
+fn relation() -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: "items".clone(),
+        first_column: "id".clone(),
+        second_column: "value".clone(),
+        relation_oid: REFERENCE_RELATION_OID,
+        heap_page_id: REFERENCE_HEAP_PAGE_ID,
+    }
+}
+
+fn limits(queue_capacity: u64) -> bloodpg.session.row_locks.Limits {
+    bloodpg.session.row_locks.Limits {
+        active_transactions: 8,
+        live_keys: 8,
+        queued_requests: queue_capacity,
+    }
+}
+
+fn new_scheduler(
+    book_id: u64,
+    queue_capacity: u64,
+) -> bloodpg.session.row_scheduler.Scheduler {
+    match bloodpg.session.row_scheduler.Scheduler.new(
+        bloodpg.session.visibility.BookId { value: book_id },
+        relation(),
+        64,
+        limits(queue_capacity),
+    ) {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            new_scheduler(BASE_BOOK_ID, 8)
+        },
+    }
+}
+
+fn fixture(book_id: u64, queue_capacity: u64) -> Fixture {
+    let seeded = bloodpg.session.row_scheduler.Scheduler.seed(
+        new_scheduler(book_id, queue_capacity),
+        [row(1, 10), row(2, 200)],
+    )
+    let scheduler = seeded.scheduler
+    let row_ids = match seeded.result {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            Vec.new<bloodpg.session.shared_owner.RowId>()
+        },
+    }
+    assert row_ids.len() == 2
+    Fixture { scheduler, row_ids }
+}
+
+fn required_key(
+    scheduler: bloodpg.session.row_scheduler.Scheduler,
+    row_id: bloodpg.session.shared_owner.RowId,
+) -> bloodpg.session.row_locks.RowKey {
+    match bloodpg.session.row_scheduler.Scheduler.row_key(scheduler, row_id) {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            required_key(scheduler, row_id)
+        },
+    }
+}
+
+fn must_begin(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    isolation: bloodpg.session.row_scheduler.Isolation,
+) -> (
+    bloodpg.session.row_scheduler.Scheduler,
+    bloodpg.session.shared_owner.SessionHandle,
+) {
+    let before = scheduler.clone()
+    let begun = bloodpg.session.row_scheduler.Scheduler.begin(scheduler, isolation)
+    let next = begun.scheduler
+    let session = match begun.result {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            must_begin(before, isolation).1
+        },
+    }
+    (next, session)
+}
+
+fn must_update(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+    row_id: bloodpg.session.shared_owner.RowId,
+    predicate: bloodpg.session.row_scheduler.Predicate,
+    assignment: bloodpg.session.row_scheduler.Assignment,
+) -> (
+    bloodpg.session.row_scheduler.Scheduler,
+    bloodpg.session.row_scheduler.UpdateResult,
+) {
+    let updated = bloodpg.session.row_scheduler.Scheduler.update_where(
+        scheduler,
+        session,
+        row_id,
+        predicate,
+        assignment,
+    )
+    let next = updated.scheduler
+    let result = match updated.result {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            bloodpg.session.row_scheduler.UpdateResult.NoMatch
+        },
+    }
+    (next, result)
+}
+
+fn must_stage(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+    row_id: bloodpg.session.shared_owner.RowId,
+    predicate: bloodpg.session.row_scheduler.Predicate,
+    assignment: bloodpg.session.row_scheduler.Assignment,
+) -> bloodpg.session.row_scheduler.Scheduler {
+    let result = must_update(scheduler, session, row_id, predicate, assignment)
+    let (next, update) = result
+    assert update is .Staged { row_id: staged_id, stage: .Staged } && staged_id == row_id
+    next
+}
+
+fn must_read(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+    row_id: bloodpg.session.shared_owner.RowId,
+) -> (
+    bloodpg.session.row_scheduler.Scheduler,
+    bloodpg.session.shared_owner.VisibleRow,
+) {
+    let read = bloodpg.session.row_scheduler.Scheduler.read(scheduler, session, row_id)
+    let next = read.scheduler
+    let visible = match read.result {
+        .Ok(.Some(value)) => value,
+        _ => {
+            assert false
+            bloodpg.session.shared_owner.VisibleRow {
+                relation_oid: REFERENCE_RELATION_OID,
+                row_id,
+                version_id: bloodpg.session.shared_owner.VersionId {
+                    book_id: row_id.book_id,
+                    value: 1,
+                },
+                row: row(0, 0),
+            }
+        },
+    }
+    (next, visible)
+}
+
+fn must_scan(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+) -> (
+    bloodpg.session.row_scheduler.Scheduler,
+    Vec<bloodpg.session.shared_owner.VisibleRow>,
+) {
+    let scan = bloodpg.session.row_scheduler.Scheduler.scan(scheduler, session)
+    let next = scan.scheduler
+    let rows = match scan.result {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            Vec.new<bloodpg.session.shared_owner.VisibleRow>()
+        },
+    }
+    (next, rows)
+}
+
+fn must_commit(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+) -> bloodpg.session.row_scheduler.Scheduler {
+    let committed = bloodpg.session.row_scheduler.Scheduler.commit(scheduler, session)
+    let next = committed.scheduler
+    match committed.result {
+        .Ok(.CommittedNoChange) => next,
+        .Ok(.PublicationPending { token }) => {
+            let resolved = bloodpg.session.row_scheduler.Scheduler.resolve(
+                next,
+                token,
+                .Committed,
+            )
+            assert resolved.result == .Ok(.Committed)
+            resolved.scheduler
+        },
+        .Err(_) => {
+            assert false
+            next
+        },
+    }
+}
+
+fn must_rollback(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+) -> bloodpg.session.row_scheduler.Scheduler {
+    let result = bloodpg.session.row_scheduler.Scheduler.rollback(scheduler, session)
+    assert result.result.is_ok()
+    result.scheduler
+}
+
+fn must_disconnect(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+) -> bloodpg.session.row_scheduler.Transition<()> {
+    let result = bloodpg.session.row_scheduler.Scheduler.disconnect(scheduler, session)
+    assert result.result.is_ok()
+    result
+}
+
+fn predicate(
+    first_equals: Option<i32>,
+    second_equals: Option<i32>,
+) -> bloodpg.session.row_scheduler.Predicate {
+    bloodpg.session.row_scheduler.Predicate { first_equals, second_equals }
+}
+
+fn assign_second(value: i32) -> bloodpg.session.row_scheduler.Assignment {
+    bloodpg.session.row_scheduler.Assignment {
+        column: .Second,
+        value,
+    }
+}
+
+fn transaction_ref(
+    session: bloodpg.session.shared_owner.SessionHandle,
+) -> bloodpg.session.row_locks.TxnRef {
+    match bloodpg.session.row_locks.TxnRef.new(
+        bloodpg.session.shared_owner.SessionHandle.book_id(session),
+        bloodpg.session.shared_owner.SessionHandle.xid(session),
+    ) {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            transaction_ref(session)
+        },
+    }
+}
+
+/// Check a positive edge against the unique owner-issued token for that wait.
+fn assert_exact_edge(
+    observation: bloodpg.session.row_scheduler.Observation,
+    token: bloodpg.session.row_locks.WaitToken,
+    blocker: bloodpg.session.row_locks.TxnRef,
+) {
+    let matches = 0u64
+    for edge in observation.wait_edges {
+        if edge.waiter == bloodpg.session.row_locks.wait_transaction(token) &&
+            edge.blocker == blocker &&
+            edge.key == bloodpg.session.row_locks.wait_key(token) &&
+            edge.ticket == bloodpg.session.row_locks.wait_ticket(token) {
+            matches += 1
+        }
+    }
+    assert matches == 1
+}
+
+fn must_wait(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    waiter: bloodpg.session.shared_owner.SessionHandle,
+    row_id: bloodpg.session.shared_owner.RowId,
+    where: bloodpg.session.row_scheduler.Predicate,
+    assignment: bloodpg.session.row_scheduler.Assignment,
+    expected_blocker: bloodpg.session.shared_owner.SessionHandle,
+) -> WaitState {
+    let transition = bloodpg.session.row_scheduler.Scheduler.update_where(
+        scheduler,
+        waiter,
+        row_id,
+        where,
+        assignment,
+    )
+    let next = transition.scheduler
+    let events = transition.events
+    let .Ok(.Waiting { token, blocker, key, ticket }) = transition.result else { assert false }
+    let waiter_ref = transaction_ref(waiter)
+    let blocker_ref = transaction_ref(expected_blocker)
+    assert blocker == blocker_ref
+    assert ticket == bloodpg.session.row_locks.wait_ticket(token)
+    assert key == required_key(next.clone(), row_id)
+    assert events.contains(.Blocked {
+        token,
+        waiter: waiter_ref,
+        blocker: blocker_ref,
+        key,
+        ticket,
+    })
+    assert_exact_edge(
+        bloodpg.session.row_scheduler.Scheduler.observe(next.clone()),
+        token,
+        blocker_ref,
+    )
+    WaitState { scheduler: next, waiter, token, blocker, key, ticket }
+}
+
+fn assert_clean(
+    scheduler: bloodpg.session.row_scheduler.Scheduler,
+    seeded_rows: u64,
+) {
+    let observation = bloodpg.session.row_scheduler.Scheduler.observe(scheduler)
+    assert observation.tracked_sessions == 0
+    assert observation.active_sessions == 0
+    assert observation.waiting_sessions == 0
+    assert observation.pending_rechecks == 0
+    assert observation.failed_sessions == 0
+    assert observation.publication_pending_sessions == 0
+    assert !observation.fenced
+    assert observation.active_transactions == 0
+    assert observation.live_keys == 0
+    assert observation.queued_requests == 0
+    assert observation.wait_edges.is_empty()
+    assert observation.seeded_rows == seeded_rows
+}
+
+fn assert_final_rows(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    ids: Vec<bloodpg.session.shared_owner.RowId>,
+    expected: [storage.int4_heap.Row],
+) {
+    let (scheduler, observer) = must_begin(scheduler, .ReadCommitted)
+    let scan = bloodpg.session.row_scheduler.Scheduler.scan(scheduler, observer)
+    let next = scan.scheduler
+    let rows = match scan.result {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            Vec.new<bloodpg.session.shared_owner.VisibleRow>()
+        },
+    }
+    assert rows.len() == expected.len()
+    assert rows.len() == ids.len()
+    let index = 0u64
+    while index < expected.len() {
+        assert rows[index].row_id == ids[index]
+        assert rows[index].row == expected[index]
+        index += 1
+    }
+    let next = must_commit(next, observer)
+    assert_clean(next, ids.len())
+}
+
+fn check_no_dirty_case(
+    book_id: u64,
+    isolation: bloodpg.session.row_scheduler.Isolation,
+    staged_value: i32,
+) {
+    let fixture = fixture(book_id, 8)
+    let (scheduler, holder) = must_begin(fixture.scheduler, .ReadCommitted)
+    let scheduler = must_stage(
+        scheduler,
+        holder,
+        fixture.row_ids[0],
+        predicate(.Some(1), .None),
+        assign_second(staged_value),
+    )
+    let (scheduler, reader) = must_begin(scheduler, isolation)
+    let first_read = must_read(scheduler, reader, fixture.row_ids[0])
+    let scheduler = first_read.0
+    assert first_read.1.row == row(1, 10)
+
+    let committed = bloodpg.session.row_scheduler.Scheduler.commit(scheduler, holder)
+    let scheduler = committed.scheduler
+    let .Ok(.PublicationPending { token: publication }) = committed.result else { assert false }
+    let resolved = bloodpg.session.row_scheduler.Scheduler.resolve(
+        scheduler,
+        publication,
+        .Committed,
+    )
+    assert resolved.result == .Ok(.Committed)
+    let second_read = must_read(resolved.scheduler, reader, fixture.row_ids[0])
+    let scheduler = second_read.0
+    assert second_read.1.row == row(1, staged_value)
+    let scheduler = must_commit(scheduler, reader)
+    assert_final_rows(scheduler, fixture.row_ids, [row(1, staged_value), row(2, 200)])
+}
+
+test "reference fixture uses the exact descriptor rows and scoped stable identities" {
+    let fixture = fixture(BASE_BOOK_ID, 8)
+    assert bloodpg.session.row_scheduler.Scheduler.relation(fixture.scheduler) == relation()
+    assert bloodpg.session.row_scheduler.Scheduler.lookup_relation(fixture.scheduler, "items") ==
+        .Some(relation())
+    assert fixture.row_ids == bloodpg.session.row_scheduler.Scheduler.seeded_row_ids(
+        fixture.scheduler,
+    )
+    assert fixture.row_ids[0].book_id.value == BASE_BOOK_ID
+    assert fixture.row_ids[1].book_id.value == BASE_BOOK_ID
+    assert fixture.row_ids[0].value != fixture.row_ids[1].value
+    let key_1 = required_key(fixture.scheduler, fixture.row_ids[0])
+    let key_2 = required_key(fixture.scheduler, fixture.row_ids[1])
+    assert key_1 != key_2
+    assert_final_rows(fixture.scheduler, fixture.row_ids, [row(1, 10), row(2, 200)])
+}
+
+test "reference disjoint progress and reverse disjoint commits preserve writes" {
+    let seeded = fixture(BASE_BOOK_ID + 1, 8)
+    let (scheduler, first) = must_begin(seeded.scheduler, .ReadCommitted)
+    assert bloodpg.session.shared_owner.SessionHandle.xid(first).value == 2
+    let scheduler = must_stage(
+        scheduler,
+        first,
+        seeded.row_ids[0],
+        predicate(.Some(1), .None),
+        assign_second(11),
+    )
+    let (scheduler, second) = must_begin(scheduler, .ReadCommitted)
+    assert bloodpg.session.shared_owner.SessionHandle.xid(second).value == 3
+    let scheduler = must_stage(
+        scheduler,
+        second,
+        seeded.row_ids[1],
+        predicate(.Some(2), .None),
+        assign_second(201),
+    )
+    let scheduler = must_commit(scheduler, second)
+    let observation = bloodpg.session.row_scheduler.Scheduler.observe(scheduler)
+    assert observation.active_transactions == 1
+    assert observation.tracked_sessions == 1
+    let (scheduler, observer) = must_begin(scheduler, .ReadCommitted)
+    let (scheduler, rows) = must_scan(scheduler, observer)
+    assert rows.len() == 2
+    assert rows[0].row == row(1, 10)
+    assert rows[1].row == row(2, 201)
+    let scheduler = must_commit(scheduler, observer)
+    let scheduler = must_rollback(scheduler, first)
+    assert_final_rows(scheduler, seeded.row_ids, [row(1, 10), row(2, 201)])
+
+    let reverse = fixture(BASE_BOOK_ID + 2, 8)
+    let (scheduler, older) = must_begin(reverse.scheduler, .ReadCommitted)
+    let (scheduler, newer) = must_begin(scheduler, .ReadCommitted)
+    let scheduler = must_stage(
+        scheduler,
+        older,
+        reverse.row_ids[0],
+        predicate(.Some(1), .None),
+        assign_second(11),
+    )
+    let scheduler = must_stage(
+        scheduler,
+        newer,
+        reverse.row_ids[1],
+        predicate(.Some(2), .None),
+        assign_second(201),
+    )
+    let scheduler = must_commit(scheduler, newer)
+    let scheduler = must_commit(scheduler, older)
+    assert_final_rows(scheduler, reverse.row_ids, [row(1, 11), row(2, 201)])
+}
+
+test "reference read committed rechecks predicate after holder commit" {
+    let seeded = fixture(BASE_BOOK_ID + 3, 8)
+    let (scheduler, holder) = must_begin(seeded.scheduler, .ReadCommitted)
+    let scheduler = must_stage(
+        scheduler,
+        holder,
+        seeded.row_ids[0],
+        predicate(.Some(1), .None),
+        assign_second(11),
+    )
+    let (scheduler, waiter) = must_begin(scheduler, .ReadCommitted)
+    let wait = must_wait(
+        scheduler,
+        waiter,
+        seeded.row_ids[0],
+        predicate(.Some(1), .Some(10)),
+        assign_second(20),
+        holder,
+    )
+    let waiting = bloodpg.session.row_scheduler.Scheduler.observe(wait.scheduler.clone())
+    assert waiting.waiting_sessions == 1
+    assert waiting.queued_requests == 1
+
+    let committed = bloodpg.session.row_scheduler.Scheduler.commit(wait.scheduler, holder)
+    let scheduler = committed.scheduler
+    let .Ok(.PublicationPending { token: publication }) = committed.result else { assert false }
+    let pending = bloodpg.session.row_scheduler.Scheduler.observe(scheduler.clone())
+    assert pending.publication_pending_sessions == 1
+    assert pending.waiting_sessions == 1
+    assert_exact_edge(pending, wait.token, wait.blocker)
+    let early = bloodpg.session.row_scheduler.Scheduler.resume(
+        scheduler.clone(),
+        waiter,
+        wait.token,
+    )
+    assert early.result == .Err(.PublicationPending)
+    assert early.scheduler == scheduler
+
+    let resolved = bloodpg.session.row_scheduler.Scheduler.resolve(
+        scheduler,
+        publication,
+        .Committed,
+    )
+    assert resolved.result == .Ok(.Committed)
+    assert resolved.events.contains(.WakePendingRecheck {
+        token: wait.token,
+        transaction: transaction_ref(waiter),
+    })
+    let resumed = bloodpg.session.row_scheduler.Scheduler.resume(
+        resolved.scheduler,
+        waiter,
+        wait.token,
+    )
+    assert resumed.result == .Ok(.NoMatch)
+    assert resumed.events.contains(.RecheckRejected {
+        token: wait.token,
+        row_id: seeded.row_ids[0].value,
+    })
+    let scheduler = must_commit(resumed.scheduler, waiter)
+    assert_final_rows(scheduler, seeded.row_ids, [row(1, 11), row(2, 200)])
+}
+
+test "distinct queued predicates recheck in FIFO wake order" {
+    let seeded = fixture(BASE_BOOK_ID + 14, 8)
+    let (scheduler, holder) = must_begin(seeded.scheduler, .ReadCommitted)
+    let scheduler = must_stage(
+        scheduler,
+        holder,
+        seeded.row_ids[0],
+        predicate(.Some(1), .None),
+        assign_second(11),
+    )
+    let (scheduler, value_waiter) = must_begin(scheduler, .ReadCommitted)
+    let (scheduler, id_waiter) = must_begin(scheduler, .ReadCommitted)
+    let value_wait = must_wait(
+        scheduler,
+        value_waiter,
+        seeded.row_ids[0],
+        predicate(.Some(1), .Some(10)),
+        assign_second(20),
+        holder,
+    )
+    let id_wait = must_wait(
+        value_wait.scheduler,
+        id_waiter,
+        seeded.row_ids[0],
+        predicate(.Some(1), .None),
+        assign_second(30),
+        value_waiter,
+    )
+    assert value_wait.ticket < id_wait.ticket
+    let queued = bloodpg.session.row_scheduler.Scheduler.observe(id_wait.scheduler.clone())
+    assert_exact_edge(queued, value_wait.token, transaction_ref(holder))
+    assert_exact_edge(queued, id_wait.token, transaction_ref(value_waiter))
+
+    let committed = bloodpg.session.row_scheduler.Scheduler.commit(id_wait.scheduler, holder)
+    let scheduler = committed.scheduler
+    let .Ok(.PublicationPending { token: publication }) = committed.result else { assert false }
+    let resolved = bloodpg.session.row_scheduler.Scheduler.resolve(
+        scheduler,
+        publication,
+        .Committed,
+    )
+    assert resolved.result == .Ok(.Committed)
+    assert resolved.events.contains(.WakePendingRecheck {
+        token: value_wait.token,
+        transaction: transaction_ref(value_waiter),
+    })
+    assert !resolved.events.contains(.WakePendingRecheck {
+        token: id_wait.token,
+        transaction: transaction_ref(id_waiter),
+    })
+    let after_holder = bloodpg.session.row_scheduler.Scheduler.observe(resolved.scheduler.clone())
+    assert after_holder.pending_rechecks == 1
+    assert after_holder.waiting_sessions == 1
+    assert_exact_edge(after_holder, id_wait.token, transaction_ref(value_waiter))
+
+    let value_result = bloodpg.session.row_scheduler.Scheduler.resume(
+        resolved.scheduler,
+        value_waiter,
+        value_wait.token,
+    )
+    assert value_result.result == .Ok(.NoMatch)
+    assert value_result.events.contains(.RecheckRejected {
+        token: value_wait.token,
+        row_id: seeded.row_ids[0].value,
+    })
+    assert value_result.events.contains(.WakePendingRecheck {
+        token: id_wait.token,
+        transaction: transaction_ref(id_waiter),
+    })
+    let after_value = bloodpg.session.row_scheduler.Scheduler.observe(value_result.scheduler.clone())
+    assert after_value.pending_rechecks == 1
+    assert after_value.waiting_sessions == 0
+    assert after_value.queued_requests == 0
+    assert after_value.wait_edges.is_empty()
+
+    let scheduler = must_commit(value_result.scheduler, value_waiter)
+    let id_result = bloodpg.session.row_scheduler.Scheduler.resume(
+        scheduler,
+        id_waiter,
+        id_wait.token,
+    )
+    assert id_result.result is .Ok(.Staged { row_id, stage: .Staged }) &&
+        row_id == seeded.row_ids[0]
+    assert id_result.events.contains(.RecheckAccepted {
+        token: id_wait.token,
+        row_id: seeded.row_ids[0].value,
+    })
+    let scheduler = must_commit(id_result.scheduler, id_waiter)
+    assert_final_rows(scheduler, seeded.row_ids, [row(1, 30), row(2, 200)])
+}
+
+test "reference read committed rechecks predicate after holder rollback" {
+    let seeded = fixture(BASE_BOOK_ID + 4, 8)
+    let (scheduler, holder) = must_begin(seeded.scheduler, .ReadCommitted)
+    let scheduler = must_stage(
+        scheduler,
+        holder,
+        seeded.row_ids[0],
+        predicate(.Some(1), .None),
+        assign_second(11),
+    )
+    let (scheduler, waiter) = must_begin(scheduler, .ReadCommitted)
+    let wait = must_wait(
+        scheduler,
+        waiter,
+        seeded.row_ids[0],
+        predicate(.Some(1), .Some(10)),
+        assign_second(20),
+        holder,
+    )
+    let rolled_back = bloodpg.session.row_scheduler.Scheduler.rollback(wait.scheduler, holder)
+    assert rolled_back.result.is_ok()
+    assert rolled_back.events.contains(.WakePendingRecheck {
+        token: wait.token,
+        transaction: transaction_ref(waiter),
+    })
+    let resumed = bloodpg.session.row_scheduler.Scheduler.resume(
+        rolled_back.scheduler,
+        waiter,
+        wait.token,
+    )
+    assert resumed.result is .Ok(.Staged { row_id, stage: .Staged }) &&
+        row_id == seeded.row_ids[0]
+    assert resumed.events.contains(.RecheckAccepted {
+        token: wait.token,
+        row_id: seeded.row_ids[0].value,
+    })
+    let scheduler = must_commit(resumed.scheduler, waiter)
+    assert_final_rows(scheduler, seeded.row_ids, [row(1, 20), row(2, 200)])
+}
+
+test "reference no dirty reads hold for read uncommitted and read committed" {
+    check_no_dirty_case(BASE_BOOK_ID + 5, .ReadUncommitted, 77)
+    check_no_dirty_case(BASE_BOOK_ID + 6, .ReadCommitted, 88)
+}
+
+test "reference repeatable read retains its snapshot and reports a typed conflict" {
+    let seeded = fixture(BASE_BOOK_ID + 7, 8)
+    let (scheduler, repeatable) = must_begin(seeded.scheduler, .RepeatableRead)
+    let first_read = must_read(scheduler, repeatable, seeded.row_ids[0])
+    let scheduler = first_read.0
+    assert first_read.1.row == row(1, 10)
+
+    let (scheduler, writer) = must_begin(scheduler, .ReadCommitted)
+    let scheduler = must_stage(
+        scheduler,
+        writer,
+        seeded.row_ids[0],
+        predicate(.Some(1), .None),
+        assign_second(11),
+    )
+    let scheduler = must_commit(scheduler, writer)
+    let second_read = must_read(scheduler, repeatable, seeded.row_ids[0])
+    let scheduler = second_read.0
+    assert second_read.1.row == row(1, 10)
+
+    let failed = bloodpg.session.row_scheduler.Scheduler.update_where(
+        scheduler,
+        repeatable,
+        seeded.row_ids[0],
+        predicate(.Some(1), .None),
+        assign_second(12),
+    )
+    assert failed.result is .Err(.TransactionFailed {
+        reason: .SerializationConflict { row_id, .. },
+        ..
+    }) && row_id == seeded.row_ids[0].value
+    let failed_observation = bloodpg.session.row_scheduler.Scheduler.observe(failed.scheduler)
+    assert failed_observation.failed_sessions == 1
+    assert failed_observation.active_transactions == 1
+    let rolled_back = must_rollback(failed.scheduler, repeatable)
+    assert_final_rows(rolled_back, seeded.row_ids, [row(1, 11), row(2, 200)])
+}
+
+test "multi-row rollback is atomic and also rolls back the resumed waiter" {
+    let seeded = fixture(BASE_BOOK_ID + 8, 8)
+    let (scheduler, holder) = must_begin(seeded.scheduler, .ReadCommitted)
+    let scheduler = must_stage(
+        scheduler,
+        holder,
+        seeded.row_ids[0],
+        predicate(.Some(1), .Some(10)),
+        assign_second(11),
+    )
+    let scheduler = must_stage(
+        scheduler,
+        holder,
+        seeded.row_ids[1],
+        predicate(.Some(2), .Some(200)),
+        assign_second(201),
+    )
+    let (scheduler, waiter) = must_begin(scheduler, .ReadCommitted)
+    let wait = must_wait(
+        scheduler,
+        waiter,
+        seeded.row_ids[0],
+        predicate(.Some(1), .Some(10)),
+        assign_second(20),
+        holder,
+    )
+    let (scheduler, observer) = must_begin(wait.scheduler, .ReadCommitted)
+    let (scheduler, rows) = must_scan(scheduler, observer)
+    assert rows[0].row == row(1, 10)
+    assert rows[1].row == row(2, 200)
+    let scheduler = must_commit(scheduler, observer)
+
+    let rolled_back = bloodpg.session.row_scheduler.Scheduler.rollback(scheduler, holder)
+    assert rolled_back.result.is_ok()
+    let resumed = bloodpg.session.row_scheduler.Scheduler.resume(
+        rolled_back.scheduler,
+        waiter,
+        wait.token,
+    )
+    assert resumed.result is .Ok(.Staged { row_id, stage: .Staged }) &&
+        row_id == seeded.row_ids[0]
+    let scheduler = must_rollback(resumed.scheduler, waiter)
+    assert_final_rows(scheduler, seeded.row_ids, [row(1, 10), row(2, 200)])
+}
+
+test "queued and pending cancellation preserve FIFO identity and reject stale tokens" {
+    let seeded = fixture(BASE_BOOK_ID + 9, 8)
+    let (scheduler, holder) = must_begin(seeded.scheduler, .ReadCommitted)
+    let scheduler = must_stage(
+        scheduler,
+        holder,
+        seeded.row_ids[0],
+        predicate(.Some(1), .Some(10)),
+        assign_second(11),
+    )
+    let (scheduler, cancelled_queue) = must_begin(scheduler, .ReadCommitted)
+    let (scheduler, cancelled_pending) = must_begin(scheduler, .ReadCommitted)
+    let (scheduler, survivor) = must_begin(scheduler, .ReadCommitted)
+    let first = must_wait(
+        scheduler,
+        cancelled_queue,
+        seeded.row_ids[0],
+        predicate(.Some(1), .Some(10)),
+        assign_second(20),
+        holder,
+    )
+    let second = must_wait(
+        first.scheduler,
+        cancelled_pending,
+        seeded.row_ids[0],
+        predicate(.Some(1), .Some(10)),
+        assign_second(30),
+        cancelled_queue,
+    )
+    let third = must_wait(
+        second.scheduler,
+        survivor,
+        seeded.row_ids[0],
+        predicate(.Some(1), .Some(10)),
+        assign_second(40),
+        cancelled_pending,
+    )
+    assert first.ticket < second.ticket
+    assert second.ticket < third.ticket
+
+    let cancelled_first = bloodpg.session.row_scheduler.Scheduler.cancel_wait(
+        third.scheduler,
+        cancelled_queue,
+        first.token,
+    )
+    assert cancelled_first.result.is_ok()
+    assert cancelled_first.events.contains(.WaitCancelled { token: first.token })
+    let after_first = bloodpg.session.row_scheduler.Scheduler.observe(cancelled_first.scheduler)
+    assert after_first.queued_requests == 2
+    assert_exact_edge(after_first, second.token, transaction_ref(holder))
+    assert_exact_edge(after_first, third.token, transaction_ref(cancelled_pending))
+
+    let released = bloodpg.session.row_scheduler.Scheduler.rollback(
+        cancelled_first.scheduler,
+        holder,
+    )
+    assert released.result.is_ok()
+    assert released.events.contains(.WakePendingRecheck {
+        token: second.token,
+        transaction: transaction_ref(cancelled_pending),
+    })
+    let cancelled_second = bloodpg.session.row_scheduler.Scheduler.cancel_wait(
+        released.scheduler,
+        cancelled_pending,
+        second.token,
+    )
+    assert cancelled_second.result.is_ok()
+    assert cancelled_second.events.contains(.WakePendingRecheck {
+        token: third.token,
+        transaction: transaction_ref(survivor),
+    })
+
+    let stale_first = bloodpg.session.row_scheduler.Scheduler.resume(
+        cancelled_second.scheduler.clone(),
+        cancelled_queue,
+        first.token,
+    )
+    assert stale_first.result == .Err(.StaleWaitToken {
+        ticket: bloodpg.session.row_locks.wait_ticket(first.token),
+    })
+    assert stale_first.scheduler == cancelled_second.scheduler
+    let stale_second = bloodpg.session.row_scheduler.Scheduler.resume(
+        cancelled_second.scheduler.clone(),
+        cancelled_pending,
+        second.token,
+    )
+    assert stale_second.result == .Err(.StaleWaitToken {
+        ticket: bloodpg.session.row_locks.wait_ticket(second.token),
+    })
+    assert stale_second.scheduler == cancelled_second.scheduler
+
+    let resumed = bloodpg.session.row_scheduler.Scheduler.resume(
+        cancelled_second.scheduler,
+        survivor,
+        third.token,
+    )
+    assert resumed.result is .Ok(.Staged { row_id, stage: .Staged }) &&
+        row_id == seeded.row_ids[0]
+    let scheduler = must_rollback(resumed.scheduler, survivor)
+    let scheduler = must_rollback(scheduler, cancelled_queue)
+    let scheduler = must_rollback(scheduler, cancelled_pending)
+    assert_final_rows(scheduler, seeded.row_ids, [row(1, 10), row(2, 200)])
+}
+
+test "disconnect aborts a holder and removes queued and pending sessions" {
+    let seeded = fixture(BASE_BOOK_ID + 10, 8)
+    let (scheduler, holder) = must_begin(seeded.scheduler, .ReadCommitted)
+    let scheduler = must_stage(
+        scheduler,
+        holder,
+        seeded.row_ids[0],
+        predicate(.Some(1), .Some(10)),
+        assign_second(11),
+    )
+    let (scheduler, first_waiter) = must_begin(scheduler, .ReadCommitted)
+    let (scheduler, queued_disconnect) = must_begin(scheduler, .ReadCommitted)
+    let (scheduler, pending_disconnect) = must_begin(scheduler, .ReadCommitted)
+    let first = must_wait(
+        scheduler,
+        first_waiter,
+        seeded.row_ids[0],
+        predicate(.Some(1), .Some(10)),
+        assign_second(20),
+        holder,
+    )
+    let queued = must_wait(
+        first.scheduler,
+        queued_disconnect,
+        seeded.row_ids[0],
+        predicate(.Some(1), .Some(10)),
+        assign_second(30),
+        first_waiter,
+    )
+    let pending = must_wait(
+        queued.scheduler,
+        pending_disconnect,
+        seeded.row_ids[0],
+        predicate(.Some(1), .Some(10)),
+        assign_second(40),
+        queued_disconnect,
+    )
+
+    let disconnected_queued = must_disconnect( pending.scheduler, queued_disconnect)
+    assert disconnected_queued.events.contains(.TransactionTerminal {
+        transaction: transaction_ref(queued_disconnect),
+        outcome: .Disconnected,
+    })
+    let disconnected_holder = must_disconnect(disconnected_queued.scheduler, holder)
+    assert disconnected_holder.events.contains(.TransactionTerminal {
+        transaction: transaction_ref(holder),
+        outcome: .Disconnected,
+    })
+    assert disconnected_holder.events.contains(.WakePendingRecheck {
+        token: first.token,
+        transaction: transaction_ref(first_waiter),
+    })
+    let disconnected_pending = must_disconnect(disconnected_holder.scheduler, first_waiter)
+    assert disconnected_pending.events.contains(.TransactionTerminal {
+        transaction: transaction_ref(first_waiter),
+        outcome: .Disconnected,
+    })
+    assert disconnected_pending.events.contains(.WakePendingRecheck {
+        token: pending.token,
+        transaction: transaction_ref(pending_disconnect),
+    })
+
+    let resumed = bloodpg.session.row_scheduler.Scheduler.resume(
+        disconnected_pending.scheduler,
+        pending_disconnect,
+        pending.token,
+    )
+    assert resumed.result is .Ok(.Staged { row_id, stage: .Staged }) &&
+        row_id == seeded.row_ids[0]
+    let scheduler = must_rollback(resumed.scheduler, pending_disconnect)
+    assert_final_rows(scheduler, seeded.row_ids, [row(1, 10), row(2, 200)])
+}
+
+test "deadlock feeder queues before cycle closure and survives a larger xid" {
+    let seeded = fixture(BASE_BOOK_ID + 11, 8)
+    let (scheduler, first) = must_begin(seeded.scheduler, .ReadCommitted)
+    let (scheduler, second) = must_begin(scheduler, .ReadCommitted)
+    let (scheduler, feeder) = must_begin(scheduler, .ReadCommitted)
+    assert bloodpg.session.shared_owner.SessionHandle.xid(first).value == 2
+    assert bloodpg.session.shared_owner.SessionHandle.xid(second).value == 3
+    assert bloodpg.session.shared_owner.SessionHandle.xid(feeder).value == 4
+    let first_ref = transaction_ref(first)
+    let second_ref = transaction_ref(second)
+    let feeder_ref = transaction_ref(feeder)
+
+    let scheduler = must_stage(
+        scheduler,
+        first,
+        seeded.row_ids[0],
+        predicate(.Some(1), .Some(10)),
+        assign_second(11),
+    )
+    let scheduler = must_stage(
+        scheduler,
+        second,
+        seeded.row_ids[1],
+        predicate(.Some(2), .Some(200)),
+        assign_second(201),
+    )
+    let first_wait = must_wait(
+        scheduler,
+        first,
+        seeded.row_ids[1],
+        predicate(.Some(2), .Some(200)),
+        assign_second(211),
+        second,
+    )
+    let feeder_wait = must_wait(
+        first_wait.scheduler,
+        feeder,
+        seeded.row_ids[1],
+        predicate(.Some(2), .Some(200)),
+        assign_second(202),
+        first,
+    )
+    assert_exact_edge(
+        bloodpg.session.row_scheduler.Scheduler.observe(feeder_wait.scheduler.clone()),
+        first_wait.token,
+        second_ref,
+    )
+    assert_exact_edge(
+        bloodpg.session.row_scheduler.Scheduler.observe(feeder_wait.scheduler.clone()),
+        feeder_wait.token,
+        first_ref,
+    )
+
+    let cycle = bloodpg.session.row_scheduler.Scheduler.update_where(
+        feeder_wait.scheduler,
+        second,
+        seeded.row_ids[0],
+        predicate(.Some(1), .Some(10)),
+        assign_second(12),
+    )
+    assert cycle.result == .Err(.TransactionFailed {
+        xid: bloodpg.session.shared_owner.SessionHandle.xid(second).value,
+        reason: .DeadlockVictim,
+    })
+    let blocked_token: Option<bloodpg.session.row_locks.WaitToken> = .None
+    let blocked_ticket: Option<u64> = .None
+    for event in cycle.events {
+        match event {
+            .Blocked { token, waiter, blocker, key, ticket } if waiter == second_ref => {
+                assert blocker == first_ref
+                assert key == required_key(cycle.scheduler.clone(), seeded.row_ids[0])
+                assert ticket == bloodpg.session.row_locks.wait_ticket(token)
+                blocked_token = .Some(token)
+                blocked_ticket = .Some(ticket)
+            },
+            _ => (),
+        }
+    }
+    assert blocked_token.is_some()
+    assert blocked_ticket.is_some()
+    assert cycle.events.contains(.DeadlockVictim { transaction: second_ref })
+    assert cycle.events.contains(.WakePendingRecheck {
+        token: first_wait.token,
+        transaction: first_ref,
+    })
+    let after_cycle = bloodpg.session.row_scheduler.Scheduler.observe(cycle.scheduler.clone())
+    assert after_cycle.failed_sessions == 1
+    assert after_cycle.pending_rechecks == 1
+    assert after_cycle.waiting_sessions == 1
+    assert after_cycle.wait_edges.len() == 1
+    assert_exact_edge(after_cycle, feeder_wait.token, first_ref)
+    assert !after_cycle.fenced
+
+    let scheduler = must_rollback(cycle.scheduler, second)
+    let resumed_first = bloodpg.session.row_scheduler.Scheduler.resume(
+        scheduler,
+        first,
+        first_wait.token,
+    )
+    assert resumed_first.result is .Ok(.Staged { row_id, stage: .Staged }) &&
+        row_id == seeded.row_ids[1]
+    let committed_first = bloodpg.session.row_scheduler.Scheduler.commit(
+        resumed_first.scheduler,
+        first,
+    )
+    let scheduler = committed_first.scheduler
+    let .Ok(.PublicationPending { token: publication }) = committed_first.result else { assert false }
+    let resolved_first = bloodpg.session.row_scheduler.Scheduler.resolve(
+        scheduler,
+        publication,
+        .Committed,
+    )
+    assert resolved_first.result == .Ok(.Committed)
+    assert resolved_first.events.contains(.WakePendingRecheck {
+        token: feeder_wait.token,
+        transaction: feeder_ref,
+    })
+    let resumed_feeder = bloodpg.session.row_scheduler.Scheduler.resume(
+        resolved_first.scheduler,
+        feeder,
+        feeder_wait.token,
+    )
+    assert resumed_feeder.result == .Ok(.NoMatch)
+    assert resumed_feeder.events.contains(.RecheckRejected {
+        token: feeder_wait.token,
+        row_id: seeded.row_ids[1].value,
+    })
+    let scheduler = must_commit(resumed_feeder.scheduler, feeder)
+    assert_final_rows(scheduler, seeded.row_ids, [row(1, 11), row(2, 211)])
+}
+
+test "queue exhaustion is atomic and later release drains every waiter" {
+    let seeded = fixture(BASE_BOOK_ID + 12, 1)
+    let (scheduler, holder) = must_begin(seeded.scheduler, .ReadCommitted)
+    let scheduler = must_stage(
+        scheduler,
+        holder,
+        seeded.row_ids[0],
+        predicate(.Some(1), .Some(10)),
+        assign_second(11),
+    )
+    let (scheduler, waiter) = must_begin(scheduler, .ReadCommitted)
+    let wait = must_wait(
+        scheduler,
+        waiter,
+        seeded.row_ids[0],
+        predicate(.Some(1), .Some(10)),
+        assign_second(20),
+        holder,
+    )
+    let (scheduler, rejected) = must_begin(wait.scheduler, .ReadCommitted)
+    let before = scheduler.clone()
+    let overflow = bloodpg.session.row_scheduler.Scheduler.update_where(
+        scheduler,
+        rejected,
+        seeded.row_ids[0],
+        predicate(.Some(1), .Some(10)),
+        assign_second(30),
+    )
+    assert overflow.result == .Err(.Locks {
+        error: .WaitQueueFull { capacity: 1 },
+    })
+    assert overflow.scheduler == before
+    let full = bloodpg.session.row_scheduler.Scheduler.observe(overflow.scheduler)
+    assert full.active_transactions == 3
+    assert full.waiting_sessions == 1
+    assert full.queued_requests == 1
+    assert_exact_edge(full, wait.token, transaction_ref(holder))
+
+    let released = bloodpg.session.row_scheduler.Scheduler.rollback(overflow.scheduler, holder)
+    assert released.result.is_ok()
+    let resumed = bloodpg.session.row_scheduler.Scheduler.resume(
+        released.scheduler,
+        waiter,
+        wait.token,
+    )
+    assert resumed.result is .Ok(.Staged { row_id, stage: .Staged }) &&
+        row_id == seeded.row_ids[0]
+    let scheduler = must_commit(resumed.scheduler, waiter)
+    let scheduler = must_rollback(scheduler, rejected)
+    assert_final_rows(scheduler, seeded.row_ids, [row(1, 20), row(2, 200)])
+}
+
+test "uncertain pending publication fences while retaining the exact wait" {
+    let seeded = fixture(BASE_BOOK_ID + 13, 8)
+    let (scheduler, holder) = must_begin(seeded.scheduler, .ReadCommitted)
+    let scheduler = must_stage(
+        scheduler,
+        holder,
+        seeded.row_ids[0],
+        predicate(.Some(1), .Some(10)),
+        assign_second(11),
+    )
+    let (scheduler, waiter) = must_begin(scheduler, .ReadCommitted)
+    let wait = must_wait(
+        scheduler,
+        waiter,
+        seeded.row_ids[0],
+        predicate(.Some(1), .Some(10)),
+        assign_second(20),
+        holder,
+    )
+    let committed = bloodpg.session.row_scheduler.Scheduler.commit(wait.scheduler, holder)
+    let scheduler = committed.scheduler
+    let .Ok(.PublicationPending { token: publication }) = committed.result else { assert false }
+    let before_resolution = bloodpg.session.row_scheduler.Scheduler.observe(scheduler.clone())
+    assert before_resolution.publication_pending_sessions == 1
+    assert before_resolution.waiting_sessions == 1
+    assert before_resolution.active_transactions == 2
+    assert before_resolution.live_keys == 1
+    assert before_resolution.queued_requests == 1
+    assert_exact_edge(before_resolution, wait.token, wait.blocker)
+
+    let uncertain = bloodpg.session.row_scheduler.Scheduler.resolve(
+        scheduler,
+        publication,
+        .Uncertain,
+    )
+    assert uncertain.result == .Err(.Owner { error: .UncertainPublication })
+    assert uncertain.events.contains(.PublicationFenced { token: publication })
+    assert !uncertain.events.contains(.WakePendingRecheck {
+        token: wait.token,
+        transaction: transaction_ref(waiter),
+    })
+    let fenced = bloodpg.session.row_scheduler.Scheduler.observe(uncertain.scheduler.clone())
+    assert fenced.fenced
+    assert fenced.publication_pending_sessions == 1
+    assert fenced.waiting_sessions == 1
+    assert fenced.active_transactions == 2
+    assert fenced.live_keys == 1
+    assert fenced.queued_requests == 1
+    assert_exact_edge(fenced, wait.token, wait.blocker)
+
+    let rejected_resume = bloodpg.session.row_scheduler.Scheduler.resume(
+        uncertain.scheduler.clone(),
+        waiter,
+        wait.token,
+    )
+    assert rejected_resume.result == .Err(.OwnerFenced)
+    assert rejected_resume.scheduler == uncertain.scheduler
+    let rejected_rollback = bloodpg.session.row_scheduler.Scheduler.rollback(
+        uncertain.scheduler.clone(),
+        holder,
+    )
+    assert rejected_rollback.result == .Err(.OwnerFenced)
+    assert rejected_rollback.scheduler == uncertain.scheduler
+}
