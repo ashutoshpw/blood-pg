@@ -2,11 +2,10 @@
 
 ## Scope and provenance
 
-These original Blood tests were prepared in a private `git archive` of the
-repaired scheduler PR #119 head `2899874cd7a751c62f0fb8a39115a2b1e64a3874`.
-The test work is isolated from the assigned worktree and is not a PR. It uses
-only public `Scheduler` transitions and observations; it does not reach into
-private owner, lock, session, or publication fields.
+These original BloodPG tests exercise the scheduler merged in
+`b7035f46ec6121ab7268e3c588b06c6d2b9ff241`. They use only public
+`Scheduler` transitions and observations. All row identities and wait
+tokens come from the scheduler.
 
 This is deterministic in-memory model evidence. The operations line up with
 the fixed order and values of the PostgreSQL 18.6 reference schedules, but
@@ -102,22 +101,26 @@ schedule, where A rolls back.
   scheduler. This is an unresolved model fence, not a recovery result.
 
 The fixed relation has no runtime DDL or catalog mutation API, so catalog
-snapshot consistency cannot be tested at this PR head. Publication tokens are
+changes across snapshots remain untested. Publication tokens are
 in-memory only. Process interruption, clean reopen, and durable file-image
 recovery need separate evidence.
 
 ## Verification
 
-Run from this private archive root with Blood 0.0.26:
+Run from the repository root with Blood 0.0.26 and `PG_BIN` set to the
+directory containing the PostgreSQL 18.6 binaries.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 /home/ashutosh/.blood/blood test src/session/row_schedule_cases.blood --show-output
-BLOOD_NO_VERDICT_CACHE=1 /home/ashutosh/.blood/blood test --release src/session/row_schedule_cases.blood --show-output
+export BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1
+"$BLOOD" test src/session/row_schedule_cases.blood
+"$BLOOD" test --release src/session/row_schedule_cases.blood
+"$BLOOD" test --release
+PG_BIN="${PG_BIN:?set PG_BIN for the live reference}" scripts/check
 ```
 
-Both focused commands passed **13/13** tests. The tests assert typed update,
-commit, failure, terminal, wake, blocker, token, ticket, and fence outcomes,
-then check final row values and terminal cleanup where resolution is definite.
-No live PostgreSQL run, full `scripts/check`, CI, branch edit, commit, or PR
-was performed. Final PR tests must be rerun against the eventual merged main
-head; no SQL compatibility claim follows from these model tests.
+On 2026-12-31, the tests added in `ad9b70f` passed on Linux x86-64 with
+Blood 0.0.26 and Python 3.14.5. Both focused runs passed 13/13 cases.
+The default and release suites each passed 309/309 tests. The default
+suite runs as part of `scripts/check`, which also passed 19 offline
+multi-session checks, three lifecycle controls and five live PostgreSQL
+18.6 reference schedules. Only PostgreSQL ran the live SQL schedules.
