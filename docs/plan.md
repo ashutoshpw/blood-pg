@@ -8,7 +8,7 @@ Integration snapshot on 2026-12-31. Each gate requires a dated commit, commands,
 | M1 independent contracts | complete | five reviewed slices below with negative cases and reproducible tests |
 | M2 vertical read | complete for bounded int4 | private socket, actual libpq and Blood client startup, SELECT literals, typed rows, failures, recovery to next query, simple and extended transcripts |
 | M3 durable single writer | [complete for bounded int4](#bounded-m3-exit-on-2026-12-31) | VFS, heap, DDL, transactional catalogs, insert/read/update/delete, rollback, restart, torn writes and crash during recovery, zero lost acknowledgments |
-| M4 concurrent OLTP | pending | indexes, uniqueness, lock waits, isolation schedules, vacuum, bounded resource soak, pgbench correctness |
+| M4 concurrent OLTP | [planned](#m4-concurrent-oltp) | indexes, uniqueness, lock waits, isolation schedules, vacuum, bounded resource soak, pgbench correctness |
 | M5 workload decision | needs M4 and baseline | InstantDB subset including UUID, JSONB, functions, conflict handling and RETURNING, three-engine measurements and go/change decision |
 | M6 broader parity | per capability | regression and isolation suites, driver/ORM matrix, operational recovery drills, security review, remaining SQL, replication and extension decisions |
 
@@ -615,3 +615,95 @@ The [11 separate guest runs](testing.md#partial-writes-across-guest-restart)
 at `232364f` kept the host kernel and page cache running. Hosted CI runs
 the offline checks. Host restart, controlled power loss and production
 storage durability remain unverified. M4 concurrency work remains pending.
+
+## M4 concurrent OLTP
+
+Starting point on 2026-12-31 is [green main at `19ac44e`](https://github.com/ashutoshpw/blood-pg/actions/runs/52895699712).
+No concurrent BloodPG execution has been demonstrated. Keep the
+[bounded M3 checks](#bounded-m3-exit-on-2026-12-31) green through every step.
+
+### Integration boundaries
+
+* [TransactionEngine](../src/session/transaction.blood) stages a private
+  database copy. Publishing two such copies independently could overwrite
+  an intervening commit. A shared owner must apply validated changes to
+  current committed state, including catalog changes.
+* The [int4 heap](../src/storage/int4_heap.md) allows duplicate keys and
+  compacts on delete. An ordinal belongs to one immutable image. Define
+  stable row and version identities before using row locks across images.
+* The [Linux socket probe](../tests/int4/linux_socket.blood) serves one
+  session. Keep the exclusive database file lock and one ordered publisher
+  inside one process. Route multiple sessions through that owner. Keep
+  runtime transaction IDs distinct from [WAL publication order](../src/storage/int4_delta.md).
+  Validate the receipt before exposing a new commit or replying. Fence
+  all sessions on uncertain storage failure and recover before reopening.
+  Retain the current file formats and capacity errors until a separately
+  reviewed migration covers compatibility and interrupted recovery.
+
+### Independent first wave
+
+Each row has one isolated owner and PR. Use only merged dependencies.
+The parent integrates reviewed checks into `scripts/check`. Keep live
+PostgreSQL evidence separate from offline checks.
+
+| Scope | Acceptance before integration | Evidence |
+|---|---|---|
+| `tests/pg_multisession/` | Two PostgreSQL 18.6 clients and an observer on a private Unix socket. Prove blocker identity, no dirty read, Read Committed predicate recheck after commit and rollback, Repeatable Read snapshot retention and conflicting update failure (`40001`). | Reference only |
+| `src/session/visibility*` | Exercise statement and transaction snapshots, active and completed IDs, own command order, aborted changes, reversed commit order and checked bounds. Reject inconsistent inputs. | Pure Blood visibility tests |
+| `src/storage/int4_index*` | Compare derived equality lookups with heap scans on both columns across duplicates, extremes, update and delete. Bind results to one heap image. | Pure Blood index tests |
+
+For every schedule record the seed or fixed operation order, backend and
+session identities, transaction boundaries, barriers, replies and final rows.
+Verify waits with observable state and deadlines. Elapsed time alone cannot
+establish blocking. Preserve failing traces, reject deliberately altered
+outcomes and clean up clients and temporary clusters on every exit.
+
+### Dependent work and exit criteria
+
+1. **Shared transactions and waits.** After visibility tests, add a bounded
+   shared owner, per-session write sets and stable version identities.
+   Test two overlapping transactions, disjoint updates without lost writes,
+   consistent catalog visibility and atomic rollback. Add bounded lock
+   queues, wakeup with predicate recheck, cancellation, disconnect and
+   deadlock victim cleanup. Exercise queue exhaustion and require no leaked
+   holders or waiters. Keep unsupported isolation levels explicit.
+2. **Concurrent SQL and recovery.** After step 1 and the reference schedules,
+   drive two independent BloodPG connections to the same database with
+   overlapping open transactions. Compare rows, command tags, SQLSTATE,
+   transaction status and allowed outcomes to PostgreSQL. Record actual
+   owner wait events. Include a deadlock (`40P01`), failed blocks and
+   disconnects. Interrupt publication and repair with other sessions active.
+   Reconcile each client's acknowledgments with two clean reopens and
+   verified file images. Require zero lost acknowledged commits, no aborted
+   effects and only whole outcomes for ambiguous replies.
+3. **Indexes and uniqueness.** After step 1 and the index tests, integrate
+   indexed reads and explicit unique definitions. Preserve duplicates on
+   unconstrained heaps. Check scan equivalence and rollback. With step 2's
+   clients, race equal inserts and conflicting updates against commit and
+   abort. Verify waiting, recheck, `23505` where required, and heap/index
+   agreement after recovery.
+4. **Vacuum.** After steps 2 and 3, pin an old snapshot through updates,
+   deletes and cleanup. Retain every version needed by readers or recovery.
+   Release the snapshot, reclaim eligible versions and index entries, then
+   demonstrate safe reuse, stable results and repeated recovery. Keep WAL
+   recycling separate from tuple reclamation.
+5. **Resource soak.** After step 4, predeclare session, memory, descriptor,
+   queue, pin and storage limits, workload length and seeds. Run repeated
+   contention, rollback, disconnect and vacuum cycles. Record high-water
+   marks, progress and end counts. Require bounded growth, released resources,
+   explicit capacity failures and clean restart. Respect the M3 WAL cap.
+6. **pgbench correctness.** Inventory missing SQL, prepared protocol and
+   storage capacity before execution. The current bounded heap and WAL cannot
+   support the [primary workload](benchmarks.md#predeclared-primary-experiment).
+   After those dependencies and steps 2–5 pass, run pgbench 18.6
+   against BloodPG with the declared workload. Reconcile accounts,
+   tellers, branches and history against an independent client ledger and
+   compare fixed semantic replay with PostgreSQL under the
+   [correctness rules](benchmarks.md#correctness-checks). Reject unresolved
+   outcomes, unexpected errors, timeouts and lost acknowledgments. Record
+   unsupported cases as open. A reduced smoke test cannot close this gate.
+
+M4 stays open until reviewed integrated runs cover all six steps. Record
+exact commits, commands, environment, counts, failures and exclusions by
+evidence type. Performance comparisons and operational durability require
+separate evidence.
