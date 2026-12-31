@@ -658,6 +658,21 @@ Verify waits with observable state and deadlines. Elapsed time alone cannot
 establish blocking. Preserve failing traces, reject deliberately altered
 outcomes and clean up clients and temporary clusters on every exit.
 
+### First wave evidence on 2026-12-31
+
+The [PostgreSQL reference](../tests/pg_multisession/README.md) passed five
+schedules with two clients and an observer on PostgreSQL 18.6. The
+[standard checks](testing.md#m4-multi-session-reference) run offline controls
+by default. Live schedules require `PG_BIN`.
+
+The [equality index](../src/storage/int4_index.md),
+[visibility](../src/session/visibility.md) and
+[row-lock queue](../src/session/row_locks.md) have pure Blood tests.
+Step 1 remains open until the shared owner connects stable row identities,
+snapshots, catalog state and lock transitions. Step 2 still requires
+independent BloodPG connections and recovery evidence. Integrated uniqueness,
+vacuum, resource soak and pgbench correctness remain open.
+
 ### Dependent work and exit criteria
 
 1. **Shared transactions and waits.** After visibility tests, add a bounded

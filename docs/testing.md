@@ -23,6 +23,21 @@ scripts/check
 
 Local M0 smoke used make -j6, initdb -E UTF8 --locale=C -A trust in a private temporary directory, listen_addresses empty, a private socket directory and UTC. A psql -X query returned 180006, fsync on, synchronous_commit on and integer 1. Server stopped cleanly. This proves only oracle availability. Never use ambient PG service settings or an existing cluster. Trust is test-only inside the private directory. No insecure network listener. CI runs the offline path, including private Unix socket tests. Live PostgreSQL checks require the separate reference build.
 
+## M4 multi-session reference
+
+`scripts/check` always runs the [offline controls](../tests/pg_multisession/README.md)
+for protocol responses, blocker identity and deadlines. Hosted CI uses this
+path. With the PostgreSQL 18.6 `PG_BIN` above, the script also tests delayed
+startup, lost readiness confirmation and shutdown before success reporting.
+It then runs the five reference schedules and prints the private evidence
+directory. Each live invocation retains its own stopped cluster and trace.
+
+Inspect `trace.jsonl` for the two exact blocker observations, `UPDATE 0` after
+holder commit, `UPDATE 1` after rollback and Repeatable Read error `40001`.
+Check that cleanup completed without errors and `data/postmaster.pid` is absent.
+These results describe PostgreSQL. Replaying the schedules on BloodPG requires
+a shared owner serving independent sessions.
+
 ## Differential gates
 
 Use identical fresh fixtures, role, search_path, UTC, DateStyle, encoding, collation and deterministic seeds. Verify server_version_num before capture. Store raw frames and normalized transcripts separately. Compare message order, descriptor fields, bytes, NULLs, row multiplicity, tags, notices, severity, SQLSTATE, message, detail, hint, position, constraint identity, transaction status and next command. Sort only explicitly unordered results. Remap volatile IDs consistently, retaining originals. Require a reviewed reason for every exclusion. Run PG src/test/regress and src/test/isolation subsets against both endpoints, list all skipped cases and expand to full suites. Never regenerate expected output from BloodPG.
