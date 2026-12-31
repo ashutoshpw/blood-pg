@@ -1,0 +1,410 @@
+namespace bloodpg.session.row_locks
+
+struct Enqueued {
+    book: bloodpg.session.row_locks.Book,
+    token: bloodpg.session.row_locks.WaitToken,
+    blocker: bloodpg.session.row_locks.TxnRef,
+}
+
+fn limits(active: u64, keys: u64, waits: u64) -> bloodpg.session.row_locks.Limits {
+    bloodpg.session.row_locks.Limits {
+        active_transactions: active,
+        live_keys: keys,
+        queued_requests: waits,
+    }
+}
+
+fn new_book(id: u64, configured: bloodpg.session.row_locks.Limits) -> bloodpg.session.row_locks.Book {
+    let .Ok(book) = bloodpg.session.row_locks.Book.new(
+        bloodpg.session.visibility.BookId { value: id },
+        configured,
+    ) else { assert false }
+    book
+}
+
+fn txn(book_id: u64, xid: u64) -> bloodpg.session.row_locks.TxnRef {
+    let .Ok(value) = bloodpg.session.row_locks.TxnRef.new(
+        bloodpg.session.visibility.BookId { value: book_id },
+        bloodpg.session.visibility.RuntimeXid { value: xid },
+    ) else { assert false }
+    value
+}
+
+fn row_key(book_id: u64, oid: u32, row_id: u64) -> bloodpg.session.row_locks.RowKey {
+    let book = bloodpg.session.visibility.BookId { value: book_id }
+    let .Ok(relation) = bloodpg.session.row_locks.RelationId.new(book, oid) else { assert false }
+    let .Ok(row) = bloodpg.session.row_locks.StableRowId.new(book, row_id) else { assert false }
+    let .Ok(key) = bloodpg.session.row_locks.RowKey.new(relation, row) else { assert false }
+    key
+}
+
+fn register(book: bloodpg.session.row_locks.Book, transaction: bloodpg.session.row_locks.TxnRef) -> bloodpg.session.row_locks.Book {
+    match bloodpg.session.row_locks.register_transaction(book, transaction) {
+        .Ok(updated) => updated,
+        .Err(_) => { assert false; book },
+    }
+}
+
+fn acquire(book: bloodpg.session.row_locks.Book, transaction: bloodpg.session.row_locks.TxnRef, key: bloodpg.session.row_locks.RowKey) -> bloodpg.session.row_locks.AcquireResult {
+    match bloodpg.session.row_locks.acquire_exclusive(book, transaction, key) {
+        .Ok(result) => result,
+        .Err(_) => { assert false; bloodpg.session.row_locks.AcquireResult { book, kind: .Acquired { already_held: false } } },
+    }
+}
+
+fn grant(book: bloodpg.session.row_locks.Book, transaction: bloodpg.session.row_locks.TxnRef, key: bloodpg.session.row_locks.RowKey) -> bloodpg.session.row_locks.Book {
+    let result = acquire(book, transaction, key)
+    assert result.kind == .Acquired { already_held: false }
+    result.book
+}
+
+fn enqueue(book: bloodpg.session.row_locks.Book, transaction: bloodpg.session.row_locks.TxnRef, key: bloodpg.session.row_locks.RowKey) -> Enqueued {
+    let result = acquire(book, transaction, key)
+    match result.kind {
+        .Waiting { token, blocker, .. } => Enqueued { book: result.book, token, blocker },
+        _ => { assert false; Enqueued { book: result.book, token: bloodpg.session.row_locks.WaitToken { transaction, key, ticket: 1 }, blocker: transaction } },
+    }
+}
+
+fn terminal(book: bloodpg.session.row_locks.Book, transaction: bloodpg.session.row_locks.TxnRef) -> bloodpg.session.row_locks.CleanupResult {
+    match bloodpg.session.row_locks.finish_transaction(book, transaction) {
+        .Ok(result) => result,
+        .Err(_) => { assert false; bloodpg.session.row_locks.CleanupResult { book, wakes: [] } },
+    }
+}
+
+test "identity constructors reject zero, mixed book scope, and foreign transaction tokens" {
+    assert bloodpg.session.row_locks.TxnRef.new(
+        bloodpg.session.visibility.BookId { value: 0 },
+        bloodpg.session.visibility.RuntimeXid { value: 1 },
+    ) == .Err(.InvalidBookId { value: 0 })
+    assert bloodpg.session.row_locks.TxnRef.new(
+        bloodpg.session.visibility.BookId { value: 9 },
+        bloodpg.session.visibility.RuntimeXid { value: 0 },
+    ) == .Err(.InvalidRuntimeXid { value: 0 })
+    assert bloodpg.session.row_locks.TxnRef.new(
+        bloodpg.session.visibility.BookId { value: 9 },
+        bloodpg.session.visibility.RuntimeXid { value: std.u64.MAX },
+    ) == .Err(.RuntimeXidExhausted)
+    assert bloodpg.session.row_locks.RelationId.new(
+        bloodpg.session.visibility.BookId { value: 9 }, 0u32,
+    ) == .Err(.InvalidRelationOid { value: 0 })
+    assert bloodpg.session.row_locks.StableRowId.new(
+        bloodpg.session.visibility.BookId { value: 9 }, 0u64,
+    ) == .Err(.InvalidStableRowId { value: 0 })
+
+    let .Ok(relation) = bloodpg.session.row_locks.RelationId.new(
+        bloodpg.session.visibility.BookId { value: 9 }, 16_384u32,
+    ) else { assert false }
+    let .Ok(row) = bloodpg.session.row_locks.StableRowId.new(
+        bloodpg.session.visibility.BookId { value: 10 }, 1u64,
+    ) else { assert false }
+    assert bloodpg.session.row_locks.RowKey.new(relation, row) ==
+        .Err(.ForeignBook { expected: 9, found: 10 })
+
+    let book = new_book(9, limits(2, 2, 1))
+    let foreign = txn(10, 1)
+    assert bloodpg.session.row_locks.runtime_xid(foreign).value == 1
+    assert bloodpg.session.row_locks.transaction_book_id(foreign).value == 10
+    assert bloodpg.session.row_locks.register_transaction(book, foreign) ==
+        .Err(.ForeignBook { expected: 9, found: 10 })
+}
+
+test "book bounds and xid registration are checked and failure atomic" {
+    assert bloodpg.session.row_locks.Book.new(
+        bloodpg.session.visibility.BookId { value: 9 }, limits(0, 1, 1),
+    ) == .Err(.InvalidLimits)
+    assert bloodpg.session.row_locks.Book.new(
+        bloodpg.session.visibility.BookId { value: 9 },
+        limits(bloodpg.session.row_locks.MAX_ACTIVE_TRANSACTIONS + 1, 1, 1),
+    ) == .Err(.InvalidLimits)
+
+    let book = new_book(9, limits(2, 2, 1))
+    let first = txn(9, 2)
+    let book = register(book, first)
+    let before = book.clone()
+    assert bloodpg.session.row_locks.register_transaction(book.clone(), first) ==
+        .Err(.XidNotIncreasing { previous: 2, found: 2 })
+    assert book == before
+
+    let second = txn(9, 4)
+    let book = register(book, second)
+    let third = txn(9, 5)
+    let before_full = book.clone()
+    assert bloodpg.session.row_locks.register_transaction(book.clone(), third) ==
+        .Err(.ActiveTransactionsFull { capacity: 2 })
+    assert book == before_full
+    let finished = terminal(book, first)
+    assert bloodpg.session.row_locks.active_count(finished.book) == 1
+    assert bloodpg.session.row_locks.register_transaction(finished.book.clone(), first) ==
+        .Err(.XidNotIncreasing { previous: 4, found: 2 })
+}
+
+test "exclusive locks are reentrant for their owner and distinct stable row ids do not alias" {
+    let book = new_book(11, limits(3, 3, 2))
+    let first = txn(11, 1)
+    let second = txn(11, 2)
+    let book = register(register(book, first), second)
+    let one = row_key(11, 16_384, 44)
+    let two = row_key(11, 16_384, 45)
+    let book = grant(book, first, one)
+
+    let repeated = acquire(book.clone(), first, one)
+    assert repeated.kind == .Acquired { already_held: true }
+    let book = grant(repeated.book, second, two)
+    let queued = enqueue(book, second, one)
+    assert queued.blocker == first
+    assert bloodpg.session.row_locks.live_key_count(queued.book) == 2
+    assert bloodpg.session.row_locks.queued_request_count(queued.book) == 1
+}
+
+test "waits are FIFO, blockers follow handoff, and every wake requires recheck" {
+    let book = new_book(12, limits(4, 2, 3))
+    let first = txn(12, 1)
+    let second = txn(12, 2)
+    let third = txn(12, 3)
+    let fourth = txn(12, 4)
+    let book = register(register(register(register(book, first), second), third), fourth)
+    let key = row_key(12, 16_384, 9)
+    let book = grant(book, first, key)
+    let queued_second = enqueue(book, second, key)
+    assert queued_second.blocker == first
+    assert bloodpg.session.row_locks.acquire_exclusive(
+        queued_second.book.clone(), second, key,
+    ) == .Err(.TransactionAlreadyWaiting { xid: 2 })
+    let queued_third = enqueue(queued_second.book, third, key)
+    assert queued_third.blocker == second
+    let queued_fourth = enqueue(queued_third.book, fourth, key)
+    assert queued_fourth.blocker == third
+    assert bloodpg.session.row_locks.wait_edges(queued_fourth.book).len() == 3
+
+    let ended_first = terminal(queued_fourth.book, first)
+    assert ended_first.wakes.len() == 1
+    assert ended_first.wakes[0] == queued_second.token
+    assert bloodpg.session.row_locks.queued_request_count(ended_first.book) == 2
+    let remaining = bloodpg.session.row_locks.wait_edges(ended_first.book)
+    assert remaining.len() == 2
+    assert remaining[0].waiter == third
+    assert remaining[0].blocker == second
+    assert remaining[1].waiter == fourth
+    assert remaining[1].blocker == third
+
+    assert match bloodpg.session.row_locks.acquire_exclusive(ended_first.book.clone(), second, key) {
+        .Err(.TransactionNeedsPredicateRecheck { xid: 2 }) => true,
+        _ => false,
+    }
+    let accepted = match bloodpg.session.row_locks.finish_wake_recheck(
+        ended_first.book, queued_second.token, true,
+    ) {
+        .Ok(result) => result,
+        .Err(_) => { assert false; bloodpg.session.row_locks.RecheckResult { book: ended_first.book, kind: .Accepted } },
+    }
+    assert accepted.kind == .Accepted
+    assert bloodpg.session.row_locks.wait_key(queued_second.token) == key
+    assert bloodpg.session.row_locks.wait_transaction(queued_second.token) == second
+    assert bloodpg.session.row_locks.wait_ticket(queued_second.token) == 1
+    assert bloodpg.session.row_locks.finish_wake_recheck(
+        accepted.book.clone(), queued_second.token, true,
+    ) == .Err(.InvalidWaitToken { ticket: 1 })
+    let after_accept = bloodpg.session.row_locks.wait_edges(accepted.book)
+    assert after_accept.len() == 2
+    assert after_accept[0].blocker == second
+    assert after_accept[1].blocker == third
+
+    let ended_second = terminal(accepted.book, second)
+    assert ended_second.wakes.len() == 1
+    assert ended_second.wakes[0] == queued_third.token
+    let after_second = bloodpg.session.row_locks.wait_edges(ended_second.book)
+    assert after_second.len() == 1
+    assert after_second[0].waiter == fourth
+    assert after_second[0].blocker == third
+    let rejected = match bloodpg.session.row_locks.finish_wake_recheck(
+        ended_second.book, queued_third.token, false,
+    ) {
+        .Ok(result) => result,
+        .Err(_) => { assert false; bloodpg.session.row_locks.RecheckResult { book: ended_second.book, kind: .Rejected { wake: .None } } },
+    }
+    assert rejected.kind == .Rejected { wake: .Some(queued_fourth.token) }
+    assert bloodpg.session.row_locks.wait_edges(rejected.book).is_empty()
+    let ended_fourth = terminal(rejected.book, fourth)
+    assert ended_fourth.wakes.is_empty()
+    assert bloodpg.session.row_locks.queued_request_count(ended_fourth.book) == 0
+    assert bloodpg.session.row_locks.live_key_count(ended_fourth.book) == 0
+}
+
+test "queued cancellation preserves the holder and invalidates the cancelled token" {
+    let book = new_book(13, limits(4, 2, 3))
+    let first = txn(13, 1)
+    let second = txn(13, 2)
+    let third = txn(13, 3)
+    let book = register(register(register(book, first), second), third)
+    let key = row_key(13, 16_384, 10)
+    let book = grant(book, first, key)
+    let waiting_second = enqueue(book, second, key)
+    let waiting_third = enqueue(waiting_second.book, third, key)
+    assert waiting_third.blocker == second
+
+    let cancelled = match bloodpg.session.row_locks.cancel_wait(waiting_third.book, waiting_second.token) {
+        .Ok(result) => result,
+        .Err(_) => { assert false; bloodpg.session.row_locks.CleanupResult { book: waiting_third.book, wakes: [] } },
+    }
+    assert cancelled.wakes.is_empty()
+    assert bloodpg.session.row_locks.queued_request_count(cancelled.book) == 1
+    let edges = bloodpg.session.row_locks.wait_edges(cancelled.book)
+    assert edges.len() == 1
+    assert edges[0].waiter == third
+    assert edges[0].blocker == first
+    assert bloodpg.session.row_locks.cancel_wait(cancelled.book.clone(), waiting_second.token) ==
+        .Err(.InvalidWaitToken { ticket: 1 })
+}
+
+test "pending cancellation hands off again and stale wake tokens cannot be reused" {
+    let book = new_book(14, limits(4, 1, 3))
+    let first = txn(14, 1)
+    let second = txn(14, 2)
+    let third = txn(14, 3)
+    let book = register(register(register(book, first), second), third)
+    let key = row_key(14, 16_384, 11)
+    let book = grant(book, first, key)
+    let waiting_second = enqueue(book, second, key)
+    let waiting_third = enqueue(waiting_second.book, third, key)
+    let ended_first = terminal(waiting_third.book, first)
+    assert ended_first.wakes[0] == waiting_second.token
+
+    let cancelled = match bloodpg.session.row_locks.cancel_wait(ended_first.book, waiting_second.token) {
+        .Ok(result) => result,
+        .Err(_) => { assert false; bloodpg.session.row_locks.CleanupResult { book: ended_first.book, wakes: [] } },
+    }
+    assert cancelled.wakes.len() == 1
+    assert cancelled.wakes[0] == waiting_third.token
+    assert bloodpg.session.row_locks.finish_wake_recheck(
+        cancelled.book.clone(), waiting_second.token, true,
+    ) == .Err(.InvalidWaitToken { ticket: 1 })
+
+    let ended_third = terminal(cancelled.book, third)
+    assert ended_third.wakes.is_empty()
+    assert bloodpg.session.row_locks.live_key_count(ended_third.book) == 0
+}
+
+test "wake tokens from another book are rejected" {
+    let book = new_book(141, limits(2, 1, 1))
+    let first = txn(141, 1)
+    let second = txn(141, 2)
+    let book = register(register(book, first), second)
+    let key = row_key(141, 16_384, 111)
+    let book = grant(book, first, key)
+    let queued = enqueue(book, second, key)
+
+    let foreign_book = new_book(142, limits(1, 1, 1))
+    let foreign_txn = txn(142, 1)
+    let foreign_book = register(foreign_book, foreign_txn)
+    assert bloodpg.session.row_locks.finish_wake_recheck(
+        foreign_book, queued.token, true,
+    ) == .Err(.ForeignBook { expected: 142, found: 141 })
+}
+
+test "finishing a queued transaction releases its other locks and leaves no stale wait" {
+    let book = new_book(15, limits(4, 4, 3))
+    let holder = txn(15, 1)
+    let waiter = txn(15, 2)
+    let next = txn(15, 3)
+    let book = register(register(register(book, holder), waiter), next)
+    let first_key = row_key(15, 16_384, 1)
+    let held_key = row_key(15, 16_384, 2)
+    let book = grant(grant(book, holder, first_key), waiter, held_key)
+    let waiting = enqueue(book, waiter, first_key)
+    let next_waiting = enqueue(waiting.book, next, held_key)
+
+    let finished = terminal(next_waiting.book, waiter)
+    assert finished.wakes.len() == 1
+    assert finished.wakes[0] == next_waiting.token
+    assert bloodpg.session.row_locks.queued_request_count(finished.book) == 0
+    assert bloodpg.session.row_locks.live_key_count(finished.book) == 2
+    assert bloodpg.session.row_locks.wait_edges(finished.book).is_empty()
+    assert bloodpg.session.row_locks.finish_wake_recheck(
+        finished.book.clone(), waiting.token, true,
+    ) == .Err(.TransactionNotActive { xid: 2 })
+}
+
+test "deadlock victim is greatest xid in a cycle and cleanup excludes a larger feeder" {
+    let book = new_book(16, limits(5, 4, 4))
+    let first = txn(16, 1)
+    let second = txn(16, 2)
+    let feeder = txn(16, 4)
+    let observer = txn(16, 5)
+    let book = register(register(register(register(book, first), second), feeder), observer)
+    let key_a = row_key(16, 16_384, 20)
+    let key_b = row_key(16, 16_384, 21)
+    let key_c = row_key(16, 16_384, 22)
+    let key_d = row_key(16, 16_384, 23)
+    let book = grant(grant(grant(grant(book, first, key_a), second, key_b), second, key_c), first, key_d)
+    let waiting_first = enqueue(book, first, key_b)
+    let waiting_second = enqueue(waiting_first.book, second, key_a)
+    let waiting_observer = enqueue(waiting_second.book, observer, key_c)
+    let cycle = enqueue(waiting_observer.book, feeder, key_d)
+
+    assert bloodpg.session.row_locks.deadlock_victim(cycle.book) == .Some(second)
+    let edges = bloodpg.session.row_locks.wait_edges(cycle.book)
+    assert edges.len() == 4
+    assert edges[0].waiter == second
+    assert edges[0].blocker == first
+    assert edges[1].waiter == first
+    assert edges[1].blocker == second
+    assert edges[2].waiter == observer
+    assert edges[2].blocker == second
+    assert edges[3].waiter == feeder
+    assert edges[3].blocker == first
+
+    let cleaned = terminal(cycle.book, second)
+    assert cleaned.wakes.len() == 2
+    assert cleaned.wakes[0] == waiting_first.token
+    assert cleaned.wakes[1] == waiting_observer.token
+    assert bloodpg.session.row_locks.active_count(cleaned.book) == 3
+    assert bloodpg.session.row_locks.queued_request_count(cleaned.book) == 1
+    let after = bloodpg.session.row_locks.wait_edges(cleaned.book)
+    assert after.len() == 1
+    assert after[0].waiter == feeder
+    assert after[0].blocker == first
+    assert bloodpg.session.row_locks.deadlock_victim(cleaned.book).is_none()
+}
+
+test "capacity failures leave the original lock book unchanged" {
+    let book = new_book(17, limits(3, 1, 1))
+    let first = txn(17, 1)
+    let second = txn(17, 2)
+    let third = txn(17, 3)
+    let fourth = txn(17, 4)
+    let book = register(register(register(book, first), second), third)
+    let key = row_key(17, 16_384, 30)
+    let other_key = row_key(17, 16_384, 31)
+    let book = grant(book, first, key)
+    let before_key_full = book.clone()
+    assert bloodpg.session.row_locks.acquire_exclusive(book.clone(), first, other_key) ==
+        .Err(.LockTableFull { capacity: 1 })
+    assert book == before_key_full
+
+    let waiting = enqueue(book, second, key)
+    let before_wait_full = waiting.book.clone()
+    assert bloodpg.session.row_locks.acquire_exclusive(waiting.book.clone(), third, key) ==
+        .Err(.WaitQueueFull { capacity: 1 })
+    assert waiting.book == before_wait_full
+    assert bloodpg.session.row_locks.register_transaction(waiting.book.clone(), fourth) ==
+        .Err(.ActiveTransactionsFull { capacity: 3 })
+    assert waiting.book == before_wait_full
+}
+
+test "wait ticket exhaustion rejects atomically without wrapping" {
+    let book = new_book(18, limits(2, 1, 1))
+    let holder = txn(18, 1)
+    let waiter = txn(18, 2)
+    let book = register(register(book, holder), waiter)
+    let key = row_key(18, 16_384, 40)
+    let held = grant(book, holder, key)
+    let near_exhaustion = held.clone()
+    near_exhaustion.next_ticket = std.u64.MAX
+    let before = near_exhaustion.clone()
+    assert bloodpg.session.row_locks.acquire_exclusive(
+        near_exhaustion.clone(), waiter, key,
+    ) == .Err(.WaitTicketExhausted)
+    assert near_exhaustion == before
+}
