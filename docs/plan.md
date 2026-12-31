@@ -8,7 +8,7 @@ Integration snapshot on 2026-12-31. Each gate requires a dated commit, commands,
 | M1 independent contracts | complete | five reviewed slices below with negative cases and reproducible tests |
 | M2 vertical read | complete for bounded int4 | private socket, actual libpq and Blood client startup, SELECT literals, typed rows, failures, recovery to next query, simple and extended transcripts |
 | M3 durable single writer | [complete for bounded int4](#bounded-m3-exit-on-2026-12-31) | VFS, heap, DDL, transactional catalogs, insert/read/update/delete, rollback, restart, torn writes and crash during recovery, zero lost acknowledgments |
-| M4 concurrent OLTP | [planned](#m4-concurrent-oltp) | indexes, uniqueness, lock waits, isolation schedules, vacuum, bounded resource soak, pgbench correctness |
+| M4 concurrent OLTP | [in progress](#m4-concurrent-oltp) | indexes, uniqueness, lock waits, isolation schedules, vacuum, bounded resource soak, pgbench correctness |
 | M5 workload decision | needs M4 and baseline | InstantDB subset including UUID, JSONB, functions, conflict handling and RETURNING, three-engine measurements and go/change decision |
 | M6 broader parity | per capability | regression and isolation suites, driver/ORM matrix, operational recovery drills, security review, remaining SQL, replication and extension decisions |
 
@@ -679,10 +679,46 @@ The private `summary.json` and `trace.jsonl` in
 The [equality index](../src/storage/int4_index.md),
 [visibility](../src/session/visibility.md) and
 [row-lock queue](../src/session/row_locks.md) have pure Blood tests.
-Step 1 remains open until the shared owner connects stable row identities,
-snapshots, catalog state and lock transitions. Step 2 still requires
-independent BloodPG connections and recovery evidence. Integrated uniqueness,
-vacuum, resource soak and pgbench correctness remain open.
+
+### Fixed-relation scheduler and SQL syntax on 2026-12-31
+
+The [shared owner](../src/session/shared_owner.md) tracks stable row and
+version identities, snapshots and private writes. The [scheduler](../src/session/row_scheduler.md)
+uses one catalog-validated descriptor and one lock queue per contended row.
+The [13 acceptance cases](../src/session/row_schedule_cases.md) exercise
+overlapping transactions, disjoint commits in both orders, atomic rollback,
+predicate rechecks after release, cancellation, disconnect, deadlock victim
+cleanup, queue exhaustion and an uncertain publication fence.
+
+This covers the fixed-relation model in step 1. The descriptor cannot change
+during a transaction. Visibility of concurrent catalog changes remains open.
+The [SQL parser](../src/sql/README.md#concurrent-statement-api) recognizes
+the schedule statements. It does not dispatch them to the shared owner.
+
+On Linux x86-64 with Blood 0.0.26 and Python 3.14.5, run from the root with
+`PG_BIN` pointing to PostgreSQL 18.6 binaries:
+
+```sh
+export BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1
+"$BLOOD" test --release
+PG_BIN="${PG_BIN:?set PG_BIN for the live reference}" scripts/check
+```
+
+| Merged revision | Default and release tests per build | Local suite log | Private PostgreSQL evidence directory |
+|---|---:|---|---|
+| [`bfbdf61`](https://github.com/ashutoshpw/blood-pg/commit/bfbdf617dda6d4f01e4578d76764d71415939964) | 309/309 | `/tmp/tmp.Uty8Fw3TZO/suite.log` | `/tmp/bloodpg-multisession-gwo9of7d/` |
+| [`9809189`](https://github.com/ashutoshpw/blood-pg/commit/98091895155c810b877c9121e820d3a52dbdb2c9) | 314/314 | `/tmp/tmp.gHLXiosKVZ/suite.log` | `/tmp/bloodpg-multisession-1qxnh6ho/` |
+
+Both runs passed 19 offline controls, three lifecycle checks and five
+PostgreSQL reference schedules with no failures. The local logs and
+`summary.json` and `trace.jsonl` files are temporary. The live schedules
+ran only on PostgreSQL. The M3 checks still use a single writer.
+
+Next, connect two independent BloodPG clients to one owner. Correlate each
+blocked request with its session, transaction, row key and wait ticket
+before releasing the holder. Match the wake and recheck to that same
+request. Record live SQL results separately from receipt validation,
+interruption and reopen evidence. Steps 3 through 6 remain open.
 
 ### Dependent work and exit criteria
 
