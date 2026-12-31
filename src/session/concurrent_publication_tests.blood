@@ -1,0 +1,607 @@
+namespace bloodpg.session.concurrent_publication_tests
+
+const TEST_RELATION_OID: u32 = 16_484
+const TEST_BOOK_ID: u64 = 811
+
+fn row(first: i32, second: i32) -> storage.int4_heap.Row {
+    storage.int4_heap.Row { first, second }
+}
+
+fn relation() -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: "items",
+        first_column: "id",
+        second_column: "value",
+        relation_oid: TEST_RELATION_OID,
+        heap_page_id: 1,
+    }
+}
+
+fn limits() -> bloodpg.session.row_locks.Limits {
+    bloodpg.session.row_locks.Limits {
+        active_transactions: 8,
+        live_keys: 8,
+        queued_requests: 8,
+    }
+}
+
+fn catalog(descriptor: storage.int4_catalog.Relation) -> storage.int4_catalog.Catalog {
+    match storage.int4_catalog.create(storage.int4_catalog.empty(), descriptor) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; storage.int4_catalog.empty() },
+    }
+}
+
+fn new_simulator() -> storage.wal_publish.Simulator {
+    match storage.wal_publish.Simulator.new() {
+        .Ok(value) => value,
+        .Err(_) => { assert false; new_simulator() },
+    }
+}
+
+fn empty_heap(relation_oid: u32) -> storage.int4_heap.Heap {
+    match storage.int4_heap.new(relation_oid) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; empty_heap(relation_oid) },
+    }
+}
+
+fn append_bytes(first: [u8], second: [u8]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(first.len() + second.len())
+    bytes.push_bytes(first)
+    bytes.push_bytes(second)
+    bytes.into_vec()
+}
+
+fn heap_from_rows(
+    relation_oid: u32,
+    rows: [storage.int4_heap.Row],
+) -> storage.int4_heap.Heap {
+    let heap = empty_heap(relation_oid)
+    for item in rows {
+        heap = match storage.int4_heap.insert(heap, item) {
+            .Ok(value) => value,
+            .Err(_) => { assert false; heap },
+        }
+    }
+    heap
+}
+
+fn fixture(
+    book_id: u64,
+    descriptor: storage.int4_catalog.Relation,
+    rows: [storage.int4_heap.Row],
+) -> (
+    bloodpg.session.row_scheduler.Scheduler,
+    Vec<bloodpg.session.shared_owner.RowId>,
+    storage.wal_publish.Simulator,
+) {
+    let created = bloodpg.session.row_scheduler.Scheduler.new(
+        bloodpg.session.visibility.BookId { value: book_id },
+        descriptor.clone(),
+        128,
+        limits(),
+    )
+    let scheduler = match created {
+        .Ok(value) => value,
+        .Err(_) => { assert false; fixture(book_id + 1, descriptor, rows).0 },
+    }
+    let seeded = bloodpg.session.row_scheduler.Scheduler.seed(scheduler, rows)
+    let scheduler = seeded.scheduler
+    let ids = match seeded.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.RowId>() },
+    }
+
+    let simulator = new_simulator()
+    let initial = match simulator.stable_snapshot() {
+        .Ok(value) => value,
+        .Err(_) => { assert false; storage.wal_publish.Snapshot { wal: [], control: [] } },
+    }
+    let delta = match storage.int4_delta.build(
+        initial.control,
+        initial.wal,
+        catalog(descriptor),
+        [heap_from_rows(TEST_RELATION_OID, rows)],
+    ) {
+        .Ok(.Changed { transaction_bytes, .. }) => transaction_bytes,
+        _ => { assert false; Vec.new<u8>() },
+    }
+    assert match storage.wal_publish.Simulator.publish(
+        mut simulator,
+        delta,
+        storage.wal_publish.FaultHooks.clean(),
+    ) {
+        .Ok(.CommitEligible { .. }) => true,
+        _ => false,
+    }
+    (scheduler, ids, simulator)
+}
+
+fn begin(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+) -> (
+    bloodpg.session.row_scheduler.Scheduler,
+    bloodpg.session.shared_owner.SessionHandle,
+) {
+    let started = bloodpg.session.row_scheduler.Scheduler.begin(move scheduler, .ReadCommitted)
+    let session = match started.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; begin(started.scheduler.clone()).1 },
+    }
+    (started.scheduler, session)
+}
+
+fn stage_second(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+    row_id: bloodpg.session.shared_owner.RowId,
+    before: storage.int4_heap.Row,
+    after_second: i32,
+) -> bloodpg.session.row_scheduler.Scheduler {
+    let updated = bloodpg.session.row_scheduler.Scheduler.update_where(
+        move scheduler,
+        session,
+        row_id,
+        bloodpg.session.row_scheduler.Predicate {
+            first_equals: .Some(before.first),
+            second_equals: .Some(before.second),
+        },
+        bloodpg.session.row_scheduler.Assignment { column: .Second, value: after_second },
+    )
+    assert updated.result is .Ok(.Staged { stage: .Staged, .. })
+    updated.scheduler
+}
+
+fn commit_pending(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+) -> (
+    bloodpg.session.row_scheduler.Scheduler,
+    bloodpg.session.shared_owner.PublicationToken,
+) {
+    let committed = bloodpg.session.row_scheduler.Scheduler.commit(move scheduler, session)
+    let token = match committed.result {
+        .Ok(.PublicationPending { token }) => token,
+        _ => { assert false; commit_pending(committed.scheduler.clone(), session).1 },
+    }
+    (committed.scheduler, token)
+}
+
+fn stable_snapshot(simulator: storage.wal_publish.Simulator) -> storage.wal_publish.Snapshot {
+    match simulator.stable_snapshot() {
+        .Ok(value) => value,
+        .Err(_) => { assert false; storage.wal_publish.Snapshot { wal: [], control: [] } },
+    }
+}
+
+fn certified_end(snapshot: storage.wal_publish.Snapshot) -> u64 {
+    match storage.wal_control.validate(snapshot.control, snapshot.wal) {
+        .Ok(value) => value.certified_end,
+        .Err(_) => { assert false; 0 },
+    }
+}
+
+fn prepare(
+    scheduler: bloodpg.session.row_scheduler.Scheduler,
+    token: bloodpg.session.shared_owner.PublicationToken,
+    simulator: storage.wal_publish.Simulator,
+) -> bloodpg.session.concurrent_publication.Prepared {
+    let snapshot = stable_snapshot(simulator)
+    let boundary = certified_end(snapshot.clone())
+    let result = bloodpg.session.concurrent_publication.prepare(
+        scheduler.clone(),
+        token,
+        boundary,
+        snapshot.control,
+        snapshot.wal,
+    )
+    assert result.scheduler == scheduler
+    match result.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; prepare(scheduler, token, simulator) },
+    }
+}
+
+fn simulated_evidence(
+    mut simulator: storage.wal_publish.Simulator,
+    prepared: bloodpg.session.concurrent_publication.Prepared,
+) -> bloodpg.session.concurrent_publication.PublicationEvidence {
+    let bytes = bloodpg.session.concurrent_publication.Prepared.transaction_bytes(prepared)
+    match storage.wal_publish.Simulator.publish(
+        mut simulator,
+        bytes.clone(),
+        storage.wal_publish.FaultHooks.clean(),
+    ) {
+        .Ok(.CommitEligible { transaction_id, terminal_lsn, wal_end }) =>
+            .Completed {
+                submitted_bytes: bytes,
+                outcome: .Committed {
+                    receipt: storage.linux_publish.Receipt { transaction_id, terminal_lsn, wal_end },
+                },
+            },
+        .Ok(.Aborted { transaction_id, terminal_lsn, wal_end }) =>
+            .Completed {
+                submitted_bytes: bytes,
+                outcome: .Aborted {
+                    receipt: storage.linux_publish.Receipt { transaction_id, terminal_lsn, wal_end },
+                },
+            },
+        .Ok(.Uncertain { .. }) | .Err(_) => .Uncertain,
+    }
+}
+
+fn exact_evidence(
+    submitted_bytes: Vec<u8>,
+    transaction_id: u64,
+    terminal_lsn: u64,
+    wal_end: u64,
+) -> bloodpg.session.concurrent_publication.PublicationEvidence {
+    .Completed {
+        submitted_bytes: submitted_bytes.clone(),
+        outcome: .Committed {
+            receipt: storage.linux_publish.Receipt { transaction_id, terminal_lsn, wal_end },
+        },
+    }
+}
+
+fn require_wait_token(
+    result: Result<bloodpg.session.row_scheduler.UpdateResult, bloodpg.session.row_scheduler.Error>,
+    scheduler: bloodpg.session.row_scheduler.Scheduler,
+    waiter: bloodpg.session.shared_owner.SessionHandle,
+    row_id: bloodpg.session.shared_owner.RowId,
+) -> bloodpg.session.row_locks.WaitToken {
+    match result {
+        .Ok(.Waiting { token, .. }) => token,
+        _ => {
+            assert false
+            let retry = bloodpg.session.row_scheduler.Scheduler.update_where(
+                scheduler.clone(),
+                waiter,
+                row_id,
+                bloodpg.session.row_scheduler.Predicate {
+                    first_equals: .Some(1),
+                    second_equals: .Some(10),
+                },
+                bloodpg.session.row_scheduler.Assignment { column: .Second, value: 12 },
+            )
+            require_wait_token(retry.result, retry.scheduler, waiter, row_id)
+        },
+    }
+}
+
+test "prepare checks the RowId-ordered baseline and commits the exact changed delta" {
+    let descriptor = relation()
+    let (scheduler, ids, original_simulator) = fixture(
+        TEST_BOOK_ID,
+        descriptor.clone(),
+        [row(30, 300), row(10, 100), row(20, 200)],
+    )
+    let published_seed = stable_snapshot(original_simulator)
+    let stale_suffix = Vec.filled<u8>(8_000, 0xee)
+    let stale_snapshot = storage.wal_publish.Snapshot {
+        wal: append_bytes(published_seed.wal, stale_suffix),
+        control: published_seed.control,
+    }
+    let simulator = match storage.wal_publish.Simulator.from_snapshot(stale_snapshot.clone()) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; new_simulator() },
+    }
+
+    let before_idle = scheduler.clone()
+    let idle = bloodpg.session.row_scheduler.Scheduler.begin(scheduler, .ReadCommitted)
+    let rolled = bloodpg.session.row_scheduler.Scheduler.rollback(
+        idle.scheduler,
+        match idle.result { .Ok(value) => value, .Err(_) => { assert false; begin(before_idle).1 } },
+    )
+    let (state, writer) = begin(rolled.scheduler)
+    let state = stage_second(state, writer, ids[0], row(30, 300), 301)
+    let (pending, token) = commit_pending(state, writer)
+
+    let snapshot = stable_snapshot(simulator)
+    let expected_end = certified_end(snapshot.clone())
+    let transition = bloodpg.session.concurrent_publication.prepare(
+        pending.clone(),
+        token,
+        expected_end,
+        snapshot.control.clone(),
+        snapshot.wal.clone(),
+    )
+    assert transition.scheduler == pending
+    let prepared = match transition.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; prepare(pending, token, simulator) },
+    }
+    assert bloodpg.session.concurrent_publication.Prepared.token(prepared) == token
+    assert bloodpg.session.concurrent_publication.Prepared.relation(prepared) == descriptor
+    assert bloodpg.session.concurrent_publication.Prepared.certified_end(prepared) == expected_end
+    assert bloodpg.session.concurrent_publication.Prepared.runtime_xid(prepared).value !=
+        bloodpg.session.concurrent_publication.Prepared.wal_transaction_id(prepared)
+    let candidate = bloodpg.session.concurrent_publication.Prepared.candidate(prepared)
+    let rows = bloodpg.session.shared_owner.PendingCandidate.rows(candidate)
+    assert bloodpg.session.shared_owner.CandidateRow.row_id(rows[0]) == ids[0]
+    assert bloodpg.session.shared_owner.CandidateRow.row(rows[0]) == row(30, 301)
+    assert bloodpg.session.shared_owner.CandidateRow.row_id(rows[1]) == ids[1]
+    assert bloodpg.session.shared_owner.CandidateRow.row(rows[1]) == row(10, 100)
+    assert bloodpg.session.shared_owner.CandidateRow.row_id(rows[2]) == ids[2]
+    assert bloodpg.session.shared_owner.CandidateRow.row(rows[2]) == row(20, 200)
+
+    let prepared_bytes = bloodpg.session.concurrent_publication.Prepared.transaction_bytes(prepared.clone())
+    let prepared_wal_end = bloodpg.session.concurrent_publication.Prepared.wal_end(prepared)
+    assert prepared_wal_end == expected_end + prepared_bytes.len()
+    let evidence = simulated_evidence(mut simulator, prepared.clone())
+    let resolved = bloodpg.session.concurrent_publication.resolve(pending, prepared, evidence)
+    assert resolved.result == .Ok(.Committed)
+    let terminal = false
+    for event in resolved.events {
+        match event {
+            .TransactionTerminal { outcome: .Committed, .. } => terminal = true,
+            _ => (),
+        }
+    }
+    assert terminal
+    let after = stable_snapshot(simulator)
+    assert after.wal.len() == stale_snapshot.wal.len()
+    assert after.wal[expected_end..prepared_wal_end] == prepared_bytes
+    assert after.wal[prepared_wal_end..] == stale_snapshot.wal[prepared_wal_end..]
+    assert storage.int4_delta.build(
+        after.control,
+        after.wal,
+        catalog(descriptor),
+        [heap_from_rows(TEST_RELATION_OID, [row(30, 301), row(10, 100), row(20, 200)])],
+    ) == .Ok(.Unchanged)
+}
+
+test "reverse disjoint commits apply through the byte simulator without losing rows" {
+    let descriptor = relation()
+    let (scheduler, ids, simulator) = fixture(
+        TEST_BOOK_ID + 1,
+        descriptor.clone(),
+        [row(3, 30), row(1, 10)],
+    )
+    let (state, first) = begin(scheduler)
+    let (state, second) = begin(state)
+    let state = stage_second(state, first, ids[0], row(3, 30), 31)
+    let state = stage_second(state, second, ids[1], row(1, 10), 11)
+
+    let (second_pending, second_token) = commit_pending(state, second)
+    let second_prepared = prepare(second_pending.clone(), second_token, simulator)
+    let second_result = bloodpg.session.concurrent_publication.resolve(
+        second_pending,
+        second_prepared.clone(),
+        simulated_evidence(mut simulator, second_prepared),
+    )
+    assert second_result.result == .Ok(.Committed)
+
+    let (first_pending, first_token) = commit_pending(second_result.scheduler, first)
+    let first_prepared = prepare(first_pending.clone(), first_token, simulator)
+    let candidate = bloodpg.session.concurrent_publication.Prepared.candidate(first_prepared.clone())
+    let rows = bloodpg.session.shared_owner.PendingCandidate.rows(candidate)
+    assert bloodpg.session.shared_owner.CandidateRow.row(rows[0]) == row(3, 31)
+    assert bloodpg.session.shared_owner.CandidateRow.row(rows[1]) == row(1, 11)
+    let first_result = bloodpg.session.concurrent_publication.resolve(
+        first_pending,
+        first_prepared.clone(),
+        simulated_evidence(mut simulator, first_prepared),
+    )
+    assert first_result.result == .Ok(.Committed)
+
+    let after = stable_snapshot(simulator)
+    assert storage.int4_delta.build(
+        after.control,
+        after.wal,
+        catalog(descriptor),
+        [heap_from_rows(TEST_RELATION_OID, [row(3, 31), row(1, 11)])],
+    ) == .Ok(.Unchanged)
+}
+
+test "stale boundary and committed baseline fail before publication" {
+    let descriptor = relation()
+    let (scheduler, ids, simulator) = fixture(
+        TEST_BOOK_ID + 2,
+        descriptor.clone(),
+        [row(1, 10)],
+    )
+    let (state, writer) = begin(scheduler)
+    let state = stage_second(state, writer, ids[0], row(1, 10), 11)
+    let (pending, token) = commit_pending(state, writer)
+    let snapshot = stable_snapshot(simulator)
+    let end = certified_end(snapshot.clone())
+    let before_storage = snapshot.clone()
+
+    let wrong_end = bloodpg.session.concurrent_publication.prepare(
+        pending.clone(),
+        token,
+        end + 1,
+        snapshot.control.clone(),
+        snapshot.wal.clone(),
+    )
+    assert wrong_end.result == .Err(.CertifiedBoundaryMismatch { expected: end + 1, found: end })
+    assert wrong_end.scheduler == pending
+
+    let (_, _, other_simulator) = fixture(
+        TEST_BOOK_ID + 3,
+        descriptor.clone(),
+        [row(1, 99)],
+    )
+    let other = stable_snapshot(other_simulator)
+    let stale = bloodpg.session.concurrent_publication.prepare(
+        pending.clone(),
+        token,
+        certified_end(other.clone()),
+        other.control,
+        other.wal,
+    )
+    assert stale.result == .Err(.StaleBaseline)
+    assert stale.scheduler == pending
+    assert stable_snapshot(simulator) == before_storage
+}
+
+test "substituted candidates, submitted bytes, receipts, and uncertain results fence" {
+    let descriptor = relation()
+    let (scheduler, ids, simulator) = fixture(
+        TEST_BOOK_ID + 4,
+        descriptor.clone(),
+        [row(1, 10)],
+    )
+    let (state, writer) = begin(scheduler)
+    let state = stage_second(state, writer, ids[0], row(1, 10), 11)
+    let (pending, token) = commit_pending(state, writer)
+    let prepared = prepare(pending.clone(), token, simulator)
+    let bytes = bloodpg.session.concurrent_publication.Prepared.transaction_bytes(prepared.clone())
+    let txid = bloodpg.session.concurrent_publication.Prepared.wal_transaction_id(prepared.clone())
+    let lsn = bloodpg.session.concurrent_publication.Prepared.terminal_lsn(prepared.clone())
+    let wal_end = bloodpg.session.concurrent_publication.Prepared.wal_end(prepared.clone())
+
+    let bad_txid = bloodpg.session.concurrent_publication.resolve(
+        pending.clone(),
+        prepared.clone(),
+        exact_evidence(bytes.clone(), txid + 1, lsn, wal_end),
+    )
+    let bad_lsn = bloodpg.session.concurrent_publication.resolve(
+        pending.clone(),
+        prepared.clone(),
+        exact_evidence(bytes.clone(), txid, lsn + 1, wal_end),
+    )
+    let bad_end = bloodpg.session.concurrent_publication.resolve(
+        pending.clone(),
+        prepared.clone(),
+        exact_evidence(bytes.clone(), txid, lsn, wal_end + 1),
+    )
+    let bad_bytes = bloodpg.session.concurrent_publication.resolve(
+        pending.clone(),
+        prepared.clone(),
+        exact_evidence([], txid, lsn, wal_end),
+    )
+    let uncertain = bloodpg.session.concurrent_publication.resolve(
+        pending.clone(),
+        prepared.clone(),
+        .Uncertain,
+    )
+    let aborted = bloodpg.session.concurrent_publication.resolve(
+        pending.clone(),
+        prepared.clone(),
+        .Completed {
+            submitted_bytes: bytes.clone(),
+            outcome: .Aborted {
+                receipt: storage.linux_publish.Receipt {
+                    transaction_id: txid,
+                    terminal_lsn: lsn,
+                    wal_end,
+                },
+            },
+        },
+    )
+    for failed in [bad_txid, bad_lsn, bad_end] {
+        assert failed.result == .Err(.ReceiptMismatch)
+        assert failed.events == [.PublicationFenced { token }]
+        let observation = bloodpg.session.row_scheduler.Scheduler.observe(failed.scheduler)
+        assert observation.fenced
+        assert observation.publication_pending_sessions == 1
+        assert observation.live_keys == 1
+    }
+    assert bad_bytes.result == .Err(.SubmittedBytesMismatch)
+    assert bad_bytes.events == [.PublicationFenced { token }]
+    assert uncertain.result == .Err(.UncertainPublication)
+    assert uncertain.events == [.PublicationFenced { token }]
+    assert aborted.result == .Err(.AbortedReceipt)
+    assert aborted.events == [.PublicationFenced { token }]
+
+    let (other, other_ids, _) = fixture(TEST_BOOK_ID + 4, descriptor, [row(1, 10)])
+    let (other, other_writer) = begin(other)
+    let other = stage_second(other, other_writer, other_ids[0], row(1, 10), 12)
+    let (other_pending, other_token) = commit_pending(other, other_writer)
+    let substituted = bloodpg.session.concurrent_publication.resolve(
+        other_pending,
+        prepared.clone(),
+        .Uncertain,
+    )
+    assert other_token == token
+    assert substituted.result == .Err(.CandidateChanged)
+    assert substituted.events == [.PublicationFenced { token }]
+
+    let different_descriptor = storage.int4_catalog.Relation {
+        name: "records",
+        first_column: "key",
+        second_column: "value",
+        relation_oid: TEST_RELATION_OID,
+        heap_page_id: 1,
+    }
+    let (other_descriptor_state, descriptor_ids, _) = fixture(
+        TEST_BOOK_ID + 4,
+        different_descriptor,
+        [row(1, 10)],
+    )
+    let (other_descriptor_state, descriptor_writer) = begin(other_descriptor_state)
+    let other_descriptor_state = stage_second(
+        other_descriptor_state,
+        descriptor_writer,
+        descriptor_ids[0],
+        row(1, 10),
+        11,
+    )
+    let (other_descriptor_pending, descriptor_token) = commit_pending(
+        other_descriptor_state,
+        descriptor_writer,
+    )
+    assert descriptor_token == token
+    let descriptor_substitution = bloodpg.session.concurrent_publication.resolve(
+        other_descriptor_pending,
+        prepared,
+        .Uncertain,
+    )
+    assert descriptor_substitution.result == .Err(.DescriptorChanged)
+    assert descriptor_substitution.events == [.PublicationFenced { token }]
+}
+
+test "pending disconnect is retained and a valid receipt wakes the blocked waiter" {
+    let descriptor = relation()
+    let (scheduler, ids, simulator) = fixture(
+        TEST_BOOK_ID + 6,
+        descriptor,
+        [row(1, 10)],
+    )
+    let (state, holder) = begin(scheduler)
+    let state = stage_second(state, holder, ids[0], row(1, 10), 11)
+    let (state, waiter) = begin(state)
+    let waiting = bloodpg.session.row_scheduler.Scheduler.update_where(
+        state,
+        waiter,
+        ids[0],
+        bloodpg.session.row_scheduler.Predicate { first_equals: .Some(1), second_equals: .Some(10) },
+        bloodpg.session.row_scheduler.Assignment { column: .Second, value: 12 },
+    )
+    let state = waiting.scheduler.clone()
+    let wait_token = require_wait_token(
+        waiting.result,
+        state.clone(),
+        waiter,
+        ids[0],
+    )
+    let (pending, token) = commit_pending(state, holder)
+    let before_disconnect = pending.clone()
+    let disconnect = bloodpg.session.row_scheduler.Scheduler.disconnect(pending.clone(), holder)
+    assert disconnect.result == .Err(.PublicationPending)
+    assert disconnect.scheduler == before_disconnect
+    assert disconnect.events.is_empty()
+
+    let prepared = prepare(pending.clone(), token, simulator)
+    let resolved = bloodpg.session.concurrent_publication.resolve(
+        pending,
+        prepared.clone(),
+        simulated_evidence(mut simulator, prepared),
+    )
+    assert resolved.result == .Ok(.Committed)
+    let woke_waiter = false
+    for event in resolved.events {
+        match event {
+            .WakePendingRecheck { token: found, .. } if found == wait_token => woke_waiter = true,
+            _ => (),
+        }
+    }
+    assert woke_waiter
+    let observation = bloodpg.session.row_scheduler.Scheduler.observe(resolved.scheduler)
+    assert !observation.fenced
+    assert observation.publication_pending_sessions == 0
+    assert observation.pending_rechecks == 1
+}

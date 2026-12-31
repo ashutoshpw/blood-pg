@@ -1,0 +1,368 @@
+namespace bloodpg.session.concurrent_publication
+
+@derive(Eq)
+struct ChangedDelta {
+    transaction_id: u64,
+    first_lsn: u64,
+    terminal_lsn: u64,
+    wal_end: u64,
+    transaction_bytes: Vec<u8>,
+}
+
+/// One storage delta derived from the scheduler's exact pending candidate.
+/// Construction stays private so callers cannot replace its token, relation,
+/// baseline, certified boundary, or transaction bytes.
+@derive(Eq)
+pub struct Prepared {
+    priv token: bloodpg.session.shared_owner.PublicationToken,
+    priv candidate: bloodpg.session.shared_owner.PendingCandidate,
+    priv relation: storage.int4_catalog.Relation,
+    priv certified_end: u64,
+    priv wal_transaction_id: u64,
+    priv first_lsn: u64,
+    priv terminal_lsn: u64,
+    priv wal_end: u64,
+    priv transaction_bytes: Vec<u8>,
+}
+
+@derive(Eq)
+pub enum Error {
+    Scheduler { error: bloodpg.session.row_scheduler.Error },
+    Control { error: storage.wal_control.ControlError },
+    CertifiedBoundaryMismatch { expected: u64, found: u64 },
+    CandidateTokenMismatch,
+    CandidateRelationMismatch { expected: u32, found: u32 },
+    CandidateRowBookMismatch { row_id: u64, expected: u64, found: u64 },
+    CandidateRowOrderMismatch { previous: u64, found: u64 },
+    Catalog { error: storage.int4_catalog.CreateError },
+    Heap { error: storage.int4_heap.Error },
+    Delta { error: storage.int4_delta.Error },
+    StaleBaseline,
+    UnexpectedNoChange,
+    DescriptorChanged,
+    CandidateChanged,
+    SubmittedBytesMismatch,
+    ReceiptMismatch,
+    AbortedReceipt,
+    UncertainPublication,
+    SchedulerResolution { error: bloodpg.session.row_scheduler.Error },
+}
+
+/// A preflight returns the authoritative scheduler unchanged on both success
+/// and failure. It produces no scheduler events and performs no I/O.
+@derive(Eq)
+pub struct Preparation {
+    pub scheduler: bloodpg.session.row_scheduler.Scheduler,
+    pub result: Result<Prepared, Error>,
+}
+
+/// Evidence returned after the caller has attempted publication. Every error
+/// from the real publisher must be represented as `Uncertain`.
+@derive(Eq)
+pub enum PublicationEvidence {
+    Uncertain,
+    Completed {
+        submitted_bytes: Vec<u8>,
+        outcome: storage.linux_publish.Outcome,
+    },
+}
+
+/// A resolution keeps the scheduler successor and events even when validation
+/// or terminal cleanup fails. Callers must use this successor unconditionally.
+@derive(Eq)
+pub struct Resolution {
+    pub scheduler: bloodpg.session.row_scheduler.Scheduler,
+    pub result: Result<bloodpg.session.row_scheduler.TerminalOutcome, Error>,
+    pub events: Vec<bloodpg.session.row_scheduler.Event>,
+}
+
+pub fn Prepared.token(prepared: Prepared) -> bloodpg.session.shared_owner.PublicationToken {
+    prepared.token
+}
+
+pub fn Prepared.relation(prepared: Prepared) -> storage.int4_catalog.Relation {
+    prepared.relation.clone()
+}
+
+pub fn Prepared.candidate(
+    prepared: Prepared,
+) -> bloodpg.session.shared_owner.PendingCandidate {
+    prepared.candidate.clone()
+}
+
+/// The byte end that had to be certified before this delta was built.
+pub fn Prepared.certified_end(prepared: Prepared) -> u64 {
+    prepared.certified_end
+}
+
+/// Runtime owner identity. It is not the WAL transaction ID.
+pub fn Prepared.runtime_xid(prepared: Prepared) -> bloodpg.session.visibility.RuntimeXid {
+    bloodpg.session.shared_owner.PublicationToken.xid(prepared.token)
+}
+
+/// Storage publication identity assigned by `int4_delta.build`.
+pub fn Prepared.wal_transaction_id(prepared: Prepared) -> u64 {
+    prepared.wal_transaction_id
+}
+
+pub fn Prepared.first_lsn(prepared: Prepared) -> u64 {
+    prepared.first_lsn
+}
+
+pub fn Prepared.terminal_lsn(prepared: Prepared) -> u64 {
+    prepared.terminal_lsn
+}
+
+pub fn Prepared.wal_end(prepared: Prepared) -> u64 {
+    prepared.wal_end
+}
+
+pub fn Prepared.transaction_bytes(prepared: Prepared) -> Vec<u8> {
+    prepared.transaction_bytes.clone()
+}
+
+/// Validate the exact pending token and committed baseline, then build one
+/// changed int4 delta against the caller's expected certified WAL boundary.
+/// The scheduler is returned unchanged; this function never publishes bytes.
+pub fn prepare(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    token: bloodpg.session.shared_owner.PublicationToken,
+    expected_certified_end: u64,
+    control: [u8],
+    stable_wal: [u8],
+) -> Preparation {
+    let candidate = match bloodpg.session.row_scheduler.Scheduler.pending_candidate(scheduler, token) {
+        .Ok(value) => value,
+        .Err(error) => return Preparation { scheduler, result: .Err(.Scheduler { error }) },
+    }
+    if bloodpg.session.shared_owner.PendingCandidate.token(candidate) != token {
+        return Preparation { scheduler, result: .Err(.CandidateTokenMismatch) }
+    }
+
+    let relation = bloodpg.session.row_scheduler.Scheduler.relation(scheduler)
+    let candidate_relation_oid = bloodpg.session.shared_owner.PendingCandidate.relation_oid(candidate)
+    if candidate_relation_oid != relation.relation_oid {
+        return Preparation {
+            scheduler,
+            result: .Err(.CandidateRelationMismatch {
+                expected: relation.relation_oid,
+                found: candidate_relation_oid,
+            }),
+        }
+    }
+
+    let validation = match storage.wal_control.validate(control, stable_wal) {
+        .Ok(value) => value,
+        .Err(error) => return Preparation { scheduler, result: .Err(.Control { error }) },
+    }
+    if validation.certified_end != expected_certified_end {
+        return Preparation {
+            scheduler,
+            result: .Err(.CertifiedBoundaryMismatch {
+                expected: expected_certified_end,
+                found: validation.certified_end,
+            }),
+        }
+    }
+
+    let catalog = match storage.int4_catalog.create(
+        storage.int4_catalog.empty(),
+        relation.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(error) => return Preparation { scheduler, result: .Err(.Catalog { error }) },
+    }
+    let expected_book = bloodpg.session.shared_owner.PublicationToken.book_id(token)
+    let baseline_heap = match heap_from_candidate_rows(
+        bloodpg.session.shared_owner.PendingCandidate.committed_baseline(candidate),
+        relation.relation_oid,
+        expected_book,
+    ) {
+        .Ok(value) => value,
+        .Err(error) => return Preparation { scheduler, result: .Err(error) },
+    }
+    match storage.int4_delta.build(
+        control,
+        stable_wal,
+        catalog.clone(),
+        [baseline_heap],
+    ) {
+        .Ok(.Unchanged) => (),
+        .Ok(.Changed { .. }) => {
+            return Preparation { scheduler, result: .Err(.StaleBaseline) }
+        },
+        .Err(error) => return Preparation { scheduler, result: .Err(.Delta { error }) },
+    }
+
+    let candidate_heap = match heap_from_candidate_rows(
+        bloodpg.session.shared_owner.PendingCandidate.rows(candidate),
+        relation.relation_oid,
+        expected_book,
+    ) {
+        .Ok(value) => value,
+        .Err(error) => return Preparation { scheduler, result: .Err(error) },
+    }
+    let delta = match storage.int4_delta.build(control, stable_wal, catalog, [candidate_heap]) {
+        .Ok(value) => value,
+        .Err(error) => return Preparation { scheduler, result: .Err(.Delta { error }) },
+    }
+    let changed = match require_changed(delta) {
+        .Ok(value) => value,
+        .Err(error) => return Preparation { scheduler, result: .Err(error) },
+    }
+    let prepared = Prepared {
+        token,
+        candidate,
+        relation,
+        certified_end: expected_certified_end,
+        wal_transaction_id: changed.transaction_id,
+        first_lsn: changed.first_lsn,
+        terminal_lsn: changed.terminal_lsn,
+        wal_end: changed.wal_end,
+        transaction_bytes: changed.transaction_bytes,
+    }
+    Preparation { scheduler, result: .Ok(prepared) }
+}
+
+/// Resolve only the stored candidate and exact submitted bytes. A mismatch or
+/// uncertain publication asks the scheduler to fence the pending token, which
+/// preserves its locks and emits no terminal-success or wake events.
+pub fn resolve(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    prepared: Prepared,
+    evidence: PublicationEvidence,
+) -> Resolution {
+    let relation = bloodpg.session.row_scheduler.Scheduler.relation(scheduler)
+    if relation != prepared.relation {
+        return fence(scheduler, prepared.token, .DescriptorChanged)
+    }
+
+    let current_candidate = match bloodpg.session.row_scheduler.Scheduler.pending_candidate(
+        scheduler,
+        prepared.token,
+    ) {
+        .Ok(value) => value,
+        .Err(error) => return fence(scheduler, prepared.token, .Scheduler { error }),
+    }
+    if current_candidate != prepared.candidate {
+        return fence(scheduler, prepared.token, .CandidateChanged)
+    }
+
+    match evidence {
+        .Uncertain => fence(scheduler, prepared.token, .UncertainPublication),
+        .Completed { submitted_bytes, outcome } => {
+            if submitted_bytes != prepared.transaction_bytes {
+                return fence(scheduler, prepared.token, .SubmittedBytesMismatch)
+            }
+            match outcome {
+                .Committed { receipt } => {
+                    if receipt.transaction_id != prepared.wal_transaction_id ||
+                        receipt.terminal_lsn != prepared.terminal_lsn ||
+                        receipt.wal_end != prepared.wal_end {
+                        return fence(scheduler, prepared.token, .ReceiptMismatch)
+                    }
+                },
+                .Aborted { .. } => return fence(scheduler, prepared.token, .AbortedReceipt),
+            }
+            let transition = bloodpg.session.row_scheduler.Scheduler.resolve(
+                move scheduler,
+                prepared.token,
+                .Committed,
+            )
+            resolution_from_transition(transition)
+        },
+    }
+}
+
+fn heap_from_candidate_rows(
+    rows: Vec<bloodpg.session.shared_owner.CandidateRow>,
+    relation_oid: u32,
+    expected_book: bloodpg.session.visibility.BookId,
+) -> Result<storage.int4_heap.Heap, Error> {
+    let heap = match storage.int4_heap.new(relation_oid) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(.Heap { error }),
+    }
+    let previous_row_id: Option<u64> = .None
+    for candidate_row in rows {
+        let row_id = bloodpg.session.shared_owner.CandidateRow.row_id(candidate_row)
+        if row_id.book_id != expected_book {
+            return .Err(.CandidateRowBookMismatch {
+                row_id: row_id.value,
+                expected: expected_book.value,
+                found: row_id.book_id.value,
+            })
+        }
+        match previous_row_id {
+            .Some(previous) if row_id.value <= previous => {
+                return .Err(.CandidateRowOrderMismatch { previous, found: row_id.value })
+            },
+            _ => (),
+        }
+        previous_row_id = .Some(row_id.value)
+        let next = match storage.int4_heap.insert(
+            heap,
+            bloodpg.session.shared_owner.CandidateRow.row(candidate_row),
+        ) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(.Heap { error }),
+        }
+        heap = next
+    }
+    .Ok(heap)
+}
+
+fn require_changed(move result: storage.int4_delta.BuildResult) -> Result<ChangedDelta, Error> {
+    match result {
+        .Unchanged => .Err(.UnexpectedNoChange),
+        .Changed {
+            transaction_id,
+            first_lsn,
+            terminal_lsn,
+            wal_end,
+            transaction_bytes,
+        } => .Ok(ChangedDelta {
+            transaction_id,
+            first_lsn,
+            terminal_lsn,
+            wal_end,
+            transaction_bytes,
+        }),
+    }
+}
+
+fn fence(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    token: bloodpg.session.shared_owner.PublicationToken,
+    error: Error,
+) -> Resolution {
+    let transition = bloodpg.session.row_scheduler.Scheduler.resolve(
+        move scheduler,
+        token,
+        .Uncertain,
+    )
+    Resolution {
+        scheduler: transition.scheduler,
+        result: .Err(error.clone()),
+        events: transition.events,
+    }
+}
+
+fn resolution_from_transition(
+    move transition: bloodpg.session.row_scheduler.Transition<
+        bloodpg.session.row_scheduler.TerminalOutcome,
+    >,
+) -> Resolution {
+    let result: Result<
+        bloodpg.session.row_scheduler.TerminalOutcome,
+        Error,
+    > = match transition.result {
+        .Ok(value) => .Ok(value),
+        .Err(error) => .Err(.SchedulerResolution { error: error.clone() }),
+    }
+    Resolution {
+        scheduler: transition.scheduler,
+        result,
+        events: transition.events,
+    }
+}
