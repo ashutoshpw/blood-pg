@@ -7,8 +7,8 @@ Integration snapshot on 2026-12-31. Each gate requires a dated commit, commands,
 | M0 foundations | complete | pins verified, clean scaffold check, remote main and hosted CI verified before integration |
 | M1 independent contracts | complete | five reviewed slices below with negative cases and reproducible tests |
 | M2 vertical read | complete for bounded int4 | private socket, actual libpq and Blood client startup, SELECT literals, typed rows, failures, recovery to next query, simple and extended transcripts |
-| M3 durable single writer | groundwork | VFS, heap, DDL, transactional catalogs, insert/read/update/delete, rollback, restart, torn writes and crash during recovery, zero lost acknowledgments |
-| M4 concurrent OLTP | needs M3 | indexes, uniqueness, lock waits, isolation schedules, vacuum, bounded resource soak, pgbench correctness |
+| M3 durable single writer | [complete for bounded int4](#bounded-m3-exit-on-2026-12-31) | VFS, heap, DDL, transactional catalogs, insert/read/update/delete, rollback, restart, torn writes and crash during recovery, zero lost acknowledgments |
+| M4 concurrent OLTP | pending | indexes, uniqueness, lock waits, isolation schedules, vacuum, bounded resource soak, pgbench correctness |
 | M5 workload decision | needs M4 and baseline | InstantDB subset including UUID, JSONB, functions, conflict handling and RETURNING, three-engine measurements and go/change decision |
 | M6 broader parity | per capability | regression and isolation suites, driver/ORM matrix, operational recovery drills, security review, remaining SQL, replication and extension decisions |
 
@@ -579,3 +579,39 @@ dirtied the data file, two reopens returned `items=(7,71)`, found no
 The [file checks](testing.md#shorter-sql-retry) now run in the Linux
 `scripts/check` path. M3 remains open pending assessment of the bounded
 single-writer exit criteria. The host kernel and page cache survived.
+
+### Bounded M3 exit on 2026-12-31
+
+[PR #109](https://github.com/ashutoshpw/blood-pg/pull/109) integrated the
+shorter SQL retry at reviewed head `83f9ebcb108bfb00db13c89fd9f435e4f5b9e852`.
+The [main run](https://github.com/ashutoshpw/blood-pg/actions/runs/52894784467)
+covers merge `2ca7b6ecb27ab2b6003f07f514b9125b8df22399`. The exit applies
+to the bounded int4 single writer. Earlier open items describe the state
+at those commits.
+
+| Requirement | Evidence and scope |
+|---|---|
+| Catalog, heap and SQL transactions | [Linux SQL and reference replay](testing.md#linux-interactive-transactions-and-reference-replay) and [DELETE and libpq](testing.md#committed-deletes-socket-interruption-and-libpq) exercised transactional table creation, insert, read, update, delete, failed transactions and rollback. |
+| Publication and restart | [Modeled faults](testing.md#publication-and-applied-recovery) exercise partial persistence. [Linux process interruptions](testing.md#linux-process-interruptions) passed 18 schedules, including repeated stops during repair. A competing writer was refused at three tested stops. |
+| Acknowledgments | No acknowledged commit was lost in the tested schedules. [Reply loss](testing.md#linux-commit-reply-loss) separates the client's complete reply from a committed transaction whose reply was lost. |
+| Applied recovery | [Shorter retry](testing.md#shorter-sql-retry) passed 23 focused tests, 14 controls and 15 child processes. Actual SQL replies, retained WAL bytes and the complete repaired data images were checked separately. |
+
+On Linux 5.15.0-198-generic x86-64 with Python 3.14.5 and Blood 0.0.26,
+the merged tree passed 222 Blood tests in each build. Local PostgreSQL
+18.6 comparisons passed 119 history replies in 18 sessions and 93 DELETE
+queries in 42 sessions. The libpq smoke passed. To reproduce these local
+checks, first build the [private reference](testing.md#reproduction-and-fault-model)
+and keep its exported `PG_BIN` in the same shell.
+
+~~~sh
+export BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1
+export BLOOD_HISTORY_ORACLE_EVIDENCE_DIR=$(mktemp -d)
+export BLOOD_LINUX_DELETE_EVIDENCE_DIR=$(mktemp -d)
+"$BLOOD" test --release
+scripts/check
+~~~
+
+The [11 separate guest runs](testing.md#partial-writes-across-guest-restart)
+at `232364f` kept the host kernel and page cache running. Hosted CI runs
+the offline checks. Host restart, controlled power loss and production
+storage durability remain unverified. M4 concurrency work remains pending.
