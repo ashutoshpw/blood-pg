@@ -256,6 +256,11 @@ class MatchedMultisessionComparatorTests(unittest.TestCase):
         self.assertEqual(self.reference, original_reference)
         self.assertEqual(self.candidate, original_candidate)
 
+    def test_reference_build_fields_may_be_present_or_absent(self) -> None:
+        reference_without_source_fields = _workload(16385, side="reference")
+        report = compare_paired_workloads(reference_without_source_fields, self.candidate)
+        self.assertEqual(report.operation_count, 47)
+
     def test_default_fixtures_encode_the_blocked_recheck_dispatch_window(self) -> None:
         for workload in (self.reference, self.candidate):
             for release, recheck, b_commit_name in (
@@ -597,6 +602,27 @@ class MatchedMultisessionComparatorTests(unittest.TestCase):
             reorder_error_fields,
         )
         self.assert_rejected(candidate=reordered_error, message="paired normalized responses differ")
+
+    def test_rejects_candidate_build_fields_even_when_they_match_reference(self) -> None:
+        operation = "repeatable_read_conflict.a_update_conflict"
+        reference_error = next(item for item in self.reference if item.operation == operation).capture["error"]
+        source_fields = {name: reference_error[name] for name in ("file", "line", "routine")}
+
+        for field, value in source_fields.items():
+            changed = _changed(
+                self.candidate,
+                operation,
+                lambda capture, field=field, value=value: capture["error"].__setitem__(field, value),
+            )
+            with self.subTest(field=field):
+                self.assert_rejected(candidate=changed, message=field)
+
+        together = _changed(
+            self.candidate,
+            operation,
+            lambda capture: capture["error"].update(source_fields),
+        )
+        self.assert_rejected(candidate=together, message="file")
 
     def test_rejects_protocol_message_reordering_and_inconsistent_parsed_fields(self) -> None:
         changed = self.candidate.copy()

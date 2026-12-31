@@ -400,8 +400,13 @@ def _mapped_relation_oid(
     return oid
 
 
-def _normalize_diagnostic_frame(frame: bytes, operation: str) -> bytes:
-    if frame[:1] not in (b"E", b"N"):
+def _normalize_diagnostic_frame(
+    frame: bytes,
+    operation: str,
+    *,
+    normalize_build_fields: bool,
+) -> bytes:
+    if not normalize_build_fields or frame[:1] not in (b"E", b"N"):
         return frame
     if len(frame) < 6 or struct.unpack_from("!I", frame, 1)[0] != len(frame) - 1:
         raise CandidateMismatch(f"{operation}: malformed ErrorResponse or NoticeResponse frame")
@@ -467,6 +472,8 @@ def _normalized_capture(
     parsed: Mapping[str, object],
     spec: _OperationSpec,
     relation_oid: int | None,
+    *,
+    normalize_build_fields: bool,
 ) -> dict[str, object]:
     normalized = deepcopy(dict(parsed))
     if spec.mapped_relation_fields:
@@ -476,10 +483,11 @@ def _normalized_capture(
         for index in spec.mapped_relation_fields:
             descriptor[index]["table_oid"] = _NORMALIZED_RELATION_OID
 
-    for diagnostic in [normalized["error"], *normalized["notices"]]:
-        if isinstance(diagnostic, dict):
-            for name in ("file", "line", "routine"):
-                diagnostic.pop(name, None)
+    if normalize_build_fields:
+        for diagnostic in [normalized["error"], *normalized["notices"]]:
+            if isinstance(diagnostic, dict):
+                for name in ("file", "line", "routine"):
+                    diagnostic.pop(name, None)
 
     frames: list[bytes] = []
     row_descriptions = 0
@@ -493,7 +501,13 @@ def _normalized_capture(
                 relation_oid or 0,
                 spec.operation,
             )
-        frames.append(_normalize_diagnostic_frame(frame, spec.operation))
+        frames.append(
+            _normalize_diagnostic_frame(
+                frame,
+                spec.operation,
+                normalize_build_fields=normalize_build_fields,
+            )
+        )
     if spec.mapped_relation_fields and row_descriptions != 1:
         raise CandidateMismatch(
             f"{spec.operation}: expected exactly one mapped RowDescription frame, got {row_descriptions}"
@@ -611,7 +625,12 @@ def _validate_side(
                 f"{side} {spec.operation}",
                 relation_oid,
             )
-        normalized = _normalized_capture(parsed, spec, relation_oid)
+        normalized = _normalized_capture(
+            parsed,
+            spec,
+            relation_oid,
+            normalize_build_fields=side == "reference",
+        )
         expected_differences = _strict_differences(spec.expected, {
             key: value for key, value in normalized.items() if key != "raw_backend_frames"
         })

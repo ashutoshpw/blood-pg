@@ -117,9 +117,13 @@ Only two differences are normalized:
   operations. Attribute numbers, names, types, sizes, typmods, and formats
   remain exact.
 * PostgreSQL build-source ErrorResponse and NoticeResponse fields `F`, `L`, and
-  `R` are omitted from the normalized comparison. Their original bytes remain
-  present in each supplied capture. Every other diagnostic field and byte
-  remains exact.
+  `R` are omitted from the reference side's normalized comparison in both the
+  parsed fields and raw diagnostic frames. The original reference bytes remain
+  in the caller's capture. The candidate side keeps all diagnostic fields and
+  bytes exact: any candidate `F`, `L`, or `R` field is unexpected and fails,
+  even when its value matches the reference. The pinned BloodPG `40001`
+  response omits these PostgreSQL source fields. Every other diagnostic field
+  and byte remains exact.
 
 No other descriptor field, message, row, tag, status, notice, error field, or
 frame is discarded. Unknown differences fail the comparison.
@@ -134,8 +138,9 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
 ```
 
 The tests build protocol frames in memory from the fixed contract. They cover
-valid OID and PostgreSQL source-field normalization, both-side outcome checks,
-missing and reordered operations, same-session chronology, the two permitted
+valid OID normalization, references with and without PostgreSQL source fields,
+candidate source-field rejection independently and together, both-side outcome
+checks, missing and reordered operations, same-session chronology, the two permitted
 RC recheck interleavings, rejection of serialized and premature rechecks,
 disjoint/dirty-read/RR/schedule-boundary ordering, RU/RC visibility, the RR
 snapshot and error, descriptor and row drift, message order, status, notices,
@@ -174,7 +179,7 @@ uniqueness, deadlocks, cancellation, crash recovery, durability, or performance.
 
 ## Recorded validation
 
-On 2026-12-31, the focused comparator suite passed 20 tests. The existing
+On 2026-12-31, the focused comparator suite passed 22 tests. The existing
 multi-session offline suite passed 19 tests. Both supplied private PostgreSQL
 18.6 traces were mapped by pairing each `query_sent` with its `query_result`
 within the same physical session, matching exact SQL, and collecting the
