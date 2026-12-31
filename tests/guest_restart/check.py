@@ -71,8 +71,13 @@ SCHEDULES = (
 )
 INTERRUPT_EVENT = "after_repair_write"
 INTERRUPT_STOP_STDERR = b"STOP after_repair_write\n"
-COMMIT_INTERRUPT_EVENTS = ("before_marker_write", "after_marker_sync")
+COMMIT_INTERRUPT_EVENTS = (
+    "before_marker_write",
+    "after_marker_write",
+    "after_marker_sync",
+)
 COMMIT_INTERRUPT_STOP_PREFIX = b"BPG:COMMIT-STOPPED:"
+GUEST_FAILURE_PREFIX = b"BPG:FAIL:"
 
 
 class GuestRestartError(RuntimeError):
@@ -554,6 +559,25 @@ def validate_recovery_image(
             )
 
 
+def recovery_image_reference(state: ledger.RecoveryState) -> str:
+    """Select the native image reference from independently decoded SQL state."""
+    if state is ledger.RecoveryState.UNPUBLISHED:
+        return EXPECTED_UNPUBLISHED_DATA_SHA256
+    if state is ledger.RecoveryState.PUBLISHED:
+        return EXPECTED_REOPEN_DATA_SHA256
+    raise GuestRestartError(f"unsupported SQL recovery state for image reference: {state!r}")
+
+
+def validate_commit_interrupt_image(
+    state: ledger.RecoveryState,
+    after1: DataMeasurement,
+    after2: DataMeasurement,
+) -> str:
+    expected_sha256 = recovery_image_reference(state)
+    validate_recovery_image(after1, after2, expected_sha256)
+    return expected_sha256
+
+
 def validate_interrupted_repair(
     before: DataMeasurement,
     intermediate: DataMeasurement,
@@ -819,16 +843,28 @@ class QemuGuest:
     def wait_for(self, marker: bytes, *, start: int = 0) -> int:
         while True:
             found = self.serial.find(marker, start)
-            if found >= 0:
-                return found
-            failure = self.serial.find(b"BPG:FAIL:")
-            if failure >= 0:
+            failure = self.serial.find(GUEST_FAILURE_PREFIX)
+            if failure >= 0 and (found < 0 or failure < found):
                 end = self.serial.find(b"\n", failure)
+                if found >= 0 and (end < 0 or found < end):
+                    partial = bytes(self.serial[failure:failure + 256])
+                    raise GuestRestartError(
+                        "guest init failure line was truncated before a later success marker: "
+                        f"{partial!r}"
+                    )
                 if end >= 0:
                     rendered = self.serial[failure:end].decode("ascii", "replace")
-                else:
-                    rendered = repr(bytes(self.serial[failure:failure + 256]))
-                raise GuestRestartError(f"guest init reported {rendered}")
+                    raise GuestRestartError(f"guest init reported {rendered}")
+                partial = bytes(self.serial[failure:failure + 256])
+                try:
+                    self._read_more()
+                except GuestRestartError as error:
+                    raise GuestRestartError(
+                        f"guest init failure line was truncated: {partial!r}; {error}"
+                    ) from error
+                continue
+            if found >= 0:
+                return found
             self._read_more()
 
     def send(self, data: bytes) -> None:
@@ -1015,7 +1051,8 @@ def run_guest_restart(
     if schedule == COMMIT_INTERRUPT_SCHEDULE:
         if commit_event not in COMMIT_INTERRUPT_EVENTS:
             raise GuestRestartError(
-                "the commit-interrupt schedule requires --commit-event before_marker_write or after_marker_sync"
+                "the commit-interrupt schedule requires --commit-event before_marker_write, "
+                "after_marker_write, or after_marker_sync"
             )
     elif commit_event is not None:
         raise GuestRestartError("--commit-event is valid only for the commit-interrupt schedule")
@@ -1040,24 +1077,19 @@ def run_guest_restart(
     current_stage = "workspace-created"
     cleanup_errors: list[str] = []
     evidence: dict[str, object] = {
-        "expected_recovery_data_sha256": expected_reopen_data_sha256,
         "probe_sha256": PROBE_SHA256,
         "schedule": schedule,
         "stage": current_stage,
         "stage_history": [current_stage],
     }
+    if schedule != COMMIT_INTERRUPT_SCHEDULE:
+        evidence["expected_recovery_data_sha256"] = expected_reopen_data_sha256
     if schedule == RECOVERY_WRITE_INTERRUPT_SCHEDULE:
         evidence["interrupt_probe_sha256"] = INTERRUPT_PROBE_SHA256
         evidence["interrupt_event"] = INTERRUPT_EVENT
     elif schedule == COMMIT_INTERRUPT_SCHEDULE:
         evidence["interrupt_probe_sha256"] = INTERRUPT_PROBE_SHA256
         evidence["commit_interrupt_event"] = commit_event
-        expected_reopen_data_sha256 = (
-            EXPECTED_UNPUBLISHED_DATA_SHA256
-            if commit_event == "before_marker_write"
-            else EXPECTED_REOPEN_DATA_SHA256
-        )
-        evidence["expected_recovery_data_sha256"] = expected_reopen_data_sha256
 
     def set_stage(stage: str) -> None:
         nonlocal current_stage
@@ -1374,11 +1406,11 @@ def run_guest_restart(
                 raise GuestRestartError("seed acknowledgment evidence was not retained")
             process_outcome = ledger.Outcome.CLEAN
             if schedule == COMMIT_INTERRUPT_SCHEDULE:
-                process_outcome = (
-                    ledger.Outcome.PRE_MARKER
-                    if commit_event == "before_marker_write"
-                    else ledger.Outcome.MARKER_SYNCED_REPLY_LOST
-                )
+                process_outcome = {
+                    "before_marker_write": ledger.Outcome.PRE_MARKER,
+                    "after_marker_write": ledger.Outcome.MARKER_UNCERTAIN,
+                    "after_marker_sync": ledger.Outcome.MARKER_SYNCED_REPLY_LOST,
+                }[commit_event]
             report = ledger.evaluate_process_run(
                 ledger.ProcessRun(
                     process_outcome,
@@ -1396,15 +1428,16 @@ def run_guest_restart(
                 "recovery_pass_count": report.recovery_pass_count,
                 "terminal_acknowledged": report.terminal_acknowledged,
             }
-            expected_state = (
-                ledger.RecoveryState.UNPUBLISHED
-                if schedule == COMMIT_INTERRUPT_SCHEDULE and commit_event == "before_marker_write"
-                else ledger.RecoveryState.PUBLISHED
-            )
+            expected_state = {
+                ledger.Outcome.PRE_MARKER: ledger.RecoveryState.UNPUBLISHED,
+                ledger.Outcome.MARKER_UNCERTAIN: None,
+                ledger.Outcome.MARKER_SYNCED_REPLY_LOST: ledger.RecoveryState.PUBLISHED,
+                ledger.Outcome.CLEAN: ledger.RecoveryState.PUBLISHED,
+            }[process_outcome]
             expected_acknowledgment = schedule != COMMIT_INTERRUPT_SCHEDULE
             if (
                 report.outcome is not process_outcome
-                or report.recovered_state is not expected_state
+                or (expected_state is not None and report.recovered_state is not expected_state)
                 or report.commit_acknowledged != expected_acknowledgment
                 or report.terminal_acknowledged != expected_acknowledgment
                 or report.recovery_pass_count != 2
@@ -1436,16 +1469,19 @@ def run_guest_restart(
                 )
             elif schedule == COMMIT_INTERRUPT_SCHEDULE:
                 set_stage("commit-interrupt-image-validation")
-                validate_recovery_image(after1, after2, expected_reopen_data_sha256)
+                expected_reopen_data_sha256 = validate_commit_interrupt_image(
+                    report.recovered_state, after1, after2
+                )
+                evidence["expected_recovery_data_sha256"] = expected_reopen_data_sha256
                 evidence["recovery_image_validation"] = {
                     "expected_sha256": expected_reopen_data_sha256,
                     "matched_reopen_count": 2,
                     "measured_before_sha256": before.sha256 if before is not None else None,
-                    "state": expected_state.value,
+                    "state": report.recovered_state.value,
                 }
                 set_stage("commit-interrupt-image-validated")
                 print(
-                    f"recovery guest: two separate SQL reopens returned {expected_state.value} "
+                    f"recovery guest: two separate SQL reopens returned {report.recovered_state.value} "
                     f"after {commit_event}; no COMMIT response was acknowledged"
                 )
                 print(

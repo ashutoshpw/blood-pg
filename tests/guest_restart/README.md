@@ -1,12 +1,13 @@
 # QEMU guest restart check
 
 Status: the default synced dirty-repair, explicit commit-stop,
-`recovery-write-interrupt`, and paired `commit-interrupt` schedules passed
+`recovery-write-interrupt`, and three `commit-interrupt` event schedules passed
 bounded guest-to-guest SQL restarts with Blood 0.0.26 built for
 `BLOOD_CPU=generic`, QEMU 6.2 TCG, Ubuntu's 5.15.0-198 guest kernel, and private
 64 MiB ext4 images. The interrupt schedules used the hash-pinned staged probe.
-The paired COMMIT runs listed below were rerun after the byte-exact stop-marker
-correction documented below.
+The COMMIT runs listed below were rerun after the byte-exact stop-marker
+correction documented below. `after_marker_write` uses the staged probe's
+existing hook between marker write and marker sync.
 The earlier default-build failure remains recorded below; these results do
 not identify its cause.
 
@@ -77,24 +78,28 @@ writeback changes that image before measurement, the controller reports the
 repeat-repair witness as unavailable; that result alone is not a database
 correctness failure.
 
-`--schedule commit-interrupt --commit-event before_marker_write` and
-`--schedule commit-interrupt --commit-event after_marker_sync` are paired
-full-system cases. Each controller invocation formats a fresh private ext4
+`--schedule commit-interrupt --commit-event before_marker_write`,
+`--commit-event after_marker_write`, and `--commit-event after_marker_sync`
+are separate full-system cases. Each controller invocation formats a fresh private ext4
 image, boots the staged generic probe for its seed, and boots one clean generic
 probe for recovery. The staged probe stops the third publication at the
 selected event while the COMMIT query is still in flight. Guest init captures
 stdout and stderr, confirms the exact event marker and target PID in `/proc`
 state `T`, and copies only the captured response prefix to serial. The host
 requires six exact operation responses, rejects any COMMIT bytes, validates
-the stopped-process report, and only then SIGKILLs the direct QEMU child.
+the stopped-process report, and only then SIGKILLs the direct QEMU child. The
+`after_marker_write` case adds no guest-wide sync between the staged marker
+write and the stop.
 
 The seed path does not zero or intentionally dirty the data file and runs no
 extra guest `sync`. The recovery guest records its measured data image before
 the first SQL reopen without assuming it is zero or that a repair occurred.
 Two separate ordinary reopen processes must return actual SQL responses that
 the process ledger classifies as wholly unpublished before marker write or
-published after marker sync, while each final derived image must match the
-appropriate pinned native clean reference below.
+published after marker sync. At `after_marker_write`, the ledger accepts either
+state only when both tables and both reopen processes agree. The controller
+selects the pinned native image reference from that independently decoded SQL
+state, then requires both post-reopen images to match it exactly.
 
 ## Result
 
@@ -188,6 +193,28 @@ published native reference
 The initial measurement is recorded evidence only; these runs make no repair
 or host-cache survival claim.
 
+At `after_marker_write`, the staged PID was confirmed in state `T` with six
+exact operation responses and no COMMIT bytes (`stdout_bytes=129`;
+`stderr_bytes=24`). The controller killed the direct QEMU child with status
+`-9`. The independent ledger classified `outcome=marker_uncertain`,
+`commit_acknowledged=false`, and `recovered_state=unpublished` across two
+separate ordinary SQL reopens. Both returned `items=(7,70)` and the exact
+missing-relation response for `created`. The pre-reopen image measured
+`de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31`; both
+post-reopen images matched the unpublished native reference
+`a65ea7a1542f4404591259940b3ba25014ce24a45f62f30eda3a9ef5fef96f21`. This
+run observed the unpublished branch only. Offline controls accept the
+published branch when both reopens agree and reject mixed states, drift, and a
+wrong hash on either reopen.
+
+Two initial `after_marker_write` guest invocations reached the marker-uncertain
+ledger and unpublished SQL state, then failed while formatting controller
+evidence because the uncertain outcome has no event-predicted expected state.
+The first failed before the final image-validation record; the second completed
+image validation before the success message hit the same optional-state access.
+The output now records the independently decoded ledger state. A fresh
+private-image run passed the full schedule above.
+
 ## Stop-marker regression correction
 
 Review of PR #102 found that the first guest implementation compared captured
@@ -209,8 +236,23 @@ before and after each of two reopens now share one shell case branch.
 The focused regression writes the expected marker with its final newline,
 confirms BusyBox `cmp` accepts it, replaces only that byte with NUL, confirms
 the legacy command-substitution comparison still returns success, and requires
-`cmp` to return mismatch. Both full-system COMMIT events and `scripts/check`
+`cmp` to return mismatch. All full-system COMMIT events and `scripts/check`
 were rerun after this correction.
+
+A separate live malformed-marker negative used a private initramfs copy and a
+fresh guest image. It replaced the captured `STOP after_marker_sync` newline
+with NUL. The guest rejected it, and `QemuGuest.wait_for` reported the complete
+`BPG:FAIL:commit-stop-marker-mismatch` line. The injected edit stayed in a
+private temporary initramfs and was not committed.
+
+## Fragmented guest failure diagnostics
+
+The controller waits for a complete newline-terminated `BPG:FAIL:` line when
+QEMU delivers it in fragments. It reports the completed line before accepting
+any later success marker. If the failure line ends at stream close or the
+deadline, or a later success marker arrives before its newline, the controller
+fails closed with the captured prefix. The existing guest deadline and 2 MiB
+serial cap still bound this wait.
 
 ## Clean native references
 
@@ -486,8 +528,8 @@ Build the clean and staged probes in the same private scratch directory, then
 run the opt-in controller from the repository root. Replace `$scratch` with
 the same private directory used for the package downloads and build. The first
 command preserves the original default schedule; the second selects immediate
-stop; the third runs the recovery-write interruption; the final loop runs both
-in-flight COMMIT events, with a new private ext4 image for each invocation:
+stop; the third runs the recovery-write interruption; the final loop runs all
+three in-flight COMMIT events, with a new private ext4 image for each invocation:
 
 ~~~bash
 PYTHONDONTWRITEBYTECODE=1 python3 tests/guest_restart/check.py \
@@ -517,7 +559,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/guest_restart/check.py \
   --busybox /usr/bin/busybox \
   --qemu /usr/bin/qemu-system-x86_64
 
-for event in before_marker_write after_marker_sync; do
+for event in before_marker_write after_marker_write after_marker_sync; do
   PYTHONDONTWRITEBYTECODE=1 python3 tests/guest_restart/check.py \
     --schedule commit-interrupt \
     --commit-event "$event" \
@@ -568,6 +610,8 @@ installed. Package extraction and guest construction used private temporary
 directories. The Ubuntu package copyright notices were present in the
 corresponding package metadata or extracted package docs. No third-party
 source, generated code, binary image, or package artifact is committed here.
+The new `after_marker_write` run reused the supplied local pinned assets under
+`/tmp/bpg-guest-review.Gk38xZoC` and did not download or install packages.
 
 The active mirror was `mirror.hetzner.com/ubuntu/packages`, Jammy updates.
 `gpgv --keyring /usr/share/keyrings/ubuntu-archive-keyring.gpg` reported a
@@ -664,16 +708,19 @@ license is asserted here because this checkout has no project `LICENSE`,
   `0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`.
 - The controller rejected a controlled stable-but-wrong repair digest and
   retained its private disk, stage, ledger, serial, and stderr evidence.
-- Twenty-two focused `tests/guest_restart/test_controller.py` tests passed,
+- Twenty-seven focused `tests/guest_restart/test_controller.py` tests passed,
   including invalid or incomplete COMMIT, wrong recovery images, dirty and
   intermediate image controls, malformed or output-bearing stop reports,
-  exact pre-marker and post-sync stop controls, six-response negative controls,
-  stage evidence, and schedule-specific init-script controls.
+  exact pre-marker, post-write, and post-sync stop controls, six-response
+  negative controls, both accepted `MARKER_UNCERTAIN` recovery states,
+  mixed-state and drifting-reopen rejection, wrong digest on either reopen,
+  fragmented failure diagnostics, stage evidence, and schedule-specific
+  init-script controls.
 - `BLOOD=$HOME/.blood/blood BLOOD_NO_VERDICT_CACHE=1 scripts/check` passed on
   the task branch. Blood passed 222/222, the process-ledger suite passed 44/44,
   offline oracle checks passed 12 fixtures, 3 extended exchanges, 20
   transaction queries and 44 protocol regressions, and benchmark contracts
-  passed 31/31. The guest-restart suite passed 22/22. Linux interruption
+  passed 31/31. The guest-restart suite passed 27/27. Linux interruption
   smoke passed all 18 staged stops. `PG_BIN` was unset, so live PostgreSQL
   checks did not run.
 
@@ -682,9 +729,10 @@ QEMU stop; its first reopen repairs that test input. The commit-stop schedule
 does not dirty or measure the derived image before the stop and does not claim
 that it repaired data. It stops after the probe has exited with a validated
 COMMIT reply, so it is distinct from interrupting a transaction in flight.
-The `commit-interrupt` schedule stops while COMMIT is in flight at the two
-selected marker boundaries; it records the recovery guest's pre-reopen data
-image without treating it as a repair witness. All schedules leave the host
+The `commit-interrupt` schedule stops while COMMIT is in flight at the selected
+marker boundaries before marker write, after marker write, and after marker
+sync; it records the recovery guest's pre-reopen data image without treating it
+as a repair witness. All schedules leave the host
 kernel and its page cache running. They do not test a host reset, loss of host
 page cache, a power cut, storage-cache loss, device ordering, or storage-device
 behavior, and they imply no power-loss durability guarantee.
