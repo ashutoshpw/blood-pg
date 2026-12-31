@@ -408,3 +408,55 @@ Evidence collected on 2026-12-30 with Blood 0.0.26 (`#9278c48e`, store vintage `
   passed: 72 Blood tests, 34 oracle tests, 12 live PostgreSQL 18.6 fixtures, the nine-query simple
   libpq replay, the three-exchange extended oracle checks, and 31 benchmark tests. The private
   reference cluster was stopped and removed. No live libpq extended Bind exchange is claimed.
+
+## M4 sourced int4 RowDescription and concurrent-update serialization error
+
+`encode_int4_sourced_row_description(column_name, relation_oid, attribute_number)` encodes one
+text-format int4 field with caller-supplied source metadata. It emits type OID 23, width 4, type
+modifier -1, and format code 0. The column name must be 1 to 63 UTF-8 bytes with no NUL. The
+relation OID must be nonzero and is accepted across the `u32` range. The attribute number must be
+1 through 32,767, matching the positive signed Int16 range in RowDescription. The encoder does not
+look up the relation, check that the name belongs to the supplied attribute, or validate catalog
+state. The existing expression and pair encoders are unchanged, with their original byte vectors
+still covered by the tests above.
+
+`ErrorResponse.ConcurrentUpdate` encodes SQLSTATE `40001`, severity `ERROR` in both `S` and `V`,
+and message `could not serialize access due to concurrent update`. It has no position and omits
+PostgreSQL build-specific file, line, and routine fields (`F`, `L`, and `R`). It only constructs the
+ErrorResponse frame. The caller owns transaction policy and ReadyForQuery ordering.
+
+### PostgreSQL provenance
+
+The response layouts were checked against PostgreSQL 18.6 in the read-only local source tree
+`/tmp/bpg-ref/postgresql-18.6`, especially `doc/src/sgml/protocol.sgml`'s RowDescription and
+ErrorResponse definitions. The live descriptor vector is from the private PostgreSQL 18.6
+multi-session trace at `/tmp/bloodpg-multisession-1qxnh6ho/trace.jsonl`. Its
+`SELECT value FROM bloodpg_multisession.items WHERE id = 1` result reports name `value`, relation
+OID 16385, attribute 2, type OID 23, size 4, modifier -1, and text format 0. Its raw RowDescription
+frame is `540000001e000176616c756500000040010002000000170004ffffffff0000`, asserted byte for byte.
+
+The same trace records a concurrent UPDATE failure with SQLSTATE `40001`, both severity fields set
+to `ERROR`, and the exact message above. PostgreSQL also includes its `nodeModifyTable.c` file,
+line `2602`, and `ExecUpdate` routine fields in that reference frame. The BloodPG vector pins the
+stable severity, SQLSTATE, and message fields and omits those build-specific fields as required by
+the existing wire contract. The trace is an external temporary artifact and is not committed.
+PostgreSQL is distributed under the PostgreSQL License. Its source and captured output were used
+only as behavior references; no PostgreSQL or pgrust code, fixtures, tests, or generated
+translations were copied.
+
+### Evidence and limits
+
+Checked on 2026-12-31 with Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`) and PostgreSQL
+18.6:
+
+- From `src/wire`, uncached `blood check` passed.
+- The three new sourced-descriptor and concurrent-update byte tests passed in both normal and
+  release mode (3 executed, 0 failed in each mode).
+- The uncached Blood workspace test suite passed in both normal and release mode (317 executed,
+  0 failed in each mode).
+- From the repository root, uncached `scripts/check` passed with `PG_BIN=/tmp/bpg-ref/pg/bin`,
+  including the live PostgreSQL 18.6 multi-session oracle's five schedules and expected `40001`.
+
+The API tests establish byte construction and agreement with these selected PostgreSQL 18.6
+metadata and error fields. They do not connect this encoder to concurrent BloodPG execution, prove
+lock waits or transaction recovery, or validate supplied metadata against a live BloodPG catalog.

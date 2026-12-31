@@ -171,6 +171,7 @@ pub enum CommandComplete {
 pub enum ErrorResponse {
     MissingRelation { pub relation_name: Vec<u8>, pub position: u32 }
     FailedTransaction
+    ConcurrentUpdate
 }
 
 /// Input for the SQLSTATE 42601 ErrorResponse subset used for syntax diagnostics.
@@ -186,6 +187,8 @@ pub enum EncodeError {
     ColumnNameContainsNul
     InvalidColumnNameUtf8
     AttributeNumberTooLarge { number: u16 }
+    ZeroRelationOid
+    ZeroAttributeNumber
     ZeroErrorPosition
     EmptyRelationName
     RelationNameTooLong { length: u64 }
@@ -303,6 +306,41 @@ pub fn encode_int4_pair_row_description(
     frame.push_u16_be(4)
     frame.push_u32_be(4_294_967_295)
     frame.push_u16_be(0)
+    .Ok(finish_backend_frame(mut frame))
+}
+
+/// Encode one text-format int4 RowDescription with source relation metadata.
+///
+/// The name must contain 1 to 63 UTF-8 bytes and no NUL. The relation OID must be nonzero and is
+/// encoded as the caller-supplied unsigned 32-bit value. The source attribute number must be in
+/// PostgreSQL's positive signed Int16 range, 1 through 32,767. This function does not resolve or
+/// validate the supplied metadata against a catalog.
+pub fn encode_int4_sourced_row_description(
+    column_name: [u8],
+    relation_oid: u32,
+    attribute_number: u16,
+) -> Result<Vec<u8>, EncodeError> {
+    validate_column_name(column_name)?
+    if relation_oid == 0 {
+        return .Err(.ZeroRelationOid)
+    }
+    if attribute_number == 0 {
+        return .Err(.ZeroAttributeNumber)
+    }
+    if attribute_number > MAX_INT4_ATTRIBUTE_NUMBER {
+        return .Err(.AttributeNumberTooLarge { number: attribute_number })
+    }
+
+    let frame = new_backend_frame('T', column_name.len() + 26)
+    frame.push_u16_be(1)
+    frame.push_bytes(column_name)
+    frame.push_byte(0)
+    frame.push_u32_be(relation_oid)
+    frame.push_u16_be(attribute_number)
+    frame.push_u32_be(23) // int4 OID
+    frame.push_u16_be(4) // int4 width
+    frame.push_u32_be(4_294_967_295) // type modifier -1
+    frame.push_u16_be(0) // text format
     .Ok(finish_backend_frame(mut frame))
 }
 
@@ -490,13 +528,14 @@ pub fn encode_syntax_error(error: SyntaxError) -> Result<Vec<u8>, EncodeError> {
     .Ok(finish_backend_frame(mut frame))
 }
 
-/// Encode either a missing-relation or failed-transaction ErrorResponse.
+/// Encode a missing-relation, failed-transaction, or concurrent-update ErrorResponse.
 ///
 /// The missing relation name is non-empty UTF-8, NUL-free, and at most 63 bytes. Its position is
-/// a one-based character position. The failed-transaction form has no position. Both forms emit
-/// severity `ERROR`, nonlocalized severity `ERROR`, SQLSTATE, and message fields, while omitting
-/// PostgreSQL build-specific file, line, and routine fields (`F`, `L`, and `R`). The caller owns
-/// ReadyForQuery ordering and transaction status.
+/// a one-based character position. The failed-transaction and concurrent-update forms have no
+/// position. All forms emit severity `ERROR`, nonlocalized severity `ERROR`, SQLSTATE, and message
+/// fields, while omitting PostgreSQL build-specific file, line, and routine fields (`F`, `L`, and
+/// `R`). ConcurrentUpdate uses SQLSTATE 40001 and PostgreSQL's concurrent-update message. The caller
+/// owns ReadyForQuery ordering and transaction status.
 pub fn encode_error_response(error: ErrorResponse) -> Result<Vec<u8>, EncodeError> {
     match error {
         .MissingRelation { relation_name, position } => {
@@ -525,6 +564,11 @@ pub fn encode_error_response(error: ErrorResponse) -> Result<Vec<u8>, EncodeErro
         .FailedTransaction => encode_error_fields(
             "25P02",
             std.bytes.of_str("current transaction is aborted, commands ignored until end of transaction block"),
+            .None,
+        ),
+        .ConcurrentUpdate => encode_error_fields(
+            "40001",
+            std.bytes.of_str("could not serialize access due to concurrent update"),
             .None,
         ),
     }

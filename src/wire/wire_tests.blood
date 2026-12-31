@@ -1063,6 +1063,77 @@ test "bounds paired RowDescription names and relation attribute numbers" {
     }
 }
 
+test "encodes sourced int4 RowDescription from PostgreSQL 18.6 oracle metadata" {
+    let pg_reference = bloodpg.wire.encode_int4_sourced_row_description(b"value", 16_385, 2)
+    let pg_reference_expected: [u8; 31] =
+        b"\x54\x00\x00\x00\x1e\x00\x01value\x00\x00\x00\x40\x01\x00\x02\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00"
+    assert match pg_reference {
+        .Ok(actual) => bytes_equal(actual, pg_reference_expected)
+        _ => false,
+    }
+
+    let varied = bloodpg.wire.encode_int4_sourced_row_description(b"\xc3\xa9", 0x01020304, 1)
+    let varied_expected: [u8; 28] =
+        b"\x54\x00\x00\x00\x1b\x00\x01\xc3\xa9\x00\x01\x02\x03\x04\x00\x01\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00"
+    assert match varied {
+        .Ok(actual) => bytes_equal(actual, varied_expected)
+        _ => false,
+    }
+}
+
+test "bounds sourced RowDescription identifiers, OID, and attribute number" {
+    let max_name = std.bytes.Bytes.with_capacity(63)
+    for _ in 0..63 {
+        max_name.push_byte('x')
+    }
+    let maximums = bloodpg.wire.encode_int4_sourced_row_description(
+        max_name,
+        4_294_967_295,
+        32_767,
+    )
+    assert match maximums {
+        .Ok(actual) =>
+            actual.len() == 89
+                && std.bytes.load_u32_be(actual, 1) == 88
+                && std.bytes.load_u32_be(actual, 71) == 4_294_967_295
+                && std.bytes.load_u16_be(actual, 75) == 32_767
+        _ => false,
+    }
+
+    let too_long_name = std.bytes.Bytes.with_capacity(64)
+    for _ in 0..64 {
+        too_long_name.push_byte('x')
+    }
+    assert match bloodpg.wire.encode_int4_sourced_row_description(b"", 16_385, 1) {
+        .Err(.EmptyColumnName) => true
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_int4_sourced_row_description(too_long_name, 16_385, 1) {
+        .Err(.ColumnNameTooLong { length }) => length == 64
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_int4_sourced_row_description(b"a\x00b", 16_385, 1) {
+        .Err(.ColumnNameContainsNul) => true
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_int4_sourced_row_description(b"\xc3\x28", 16_385, 1) {
+        .Err(.InvalidColumnNameUtf8) => true
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_int4_sourced_row_description(b"value", 0, 1) {
+        .Err(.ZeroRelationOid) => true
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_int4_sourced_row_description(b"value", 16_385, 0) {
+        .Err(.ZeroAttributeNumber) => true
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_int4_sourced_row_description(b"value", 16_385, 32_768) {
+        .Err(.AttributeNumberTooLarge { number }) => number == 32_768
+        _ => false,
+    }
+}
+
 test "encodes two signed int4 fields in text DataRows" {
     let fixture = bloodpg.wire.encode_int4_pair_data_row(1, 10)
     assert bytes_equal(fixture, b"\x44\x00\x00\x00\x11\x00\x02\x00\x00\x00\x011\x00\x00\x00\x0210")
@@ -1074,6 +1145,16 @@ test "encodes two signed int4 fields in text DataRows" {
     let signed_bounds_expected: [u8; 36] =
         b"\x44\x00\x00\x00\x23\x00\x02\x00\x00\x00\x0b-2147483648\x00\x00\x00\x0a2147483647"
     assert bytes_equal(signed_bounds, signed_bounds_expected)
+}
+
+test "encodes concurrent UPDATE serialization failure without build fields" {
+    let concurrent_update = bloodpg.wire.encode_error_response(.ConcurrentUpdate)
+    let expected: [u8; 80] =
+        b"\x45\x00\x00\x00\x4fSERROR\x00VERROR\x00C40001\x00Mcould not serialize access due to concurrent update\x00\x00"
+    assert match concurrent_update {
+        .Ok(actual) => bytes_equal(actual, expected)
+        _ => false,
+    }
 }
 
 test "encodes missing-relation and failed-transaction ErrorResponse oracle vectors" {
