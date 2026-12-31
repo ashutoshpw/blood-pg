@@ -20,12 +20,24 @@ sentinel, and include BookId in their public values. Rollback may leave gaps;
 neither identity is reused. Updating a row retains its RowId and allocates a
 new VersionId. The IDs do not come from row values, keys, or heap positions.
 
+SessionHandle and PublicationToken use `priv` fields and expose read-only
+getters. Blood permits package-level reads of `priv` fields, but restricts
+struct construction, updates, and destructuring to the defining namespace.
+Thus callers in another namespace cannot forge either value, while package
+code can still read fields directly; the getters are the supported API. Owner
+state and its write/version records are also `priv`, so mutation and struct
+construction stay inside the owner namespace.
+
 Owner.begin captures and retains one visibility.Snapshot. Owner.read and
 Owner.scan use visibility.tuple_visible for committed versions, then apply
 the owner's private write set for read-your-writes. A session can stage at most
 one non-no-op operation per RowId. Repeating a write to the same target returns
 WriteAlreadyStaged. A same-value update adds no intent and does not create a
 version or publication order.
+
+Owner.scan sorts the collected committed and private RowIds by their monotone
+allocation values before reading them. It does not walk counter gaps left by
+rollback or deletion.
 
 The future lock contract is (BookId, relation_oid, RowId). A lock holder is
 the RuntimeXid in a SessionHandle from that book. VersionId is used to
@@ -63,6 +75,8 @@ publication, durable receipt, recovery, or SQL response eligibility.
   at most 1,024; this owner does not prune status history or vacuum versions.
 - The owner uses retained transaction snapshots. It makes no claim to a
   PostgreSQL isolation level or statement-level refresh behavior.
+- Write-set, visibility-history, and u64 counter-sentinel bounds have tests.
+  Direct exhaustion of MAX_VERSION_HISTORY is not currently tested.
 - Lock queues, waits, predicate recheck after waits, cancellation, disconnect,
   deadlock handling, SQL wiring, catalog changes, indexes, disk persistence,
   restart, and stable identity reconstruction after reopen are deferred.
@@ -73,19 +87,20 @@ Run from the repository root with the pinned Blood 0.0.26 toolchain:
 
 ~~~sh
 BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" check
-BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test src/session/shared_owner_tests.blood --show-output
-BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --release src/session/shared_owner_tests.blood --show-output
+BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test src/session/shared_owner_tests.blood src/session/shared_owner_internal_tests.blood --show-output
+BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --release src/session/shared_owner_tests.blood src/session/shared_owner_internal_tests.blood --show-output
 "$HOME/.blood/blood" map --in src/session --sig --all
 BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check
 git diff --check
 ~~~
 
-The focused tests cover reverse commit order with disjoint updates, same-row
+The focused tests cover reverse commit order with disjoint inserts and updates,
+RowId-ordered scans after reverse commits and with private overlays, same-row
 conflict with an unrelated write in the same set, retained snapshots, rollback,
 duplicate-valued rows, delete compaction without ID changes, monotone IDs after
 rollback, pending snapshot gating, stale and mismatched tokens, uncertain and
-definite nonpublication, stale handles, no-op publication order, visibility
-history capacity, and write-set capacity.
+definite nonpublication, stale handles, no-op publication order, visibility and
+write-set capacity, and row/version/generation/publication counter sentinels.
 
 ## Provenance and evidence
 
@@ -99,15 +114,21 @@ translations, external data, or pending-branch imports were used.
 Environment: Linux x86-64, Blood 0.0.26 (#9278c48e, store vintage #33f2e756).
 
 - blood check passed from the repository root.
-- The uncached focused normal and release runs each passed 8/8 shared-owner
-  tests.
+- The uncached focused normal and release runs each passed 9/9 public
+  shared-owner tests and 1/1 internal counter test.
 - blood map --in src/session --sig --all passed and included the shared-owner
   API.
-- The uncached repository scripts/check passed 248 Blood tests, 44 offline
+- The uncached repository scripts/check passed 250 Blood tests, 44 offline
   oracle regressions, 13 transaction comparator checks, 31 benchmark contract
   tests, and the configured Linux lock, I/O, publication, repair, socket,
   interruption, and restart checks.
 - git diff --check passed.
+- Disposable source probes in a sibling namespace confirmed that direct
+  construction of PublicationToken and SessionHandle is rejected with
+  `privacy_violation`, and direct mutation of Owner.generation is rejected
+  with `sealed_field_write`. A positive probe using real owner-issued values
+  confirmed package-level direct field reads still compile, matching the Blood
+  visibility rule above. Both probes were removed.
 
 The repository check ran without PG_BIN. Its offline oracle checks do not
 count as live PostgreSQL comparisons. Host lock, file, and process-interruption

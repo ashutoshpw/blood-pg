@@ -19,11 +19,22 @@ pub struct VersionId {
     pub value: u64,
 }
 
-/// Opaque session handle. Mutable transaction state remains in Owner.
+/// A session handle callers cannot construct outside this namespace.
+/// Mutable transaction state remains in Owner.
 @derive(Copy, Eq)
 pub struct SessionHandle {
-    pub book_id: bloodpg.session.visibility.BookId,
-    pub xid: bloodpg.session.visibility.RuntimeXid,
+    priv book_id: bloodpg.session.visibility.BookId,
+    priv xid: bloodpg.session.visibility.RuntimeXid,
+}
+
+/// Read the owning book lifetime without allowing callers to forge a handle.
+pub fn SessionHandle.book_id(handle: SessionHandle) -> bloodpg.session.visibility.BookId {
+    handle.book_id
+}
+
+/// Read the runtime transaction identity without allowing callers to forge a handle.
+pub fn SessionHandle.xid(handle: SessionHandle) -> bloodpg.session.visibility.RuntimeXid {
+    handle.xid
 }
 
 /// Stable future lock-queue key. The queue is deliberately not implemented here.
@@ -34,14 +45,34 @@ pub struct LockTarget {
     pub row_id: RowId,
 }
 
-/// Exact identity of one in-memory publication preflight.
-/// It is a model token, not a WAL or durable receipt.
+/// Exact identity of one in-memory publication preflight. Only this namespace
+/// can construct it; it is a model token, not a WAL or durable receipt.
 @derive(Copy, Eq)
 pub struct PublicationToken {
-    pub book_id: bloodpg.session.visibility.BookId,
-    pub xid: bloodpg.session.visibility.RuntimeXid,
-    pub generation: u64,
-    pub publication_order: bloodpg.session.visibility.PublicationOrder,
+    priv book_id: bloodpg.session.visibility.BookId,
+    priv xid: bloodpg.session.visibility.RuntimeXid,
+    priv generation: u64,
+    priv publication_order: bloodpg.session.visibility.PublicationOrder,
+}
+
+/// Read the book identity bound to a token issued by Owner.prepare.
+pub fn PublicationToken.book_id(token: PublicationToken) -> bloodpg.session.visibility.BookId {
+    token.book_id
+}
+
+/// Read the runtime transaction identity bound to a token issued by Owner.prepare.
+pub fn PublicationToken.xid(token: PublicationToken) -> bloodpg.session.visibility.RuntimeXid {
+    token.xid
+}
+
+/// Read the owner generation bound to a token issued by Owner.prepare.
+pub fn PublicationToken.generation(token: PublicationToken) -> u64 {
+    token.generation
+}
+
+/// Read the logical publication order bound to a token issued by Owner.prepare.
+pub fn PublicationToken.publication_order(token: PublicationToken) -> bloodpg.session.visibility.PublicationOrder {
+    token.publication_order
 }
 
 @derive(Copy, Eq)
@@ -122,14 +153,14 @@ pub enum Error {
 }
 
 @derive(Copy, Eq)
-enum WriteAction {
+priv enum WriteAction {
     Insert { row: storage.int4_heap.Row, version_id: VersionId },
     Update { row: storage.int4_heap.Row, version_id: VersionId },
     Delete,
 }
 
 @derive(Copy, Eq)
-struct WriteIntent {
+priv struct WriteIntent {
     row_id: RowId,
     expected_version: Option<VersionId>,
     command_id: bloodpg.session.visibility.CommandId,
@@ -137,7 +168,7 @@ struct WriteIntent {
 }
 
 @derive(Copy, Eq)
-struct RowVersion {
+priv struct RowVersion {
     row_id: RowId,
     version_id: VersionId,
     row: storage.int4_heap.Row,
@@ -146,7 +177,7 @@ struct RowVersion {
 }
 
 @derive(Eq)
-struct TransactionRecord {
+priv struct TransactionRecord {
     xid: bloodpg.session.visibility.RuntimeXid,
     snapshot: bloodpg.session.visibility.Snapshot,
     command_id: bloodpg.session.visibility.CommandId,
@@ -155,7 +186,7 @@ struct TransactionRecord {
 }
 
 @derive(Eq)
-struct PendingPublication {
+priv struct PendingPublication {
     token: PublicationToken,
     candidate: Vec<RowVersion>,
 }
@@ -163,17 +194,17 @@ struct PendingPublication {
 /// One fixed-relation shared owner for original, bounded int4 row values.
 @derive(Eq)
 pub struct Owner {
-    book_id: bloodpg.session.visibility.BookId,
-    relation_oid: u32,
-    book: bloodpg.session.visibility.Book,
-    transactions: Vec<TransactionRecord>,
-    versions: Vec<RowVersion>,
-    next_row_id: u64,
-    next_version_id: u64,
-    last_publication_order: u64,
-    generation: u64,
-    pending: Option<PendingPublication>,
-    fenced: bool,
+    priv book_id: bloodpg.session.visibility.BookId,
+    priv relation_oid: u32,
+    priv book: bloodpg.session.visibility.Book,
+    priv transactions: Vec<TransactionRecord>,
+    priv versions: Vec<RowVersion>,
+    priv next_row_id: u64,
+    priv next_version_id: u64,
+    priv last_publication_order: u64,
+    priv generation: u64,
+    priv pending: Option<PendingPublication>,
+    priv fenced: bool,
 }
 
 /// Create an empty owner. Seed rows should be inserted and committed through
@@ -468,15 +499,17 @@ pub fn Owner.scan(owner: Owner, session: SessionHandle) -> Result<Vec<VisibleRow
     if owner.fenced { return .Err(.OwnerFenced) }
     let index = transaction_index(owner, session)?
     let record = owner.transactions[index]
-    let ids: Vec<RowId> = []
+    let ids: Vec<u64> = []
     for version in owner.versions {
-        if !ids.contains(version.row_id) { ids.push(version.row_id) }
+        if !ids.contains(version.row_id.value) { ids.push(version.row_id.value) }
     }
     for intent in record.writes {
-        if !ids.contains(intent.row_id) { ids.push(intent.row_id) }
+        if !ids.contains(intent.row_id.value) { ids.push(intent.row_id.value) }
     }
+    ids.sort()
     let rows: Vec<VisibleRow> = []
-    for row_id in ids {
+    for row_id_value in ids {
+        let row_id = RowId { book_id: owner.book_id, value: row_id_value }
         match Owner.read(owner, session, row_id)? {
             .Some(row) => rows.push(row),
             .None => (),
@@ -650,30 +683,30 @@ pub fn Owner.rollback(move owner: Owner, session: SessionHandle) -> Transition<(
     Transition { owner, result: .Ok(()) }
 }
 
-fn ready_error(owner: Owner) -> Option<Error> {
+priv fn ready_error(owner: Owner) -> Option<Error> {
     if owner.fenced { return .Some(.OwnerFenced) }
     if owner.pending.is_some() { return .Some(.PublicationPending) }
     .None
 }
 
-fn checked_generation(current: u64) -> Result<u64, Error> {
+priv fn checked_generation(current: u64) -> Result<u64, Error> {
     if current == std.u64.MAX { return .Err(.GenerationExhausted) }
     .Ok(current + 1)
 }
 
-fn allocate_id(current: u64, row: bool) -> Result<(u64, u64), Error> {
+priv fn allocate_id(current: u64, row: bool) -> Result<(u64, u64), Error> {
     if current == 0 || current == std.u64.MAX {
         return if row { .Err(.RowIdExhausted) } else { .Err(.VersionIdExhausted) }
     }
     .Ok((current, current + 1))
 }
 
-fn next_publication_order(last: u64) -> Result<u64, Error> {
+priv fn next_publication_order(last: u64) -> Result<u64, Error> {
     if last == std.u64.MAX { return .Err(.PublicationOrderExhausted) }
     .Ok(last + 1)
 }
 
-fn transaction_index(owner: Owner, session: SessionHandle) -> Result<u64, Error> {
+priv fn transaction_index(owner: Owner, session: SessionHandle) -> Result<u64, Error> {
     if session.book_id.value != owner.book_id.value {
         return .Err(.WrongBook { expected: owner.book_id.value, found: session.book_id.value })
     }
@@ -691,7 +724,7 @@ fn transaction_index(owner: Owner, session: SessionHandle) -> Result<u64, Error>
     .Err(.UnknownSession { xid: session.xid.value })
 }
 
-fn validate_ids(
+priv fn validate_ids(
     owner: Owner,
     row_id: RowId,
     version_id: Option<VersionId>,
@@ -712,21 +745,21 @@ fn validate_ids(
     .Ok(())
 }
 
-fn has_write(writes: [WriteIntent], row_id: RowId) -> bool {
+priv fn has_write(writes: [WriteIntent], row_id: RowId) -> bool {
     for write in writes {
         if write.row_id == row_id { return true }
     }
     false
 }
 
-fn write_for(writes: [WriteIntent], row_id: RowId) -> Option<WriteIntent> {
+priv fn write_for(writes: [WriteIntent], row_id: RowId) -> Option<WriteIntent> {
     for write in writes {
         if write.row_id == row_id { return .Some(write) }
     }
     .None
 }
 
-fn visible_committed(
+priv fn visible_committed(
     owner: Owner,
     transaction: TransactionRecord,
     row_id: RowId,
@@ -759,7 +792,7 @@ fn visible_committed(
     .Ok(found)
 }
 
-fn current_head(
+priv fn current_head(
     relation_oid: u32,
     versions: [RowVersion],
     row_id: RowId,
@@ -781,7 +814,7 @@ fn current_head(
     .Ok(found)
 }
 
-fn validate_write_set(owner: Owner, record: TransactionRecord) -> Result<bool, Error> {
+priv fn validate_write_set(owner: Owner, record: TransactionRecord) -> Result<bool, Error> {
     let changed = false
     for intent in record.writes {
         let latest = current_head(owner.relation_oid, owner.versions.view_of(), intent.row_id)?
@@ -810,7 +843,7 @@ fn validate_write_set(owner: Owner, record: TransactionRecord) -> Result<bool, E
     .Ok(changed)
 }
 
-fn apply_write_set(owner: Owner, record: TransactionRecord) -> Result<Vec<RowVersion>, Error> {
+priv fn apply_write_set(owner: Owner, record: TransactionRecord) -> Result<Vec<RowVersion>, Error> {
     let versions = owner.versions.clone()
     for intent in record.writes {
         match current_head(owner.relation_oid, versions.view_of(), intent.row_id)? {
@@ -858,7 +891,7 @@ fn apply_write_set(owner: Owner, record: TransactionRecord) -> Result<Vec<RowVer
     .Ok(versions)
 }
 
-fn close_current(
+priv fn close_current(
     mut versions: Vec<RowVersion>,
     current: VisibleRow,
     xid: bloodpg.session.visibility.RuntimeXid,
@@ -879,7 +912,7 @@ fn close_current(
     .Err(.InconsistentCurrentHeads { row_id: current.row_id.value })
 }
 
-fn count_current(versions: [RowVersion]) -> u64 {
+priv fn count_current(versions: [RowVersion]) -> u64 {
     let count = 0u64
     for version in versions {
         if version.current { count += 1 }
@@ -887,7 +920,7 @@ fn count_current(versions: [RowVersion]) -> u64 {
     count
 }
 
-fn finish_record(mut transactions: Vec<TransactionRecord>, xid: bloodpg.session.visibility.RuntimeXid) {
+priv fn finish_record(mut transactions: Vec<TransactionRecord>, xid: bloodpg.session.visibility.RuntimeXid) {
     for transaction in mut transactions {
         if transaction.xid.value == xid.value {
             transaction.finished = true

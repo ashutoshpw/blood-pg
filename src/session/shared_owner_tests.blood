@@ -31,13 +31,7 @@ fn begin(move value: bloodpg.session.shared_owner.Owner) -> TestSession {
     let transition = bloodpg.session.shared_owner.Owner.begin(move value)
     let result = transition.result
     let next_owner = transition.owner
-    let handle = match result {
-        .Ok(value) => value,
-        .Err(_) => { assert false; bloodpg.session.shared_owner.SessionHandle {
-            book_id: bloodpg.session.visibility.BookId { value: 1 },
-            xid: bloodpg.session.visibility.RuntimeXid { value: 1 },
-        } },
-    }
+    let .Ok(handle) = result else { assert false }
     TestSession { owner: next_owner, handle }
 }
 
@@ -195,6 +189,39 @@ test "reverse commit order rebases disjoint writes onto the latest owner state" 
     assert visible[1].version_id != second_row.version_id
 }
 
+test "scan uses RowId allocation order after reverse commits and with private overlay" {
+    let first = begin(owner(111, 16))
+    let second = begin(first.owner)
+    let first_insert = insert(second.owner, first.handle, row(1, 10))
+    let first_id = first_insert.1
+    let second_insert = insert(first_insert.0, second.handle, row(2, 20))
+    let second_id = second_insert.1
+    assert first_id.value < second_id.value
+
+    let value = must_commit(second_insert.0, second.handle)
+    let value = must_commit(value, first.handle)
+    let observer = begin(value)
+    let scan = match bloodpg.session.shared_owner.Owner.scan(observer.owner, observer.handle) {
+        .Ok(rows) => rows,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.VisibleRow>() },
+    }
+    assert scan.len() == 2
+    assert scan[0].row_id == first_id
+    assert scan[1].row_id == second_id
+
+    let first_row = must_read(observer.owner, observer.handle, first_id)
+    let value = must_update(observer.owner, observer.handle, first_row, row(1, 11))
+    let overlay = match bloodpg.session.shared_owner.Owner.scan(value, observer.handle) {
+        .Ok(rows) => rows,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.VisibleRow>() },
+    }
+    assert overlay.len() == 2
+    assert overlay[0].row_id == first_id
+    assert overlay[0].row == row(1, 11)
+    assert overlay[1].row_id == second_id
+    assert overlay[1].row == row(2, 20)
+}
+
 test "same-row stale base conflicts before any part of the write set is applied" {
     let seeded = seed(102, [row(7, 70), row(8, 80)])
     let first = begin(seeded.owner)
@@ -263,7 +290,9 @@ test "rollback discards writes and deleted-row compaction preserves surviving ID
     assert lock_target.book_id == seeded.ids[1].book_id
     assert lock_target.relation_oid == TEST_RELATION_OID
     assert lock_target.row_id == seeded.ids[1]
-    assert observer.handle.xid.value != 0
+    assert bloodpg.session.shared_owner.SessionHandle.book_id(observer.handle).value ==
+        seeded.ids[1].book_id.value
+    assert bloodpg.session.shared_owner.SessionHandle.xid(observer.handle).value != 0
 }
 
 test "pending publication blocks new snapshots and stale or uncertain outcomes fence" {
@@ -272,15 +301,7 @@ test "pending publication blocks new snapshots and stale or uncertain outcomes f
     let observed = must_read(writer.owner, writer.handle, seeded.ids[0])
     let value = must_update(writer.owner, writer.handle, observed, row(1, 11))
     let prepared = bloodpg.session.shared_owner.Owner.prepare(value, writer.handle)
-    let token = match prepared.result {
-        .Ok(.Pending { token }) => token,
-        _ => { assert false; bloodpg.session.shared_owner.PublicationToken {
-            book_id: writer.handle.book_id,
-            xid: writer.handle.xid,
-            generation: 1,
-            publication_order: bloodpg.session.visibility.PublicationOrder { value: 1 },
-        } },
-    }
+    let .Ok(.Pending { token }) = prepared.result else { assert false }
     let value = prepared.owner
     let blocked = bloodpg.session.shared_owner.Owner.begin(value)
     assert blocked.result == .Err(.PublicationPending)
@@ -302,32 +323,28 @@ test "a mismatched token fences and a finalized handle cannot stage or read agai
     let value = must_update(value, second.handle, second_row, row(4, 41))
 
     let first_prepared = bloodpg.session.shared_owner.Owner.prepare(value, first.handle)
-    let first_token = match first_prepared.result {
-        .Ok(.Pending { token }) => token,
-        _ => { assert false; bloodpg.session.shared_owner.PublicationToken {
-            book_id: first.handle.book_id,
-            xid: first.handle.xid,
-            generation: 1,
-            publication_order: bloodpg.session.visibility.PublicationOrder { value: 1 },
-        } },
-    }
+    let .Ok(.Pending { token: first_token }) = first_prepared.result else { assert false }
     let value = bloodpg.session.shared_owner.Owner.resolve(
         first_prepared.owner,
         first_token,
         .Committed,
     ).owner
     assert bloodpg.session.shared_owner.Owner.read(value, first.handle, seeded.ids[0]) ==
-        .Err(.TransactionFinished { xid: first.handle.xid.value })
+        .Err(.TransactionFinished {
+            xid: bloodpg.session.shared_owner.SessionHandle.xid(first.handle).value,
+        })
 
     let stale = bloodpg.session.shared_owner.Owner.resolve(value, first_token, .Committed)
     assert stale.result == .Err(.StalePublicationToken)
     let value = stale.owner
     let second_prepared = bloodpg.session.shared_owner.Owner.prepare(value, second.handle)
-    let second_token = match second_prepared.result {
-        .Ok(.Pending { token }) => token,
-        _ => { assert false; first_token },
-    }
-    assert second_token.generation != first_token.generation
+    let .Ok(.Pending { token: second_token }) = second_prepared.result else { assert false }
+    assert bloodpg.session.shared_owner.PublicationToken.book_id(second_token).value ==
+        bloodpg.session.shared_owner.SessionHandle.book_id(first.handle).value
+    assert bloodpg.session.shared_owner.PublicationToken.xid(second_token).value ==
+        bloodpg.session.shared_owner.SessionHandle.xid(second.handle).value
+    assert bloodpg.session.shared_owner.PublicationToken.generation(second_token) !=
+        bloodpg.session.shared_owner.PublicationToken.generation(first_token)
     let mismatch = bloodpg.session.shared_owner.Owner.resolve(
         second_prepared.owner,
         first_token,
@@ -343,15 +360,7 @@ test "definite nonpublication aborts the write without advancing publication ord
     let observed = must_read(writer.owner, writer.handle, seeded.ids[0])
     let value = must_update(writer.owner, writer.handle, observed, row(3, 31))
     let prepared = bloodpg.session.shared_owner.Owner.prepare(value, writer.handle)
-    let token = match prepared.result {
-        .Ok(.Pending { token }) => token,
-        _ => { assert false; bloodpg.session.shared_owner.PublicationToken {
-            book_id: writer.handle.book_id,
-            xid: writer.handle.xid,
-            generation: 1,
-            publication_order: bloodpg.session.visibility.PublicationOrder { value: 2 },
-        } },
-    }
+    let .Ok(.Pending { token }) = prepared.result else { assert false }
     let resolved = bloodpg.session.shared_owner.Owner.resolve(
         prepared.owner,
         token,
@@ -364,11 +373,9 @@ test "definite nonpublication aborts the write without advancing publication ord
     let unchanged = must_read(observer.owner, observer.handle, seeded.ids[0])
     let next = must_update(observer.owner, observer.handle, unchanged, row(3, 32))
     let prepared = bloodpg.session.shared_owner.Owner.prepare(next, observer.handle)
-    assert match prepared.result {
-        .Ok(.Pending { token: next_token }) =>
-            next_token.publication_order.value == token.publication_order.value,
-        _ => false,
-    }
+    let .Ok(.Pending { token: next_token }) = prepared.result else { assert false }
+    assert bloodpg.session.shared_owner.PublicationToken.publication_order(next_token).value ==
+        bloodpg.session.shared_owner.PublicationToken.publication_order(token).value
 }
 
 test "no-op changes have no publication order and IDs stay monotone after rollback" {
@@ -396,16 +403,8 @@ test "no-op changes have no publication order and IDs stay monotone after rollba
     let current_version = must_read(inserted_again.0, committed.handle, inserted_again.1).version_id
     assert current_version.value > abandoned_version.value
     let prepared = bloodpg.session.shared_owner.Owner.prepare(inserted_again.0, committed.handle)
-    let token = match prepared.result {
-        .Ok(.Pending { token }) => token,
-        _ => { assert false; bloodpg.session.shared_owner.PublicationToken {
-            book_id: committed.handle.book_id,
-            xid: committed.handle.xid,
-            generation: 1,
-            publication_order: bloodpg.session.visibility.PublicationOrder { value: 2 },
-        } },
-    }
-    assert token.publication_order.value == 2
+    let .Ok(.Pending { token }) = prepared.result else { assert false }
+    assert bloodpg.session.shared_owner.PublicationToken.publication_order(token).value == 2
 }
 
 test "history and write-set bounds reject before changing owner state" {
