@@ -56,6 +56,8 @@ if [[ $(uname -s) == Linux ]]; then
   python3 tests/process_ledger/check_interrupt.py "$tmp/interrupt-probe" "$tmp/linux-probe"
   python3 -m unittest discover -s tests/linux_contention
   python3 tests/linux_contention/check.py "$tmp/interrupt-probe" "$tmp/linux-probe"
+  python3 -m unittest discover -s tests/linux_retry
+  python3 tests/linux_retry/check.py "$tmp/interrupt-probe" "$tmp/linux-probe"
   python3 -m unittest discover -s tests/linux_io_errors
   python3 -m unittest discover -s tests/linux_history_interrupt
   BLOOD="$blood" python3 tests/linux_history_interrupt/build.py "$tmp/history-stop" "$tmp/history-clean"

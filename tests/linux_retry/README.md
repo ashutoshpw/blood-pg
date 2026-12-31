@@ -129,8 +129,8 @@ the existing offline Linux, oracle, transaction, client, and benchmark gates.
 It reported that PostgreSQL live checks were not selected because `PG_BIN`
 was unset.
 
-The checker is not added to `scripts/check` in this slice. The parent
-integration owner can add its two-binary build and invocation after review.
+On Linux, `scripts/check` runs the focused tests and this checker with the
+existing interrupt and ordinary probes. Neither requires PostgreSQL.
 
 ## Provenance and limits
 
