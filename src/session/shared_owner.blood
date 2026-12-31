@@ -82,6 +82,37 @@ pub enum PublicationOutcome {
     Uncertain,
 }
 
+/// Isolation policy for sessions that opt in to statement-scoped snapshots.
+@derive(Copy, Eq)
+pub enum IsolationLevel {
+    ReadCommitted,
+    RepeatableRead,
+}
+
+/// Owner-issued identity for the current explicit-isolation statement.
+/// Snapshot contents stay authoritative in the transaction record.
+@derive(Copy, Eq)
+pub struct StatementContext {
+    priv book_id: bloodpg.session.visibility.BookId,
+    priv xid: bloodpg.session.visibility.RuntimeXid,
+    priv serial: u64,
+}
+
+/// One latest target version returned by Owner.recheck_after_wait.
+/// It is bound to the session and statement that supplied the original row.
+@derive(Copy, Eq)
+pub struct RecheckedRow {
+    priv book_id: bloodpg.session.visibility.BookId,
+    priv xid: bloodpg.session.visibility.RuntimeXid,
+    priv statement_serial: u64,
+    priv visible: VisibleRow,
+}
+
+/// Read the latest row value returned by an authoritative target recheck.
+pub fn RecheckedRow.visible(row: RecheckedRow) -> VisibleRow {
+    row.visible
+}
+
 @derive(Copy, Eq)
 pub enum StageResult {
     Staged,
@@ -100,7 +131,7 @@ pub enum ResolveResult {
     Aborted,
 }
 
-/// One row returned under the session's retained snapshot or its own overlay.
+/// One row returned under the current statement or legacy snapshot, or overlay.
 @derive(Copy, Eq)
 pub struct VisibleRow {
     pub relation_oid: u32,
@@ -126,6 +157,10 @@ pub enum Error {
     InvalidVersionId { value: u64 },
     UnknownSession { xid: u64 },
     TransactionFinished { xid: u64 },
+    StatementRequired { xid: u64 },
+    StatementSerialExhausted,
+    StaleStatementContext { expected: u64, found: u64 },
+    WrongStatementOwner { expected: u64, found: u64 },
     OwnerFenced,
     PublicationPending,
     NoPendingPublication,
@@ -179,7 +214,9 @@ priv struct RowVersion {
 @derive(Eq)
 priv struct TransactionRecord {
     xid: bloodpg.session.visibility.RuntimeXid,
-    snapshot: bloodpg.session.visibility.Snapshot,
+    snapshot: Option<bloodpg.session.visibility.Snapshot>,
+    isolation: Option<IsolationLevel>,
+    statement_serial: u64,
     command_id: bloodpg.session.visibility.CommandId,
     writes: Vec<WriteIntent>,
     finished: bool,
@@ -259,13 +296,136 @@ pub fn Owner.begin(move owner: Owner) -> Transition<SessionHandle> {
     owner.book = started.book
     owner.transactions.push(TransactionRecord {
         xid: started.xid,
-        snapshot,
+        snapshot: .Some(snapshot),
+        isolation: .None,
+        statement_serial: 0,
         command_id: bloodpg.session.visibility.CommandId { value: 0 },
         writes: Vec.new<WriteIntent>(),
         finished: false,
     })
     owner.generation = next_generation
     Transition { owner, result: .Ok(handle) }
+}
+
+/// Begin an explicit-isolation transaction without capturing its snapshot.
+/// Read Committed captures at every begin_statement; Repeatable Read captures
+/// once at its first begin_statement. Owner.begin retains its legacy behavior.
+pub fn Owner.begin_with_isolation(
+    move owner: Owner,
+    isolation: IsolationLevel,
+) -> Transition<SessionHandle> {
+    match ready_error(owner) {
+        .Some(error) => return Transition { owner, result: .Err(error) },
+        .None => (),
+    }
+    let next_generation = match checked_generation(owner.generation) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let started = match bloodpg.session.visibility.begin(owner.book) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(.Visibility { error }) },
+    }
+    let handle = SessionHandle { book_id: owner.book_id, xid: started.xid }
+    owner.book = started.book
+    owner.transactions.push(TransactionRecord {
+        xid: started.xid,
+        snapshot: .None,
+        isolation: .Some(isolation),
+        statement_serial: 0,
+        command_id: bloodpg.session.visibility.CommandId { value: 0 },
+        writes: Vec.new<WriteIntent>(),
+        finished: false,
+    })
+    owner.generation = next_generation
+    Transition { owner, result: .Ok(handle) }
+}
+
+/// Begin one statement for an active session when no publication is pending.
+/// Read Committed captures a fresh snapshot; Repeatable Read installs its
+/// retained snapshot at the first statement and reuses it thereafter. Legacy
+/// begin sessions keep their original snapshot when this additive method is
+/// used. Existing statements remain readable while publication is pending.
+pub fn Owner.begin_statement(
+    move owner: Owner,
+    session: SessionHandle,
+) -> Transition<StatementContext> {
+    match ready_error(owner) {
+        .Some(error) => return Transition { owner, result: .Err(error) },
+        .None => (),
+    }
+    let index = match transaction_index(owner, session) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let record = owner.transactions[index].clone()
+    let next_generation = match checked_generation(owner.generation) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let next_serial = match next_statement_serial(record.statement_serial) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+
+    let snapshot = match record.isolation {
+        .Some(.ReadCommitted) => {
+            match bloodpg.session.visibility.select_snapshot(
+                owner.book,
+                session.xid,
+                .Statement,
+            ) {
+                .Ok(value) => value,
+                .Err(error) => return Transition { owner, result: .Err(.Visibility { error }) },
+            }
+        },
+        .Some(.RepeatableRead) => match record.snapshot {
+            .Some(retained) => match bloodpg.session.visibility.select_snapshot(
+                owner.book,
+                session.xid,
+                .Transaction { retained },
+            ) {
+                .Ok(value) => value,
+                .Err(error) => return Transition { owner, result: .Err(.Visibility { error }) },
+            },
+            .None => {
+                match bloodpg.session.visibility.select_snapshot(
+                    owner.book,
+                    session.xid,
+                    .Statement,
+                ) {
+                    .Ok(value) => value,
+                    .Err(error) => return Transition { owner, result: .Err(.Visibility { error }) },
+                }
+            },
+        },
+        .None => match record.snapshot {
+            .Some(retained) => match bloodpg.session.visibility.select_snapshot(
+                owner.book,
+                session.xid,
+                .Transaction { retained },
+            ) {
+                .Ok(value) => value,
+                .Err(error) => return Transition { owner, result: .Err(.Visibility { error }) },
+            },
+            .None => return Transition {
+                owner,
+                result: .Err(.StatementRequired { xid: session.xid.value }),
+            },
+        },
+    }
+
+    owner.transactions[index].snapshot = .Some(snapshot)
+    owner.transactions[index].statement_serial = next_serial
+    owner.generation = next_generation
+    Transition {
+        owner,
+        result: .Ok(StatementContext {
+            book_id: session.book_id,
+            xid: session.xid,
+            serial: next_serial,
+        }),
+    }
 }
 
 /// Insert one private row and allocate stable row/version IDs immediately.
@@ -284,6 +444,12 @@ pub fn Owner.insert(
         .Err(error) => return Transition { owner, result: .Err(error) },
     }
     let record = owner.transactions[index].clone()
+    if record.snapshot.is_none() {
+        return Transition {
+            owner,
+            result: .Err(.StatementRequired { xid: session.xid.value }),
+        }
+    }
     if record.writes.len() >= MAX_WRITE_SET {
         return Transition { owner, result: .Err(.WriteSetFull { capacity: MAX_WRITE_SET }) }
     }
@@ -471,9 +637,9 @@ pub fn Owner.delete(
     Transition { owner, result: .Ok(()) }
 }
 
-/// Read one logical row through the retained snapshot and then the owner's
-/// private write set. Reads remain available during a pending publication;
-/// they cannot capture a newer snapshot until that publication resolves.
+/// Read one logical row through the transaction record's selected snapshot
+/// and then the owner's private write set. Reads remain available during a
+/// pending publication and do not capture a newer snapshot.
 pub fn Owner.read(
     owner: Owner,
     session: SessionHandle,
@@ -483,6 +649,9 @@ pub fn Owner.read(
     let index = transaction_index(owner, session)?
     validate_ids(owner, row_id, .None)?
     let record = owner.transactions[index]
+    if record.snapshot.is_none() {
+        return .Err(.StatementRequired { xid: session.xid.value })
+    }
     if write_for(record.writes, row_id) is .Some(intent) {
         match intent.action {
             .Insert { row, version_id } | .Update { row, version_id } =>
@@ -499,6 +668,9 @@ pub fn Owner.scan(owner: Owner, session: SessionHandle) -> Result<Vec<VisibleRow
     if owner.fenced { return .Err(.OwnerFenced) }
     let index = transaction_index(owner, session)?
     let record = owner.transactions[index]
+    if record.snapshot.is_none() {
+        return .Err(.StatementRequired { xid: session.xid.value })
+    }
     let ids: Vec<u64> = []
     for version in owner.versions {
         if !ids.contains(version.row_id.value) { ids.push(version.row_id.value) }
@@ -523,6 +695,190 @@ pub fn Owner.scan(owner: Owner, session: SessionHandle) -> Result<Vec<VisibleRow
 pub fn Owner.lock_target(owner: Owner, row_id: RowId) -> Result<LockTarget, Error> {
     validate_ids(owner, row_id, .None)?
     .Ok(LockTarget { book_id: owner.book_id, relation_oid: owner.relation_oid, row_id })
+}
+
+/// Recheck exactly one row after acquiring its row lock, whether the lock was
+/// granted immediately or after a wait. The original row must have been
+/// visible in this statement. Read Committed returns the latest head for that
+/// target only; Repeatable Read reports a conflict if that head changed.
+pub fn Owner.recheck_after_wait(
+    owner: Owner,
+    session: SessionHandle,
+    statement: StatementContext,
+    observed: VisibleRow,
+) -> Result<Option<RecheckedRow>, Error> {
+    if owner.fenced { return .Err(.OwnerFenced) }
+    if owner.pending.is_some() { return .Err(.PublicationPending) }
+    let index = validate_statement_context(owner, session, statement)?
+    if observed.relation_oid != owner.relation_oid {
+        return .Err(.WrongRelation { expected: owner.relation_oid, found: observed.relation_oid })
+    }
+    validate_ids(owner, observed.row_id, .Some(observed.version_id))?
+    let record = owner.transactions[index].clone()
+    if has_write(record.writes, observed.row_id) {
+        return .Err(.WriteAlreadyStaged { row_id: observed.row_id.value })
+    }
+    let original = match visible_committed(owner, record.clone(), observed.row_id)? {
+        .Some(value) => value,
+        .None => return .Err(.RowNotVisible { row_id: observed.row_id.value }),
+    }
+    if original != observed {
+        return .Err(.InvalidObservedRow { row_id: observed.row_id.value })
+    }
+
+    let latest = current_head(owner.relation_oid, owner.versions.view_of(), observed.row_id)?
+    match (record.isolation, latest) {
+        (.Some(.ReadCommitted), .Some(value)) => .Ok(.Some(RecheckedRow {
+            book_id: owner.book_id,
+            xid: session.xid,
+            statement_serial: statement.serial,
+            visible: value,
+        })),
+        (.Some(.ReadCommitted), .None) => .Ok(.None),
+        (_, .Some(value)) if value.version_id == observed.version_id =>
+            .Ok(.Some(RecheckedRow {
+                book_id: owner.book_id,
+                xid: session.xid,
+                statement_serial: statement.serial,
+                visible: value,
+            })),
+        (_, found) => .Err(.WriteConflict {
+            row_id: observed.row_id.value,
+            expected: .Some(observed.version_id),
+            found: match found { .Some(value) => .Some(value.version_id), .None => .None },
+        }),
+    }
+}
+
+/// Stage an update using a row returned by recheck_after_wait. The owner
+/// confirms the head still matches before recording the private write intent.
+pub fn Owner.update_rechecked(
+    move owner: Owner,
+    session: SessionHandle,
+    statement: StatementContext,
+    observed: RecheckedRow,
+    replacement: storage.int4_heap.Row,
+) -> Transition<StageResult> {
+    match ready_error(owner) {
+        .Some(error) => return Transition { owner, result: .Err(error) },
+        .None => (),
+    }
+    let index = match validate_rechecked_row(owner, session, statement, observed) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let record = owner.transactions[index].clone()
+    if has_write(record.writes, observed.visible.row_id) {
+        return Transition {
+            owner,
+            result: .Err(.WriteAlreadyStaged { row_id: observed.visible.row_id.value }),
+        }
+    }
+    let current = match current_head(owner.relation_oid, owner.versions.view_of(), observed.visible.row_id) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let current = match current {
+        .Some(value) if value == observed.visible => value,
+        found => return Transition {
+            owner,
+            result: .Err(.WriteConflict {
+                row_id: observed.visible.row_id.value,
+                expected: .Some(observed.visible.version_id),
+                found: match found { .Some(value) => .Some(value.version_id), .None => .None },
+            }),
+        },
+    }
+    let next_command = match bloodpg.session.visibility.next_command_id(record.command_id) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(.Visibility { error }) },
+    }
+    let next_generation = match checked_generation(owner.generation) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    if current.row == replacement {
+        owner.transactions[index].command_id = next_command
+        owner.generation = next_generation
+        return Transition { owner, result: .Ok(.NoChange) }
+    }
+    if record.writes.len() >= MAX_WRITE_SET {
+        return Transition { owner, result: .Err(.WriteSetFull { capacity: MAX_WRITE_SET }) }
+    }
+    let (version_value, next_version_id) = match allocate_id(owner.next_version_id, false) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let version_id = VersionId { book_id: owner.book_id, value: version_value }
+    owner.transactions[index].writes.push(WriteIntent {
+        row_id: observed.visible.row_id,
+        expected_version: .Some(observed.visible.version_id),
+        command_id: record.command_id,
+        action: .Update { row: replacement, version_id },
+    })
+    owner.transactions[index].command_id = next_command
+    owner.next_version_id = next_version_id
+    owner.generation = next_generation
+    Transition { owner, result: .Ok(.Staged) }
+}
+
+/// Stage deletion using a row returned by recheck_after_wait.
+pub fn Owner.delete_rechecked(
+    move owner: Owner,
+    session: SessionHandle,
+    statement: StatementContext,
+    observed: RecheckedRow,
+) -> Transition<()> {
+    match ready_error(owner) {
+        .Some(error) => return Transition { owner, result: .Err(error) },
+        .None => (),
+    }
+    let index = match validate_rechecked_row(owner, session, statement, observed) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let record = owner.transactions[index].clone()
+    if has_write(record.writes, observed.visible.row_id) {
+        return Transition {
+            owner,
+            result: .Err(.WriteAlreadyStaged { row_id: observed.visible.row_id.value }),
+        }
+    }
+    let current = match current_head(owner.relation_oid, owner.versions.view_of(), observed.visible.row_id) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let current = match current {
+        .Some(value) if value == observed.visible => value,
+        found => return Transition {
+            owner,
+            result: .Err(.WriteConflict {
+                row_id: observed.visible.row_id.value,
+                expected: .Some(observed.visible.version_id),
+                found: match found { .Some(value) => .Some(value.version_id), .None => .None },
+            }),
+        },
+    }
+    if record.writes.len() >= MAX_WRITE_SET {
+        return Transition { owner, result: .Err(.WriteSetFull { capacity: MAX_WRITE_SET }) }
+    }
+    let next_command = match bloodpg.session.visibility.next_command_id(record.command_id) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(.Visibility { error }) },
+    }
+    let next_generation = match checked_generation(owner.generation) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    owner.transactions[index].writes.push(WriteIntent {
+        row_id: observed.visible.row_id,
+        expected_version: .Some(current.version_id),
+        command_id: record.command_id,
+        action: .Delete,
+    })
+    owner.transactions[index].command_id = next_command
+    owner.generation = next_generation
+    Transition { owner, result: .Ok(()) }
 }
 
 /// Validate every write against latest heads, build a detached candidate, and
@@ -694,6 +1050,11 @@ priv fn checked_generation(current: u64) -> Result<u64, Error> {
     .Ok(current + 1)
 }
 
+priv fn next_statement_serial(current: u64) -> Result<u64, Error> {
+    if current == std.u64.MAX { return .Err(.StatementSerialExhausted) }
+    .Ok(current + 1)
+}
+
 priv fn allocate_id(current: u64, row: bool) -> Result<(u64, u64), Error> {
     if current == 0 || current == std.u64.MAX {
         return if row { .Err(.RowIdExhausted) } else { .Err(.VersionIdExhausted) }
@@ -722,6 +1083,60 @@ priv fn transaction_index(owner: Owner, session: SessionHandle) -> Result<u64, E
         index += 1
     }
     .Err(.UnknownSession { xid: session.xid.value })
+}
+
+priv fn validate_statement_context(
+    owner: Owner,
+    session: SessionHandle,
+    statement: StatementContext,
+) -> Result<u64, Error> {
+    if statement.book_id.value != owner.book_id.value {
+        return .Err(.WrongBook { expected: owner.book_id.value, found: statement.book_id.value })
+    }
+    if statement.xid.value != session.xid.value {
+        return .Err(.WrongStatementOwner { expected: session.xid.value, found: statement.xid.value })
+    }
+    let index = transaction_index(owner, session)?
+    let record = owner.transactions[index]
+    if statement.serial == 0 || statement.serial != record.statement_serial {
+        return .Err(.StaleStatementContext {
+            expected: record.statement_serial,
+            found: statement.serial,
+        })
+    }
+    if record.snapshot.is_none() {
+        return .Err(.StatementRequired { xid: session.xid.value })
+    }
+    .Ok(index)
+}
+
+priv fn validate_rechecked_row(
+    owner: Owner,
+    session: SessionHandle,
+    statement: StatementContext,
+    observed: RecheckedRow,
+) -> Result<u64, Error> {
+    let index = validate_statement_context(owner, session, statement)?
+    if observed.book_id.value != owner.book_id.value {
+        return .Err(.WrongBook { expected: owner.book_id.value, found: observed.book_id.value })
+    }
+    if observed.xid.value != session.xid.value {
+        return .Err(.WrongStatementOwner { expected: session.xid.value, found: observed.xid.value })
+    }
+    if observed.statement_serial != statement.serial {
+        return .Err(.StaleStatementContext {
+            expected: statement.serial,
+            found: observed.statement_serial,
+        })
+    }
+    if observed.visible.relation_oid != owner.relation_oid {
+        return .Err(.WrongRelation {
+            expected: owner.relation_oid,
+            found: observed.visible.relation_oid,
+        })
+    }
+    validate_ids(owner, observed.visible.row_id, .Some(observed.visible.version_id))?
+    .Ok(index)
 }
 
 priv fn validate_ids(
@@ -764,12 +1179,16 @@ priv fn visible_committed(
     transaction: TransactionRecord,
     row_id: RowId,
 ) -> Result<Option<VisibleRow>, Error> {
+    let snapshot = match transaction.snapshot {
+        .Some(value) => value,
+        .None => return .Err(.StatementRequired { xid: transaction.xid.value }),
+    }
     let found: Option<VisibleRow> = .None
     for version in owner.versions {
         if version.row_id == row_id {
             let visible = match bloodpg.session.visibility.tuple_visible(
                 owner.book,
-                transaction.snapshot,
+                snapshot,
                 transaction.command_id,
                 version.tuple,
             ) {

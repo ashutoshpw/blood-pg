@@ -28,10 +28,23 @@ code can still read fields directly; the getters are the supported API. Owner
 state and its write/version records are also `priv`, so mutation and struct
 construction stay inside the owner namespace.
 
-Owner.begin captures and retains one visibility.Snapshot. Owner.read and
-Owner.scan use visibility.tuple_visible for committed versions, then apply
-the owner's private write set for read-your-writes. A session can stage at most
-one non-no-op operation per RowId. Repeating a write to the same target returns
+Legacy Owner.begin captures and retains one visibility.Snapshot, preserving
+the original API and behavior. Owner.begin_with_isolation starts an explicit
+ReadCommitted or RepeatableRead session without capturing a snapshot.
+Owner.begin_statement installs the selected snapshot in the transaction
+record and returns a private StatementContext bound to the book, xid, and a
+checked monotone statement serial. Existing read, scan, insert, update, and
+delete methods keep their signatures and use the selected snapshot in that
+record. Explicit-isolation sessions must begin a statement before those data
+operations; legacy sessions continue to use their begin-time snapshot.
+
+ReadCommitted captures a new snapshot at each begin_statement. Reads in that
+statement continue using that one snapshot. RepeatableRead captures its
+transaction snapshot at the first begin_statement, then reuses it. A later
+statement context invalidates an earlier context for rechecks. Owner.read and
+Owner.scan use visibility.tuple_visible for committed versions, then apply the
+owner's private write set for read-your-writes. A session can stage at most one
+non-no-op operation per RowId. Repeating a write to the same target returns
 WriteAlreadyStaged. A same-value update adds no intent and does not create a
 version or publication order.
 
@@ -43,6 +56,31 @@ The future lock contract is (BookId, relation_oid, RowId). A lock holder is
 the RuntimeXid in a SessionHandle from that book. VersionId is used to
 validate a write base after a future wait; it is not part of the lock target,
 so an update keeps the same logical row lock.
+
+## Statement and wake recheck
+
+Owner.recheck_after_wait validates that its observed VisibleRow was visible in
+the current statement snapshot before inspecting the current head. This
+prevents the wake path from discovering a row absent from the statement's
+original view. For ReadCommitted it returns only that target's latest committed
+head, or None if the row was deleted. It does not refresh the statement
+snapshot, so reads of other rows stay at the original statement horizon. The
+executor must evaluate the target predicate against RecheckedRow.visible.
+
+For RepeatableRead, a changed or deleted latest head returns WriteConflict,
+including when the lock was granted immediately. This prototype error still
+needs SQL-layer mapping to SQLSTATE 40001. update_rechecked and delete_rechecked
+validate that the RecheckedRow belongs to the current session and statement,
+and that its VersionId is still the authoritative head before staging. Their
+private write intents retain the expected version, and Owner.prepare performs
+its existing final current-head version check.
+
+The scheduler owns the lock token, original target association, and predicate.
+It calls the recheck only after acquiring the matching lock, evaluates the
+predicate, and passes the result to row_locks.finish_wake_recheck. A matching
+result must be accepted before staging; a nonmatching or deleted target stages
+no write and allows the lock queue to hand off. This module does not own or
+validate the lock queue.
 
 ## Preflight and publication token
 
@@ -60,10 +98,14 @@ or uncertain outcome fences the owner. DefinitelyNotPublished aborts the
 transaction and discards the candidate. A no-op/read-only finish calls
 visibility.finish_unchanged and has no token.
 
-While a token is pending, the owner refuses new snapshots, writes, prepares,
-and rollbacks. Sessions with retained snapshots can still read the old
-committed versions. This slice models no int4_delta output, WAL fields, file
-publication, durable receipt, recovery, or SQL response eligibility.
+While a token is pending, the owner refuses new transaction snapshots, new
+statements for every isolation level, writes, prepares, and rollbacks. Existing
+statement contexts can still read the old committed versions. Legacy and
+RepeatableRead sessions must wait to begin another statement even though they
+would reuse their retained snapshot. ReadCommitted also waits until publication
+resolves before capturing a fresh statement snapshot. This slice models no
+int4_delta output, WAL fields, file publication, durable receipt, recovery, or
+SQL response eligibility.
 
 ## Bounds and limits
 
@@ -73,14 +115,17 @@ publication, durable receipt, recovery, or SQL response eligibility.
 - The live row count cannot exceed storage.int4_heap.MAX_ROWS (506).
 - The visibility book retains status entries up to its configured capacity,
   at most 1,024; this owner does not prune status history or vacuum versions.
-- The owner uses retained transaction snapshots. It makes no claim to a
-  PostgreSQL isolation level or statement-level refresh behavior.
+- Legacy Owner.begin sessions retain their begin-time snapshot. Explicit
+  ReadCommitted and RepeatableRead sessions model statement and transaction
+  snapshot selection respectively. This bounded owner does not claim general
+  PostgreSQL isolation conformance or SQL predicate semantics.
 - Write-set, visibility-history, live-row, retained-version, and u64
   counter-sentinel bounds have tests. RowCapacity is checked at 506 live rows;
   VersionCapacity is checked at 4,096 retained versions.
-- Lock queues, waits, predicate recheck after waits, cancellation, disconnect,
-  deadlock handling, SQL wiring, catalog changes, indexes, disk persistence,
-  restart, and stable identity reconstruction after reopen are deferred.
+- Lock queues, actual waits and wake scheduling, cancellation, disconnect,
+  deadlock handling, SQL predicate evaluation and SQLSTATE mapping, catalog
+  changes, indexes, disk persistence, restart, and stable identity
+  reconstruction after reopen are deferred.
 
 ## Verification
 
@@ -88,8 +133,8 @@ Run from the repository root with the pinned Blood 0.0.26 toolchain:
 
 ~~~sh
 BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" check
-BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test src/session/shared_owner_tests.blood src/session/shared_owner_internal_tests.blood --show-output
-BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --release src/session/shared_owner_tests.blood src/session/shared_owner_internal_tests.blood --show-output
+BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test src/session/shared_owner_tests.blood src/session/shared_owner_internal_tests.blood src/session/shared_owner_snapshot_tests.blood --show-output
+BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --release src/session/shared_owner_tests.blood src/session/shared_owner_internal_tests.blood src/session/shared_owner_snapshot_tests.blood --show-output
 "$HOME/.blood/blood" map --in src/session --sig --all
 BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check
 git diff --check
@@ -97,14 +142,19 @@ git diff --check
 
 The focused tests cover reverse commit order with disjoint inserts and updates,
 RowId-ordered scans after reverse commits and with private overlays, same-row
-conflict with an unrelated write in the same set, retained snapshots, rollback,
-duplicate-valued rows, delete compaction without ID changes, monotone IDs after
-rollback, pending snapshot gating, stale and mismatched tokens, uncertain and
-definite nonpublication, stale handles, no-op publication order, visibility,
-write-set, live-row, and retained-version capacities, plus row/version/
-generation/publication counter sentinels. Both capacity failures are followed
-by read checks and rollback that preserve the previously committed rows and
-versions.
+conflict with an unrelated write in the same set, legacy retained snapshots,
+explicit ReadCommitted statement refresh and RepeatableRead retention from its
+first data statement, target-only current-head recheck, changed and deleted
+targets, rows absent from the statement snapshot, stale and foreign statement
+contexts, private write visibility, rollback, pending snapshot gating for every
+isolation level, preservation of existing reader snapshots during pending
+publication, stale and mismatched publication tokens, uncertain and definite
+nonpublication, no-op publication order, visibility, write-set, live-row,
+retained-version, and counter-sentinel bounds. The generation boundary case
+checks committed, definitely-not-published, and uncertain resolution after
+retained readers are blocked from taking the generation reserved for resolve.
+Capacity failures are followed by reads and rollback checks that preserve
+prior state.
 
 ## Provenance and evidence
 
@@ -118,14 +168,17 @@ translations, external data, or pending-branch imports were used.
 Environment: Linux x86-64, Blood 0.0.26 (#9278c48e, store vintage #33f2e756).
 
 - blood check passed from the repository root.
-- The uncached focused normal and release runs each passed 11/11 public
-  shared-owner tests and 1/1 internal counter test.
+- The uncached focused normal and release runs each passed 22/22 public
+  shared-owner tests, including 11 snapshot/recheck tests, and 2/2 internal
+  counter and pending-generation tests.
 - blood map --in src/session --sig --all passed and included the shared-owner
-  API.
-- The uncached repository scripts/check passed 252 Blood tests, 44 offline
-  oracle regressions, 13 transaction comparator checks, 31 benchmark contract
-  tests, and the configured Linux lock, I/O, publication, repair, socket,
-  interruption, and restart checks.
+  API, including the additive isolation and recheck signatures; legacy public
+  method signatures remain unchanged.
+- The uncached repository scripts/check passed 274 Blood tests, 44 offline
+  oracle regressions, 19 PostgreSQL multi-session offline controls, 13
+  transaction comparator checks, 31 benchmark contract tests, and the
+  configured Linux lock, I/O, publication, repair, socket, interruption, and
+  restart checks.
 - git diff --check passed.
 - Disposable source probes in a sibling namespace confirmed that direct
   construction of PublicationToken and SessionHandle is rejected with
