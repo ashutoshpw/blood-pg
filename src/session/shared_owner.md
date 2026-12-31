@@ -75,8 +75,9 @@ publication, durable receipt, recovery, or SQL response eligibility.
   at most 1,024; this owner does not prune status history or vacuum versions.
 - The owner uses retained transaction snapshots. It makes no claim to a
   PostgreSQL isolation level or statement-level refresh behavior.
-- Write-set, visibility-history, and u64 counter-sentinel bounds have tests.
-  Direct exhaustion of MAX_VERSION_HISTORY is not currently tested.
+- Write-set, visibility-history, live-row, retained-version, and u64
+  counter-sentinel bounds have tests. RowCapacity is checked at 506 live rows;
+  VersionCapacity is checked at 4,096 retained versions.
 - Lock queues, waits, predicate recheck after waits, cancellation, disconnect,
   deadlock handling, SQL wiring, catalog changes, indexes, disk persistence,
   restart, and stable identity reconstruction after reopen are deferred.
@@ -99,8 +100,11 @@ RowId-ordered scans after reverse commits and with private overlays, same-row
 conflict with an unrelated write in the same set, retained snapshots, rollback,
 duplicate-valued rows, delete compaction without ID changes, monotone IDs after
 rollback, pending snapshot gating, stale and mismatched tokens, uncertain and
-definite nonpublication, stale handles, no-op publication order, visibility and
-write-set capacity, and row/version/generation/publication counter sentinels.
+definite nonpublication, stale handles, no-op publication order, visibility,
+write-set, live-row, and retained-version capacities, plus row/version/
+generation/publication counter sentinels. Both capacity failures are followed
+by read checks and rollback that preserve the previously committed rows and
+versions.
 
 ## Provenance and evidence
 
@@ -114,11 +118,11 @@ translations, external data, or pending-branch imports were used.
 Environment: Linux x86-64, Blood 0.0.26 (#9278c48e, store vintage #33f2e756).
 
 - blood check passed from the repository root.
-- The uncached focused normal and release runs each passed 9/9 public
+- The uncached focused normal and release runs each passed 11/11 public
   shared-owner tests and 1/1 internal counter test.
 - blood map --in src/session --sig --all passed and included the shared-owner
   API.
-- The uncached repository scripts/check passed 250 Blood tests, 44 offline
+- The uncached repository scripts/check passed 252 Blood tests, 44 offline
   oracle regressions, 13 transaction comparator checks, 31 benchmark contract
   tests, and the configured Linux lock, I/O, publication, repair, socket,
   interruption, and restart checks.

@@ -443,3 +443,114 @@ test "history and write-set bounds reject before changing owner state" {
         capacity: bloodpg.session.shared_owner.MAX_WRITE_SET,
     })
 }
+
+test "the 507th live row fails preflight without publishing an overflow" {
+    let value = owner(112, 20)
+    let row_count = 0i32
+    while row_count < storage.int4_heap.MAX_ROWS.to_i32() {
+        let session = begin(value)
+        value = session.owner
+        let batch_count = 0i32
+        while batch_count < bloodpg.session.shared_owner.MAX_WRITE_SET.to_i32() &&
+            row_count < storage.int4_heap.MAX_ROWS.to_i32() {
+            value = insert(value, session.handle, row(row_count, row_count)).0
+            row_count += 1
+            batch_count += 1
+        }
+        value = must_commit(value, session.handle)
+    }
+
+    let writer = begin(value)
+    let before = match bloodpg.session.shared_owner.Owner.scan(writer.owner, writer.handle) {
+        .Ok(rows) => rows,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.VisibleRow>() },
+    }
+    assert before.len() == storage.int4_heap.MAX_ROWS
+    let overflow = insert(writer.owner, writer.handle, row(999, 999))
+    let failed = bloodpg.session.shared_owner.Owner.prepare(overflow.0, writer.handle)
+    assert failed.result == .Err(.RowCapacity {
+        capacity: storage.int4_heap.MAX_ROWS,
+    })
+
+    let observer = begin(failed.owner)
+    let after_failed_prepare = match bloodpg.session.shared_owner.Owner.scan(
+        observer.owner,
+        observer.handle,
+    ) {
+        .Ok(rows) => rows,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.VisibleRow>() },
+    }
+    assert after_failed_prepare == before
+    let value = must_rollback(observer.owner, writer.handle)
+    let value = must_rollback(value, observer.handle)
+    let verifier = begin(value)
+    let after_rollback = match bloodpg.session.shared_owner.Owner.scan(verifier.owner, verifier.handle) {
+        .Ok(rows) => rows,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.VisibleRow>() },
+    }
+    assert after_rollback == before
+    assert read(verifier.owner, verifier.handle, overflow.1).is_none()
+}
+
+test "the 4097th retained row version fails preflight without publishing an overflow" {
+    let value = owner(113, 100)
+    let row_number = 0i32
+    let ids: Vec<bloodpg.session.shared_owner.RowId> = []
+    while row_number < 64 {
+        let session = begin(value)
+        value = session.owner
+        let row_index = 0u64
+        while row_index < 64 {
+            if row_number == 0 {
+                let inserted = insert(value, session.handle, row(row_number, row_number))
+                ids.push(inserted.1)
+                value = inserted.0
+            } else {
+                let previous = must_read(value, session.handle, ids[row_index])
+                value = must_update(
+                    value,
+                    session.handle,
+                    previous,
+                    row(row_number, row_number),
+                )
+            }
+            row_index += 1
+        }
+        value = must_commit(value, session.handle)
+        row_number += 1
+    }
+
+    let writer = begin(value)
+    let before = match bloodpg.session.shared_owner.Owner.scan(writer.owner, writer.handle) {
+        .Ok(rows) => rows,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.VisibleRow>() },
+    }
+    assert before.len() == 64
+    assert before[0].row == row(63, 63)
+    let previous = must_read(writer.owner, writer.handle, ids[0])
+    let changed = must_update(writer.owner, writer.handle, previous, row(100, 100))
+    let failed = bloodpg.session.shared_owner.Owner.prepare(changed, writer.handle)
+    assert failed.result == .Err(.VersionCapacity {
+        capacity: bloodpg.session.shared_owner.MAX_VERSION_HISTORY,
+    })
+
+    let observer = begin(failed.owner)
+    let after_failed_prepare = match bloodpg.session.shared_owner.Owner.scan(
+        observer.owner,
+        observer.handle,
+    ) {
+        .Ok(rows) => rows,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.VisibleRow>() },
+    }
+    assert after_failed_prepare == before
+    let value = must_rollback(observer.owner, writer.handle)
+    let value = must_rollback(value, observer.handle)
+    let verifier = begin(value)
+    let after_rollback = match bloodpg.session.shared_owner.Owner.scan(verifier.owner, verifier.handle) {
+        .Ok(rows) => rows,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.VisibleRow>() },
+    }
+    assert after_rollback == before
+    assert after_rollback[0].row == row(63, 63)
+    assert after_rollback[0].version_id == previous.version_id
+}
