@@ -302,6 +302,10 @@ def _schedule_specs() -> tuple[_OperationSpec, ...]:
 
 
 _OPERATION_SPECS = _schedule_specs()
+_RC_RELEASE_RECHECK_PAIRS = (
+    ("rc_commit_recheck.a_commit", "rc_commit_recheck.b_recheck"),
+    ("rc_rollback_recheck.a_rollback", "rc_rollback_recheck.b_recheck"),
+)
 
 
 def _oracle_module() -> ModuleType:
@@ -498,6 +502,51 @@ def _normalized_capture(
     return normalized
 
 
+def _validate_schedule_chronology(side: str, responses: Sequence[WorkloadResponse]) -> None:
+    """Check observable barriers between the named operations on both sides."""
+    release_to_recheck = dict(_RC_RELEASE_RECHECK_PAIRS)
+    recheck_names = {recheck for _release, recheck in _RC_RELEASE_RECHECK_PAIRS}
+
+    for index, (current, following) in enumerate(zip(responses, responses[1:])):
+        recheck_name = release_to_recheck.get(current.operation)
+        if recheck_name is not None:
+            if following.operation != recheck_name or index == 0 or index + 2 >= len(responses):
+                raise CandidateMismatch(f"{side}: malformed fixed RC release/recheck operation group")
+            previous = responses[index - 1]
+            if min(current.dispatch_sequence, following.dispatch_sequence) <= previous.completion_sequence:
+                raise CandidateMismatch(
+                    f"{side}: {previous.operation} must complete before both {current.operation} and "
+                    f"{following.operation} dispatch"
+                )
+            if following.dispatch_sequence >= current.dispatch_sequence:
+                raise CandidateMismatch(
+                    f"{side}: blocked B recheck {following.operation} must dispatch before holder release "
+                    f"{current.operation}"
+                )
+            if following.completion_sequence <= current.dispatch_sequence:
+                raise CandidateMismatch(
+                    f"{side}: blocked B recheck {following.operation} must complete after holder release "
+                    f"{current.operation} dispatch"
+                )
+            next_operation = responses[index + 2]
+            if next_operation.dispatch_sequence <= max(
+                current.completion_sequence, following.completion_sequence
+            ):
+                raise CandidateMismatch(
+                    f"{side}: both {current.operation} and {following.operation} must complete before "
+                    f"{next_operation.operation} dispatch"
+                )
+            continue
+
+        if current.operation in recheck_names:
+            continue
+        if following.dispatch_sequence <= current.completion_sequence:
+            raise CandidateMismatch(
+                f"{side}: {current.operation} must complete before {following.operation} dispatch "
+                "at the fixed schedule barrier"
+            )
+
+
 def _validate_side(
     side: str,
     responses: Sequence[WorkloadResponse],
@@ -575,6 +624,7 @@ def _validate_side(
         physical_completion[entry.session] = entry.completion_sequence
         normalized_responses.append(normalized)
 
+    _validate_schedule_chronology(side, responses)
     if relation_oid is None:
         raise CandidateMismatch(f"{side}: no explicitly mapped fixture relation OID was observed")
     return normalized_responses, relation_oid

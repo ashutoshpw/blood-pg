@@ -124,7 +124,7 @@ def _workload(
                 capture,
             )
         )
-    return responses
+    return _with_cross_session_chronology(responses, release_response_first=True)
 
 
 def _refresh(response: WorkloadResponse) -> WorkloadResponse:
@@ -150,6 +150,8 @@ def _with_cross_session_chronology(
     workload: list[WorkloadResponse],
     *,
     release_response_first: bool,
+    dispatch_waiter_first: bool = True,
+    recheck_completes_after_release_dispatch: bool = True,
 ) -> list[WorkloadResponse]:
     """Build a unique event chronology with both RC blocker/recheck races."""
     rechecks = {
@@ -167,17 +169,32 @@ def _with_cross_session_chronology(
             if waiter.operation != waiter_operation:
                 raise AssertionError(f"{waiter_operation} must follow {response.operation}")
 
-            # B has already dispatched its blocked recheck before A's release.
-            waiter_dispatch = sequence
-            release_dispatch = sequence + 1
-            sequence += 2
-            if release_response_first:
-                release_completion = sequence
-                waiter_completion = sequence + 1
-            else:
-                waiter_completion = sequence
+            if not dispatch_waiter_first:
+                # Negative control: serialize the waiter after the holder release.
+                release_dispatch = sequence
                 release_completion = sequence + 1
-            sequence += 2
+                waiter_dispatch = sequence + 2
+                waiter_completion = sequence + 3
+                sequence += 4
+            elif not recheck_completes_after_release_dispatch:
+                # Negative control: a waiter response appears before its blocker is released.
+                waiter_dispatch = sequence
+                waiter_completion = sequence + 1
+                release_dispatch = sequence + 2
+                release_completion = sequence + 3
+                sequence += 4
+            else:
+                # B has dispatched its blocked recheck before A's release.
+                waiter_dispatch = sequence
+                release_dispatch = sequence + 1
+                sequence += 2
+                if release_response_first:
+                    release_completion = sequence
+                    waiter_completion = sequence + 1
+                else:
+                    waiter_completion = sequence
+                    release_completion = sequence + 1
+                sequence += 2
             sequences[response.operation] = (release_dispatch, release_completion)
             sequences[waiter_operation] = (waiter_dispatch, waiter_completion)
             index += 2
@@ -195,6 +212,23 @@ def _with_cross_session_chronology(
         )
         for response in workload
     ]
+
+
+def _swap_adjacent_barrier_events(
+    workload: list[WorkloadResponse],
+    before_operation: str,
+    after_operation: str,
+) -> list[WorkloadResponse]:
+    changed = list(workload)
+    before_index = next(i for i, item in enumerate(changed) if item.operation == before_operation)
+    after_index = next(i for i, item in enumerate(changed) if item.operation == after_operation)
+    if after_index != before_index + 1:
+        raise AssertionError(f"{after_operation} must immediately follow {before_operation}")
+    before = changed[before_index]
+    after = changed[after_index]
+    changed[before_index] = replace(before, completion_sequence=after.dispatch_sequence)
+    changed[after_index] = replace(after, dispatch_sequence=before.completion_sequence)
+    return changed
 
 
 class MatchedMultisessionComparatorTests(unittest.TestCase):
@@ -221,6 +255,28 @@ class MatchedMultisessionComparatorTests(unittest.TestCase):
         self.assertEqual(report.candidate_relation_oid, 49152)
         self.assertEqual(self.reference, original_reference)
         self.assertEqual(self.candidate, original_candidate)
+
+    def test_default_fixtures_encode_the_blocked_recheck_dispatch_window(self) -> None:
+        for workload in (self.reference, self.candidate):
+            for release, recheck, b_commit_name in (
+                (
+                    "rc_commit_recheck.a_commit",
+                    "rc_commit_recheck.b_recheck",
+                    "rc_commit_recheck.b_commit",
+                ),
+                (
+                    "rc_rollback_recheck.a_rollback",
+                    "rc_rollback_recheck.b_recheck",
+                    "rc_rollback_recheck.b_commit",
+                ),
+            ):
+                release_item = next(item for item in workload if item.operation == release)
+                recheck_item = next(item for item in workload if item.operation == recheck)
+                b_commit = next(item for item in workload if item.operation == b_commit_name)
+                self.assertLess(recheck_item.dispatch_sequence, release_item.dispatch_sequence)
+                self.assertLess(release_item.dispatch_sequence, recheck_item.completion_sequence)
+                self.assertLess(release_item.completion_sequence, b_commit.dispatch_sequence)
+                self.assertLess(recheck_item.completion_sequence, b_commit.dispatch_sequence)
 
     def test_rejects_missing_extra_and_reordered_operations(self) -> None:
         self.assert_rejected(candidate=self.candidate[:-1], message="expected 47")
@@ -331,6 +387,48 @@ class MatchedMultisessionComparatorTests(unittest.TestCase):
                 else:
                     self.assert_rejected(candidate=overlapping_dispatch, message="previous completion sequence")
 
+    def test_rejects_serialized_or_premature_rc_rechecks_on_both_sides(self) -> None:
+        for side in ("reference", "candidate"):
+            original = self.reference if side == "reference" else self.candidate
+            serialized = _with_cross_session_chronology(
+                original,
+                release_response_first=True,
+                dispatch_waiter_first=False,
+            )
+            premature = _with_cross_session_chronology(
+                original,
+                release_response_first=True,
+                recheck_completes_after_release_dispatch=False,
+            )
+
+            with self.subTest(side=side, chronology="serialized_wait"):
+                if side == "reference":
+                    self.assert_rejected(reference=serialized, message="dispatch before holder release")
+                else:
+                    self.assert_rejected(candidate=serialized, message="dispatch before holder release")
+            with self.subTest(side=side, chronology="premature_recheck_completion"):
+                if side == "reference":
+                    self.assert_rejected(reference=premature, message="complete after holder release")
+                else:
+                    self.assert_rejected(candidate=premature, message="complete after holder release")
+
+    def test_rejects_disjoint_dirty_read_repeatable_read_and_schedule_boundary_misorders(self) -> None:
+        barriers = (
+            ("disjoint.b_commit", "disjoint.verify_during_a"),
+            ("no_dirty_reads.no_dirty_ru_a_commit", "no_dirty_reads.no_dirty_ru_read_after"),
+            ("repeatable_read_conflict.b_commit", "repeatable_read_conflict.a_read_snapshot"),
+            ("disjoint.verify_final", "rc_commit_recheck.a_begin"),
+        )
+        for side in ("reference", "candidate"):
+            original = self.reference if side == "reference" else self.candidate
+            for before, after in barriers:
+                changed = _swap_adjacent_barrier_events(original, before, after)
+                with self.subTest(side=side, barrier=f"{before}->{after}"):
+                    if side == "reference":
+                        self.assert_rejected(reference=changed)
+                    else:
+                        self.assert_rejected(candidate=changed)
+
     def test_rejects_duplicate_or_impossible_trace_sequences(self) -> None:
         changed = self.candidate.copy()
         changed[1] = replace(changed[1], dispatch_sequence=changed[0].dispatch_sequence)
@@ -338,7 +436,7 @@ class MatchedMultisessionComparatorTests(unittest.TestCase):
 
         changed = self.candidate.copy()
         item = changed[0]
-        changed[0] = replace(item, completion_sequence=item.dispatch_sequence - 1)
+        changed[0] = replace(item, dispatch_sequence=200, completion_sequence=199)
         self.assert_rejected(candidate=changed, message="completion sequence must follow")
 
     def test_requires_both_sides_to_match_the_fixed_outcomes(self) -> None:

@@ -72,10 +72,21 @@ SQLSTATE and message, notices, and transaction status. It then compares each
 pair of normalized responses. The raw captures supplied by callers are never
 modified.
 
-The driver must establish schedule barriers and verify lock blocking before
-passing the workload. Observer polling used only to establish a lock wait is
-not one of the 47 workload responses and is not accepted as a substitute for
-any named operation or verification read.
+Across physical sessions, each ordinary operation must complete before the
+next operation dispatches. The two RC recheck groups are the fixed exception:
+B dispatches its predicate recheck after B's begin and before A's release;
+both responses complete after the release dispatch and before B's commit
+dispatch. This preserves the observed commit and rollback response arrival
+permutations without accepting a serialized recheck. The same completion to
+next-dispatch rule covers the disjoint verification before A's rollback, both
+dirty-read variants, the RR snapshot and conflict, and every schedule boundary.
+
+The driver must establish schedule barriers and separately verify actual lock
+blocking and waiter wake/recheck before passing the workload. Sequence numbers
+prove event order only; they do not prove a blocker relationship, a lock wait,
+or a wake. Observer polling used only to establish a lock wait is not one of
+the 47 workload responses and is not accepted as a substitute for any named
+operation or verification read.
 
 The logical role and physical session remain separate. PostgreSQL uses
 physical O for the seven `verify_*` reads. The two-client candidate has no O
@@ -124,7 +135,9 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
 
 The tests build protocol frames in memory from the fixed contract. They cover
 valid OID and PostgreSQL source-field normalization, both-side outcome checks,
-missing and reordered operations, RU/RC visibility, both RC rechecks, the RR
+missing and reordered operations, same-session chronology, the two permitted
+RC recheck interleavings, rejection of serialized and premature rechecks,
+disjoint/dirty-read/RR/schedule-boundary ordering, RU/RC visibility, the RR
 snapshot and error, descriptor and row drift, message order, status, notices,
 and malformed or inconsistent capture data. Synthetic test frames are not
 live PostgreSQL evidence.
@@ -161,14 +174,14 @@ uniqueness, deadlocks, cancellation, crash recovery, durability, or performance.
 
 ## Recorded validation
 
-On 2026-12-31, the focused comparator suite passed 17 tests. The existing
+On 2026-12-31, the focused comparator suite passed 20 tests. The existing
 multi-session offline suite passed 19 tests. Both supplied private PostgreSQL
 18.6 traces were mapped by pairing each `query_sent` with its `query_result`
 within the same physical session, matching exact SQL, and collecting the
 records by the fixed operation-ID order. This avoids inferring operation order
 from cross-session response arrival order. Both reference-only traces passed
-all 47 fixed schedule outcomes and the per-session dispatch chronology check
-with mapped relation OID 16385. In the commit
+all 47 fixed schedule outcomes, per-session dispatch chronology, and fixed
+cross-session barrier checks with mapped relation OID 16385. In the commit
 recheck, both traces recorded A's COMMIT response at sequence 63 and B's
 `UPDATE 0` at 64. In the rollback recheck, `/tmp/bloodpg-multisession-si_7xx11/trace.jsonl`
 recorded A's ROLLBACK at 84 then B's `UPDATE 1` at 85; the
