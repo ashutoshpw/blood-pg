@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import subprocess
+import sys
 import tempfile
-import threading
-import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -16,115 +17,195 @@ import check
 PG_BIN_TEXT = os.environ.get("PG_BIN")
 
 
-@unittest.skipUnless(PG_BIN_TEXT, "set PG_BIN to run private PostgreSQL startup cleanup controls")
-class PrivateStartupCleanupTests(unittest.TestCase):
+@unittest.skipUnless(PG_BIN_TEXT, "set PG_BIN to run private PostgreSQL lifecycle controls")
+class PrivateServerLifecycleTests(unittest.TestCase):
     def setUp(self) -> None:
         assert PG_BIN_TEXT is not None
         self.pg_bin = Path(PG_BIN_TEXT).expanduser().resolve()
-        self.evidence_dir = Path(tempfile.mkdtemp(prefix="bloodpg-ms-startup-cleanup-"))
+        self.evidence_dir = Path(tempfile.mkdtemp(prefix="bloodpg-ms-lifecycle-"))
         self.evidence_dir.chmod(0o700)
+        self.processes: list[subprocess.Popen[bytes]] = []
         check.write_json(
             self.evidence_dir / "manifest.json",
             {
                 "format_version": 1,
                 "oracle": "PostgreSQL 18.6",
-                "scope": "private startup cleanup regression only",
+                "scope": "private PostgreSQL lifecycle regression only",
                 "startup_backend_key_data": "discarded by Session",
             },
         )
 
-    def run_with_controlled_start(self, wrapper: Any, expected_message: str) -> list[dict[str, Any]]:
-        failure: Exception | None = None
+    def track_started_processes(self) -> Any:
+        real_start = check.start_postgres
+
+        def capture(*args: Any, **kwargs: Any) -> tuple[subprocess.Popen[bytes], Any]:
+            process, log_handle = real_start(*args, **kwargs)
+            self.processes.append(process)
+            return process, log_handle
+
+        return mock.patch.object(check, "start_postgres", side_effect=capture)
+
+    def reap_test_processes(self) -> None:
+        for process in self.processes:
+            if process.poll() is not None:
+                continue
+            try:
+                process.send_signal(signal.SIGINT)
+                process.wait(timeout=2.0)
+                continue
+            except subprocess.TimeoutExpired:
+                pass
+            except OSError:
+                pass
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                process.kill()
+            process.wait(timeout=5.0)
+
+    def tearDown(self) -> None:
+        cleanup_errors: list[str] = []
         try:
-            with mock.patch.object(check, "run_tool", side_effect=wrapper):
-                check.run_live(self.pg_bin, self.evidence_dir)
+            self.reap_test_processes()
         except Exception as error:
-            failure = error
-            check.write_failure(self.evidence_dir, error)
-        self.assertIsNotNone(failure, "controlled pg_ctl start outcome unexpectedly returned success")
-        self.assertIn(expected_message, str(failure))
-        self.assertFalse((self.evidence_dir / "summary.json").exists())
+            cleanup_errors.append(f"could not reap test process: {type(error).__name__}: {error}")
+
+        data_dir = self.evidence_dir / "data"
+        if (data_dir / "PG_VERSION").is_file():
+            try:
+                environment = check.clean_environment()
+                pg_ctl = self.pg_bin / "pg_ctl"
+                if check.pg_ctl_server_running(pg_ctl, data_dir, environment):
+                    check.run_tool(
+                        [
+                            str(pg_ctl),
+                            "--pgdata",
+                            str(data_dir),
+                            "--mode=immediate",
+                            "--wait",
+                            "stop",
+                        ],
+                        environment,
+                        timeout=10,
+                    )
+                if check.pg_ctl_server_running(pg_ctl, data_dir, environment):
+                    cleanup_errors.append("private PostgreSQL remained live after test cleanup")
+                if (data_dir / "postmaster.pid").exists():
+                    cleanup_errors.append("private postmaster.pid remained after test cleanup")
+            except Exception as error:
+                cleanup_errors.append(f"private test cluster cleanup failed: {type(error).__name__}: {error}")
+
+        if cleanup_errors:
+            self.fail("; ".join(cleanup_errors))
+
+    def assert_private_shutdown(self) -> list[dict[str, Any]]:
+        self.assertTrue(self.processes, "run_live did not return its owned process handle to the test")
+        for process in self.processes:
+            self.assertIsNotNone(process.poll(), f"owned PostgreSQL process {process.pid} is still running")
 
         environment = check.clean_environment()
-        pg_ctl = self.pg_bin / "pg_ctl"
         data_dir = self.evidence_dir / "data"
-        self.assertFalse(check.pg_ctl_server_running(pg_ctl, data_dir, environment))
+        self.assertFalse(check.pg_ctl_server_running(self.pg_bin / "pg_ctl", data_dir, environment))
         self.assertFalse((data_dir / "postmaster.pid").exists())
+
         trace_path = self.evidence_dir / "trace.jsonl"
         events = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines()]
         stopped = [event for event in events if event["event"] == "server_stopped_verified"]
         self.assertEqual(len(stopped), 1)
         self.assertTrue(stopped[0]["details"]["postmaster_pid_file_absent"])
         self.assertTrue(events[-1]["event"] == "cleanup_complete")
-        print(f"private startup cleanup evidence: {self.evidence_dir}", flush=True)
+        self.assertEqual(events[-1]["details"]["cleanup_errors"], 0)
+        self.assertNotIn("BackendKeyData", trace_path.read_text(encoding="utf-8"))
         return events
 
-    def test_lost_pg_ctl_success_result_stops_the_started_cluster(self) -> None:
-        real_run_tool = check.run_tool
+    def write_delayed_postgres_wrapper(self) -> Path:
+        wrapper = self.evidence_dir / "delayed-postgres"
+        actual_postgres = self.pg_bin / "postgres"
+        wrapper.write_text(
+            f"#!{sys.executable}\n"
+            "import os\n"
+            "import sys\n"
+            "import time\n"
+            "time.sleep(6.0)\n"
+            f"postgres = {str(actual_postgres)!r}\n"
+            "os.execv(postgres, [postgres, *sys.argv[1:]])\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o700)
+        return wrapper
 
-        def lose_result(command: list[str], environment: dict[str, str], timeout: int) -> str:
-            output = real_run_tool(command, environment, timeout)
-            if Path(command[0]).name == "pg_ctl" and command[-1] == "start":
-                raise check.HarnessError("injected lost pg_ctl startup result after real start")
-            return output
+    def test_timeout_before_readiness_reaps_delayed_launcher(self) -> None:
+        real_validate = check.validate_pg_bin
+        wrapper = self.write_delayed_postgres_wrapper()
 
-        events = self.run_with_controlled_start(lose_result, "injected lost pg_ctl startup result")
-        verified = next(event for event in events if event["event"] == "server_stopped_verified")
-        self.assertFalse(verified["details"]["startup_result_received"])
+        def use_delayed_postgres(pg_bin: Path, environment: dict[str, str]) -> dict[str, Path]:
+            tools = real_validate(pg_bin, environment)
+            tools["postgres"] = wrapper
+            return tools
 
-    def test_late_start_after_timeout_is_stopped(self) -> None:
-        real_run_tool = check.run_tool
-        late_start_thread: threading.Thread | None = None
-        late_start_done = threading.Event()
-        late_start_outcome: list[str] = []
+        failure: Exception | None = None
+        with (
+            self.track_started_processes(),
+            mock.patch.object(check, "validate_pg_bin", side_effect=use_delayed_postgres),
+            mock.patch.object(check, "SERVER_STARTUP_TIMEOUT_SECONDS", 0.5),
+        ):
+            try:
+                check.run_live(self.pg_bin, self.evidence_dir)
+            except Exception as error:
+                failure = error
+                check.write_failure(self.evidence_dir, error)
 
-        def timeout_before_late_launch(command: list[str], environment: dict[str, str], timeout: int) -> str:
-            nonlocal late_start_thread
-            if Path(command[0]).name == "pg_ctl" and command[-1] == "start":
-                def launch_owned_pg_ctl() -> None:
-                    time.sleep(0.35)
-                    try:
-                        real_run_tool(command, environment, timeout)
-                        late_start_outcome.append("pg_ctl start returned")
-                    except Exception as error:
-                        late_start_outcome.append(f"pg_ctl start error: {type(error).__name__}: {error}")
-                    finally:
-                        late_start_done.set()
+        self.assertIsNotNone(failure, "delayed PostgreSQL launcher unexpectedly became ready")
+        self.assertIn("did not become ready", str(failure))
+        self.assertFalse((self.evidence_dir / "summary.json").exists())
+        events = self.assert_private_shutdown()
+        self.assertEqual(events[0]["event"], "server_process_spawned")
+        print(f"delayed launcher cleanup evidence: {self.evidence_dir}", flush=True)
 
-                late_start_thread = threading.Thread(target=launch_owned_pg_ctl, name="late-private-pg-start")
-                late_start_thread.start()
-                raise check.HarnessError("injected pg_ctl startup timeout before late launch")
-            return real_run_tool(command, environment, timeout)
+    def test_lost_readiness_confirmation_after_real_start_is_stopped(self) -> None:
+        real_wait = check.wait_for_postgres_ready
 
-        events = self.run_with_controlled_start(timeout_before_late_launch, "injected pg_ctl startup timeout")
-        self.assertIsNotNone(late_start_thread)
-        late_start_thread.join(timeout=10.0)
-        self.assertFalse(late_start_thread.is_alive(), "late pg_ctl start thread did not finish")
-        self.assertTrue(late_start_done.is_set())
-        self.assertTrue(late_start_outcome)
-        verified = next(event for event in events if event["event"] == "server_stopped_verified")
-        self.assertFalse(verified["details"]["startup_result_received"])
+        def lose_readiness(*args: Any, **kwargs: Any) -> check.Session:
+            session = real_wait(*args, **kwargs)
+            session.close()
+            raise check.HarnessError("injected lost readiness confirmation after real startup")
+
+        failure: Exception | None = None
+        with self.track_started_processes(), mock.patch.object(
+            check, "wait_for_postgres_ready", side_effect=lose_readiness
+        ):
+            try:
+                check.run_live(self.pg_bin, self.evidence_dir)
+            except Exception as error:
+                failure = error
+                check.write_failure(self.evidence_dir, error)
+
+        self.assertIsNotNone(failure, "lost readiness confirmation unexpectedly returned success")
+        self.assertIn("injected lost readiness confirmation", str(failure))
+        self.assertFalse((self.evidence_dir / "summary.json").exists())
+        self.assert_private_shutdown()
+        print(f"lost readiness cleanup evidence: {self.evidence_dir}", flush=True)
 
     def test_success_summary_is_written_after_verified_shutdown(self) -> None:
-        real_reconcile = check.reconcile_private_cluster
+        real_stop = check.stop_owned_postgres
         summary_path = self.evidence_dir / "summary.json"
-        summary_seen_during_shutdown: list[bool] = []
+        summary_seen_after_shutdown: list[bool] = []
 
         def observe_shutdown(*args: Any, **kwargs: Any) -> None:
-            real_reconcile(*args, **kwargs)
-            summary_seen_during_shutdown.append(summary_path.exists())
+            real_stop(*args, **kwargs)
+            summary_seen_after_shutdown.append(summary_path.exists())
 
-        with mock.patch.object(check, "reconcile_private_cluster", side_effect=observe_shutdown):
+        with self.track_started_processes(), mock.patch.object(
+            check, "stop_owned_postgres", side_effect=observe_shutdown
+        ):
             report = check.run_live(self.pg_bin, self.evidence_dir)
 
-        self.assertEqual(summary_seen_during_shutdown, [False])
+        self.assertEqual(summary_seen_after_shutdown, [False])
         self.assertTrue(summary_path.is_file())
         self.assertEqual(json.loads(summary_path.read_text(encoding="utf-8")), report)
-        data_dir = self.evidence_dir / "data"
-        self.assertFalse(
-            check.pg_ctl_server_running(self.pg_bin / "pg_ctl", data_dir, check.clean_environment())
-        )
-        self.assertFalse((data_dir / "postmaster.pid").exists())
+        self.assert_private_shutdown()
         print(f"verified summary evidence: {self.evidence_dir}", flush=True)
 
 

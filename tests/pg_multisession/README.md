@@ -29,7 +29,11 @@ uses a disposable `initdb` cluster with local trust authentication and rejected
 host authentication, fixes UTF8/C/UTC settings, disables TCP, and uses three
 named connections: holder A, waiter B, and observer O. Its socket and query
 deadlines are finite. The server statement timeout is 15 seconds. The harness
-starts no ambient cluster and makes no network connection.
+starts the pinned `postgres` binary in the foreground, retains its process
+handle before waiting for socket readiness, and bounds that readiness wait.
+Cleanup closes sessions, signals and reaps that process, checks that
+`postmaster.pid` is gone, and only then writes a success summary. It starts no
+ambient cluster and makes no network connection.
 
 Every live run creates a mode-0700 evidence directory under `/tmp` and keeps it
 on both success and failure. Pass `--evidence-dir PATH` to select a new path;
@@ -88,14 +92,16 @@ must still parse successfully. Startup and query reads share this receive path,
 and startup applies one deadline across all startup messages.
 
 With `PG_BIN` set, the unittest discovery command also runs three live
-lifecycle controls against private clusters. One loses the successful
-`pg_ctl start` result after the real server starts; another delays an owned
-start until after the caller reports a startup timeout. Both require the
-private `pg_ctl status` check to report the data directory stopped and require
-`postmaster.pid` to be absent before passing. The third runs the five schedules
-and verifies that a success summary does not appear until private server
-shutdown has been verified. The delayed start runs only against the test's
-private data directory and Unix socket. Run the live unittest controls with:
+lifecycle controls against private clusters. One starts PostgreSQL and then
+loses the readiness confirmation. Another substitutes a test launcher that
+waits six seconds before execing the pinned foreground `postgres`; the readiness
+deadline expires first, and cleanup must reap the owned launcher before it can
+exec. Both controls assert after reaping that the private `pg_ctl status` check
+reports stopped and `postmaster.pid` is absent. The third runs all five
+schedules and verifies that a success summary does not appear until private
+server shutdown has been verified. The delayed launcher and server use only the
+test's private data directory and Unix socket. Run the live unittest controls
+with:
 
 ```sh
 PG_BIN=/tmp/bpg-ref/pg/bin PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
@@ -165,19 +171,19 @@ trial was run.
 
 ### Review follow-up on 2026-12-31
 
-After adding absolute receive deadlines and startup cleanup reconciliation, the
-updated offline suite passed 15 tests with both the `test_check.py` unittest
+After adding absolute receive deadlines and the owned foreground process
+lifecycle, the updated offline suite passed 15 tests with both the `test_check.py` unittest
 command and `check.py --offline`. With `PG_BIN=/tmp/bpg-ref/pg/bin`, unittest
 discovery passed all 18 tests, including the three live lifecycle controls.
-The startup cleanup evidence is retained at
-`/tmp/bloodpg-ms-startup-cleanup-m_d8y9ku` and
-`/tmp/bloodpg-ms-startup-cleanup-w8q_5q61`; each trace records verified
-shutdown after its injected startup failure. The success-summary ordering
-control retains its private trace and summary at
-`/tmp/bloodpg-ms-startup-cleanup-2pcikrnz`.
+The delayed-launch control reaped its process before checking that the private
+server was stopped and `postmaster.pid` absent. The readiness-loss control
+stopped a real server after its startup confirmation was discarded. Their
+evidence is retained at `/tmp/bloodpg-ms-lifecycle-gxrjt2q4` and
+`/tmp/bloodpg-ms-lifecycle-0ss9khk6`; the success-summary ordering control
+retains its trace and summary at `/tmp/bloodpg-ms-lifecycle-w6n38und`.
 
 The five live schedules passed again against PostgreSQL 18.6. Evidence is
-retained at `/tmp/bloodpg-multisession-9pljb7p0`; the trace records two exact
+retained at `/tmp/bloodpg-multisession-21789kjg`; the trace records two exact
 blocker observations, the commit and rollback predicate rechecks, and SQLSTATE
 `40001`. The uncached repository check below also exited 0 after running the
 live oracle, 222/222 Blood checks, Linux and process checks, and 31 benchmark

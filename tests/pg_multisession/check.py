@@ -10,7 +10,7 @@ import importlib.util
 import json
 import os
 import pwd
-import shlex
+import signal
 import socket
 import struct
 import subprocess
@@ -21,7 +21,7 @@ import time
 import unittest
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, BinaryIO
 
 ROOT = Path(__file__).resolve().parents[2]
 ORACLE_CHECK_PATH = ROOT / "tests" / "oracle" / "check"
@@ -33,7 +33,10 @@ OBSERVER_QUERY_TIMEOUT_SECONDS = 3.0
 BLOCK_WAIT_TIMEOUT_SECONDS = 6.0
 DISJOINT_QUERY_TIMEOUT_SECONDS = 5.0
 SERVER_STATEMENT_TIMEOUT_MS = 15000
-STARTUP_RECONCILE_GRACE_SECONDS = 5.0
+SESSION_STARTUP_TIMEOUT_SECONDS = 10.0
+SERVER_STARTUP_TIMEOUT_SECONDS = 15.0
+SERVER_STARTUP_RETRY_SECONDS = 0.05
+SERVER_CONNECT_ATTEMPT_TIMEOUT_SECONDS = 0.5
 SERVER_STOP_VERIFY_SECONDS = 0.25
 SERVER_CLEANUP_TIMEOUT_SECONDS = 20.0
 PG_CTL_STATUS_TIMEOUT_SECONDS = 1.5
@@ -163,18 +166,26 @@ class Trace:
 class Session:
     """Small deadline-aware simple-Query connection with raw backend capture."""
 
-    def __init__(self, socket_path: Path, user: str, name: str, trace: Trace) -> None:
+    def __init__(
+        self,
+        socket_path: Path,
+        user: str,
+        name: str,
+        trace: Trace,
+        *,
+        startup_timeout: float = SESSION_STARTUP_TIMEOUT_SECONDS,
+    ) -> None:
         self.name = name
         self.trace = trace
+        startup_deadline = _deadline(startup_timeout, f"{name} startup")
         self.connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.connection.settimeout(10.0)
         self.backend_pid: int | None = None
         self.ready_status = "?"
         self.closed = False
         self.active_worker: QueryWorker | None = None
         try:
+            self.connection.settimeout(max(0.0, startup_deadline - time.monotonic()))
             self.connection.connect(str(socket_path))
-            startup_deadline = _deadline(10.0, f"{name} startup")
             parameters = {
                 "user": user,
                 "database": "postgres",
@@ -189,7 +200,10 @@ class Session:
                 key.encode("utf-8") + b"\0" + value.encode("utf-8") + b"\0"
                 for key, value in parameters.items()
             ) + b"\0"
-            self.connection.settimeout(max(0.0, startup_deadline - time.monotonic()))
+            remaining = startup_deadline - time.monotonic()
+            if remaining <= 0:
+                fail(f"{name} startup: deadline expired before sending StartupMessage")
+            self.connection.settimeout(remaining)
             self.connection.sendall(struct.pack("!I", len(body) + 4) + body)
             if time.monotonic() > startup_deadline:
                 fail(f"{name} startup: deadline expired while sending StartupMessage")
@@ -748,105 +762,177 @@ def pg_ctl_server_running(pg_ctl: Path, data_dir: Path, environment: dict[str, s
     fail(f"pg_ctl status returned {result.returncode} for owned cluster: {output}")
 
 
-def reconcile_private_cluster(
-    pg_ctl: Path,
+def start_postgres(
+    postgres: Path,
     data_dir: Path,
+    options: list[str],
+    log_path: Path,
     environment: dict[str, str],
-    trace: Trace,
-    *,
-    startup_result_received: bool,
-) -> None:
-    """Stop only this data directory and verify it stays stopped through startup grace."""
-    deadline = _deadline(SERVER_CLEANUP_TIMEOUT_SECONDS, "private PostgreSQL cleanup")
-    late_start_deadline = time.monotonic() + (
-        0.0 if startup_result_received else STARTUP_RECONCILE_GRACE_SECONDS
-    )
-    pid_file = data_dir / "postmaster.pid"
-    no_server_since: float | None = None
-    stop_requested = False
-    stop_attempts = 0
-    cleanup_diagnostics: list[str] = []
+) -> tuple[subprocess.Popen[bytes], BinaryIO]:
+    command = [str(postgres), "-D", str(data_dir), *options]
+    log: BinaryIO | None = None
+    try:
+        log = log_path.open("wb")
+        os.chmod(log_path, 0o600)
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            env=environment,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except OSError as error:
+        if log is not None:
+            log.close()
+        raise HarnessError(f"could not launch private PostgreSQL process: {error}") from error
+    assert log is not None
+    return process, log
 
-    def request_stop(mode: str) -> bool:
+
+def wait_for_postgres_ready(
+    socket_path: Path,
+    user: str,
+    trace: Trace,
+    process: subprocess.Popen[bytes],
+    log_path: Path,
+) -> Session:
+    deadline = _deadline(SERVER_STARTUP_TIMEOUT_SECONDS, "private PostgreSQL readiness")
+    last_error = "no local socket connection was attempted"
+    while True:
+        return_code = process.poll()
+        if return_code is not None:
+            fail(
+                "private PostgreSQL exited before readiness "
+                f"(status {return_code}); see {log_path}"
+            )
+
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return False
-        timeout = max(1, min(5, int(remaining)))
-        try:
-            run_tool(
-                [str(pg_ctl), "--pgdata", str(data_dir), f"--mode={mode}", "--wait", "stop"],
-                environment,
-                timeout=timeout,
+            fail(
+                f"private PostgreSQL did not become ready within {SERVER_STARTUP_TIMEOUT_SECONDS:.1f}s; "
+                f"last local connection error: {last_error}; see {log_path}"
             )
-            trace.record("server_stop_requested", details={"mode": mode})
-            return True
-        except BaseException as error:
-            diagnostic = f"pg_ctl {mode} stop failed: {type(error).__name__}: {error}"
-            cleanup_diagnostics.append(diagnostic)
-            try:
-                trace.record("server_stop_error", details={"mode": mode}, error=diagnostic)
-            except BaseException as trace_error:
-                cleanup_diagnostics.append(
-                    f"could not record stop failure: {type(trace_error).__name__}: {trace_error}"
-                )
-            return False
-
-    while time.monotonic() < deadline:
-        now = time.monotonic()
-        try:
-            running = pg_ctl_server_running(pg_ctl, data_dir, environment)
-        except BaseException as error:
-            cleanup_diagnostics.append(f"status check failed: {type(error).__name__}: {error}")
-            no_server_since = None
-            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-            continue
 
         try:
-            pid_file_exists = pid_file.exists()
+            return Session(
+                socket_path,
+                user,
+                "O",
+                trace,
+                startup_timeout=min(remaining, SERVER_CONNECT_ATTEMPT_TIMEOUT_SECONDS),
+            )
         except OSError as error:
-            cleanup_diagnostics.append(f"could not inspect owned postmaster.pid: {error}")
-            pid_file_exists = True
+            last_error = f"{type(error).__name__}: {error}"
+        except HarnessError as error:
+            message = str(error)
+            transient = (
+                "deadline expired" in message
+                or "closed the local socket before a complete protocol message" in message
+                or "PostgreSQL socket read failed" in message
+            )
+            if not transient:
+                raise
+            last_error = message
 
-        if running:
-            no_server_since = None
-            if not stop_requested and stop_attempts < 3:
-                mode = "fast" if stop_attempts == 0 else "immediate"
-                stop_attempts += 1
-                # Retry a bounded number of times because pg_ctl may observe a
-                # postmaster during its startup transition on the first attempt.
-                stop_requested = request_stop(mode)
-            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-            continue
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(SERVER_STARTUP_RETRY_SECONDS, remaining))
 
-        if pid_file_exists or now < late_start_deadline:
-            no_server_since = None
-            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-            continue
 
-        if no_server_since is None:
-            no_server_since = now
-        elif now - no_server_since >= SERVER_STOP_VERIFY_SECONDS:
-            try:
-                trace.record(
-                    "server_stopped_verified",
-                    details={
-                        "startup_result_received": startup_result_received,
-                        "late_start_grace_seconds": STARTUP_RECONCILE_GRACE_SECONDS,
-                        "postmaster_pid_file_absent": True,
-                    },
-                )
-            except BaseException as error:
-                cleanup_diagnostics.append(f"could not record verified shutdown: {error}")
-            if cleanup_diagnostics:
-                tail = "; ".join(cleanup_diagnostics[-5:])
-                fail(f"private PostgreSQL stopped, but cleanup reported errors: {tail}")
+def stop_owned_postgres(
+    process: subprocess.Popen[bytes],
+    data_dir: Path,
+    trace: Trace,
+) -> None:
+    """Signal, reap, and verify the exact foreground PostgreSQL process."""
+    deadline = _deadline(SERVER_CLEANUP_TIMEOUT_SECONDS, "private PostgreSQL cleanup")
+    cleanup_diagnostics: list[str] = []
+
+    def signal_process(number: int, label: str) -> None:
+        if process.poll() is not None:
             return
-        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        try:
+            process.send_signal(number)
+            trace.record(
+                "server_stop_requested",
+                details={"signal": label, "process_pid": process.pid},
+            )
+        except ProcessLookupError:
+            if process.poll() is None:
+                cleanup_diagnostics.append(f"could not send {label} to process {process.pid}: process disappeared")
+        except BaseException as error:
+            cleanup_diagnostics.append(
+                f"could not send {label} to process {process.pid}: {type(error).__name__}: {error}"
+            )
+
+    def wait_for_exit(seconds: float) -> bool:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return process.poll() is not None
+        try:
+            process.wait(timeout=min(seconds, remaining))
+            return True
+        except subprocess.TimeoutExpired:
+            return False
+        except BaseException as error:
+            cleanup_diagnostics.append(f"could not reap process {process.pid}: {type(error).__name__}: {error}")
+            return process.poll() is not None
+
+    if process.poll() is None:
+        signal_process(signal.SIGINT, "SIGINT")
+        wait_for_exit(5.0)
+    if process.poll() is None:
+        signal_process(signal.SIGQUIT, "SIGQUIT")
+        wait_for_exit(5.0)
+    if process.poll() is None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+            trace.record("server_stop_requested", details={"signal": "SIGKILL", "process_pid": process.pid})
+        except ProcessLookupError:
+            pass
+        except BaseException as error:
+            cleanup_diagnostics.append(
+                f"could not send SIGKILL to owned process group {process.pid}: "
+                f"{type(error).__name__}: {error}"
+            )
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            except BaseException as kill_error:
+                cleanup_diagnostics.append(
+                    f"could not kill owned process {process.pid}: "
+                    f"{type(kill_error).__name__}: {kill_error}"
+                )
+        wait_for_exit(5.0)
+
+    return_code = process.poll()
+    if return_code is None:
+        cleanup_diagnostics.append(f"owned PostgreSQL process {process.pid} is still running")
+
+    pid_file = data_dir / "postmaster.pid"
+    pid_file_deadline = min(deadline, time.monotonic() + SERVER_STOP_VERIFY_SECONDS)
+    while return_code is not None and pid_file.exists() and time.monotonic() < pid_file_deadline:
+        time.sleep(min(SERVER_STARTUP_RETRY_SECONDS, max(0.0, pid_file_deadline - time.monotonic())))
+    pid_file_exists = pid_file.exists()
+    if pid_file_exists:
+        cleanup_diagnostics.append("postmaster.pid remains after the owned process exited")
+
+    if not cleanup_diagnostics:
+        trace.record(
+            "server_stopped_verified",
+            details={
+                "process_pid": process.pid,
+                "process_returncode": return_code,
+                "postmaster_pid_file_absent": not pid_file_exists,
+            },
+        )
+        return
 
     tail = "; ".join(cleanup_diagnostics[-5:])
-    if not tail:
-        tail = "owned postmaster remained present or status never stabilized"
-    fail(f"could not verify private PostgreSQL shutdown within {SERVER_CLEANUP_TIMEOUT_SECONDS:.1f}s: {tail}")
+    fail(f"could not verify private PostgreSQL shutdown: {tail}")
 
 
 def validate_pg_bin(pg_bin: Path, environment: dict[str, str]) -> dict[str, Path]:
@@ -887,50 +973,46 @@ def run_live(pg_bin: Path, evidence_dir: Path) -> dict[str, Any]:
         "--no-instructions",
     ]
     run_tool(init_command, environment, timeout=60)
-    options = " ".join(
-        (
-            "-c listen_addresses=",
-            f"-c unix_socket_directories={shlex.quote(str(socket_dir))}",
-            "-c unix_socket_permissions=0700",
-            f"-c port={PORT}",
-            "-c timezone=UTC",
-            "-c datestyle=ISO,MDY",
-            "-c lc_messages=C",
-            "-c max_connections=5",
-            "-c fsync=on",
-            "-c synchronous_commit=on",
-        )
-    )
+    options = [
+        "-c",
+        "listen_addresses=",
+        "-c",
+        f"unix_socket_directories={socket_dir}",
+        "-c",
+        "unix_socket_permissions=0700",
+        "-c",
+        f"port={PORT}",
+        "-c",
+        "timezone=UTC",
+        "-c",
+        "datestyle=ISO,MDY",
+        "-c",
+        "lc_messages=C",
+        "-c",
+        "max_connections=5",
+        "-c",
+        "fsync=on",
+        "-c",
+        "synchronous_commit=on",
+    ]
     log_path = evidence_dir / "postgres.log"
-    start_attempted = False
-    startup_result_received = False
+    server_launch_attempted = False
+    server_process: subprocess.Popen[bytes] | None = None
+    server_log_handle: BinaryIO | None = None
     trace = Trace(evidence_dir / "trace.jsonl")
     observer: Session | None = None
     session_a: Session | None = None
     session_b: Session | None = None
     report: dict[str, Any] | None = None
     try:
-        # Set this before invoking pg_ctl. Its result can be lost after the
-        # server has started, and subprocess timeout can leave the postmaster.
-        start_attempted = True
-        run_tool(
-            [
-                str(tools["pg_ctl"]),
-                "--pgdata",
-                str(data_dir),
-                "--log",
-                str(log_path),
-                "--options",
-                options,
-                "--wait",
-                "start",
-            ],
-            environment,
-            timeout=60,
+        server_launch_attempted = True
+        server_process, server_log_handle = start_postgres(
+            tools["postgres"], data_dir, options, log_path, environment
         )
-        startup_result_received = True
+        trace.record("server_process_spawned", details={"process_pid": server_process.pid})
         socket_path = socket_dir / f".s.PGSQL.{PORT}"
-        observer = Session(socket_path, user, "O", trace)
+        observer = wait_for_postgres_ready(socket_path, user, trace, server_process, log_path)
+        trace.record("server_ready", pid=observer.backend_pid, details={"process_pid": server_process.pid})
         session_a = Session(socket_path, user, "A", trace)
         session_b = Session(socket_path, user, "B", trace)
         for session in (observer, session_a, session_b):
@@ -1009,17 +1091,16 @@ def run_live(pg_bin: Path, evidence_dir: Path) -> dict[str, Any]:
                     cleanup_errors.append(
                         f"{session.name} socket close failed: {type(error).__name__}: {error}"
                     )
-        if start_attempted:
+        if server_process is not None:
             try:
-                reconcile_private_cluster(
-                    tools["pg_ctl"],
-                    data_dir,
-                    environment,
-                    trace,
-                    startup_result_received=startup_result_received,
-                )
+                stop_owned_postgres(server_process, data_dir, trace)
             except BaseException as error:
                 cleanup_errors.append(f"private cluster shutdown failed: {type(error).__name__}: {error}")
+        if server_log_handle is not None:
+            try:
+                server_log_handle.close()
+            except BaseException as error:
+                cleanup_errors.append(f"PostgreSQL log close failed: {type(error).__name__}: {error}")
         for worker in active_workers:
             worker.thread.join(2.0)
             if worker.thread.is_alive():
@@ -1028,8 +1109,9 @@ def run_live(pg_bin: Path, evidence_dir: Path) -> dict[str, Any]:
             trace.record(
                 "cleanup_complete",
                 details={
-                    "startup_attempted": start_attempted,
-                    "startup_result_received": startup_result_received,
+                    "server_launch_attempted": server_launch_attempted,
+                    "server_process_pid": server_process.pid if server_process is not None else None,
+                    "server_process_returncode": server_process.poll() if server_process is not None else None,
                     "cleanup_errors": len(cleanup_errors),
                 },
             )
