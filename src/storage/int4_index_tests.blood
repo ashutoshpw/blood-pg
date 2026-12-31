@@ -1,0 +1,138 @@
+namespace storage.int4_index_tests
+
+fn heap_with_rows(rows: [storage.int4_heap.Row]) -> storage.int4_heap.Heap {
+    let .Ok(empty) = storage.int4_heap.new(16_384) else { assert false }
+    let heap = empty
+    for row in rows {
+        let .Ok(next) = storage.int4_heap.insert(heap, row) else { assert false }
+        heap = next
+    }
+    heap
+}
+
+fn assert_matches_scan(
+    heap: storage.int4_heap.Heap,
+    index: storage.int4_index.Index,
+    column: storage.int4_heap.Column,
+    values: [i32],
+) {
+    for value in values {
+        assert storage.int4_index.read(index, value) == storage.int4_heap.read(heap, column, value)
+    }
+}
+
+test "empty indexes return no rows for either column" {
+    let .Ok(heap) = storage.int4_heap.new(16_384) else { assert false }
+    let first = storage.int4_index.build(heap, .First)
+    let second = storage.int4_index.build(heap, .Second)
+
+    assert storage.int4_index.read(first, i32.MIN).is_empty()
+    assert storage.int4_index.read(first, i32.MAX).is_empty()
+    assert storage.int4_index.read(second, i32.MIN).is_empty()
+    assert storage.int4_index.read(second, i32.MAX).is_empty()
+}
+
+test "both columns preserve duplicate rows and insertion order at int4 extremes" {
+    let heap = heap_with_rows([
+        storage.int4_heap.Row { first: i32.MIN, second: i32.MIN },
+        storage.int4_heap.Row { first: 3, second: i32.MAX },
+        storage.int4_heap.Row { first: i32.MIN, second: 7 },
+        storage.int4_heap.Row { first: 3, second: 7 },
+        storage.int4_heap.Row { first: i32.MIN, second: i32.MIN },
+    ])
+    let first = storage.int4_index.build(heap, .First)
+    let second = storage.int4_index.build(heap, .Second)
+
+    assert_matches_scan(heap, first, .First, [i32.MIN, 3, i32.MAX, 0])
+    assert_matches_scan(heap, second, .Second, [i32.MIN, i32.MAX, -1, 7, 0])
+    assert storage.int4_index.read(first, 7).is_empty()
+    assert storage.int4_index.read(first, i32.MIN) == [
+        storage.int4_heap.Row { first: i32.MIN, second: i32.MIN },
+        storage.int4_heap.Row { first: i32.MIN, second: 7 },
+        storage.int4_heap.Row { first: i32.MIN, second: i32.MIN },
+    ]
+    assert storage.int4_index.read(second, i32.MIN) == [
+        storage.int4_heap.Row { first: i32.MIN, second: i32.MIN },
+        storage.int4_heap.Row { first: i32.MIN, second: i32.MIN },
+    ]
+    assert storage.int4_index.read(second, 7) == [
+        storage.int4_heap.Row { first: i32.MIN, second: 7 },
+        storage.int4_heap.Row { first: 3, second: 7 },
+    ]
+}
+
+test "indexes remain bound to old values while rebuilt indexes match updates and deletes" {
+    let heap = heap_with_rows([
+        storage.int4_heap.Row { first: 1, second: 10 },
+        storage.int4_heap.Row { first: 2, second: 20 },
+        storage.int4_heap.Row { first: 1, second: 30 },
+        storage.int4_heap.Row { first: 3, second: 20 },
+        storage.int4_heap.Row { first: 1, second: 40 },
+    ])
+    let old_first = storage.int4_index.build(heap, .First)
+    let old_second = storage.int4_index.build(heap, .Second)
+
+    let update = storage.int4_heap.update_equal(heap, .First, 1, .First, 2)
+    assert update.affected == 3
+    let updated_first = storage.int4_index.build(update.heap, .First)
+    let updated_second = storage.int4_index.build(update.heap, .Second)
+    assert storage.int4_index.read(updated_first, 2) == [
+        storage.int4_heap.Row { first: 2, second: 10 },
+        storage.int4_heap.Row { first: 2, second: 20 },
+        storage.int4_heap.Row { first: 2, second: 30 },
+        storage.int4_heap.Row { first: 2, second: 40 },
+    ]
+    assert_matches_scan(update.heap, updated_first, .First, [1, 2, 3])
+    assert_matches_scan(update.heap, updated_second, .Second, [10, 20, 30, 40])
+
+    let delete = storage.int4_heap.delete_equal(update.heap, .Second, 20)
+    assert delete.affected == 2
+    assert storage.int4_heap.read_all(delete.heap) == [
+        storage.int4_heap.Row { first: 2, second: 10 },
+        storage.int4_heap.Row { first: 2, second: 30 },
+        storage.int4_heap.Row { first: 2, second: 40 },
+    ]
+    let deleted_first = storage.int4_index.build(delete.heap, .First)
+    let deleted_second = storage.int4_index.build(delete.heap, .Second)
+    assert_matches_scan(delete.heap, deleted_first, .First, [1, 2, 3])
+    assert_matches_scan(delete.heap, deleted_second, .Second, [10, 20, 30, 40])
+
+    assert_matches_scan(heap, old_first, .First, [1, 2, 3])
+    assert_matches_scan(heap, old_second, .Second, [10, 20, 30, 40])
+    assert storage.int4_index.read(old_first, 1) == [
+        storage.int4_heap.Row { first: 1, second: 10 },
+        storage.int4_heap.Row { first: 1, second: 30 },
+        storage.int4_heap.Row { first: 1, second: 40 },
+    ]
+}
+
+test "full capacity indexes many distinct keys and repeated keys" {
+    let .Ok(empty) = storage.int4_heap.new(16_384) else { assert false }
+    let heap = empty
+    for position in 0..storage.int4_heap.MAX_ROWS {
+        let first = if position == 0 {
+            i32.MIN
+        } else if position == storage.int4_heap.MAX_ROWS - 1 {
+            i32.MAX
+        } else {
+            position.to_i32()
+        }
+        let second = (position % 7).to_i32() - 3
+        let .Ok(next) = storage.int4_heap.insert(heap, storage.int4_heap.Row { first, second }) else {
+            assert false
+        }
+        heap = next
+    }
+    assert storage.int4_heap.row_count(heap) == storage.int4_heap.MAX_ROWS
+
+    let first = storage.int4_index.build(heap, .First)
+    let second = storage.int4_index.build(heap, .Second)
+    assert_matches_scan(heap, first, .First, [i32.MIN, i32.MAX, 0, 1, 252, 504])
+    assert storage.int4_index.read(first, 0).is_empty()
+    for value in 1..(storage.int4_heap.MAX_ROWS - 1) {
+        let signed_value = value.to_i32()
+        assert storage.int4_index.read(first, signed_value) ==
+            storage.int4_heap.read(heap, .First, signed_value)
+    }
+    assert_matches_scan(heap, second, .Second, [-4, -3, -2, -1, 0, 1, 2, 3, 4])
+}
