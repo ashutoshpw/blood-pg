@@ -1,0 +1,66 @@
+namespace storage.int4_index
+
+@derive(Eq)
+pub struct Index {
+    buckets: Vec<Bucket>
+}
+
+@derive(Eq)
+struct Bucket {
+    value: i32,
+    rows: Vec<storage.int4_heap.Row>
+}
+
+/// Build an immutable equality index from one bounded heap snapshot. Every
+/// heap row is copied into the bucket for its selected column value.
+pub fn build(heap: storage.int4_heap.Heap, column: storage.int4_heap.Column) -> Index {
+    let buckets: Vec<Bucket> = []
+    let rows = storage.int4_heap.read_all(heap)
+    for row in rows {
+        let value = column_value(row, column)
+        match find_bucket(buckets, value) {
+            .Some(position) => buckets[position].rows.push(row),
+            .None => {
+                let bucket_rows: Vec<storage.int4_heap.Row> = []
+                bucket_rows.push(row)
+                buckets.push(Bucket { value, rows: bucket_rows })
+            },
+        }
+    }
+    Index { buckets }
+}
+
+/// Return every row for one value in its original heap insertion order.
+/// The index owns copied rows and cannot be applied to a later heap snapshot.
+pub fn read(index: Index, equals: i32) -> Vec<storage.int4_heap.Row> {
+    match find_bucket(index.buckets, equals) {
+        .Some(position) => copy_rows(index.buckets[position].rows),
+        .None => [],
+    }
+}
+
+fn column_value(row: storage.int4_heap.Row, column: storage.int4_heap.Column) -> i32 {
+    match column {
+        .First => row.first,
+        .Second => row.second,
+    }
+}
+
+fn find_bucket(buckets: [Bucket], value: i32) -> Option<u64> {
+    let position: u64 = 0
+    while position < buckets.len() {
+        if buckets[position].value == value {
+            return .Some(position)
+        }
+        position += 1
+    }
+    .None
+}
+
+fn copy_rows(input: [storage.int4_heap.Row]) -> Vec<storage.int4_heap.Row> {
+    let rows: Vec<storage.int4_heap.Row> = []
+    for row in input {
+        rows.push(row)
+    }
+    rows
+}
