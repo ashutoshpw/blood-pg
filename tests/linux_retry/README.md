@@ -83,19 +83,20 @@ image, with exact bytes matching the clean control; the second must return the
 same SQL responses and preserve those repaired bytes. These data-only writes
 are explicitly test setup after the retry, not a database reseed.
 
-The focused unit suite has 20 tests. Its 12 negative controls reject an early
+The focused unit suite has 23 tests. Its 14 negative controls reject an early
 or wrong stop marker, COMMIT output before the stop, incomplete or incorrect
 COMMIT replies, marker holes, a changed certified prefix, no stale suffix,
 appending at physical EOF, truncation of the remaining suffix, changes to
 trailing bytes, mismatched control/data snapshots, nonzero control padding,
-and stale SQL effects.
+stale SQL effects, identical stale images on both roots, and identical stable
+wrong-byte images on both roots.
 
 ## Local results
 
 On 2026-12-31, the staged probe built from this checkout with Blood 0.0.26
 using `tests/linux_interrupt/build.py`; the ordinary probe built offline from
 `tests/int4/int4_probe.linux.main` using the pinned compiler. The focused
-unit suite passed 20/20 tests and the live checker passed 12 negative
+unit suite passed 23/23 tests and the live checker passed 14 negative
 controls and 15 child processes across the interrupted target, prefix
 control, and clean retry control.
 
@@ -105,6 +106,17 @@ The shorter SQL retry appended 4,168 bytes at the old end, published end
 16,640, and left 8,272 exact stale trailing bytes beyond the new end. Both
 final target reopens returned the retry state and matched the clean control's
 repaired data bytes.
+
+The checker pins SHA-256 for each complete 65,536-byte derived image on both
+reopens per root. I independently measured the old-state image on two
+successive ordinary reopens of a clean prefix root as
+`a65ea7a1542f4404591259940b3ba25014ce24a45f62f30eda3a9ef5fef96f21`. On a
+separate clean retry root, after the old-state reopens, short `BEGIN`/`UPDATE`
+and `COMMIT`, and the same dirty-data setup, both retry-state reopens measured
+`9b0303467083b5af10e1f54e0b340907d38ce27e4236f958122c705893b9677e`. The
+checker still compares exact target and control image bytes after digest
+validation. Identical stale or identically corrupted images now fail even
+when they are stable across reopens and equal across roots.
 
 The shared gate command for this checkout is:
 

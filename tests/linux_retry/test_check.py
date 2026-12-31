@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import signal
 import unittest
 
@@ -191,7 +192,28 @@ class ReplyEvidenceTests(unittest.TestCase):
             )
 
     def test_checker_negative_control_set_is_live(self) -> None:
-        self.assertEqual(retry_check.run_negative_controls(), 12)
+        self.assertEqual(retry_check.run_negative_controls(), 14)
+
+
+class DerivedImageTests(unittest.TestCase):
+    def test_digest_helper_accepts_the_exact_complete_image(self) -> None:
+        image = b"D" * check_linux.DATA_BYTES
+        digest = hashlib.sha256(image).hexdigest()
+        self.assertEqual(retry_check.require_data_digest(image, digest, "positive image"), digest)
+
+    def test_identical_stale_images_on_both_roots_are_rejected(self) -> None:
+        stale = b"O" * check_linux.DATA_BYTES
+        self.assertEqual(stale, bytes(stale))
+        with self.assertRaises(retry_check.CheckError):
+            retry_check.require_retry_data_pair(stale, bytes(stale), "identical stale images")
+
+    def test_identical_stable_wrong_byte_on_both_roots_is_rejected(self) -> None:
+        wrong = bytearray(b"R" * check_linux.DATA_BYTES)
+        wrong[271] ^= 0x01
+        stable_wrong = bytes(wrong)
+        self.assertEqual(stable_wrong, bytes(stable_wrong))
+        with self.assertRaises(retry_check.CheckError):
+            retry_check.require_retry_data_pair(stable_wrong, bytes(stable_wrong), "identical wrong byte")
 
 
 if __name__ == "__main__":

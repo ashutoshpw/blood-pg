@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -59,6 +60,10 @@ CONTROL_SLOT_BYTES = 40
 CONTROL_SLOT_BODY_BYTES = 32
 MAX_PUBLICATIONS = 251
 PUBLICATION_MARKER = 0xA5
+# Independently measured complete 65,536-byte derived images from the clean
+# old-state and clean short-retry roots; reproduction is recorded in README.
+OLD_DATA_SHA256 = "a65ea7a1542f4404591259940b3ba25014ce24a45f62f30eda3a9ef5fef96f21"
+RETRY_DATA_SHA256 = "9b0303467083b5af10e1f54e0b340907d38ce27e4236f958122c705893b9677e"
 
 
 class CheckError(RuntimeError):
@@ -260,6 +265,21 @@ def validate_retry_recovery(
         fail(f"{context}: stale table or row effect from the interrupted transaction is visible")
 
 
+def require_data_digest(data: bytes, expected_digest: str, context: str) -> str:
+    if type(data) is not bytes or len(data) != check_linux.DATA_BYTES:
+        fail(f"{context}: derived image must be exactly {check_linux.DATA_BYTES} bytes")
+    actual_digest = hashlib.sha256(data).hexdigest()
+    if actual_digest != expected_digest:
+        fail(f"{context}: derived image SHA-256 {actual_digest} differs from {expected_digest}")
+    return actual_digest
+
+
+def require_retry_data_pair(target: bytes, clean_control: bytes, context: str) -> str:
+    if target != clean_control:
+        fail(f"{context}: target and independent clean-control data bytes differ")
+    return require_data_digest(target, RETRY_DATA_SHA256, context)
+
+
 def _new_trace(workspace: Path, label: str) -> supervision.ScenarioTrace:
     scenario_dir = workspace / label
     scenario_dir.mkdir(mode=0o700)
@@ -323,6 +343,7 @@ def _run_old_state_observations(
             fail(f"{label} old-state reopen {pass_number} changed control or WAL bytes")
         if not any(after.data):
             fail(f"{label} old-state reopen {pass_number} left all-zero derived data")
+        require_data_digest(after.data, OLD_DATA_SHA256, f"{label} old-state reopen {pass_number}")
         if repaired_data is not None and after.data != repaired_data:
             fail(f"{label} old-state reopen {pass_number} changed repaired data bytes")
         repaired_data = after.data
@@ -450,6 +471,7 @@ def _run_final_reopens(
             fail(f"{label} retry-state reopen {pass_number} changed control or WAL bytes")
         if after.data == dirty_data or not any(after.data):
             fail(f"{label} retry-state reopen {pass_number} failed to apply a nonzero repair image")
+        require_data_digest(after.data, RETRY_DATA_SHA256, f"{label} retry-state reopen {pass_number}")
         if repaired_data is not None and after.data != repaired_data:
             fail(f"{label} retry-state reopen {pass_number} changed repaired data bytes")
         repaired_data = after.data
@@ -638,6 +660,21 @@ def run_negative_controls() -> int:
     )
     controls += 1
 
+    identical_stale = b"O" * check_linux.DATA_BYTES
+    _require_rejected(
+        "identical stale old-state images on target and clean control",
+        lambda: require_retry_data_pair(identical_stale, identical_stale, "negative identical stale image"),
+    )
+    controls += 1
+    identical_wrong = bytearray(b"R" * check_linux.DATA_BYTES)
+    identical_wrong[271] ^= 0x01
+    wrong_image = bytes(identical_wrong)
+    _require_rejected(
+        "identical stable wrong-byte images on target and clean control",
+        lambda: require_retry_data_pair(wrong_image, wrong_image, "negative identical wrong byte"),
+    )
+    controls += 1
+
     old_created = EXPECTED_MISSING_CREATED
     good_rows = (
         history_check.expected_rows_response({7: 71}, "I"),
@@ -796,8 +833,7 @@ def run_check(staged_binary: Path, ordinary_binary: Path) -> dict[str, int]:
         )
         if target_final != clean_final:
             fail("target retry-state SQL replies differ from both clean-control reopens")
-        if target_repaired != clean_repaired:
-            fail("target retry repair bytes differ from the independent clean control")
+        require_retry_data_pair(target_repaired, clean_repaired, "final retry repair bytes")
 
         result = {
             "processes": sum(len(trace.captures) for trace in traces),
