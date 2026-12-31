@@ -935,6 +935,33 @@ pub fn Scheduler.commit(
     }
 }
 
+/// Read the detached row image for the scheduler's exact pending token.
+/// Export leaves owner, token, locks, and waiters unchanged.
+pub fn Scheduler.pending_candidate(
+    scheduler: Scheduler,
+    token: bloodpg.session.shared_owner.PublicationToken,
+) -> Result<bloodpg.session.shared_owner.PendingCandidate, Error> {
+    if scheduler.fenced { return .Err(.OwnerFenced) }
+    let pending_token = match scheduler.publication {
+        .Some(value) => value,
+        .None => return .Err(.PublicationNotPending),
+    }
+    if pending_token != token {
+        let token_book = bloodpg.session.shared_owner.PublicationToken.book_id(token)
+        if token_book.value != scheduler.book_id.value {
+            return .Err(.Owner { error: .WrongBook {
+                expected: scheduler.book_id.value,
+                found: token_book.value,
+            } })
+        }
+        return .Err(.Owner { error: .MismatchedPublicationToken })
+    }
+    match bloodpg.session.shared_owner.Owner.pending_candidate(scheduler.owner, token) {
+        .Ok(candidate) => .Ok(candidate),
+        .Err(error) => .Err(.Owner { error }),
+    }
+}
+
 /// Resolve one exact owner-issued publication token. Locks and their waiters
 /// remain untouched on an uncertain or mismatched outcome.
 pub fn Scheduler.resolve(
@@ -942,6 +969,13 @@ pub fn Scheduler.resolve(
     token: bloodpg.session.shared_owner.PublicationToken,
     outcome: bloodpg.session.shared_owner.PublicationOutcome,
 ) -> Transition<TerminalOutcome> {
+    if scheduler.fenced {
+        return Transition {
+            scheduler,
+            result: .Err(.Owner { error: .OwnerFenced }),
+            events: [],
+        }
+    }
     let pending_token = match scheduler.publication {
         .Some(value) => value,
         .None => return Transition { scheduler, result: .Err(.PublicationNotPending), events: [] },
@@ -1017,10 +1051,13 @@ pub fn Scheduler.resolve(
             }
             scheduler.publication = .None
             match finish_terminal(scheduler, index, owner, terminal) {
-                .Err(error) => Transition {
-                    scheduler: before,
-                    result: .Err(error),
-                    events: [],
+                .Err(error) => {
+                    before.fenced = true
+                    Transition {
+                        scheduler: before,
+                        result: .Err(error),
+                        events: [.PublicationFenced { token: pending_token }],
+                    }
                 },
                 .Ok((scheduler, events)) => Transition {
                     scheduler,

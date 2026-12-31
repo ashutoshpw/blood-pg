@@ -54,6 +54,10 @@ lock key. Values, ordinals, and heap positions are never lock identities.
   retains every lock. `resolve` releases locks and emits wakes only after the
   owner reports Committed or DefinitelyNotPublished. Uncertain or mismatched
   outcomes fence the scheduler and retain the publication token and locks.
+- `pending_candidate` returns a detached candidate and committed baseline only
+  for the scheduler's exact pending token. It does not consume the token,
+  change locks, or wake waiters. Wrong, stale, absent, and fenced requests
+  return errors without changing scheduler state.
 - `rollback` aborts an active or failed transaction and cleans up its waits
   and locks. `disconnect` does the same cleanup with a distinct terminal
   event. A session in a failed state remains unable to read, update, commit,
@@ -94,6 +98,15 @@ first and then finishes the publisher's lock transaction. Mismatched and
 uncertain outcomes do not release locks or wake waiters. The publication token
 is an in-memory owner token, not a WAL record, storage receipt, or durable
 commit acknowledgment.
+
+If the owner resolves but `finish_terminal` then fails, the scheduler restores
+the pre-resolution owner and lock state, sets its global fence, returns the
+original cleanup error, and emits only `PublicationFenced`. It does not emit a
+terminal-success or wake event. This preserves the publication token and
+pre-resolution locks for review; there is no recovery path in this model.
+Every later `resolve` on a fenced scheduler returns
+`Error.Owner { error: OwnerFenced }`, with the exact scheduler value and no
+events. It does not re-enter owner resolution for any requested outcome.
 
 ## Limits and exclusions
 

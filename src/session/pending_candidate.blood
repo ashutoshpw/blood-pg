@@ -1,0 +1,104 @@
+namespace bloodpg.session.shared_owner
+
+/// One detached live row in a pending candidate or its committed baseline.
+/// Version history and private owner records are not exposed by this image.
+@derive(Copy, Eq)
+pub struct CandidateRow {
+    priv row_id: RowId,
+    priv row: storage.int4_heap.Row,
+}
+
+/// Return the stable identity allocated to this row.
+pub fn CandidateRow.row_id(row: CandidateRow) -> RowId {
+    row.row_id
+}
+
+/// Return the fixed int4 row value detached from owner state.
+pub fn CandidateRow.row(row: CandidateRow) -> storage.int4_heap.Row {
+    row.row
+}
+
+/// A read-only, detached view of one exact in-memory publication preflight.
+/// Both row lists contain current live rows in RowId allocation order.
+@derive(Eq)
+pub struct PendingCandidate {
+    priv token: PublicationToken,
+    priv relation_oid: u32,
+    priv rows: Vec<CandidateRow>,
+    priv committed_baseline: Vec<CandidateRow>,
+}
+
+/// Return the exact owner token represented by this image.
+pub fn PendingCandidate.token(candidate: PendingCandidate) -> PublicationToken {
+    candidate.token
+}
+
+/// Return the fixed relation OID shared by both row images.
+pub fn PendingCandidate.relation_oid(candidate: PendingCandidate) -> u32 {
+    candidate.relation_oid
+}
+
+/// Return detached current live rows after the pending write set.
+pub fn PendingCandidate.rows(candidate: PendingCandidate) -> Vec<CandidateRow> {
+    candidate.rows.clone()
+}
+
+/// Return detached current live rows immediately before the pending write set.
+pub fn PendingCandidate.committed_baseline(candidate: PendingCandidate) -> Vec<CandidateRow> {
+    candidate.committed_baseline.clone()
+}
+
+/// Export the current candidate only when `token` is the owner's exact pending
+/// preflight token. This is read-only and does not resolve or consume the token.
+pub fn Owner.pending_candidate(
+    owner: Owner,
+    token: PublicationToken,
+) -> Result<PendingCandidate, Error> {
+    if owner.fenced { return .Err(.OwnerFenced) }
+    let pending = match owner.pending.clone() {
+        .Some(value) => value,
+        .None => {
+            let error = if token.book_id.value != owner.book_id.value {
+                Error.WrongBook { expected: owner.book_id.value, found: token.book_id.value }
+            } else {
+                Error.StalePublicationToken
+            }
+            return .Err(error)
+        },
+    }
+    if pending.token != token {
+        if token.book_id.value != owner.book_id.value {
+            return .Err(.WrongBook { expected: owner.book_id.value, found: token.book_id.value })
+        }
+        return .Err(.MismatchedPublicationToken)
+    }
+    .Ok(PendingCandidate {
+        token,
+        relation_oid: owner.relation_oid,
+        rows: current_rows(owner.book_id, owner.relation_oid, pending.candidate.view_of())?,
+        committed_baseline: current_rows(owner.book_id, owner.relation_oid, owner.versions.view_of())?,
+    })
+}
+
+fn current_rows(
+    book_id: bloodpg.session.visibility.BookId,
+    relation_oid: u32,
+    versions: [RowVersion],
+) -> Result<Vec<CandidateRow>, Error> {
+    let ids: Vec<u64> = []
+    for version in versions {
+        if version.current && !ids.contains(version.row_id.value) {
+            ids.push(version.row_id.value)
+        }
+    }
+    ids.sort()
+    let rows: Vec<CandidateRow> = []
+    for value in ids {
+        let row_id = RowId { book_id, value }
+        match current_head(relation_oid, versions, row_id)? {
+            .Some(visible) => rows.push(CandidateRow { row_id: visible.row_id, row: visible.row }),
+            .None => return .Err(.InconsistentCurrentHeads { row_id: value }),
+        }
+    }
+    .Ok(rows)
+}
