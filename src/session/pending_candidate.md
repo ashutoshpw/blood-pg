@@ -34,7 +34,9 @@ If owner resolution succeeds but scheduler terminal cleanup fails, the
 scheduler keeps the pre-resolution owner, token, and lock state, sets its
 global fence, returns the original cleanup error, and emits only
 `PublicationFenced`. It emits no terminal-success or wake event. This bounded
-slice defines no recovery path for that fence.
+slice defines no recovery path for that fence. Every later `resolve` call
+returns the same fenced scheduler with `OwnerFenced` and no events, without
+re-entering owner resolution.
 
 ## Manual testing guide
 
@@ -61,7 +63,10 @@ resolve after repeated export. Scheduler tests also check pending disconnect
 retains active lock state. A private test corrupts only a waiter association
 inside test setup, so `finish_terminal` fails after owner resolution; it checks
 the original error, preserved lock state, global fence, and sole
-`PublicationFenced` event. There is no production fault-injection hook.
+`PublicationFenced` event. Retry tests exercise committed,
+definitely-not-published, and uncertain outcomes after a fence and require the
+exact same scheduler, token, and locks with no retry events. There is no
+production fault-injection hook.
 
 ## Local verification
 

@@ -32,6 +32,29 @@ fn new_scheduler() -> Scheduler {
     scheduler
 }
 
+fn assert_fenced_retry(
+    move scheduler: Scheduler,
+    token: bloodpg.session.shared_owner.PublicationToken,
+    outcome: bloodpg.session.shared_owner.PublicationOutcome,
+) {
+    let before = scheduler.clone()
+    let retry = Scheduler.resolve(move scheduler, token, outcome)
+    assert retry.result == .Err(.Owner { error: .OwnerFenced })
+    assert retry.events.is_empty()
+    assert retry.scheduler == before
+    assert retry.scheduler.publication == .Some(token)
+    assert retry.scheduler.locks == before.locks
+}
+
+fn assert_all_fenced_retries(
+    move scheduler: Scheduler,
+    token: bloodpg.session.shared_owner.PublicationToken,
+) {
+    assert_fenced_retry(scheduler.clone(), token, .Committed)
+    assert_fenced_retry(scheduler.clone(), token, .DefinitelyNotPublished)
+    assert_fenced_retry(move scheduler, token, .Uncertain)
+}
+
 test "post-resolution terminal cleanup failure fences and preserves locks" {
     let seeded = Scheduler.seed(new_scheduler(), [row(1, 10)])
     let scheduler = seeded.scheduler
@@ -100,4 +123,27 @@ test "post-resolution terminal cleanup failure fences and preserves locks" {
     assert observation.active_transactions == 2
     assert observation.live_keys == 1
     assert observation.queued_requests == 1
+    assert_all_fenced_retries(resolved.scheduler.clone(), token)
+
+    let definitely_not_published = Scheduler.resolve(
+        before_resolve.clone(),
+        token,
+        .DefinitelyNotPublished,
+    )
+    assert definitely_not_published.result == .Err(.WakeWithoutPendingSession {
+        ticket: wait_ticket,
+    })
+    assert definitely_not_published.events == [.PublicationFenced { token }]
+    assert definitely_not_published.scheduler.fenced
+    assert definitely_not_published.scheduler.publication == before_resolve.publication
+    assert definitely_not_published.scheduler.locks == before_resolve.locks
+    assert_all_fenced_retries(definitely_not_published.scheduler.clone(), token)
+
+    let uncertain = Scheduler.resolve(before_resolve.clone(), token, .Uncertain)
+    assert uncertain.result == .Err(.Owner { error: .UncertainPublication })
+    assert uncertain.events == [.PublicationFenced { token }]
+    assert uncertain.scheduler.fenced
+    assert uncertain.scheduler.publication == before_resolve.publication
+    assert uncertain.scheduler.locks == before_resolve.locks
+    assert_all_fenced_retries(uncertain.scheduler, token)
 }

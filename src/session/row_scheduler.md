@@ -104,6 +104,9 @@ the pre-resolution owner and lock state, sets its global fence, returns the
 original cleanup error, and emits only `PublicationFenced`. It does not emit a
 terminal-success or wake event. This preserves the publication token and
 pre-resolution locks for review; there is no recovery path in this model.
+Every later `resolve` on a fenced scheduler returns
+`Error.Owner { error: OwnerFenced }`, with the exact scheduler value and no
+events. It does not re-enter owner resolution for any requested outcome.
 
 ## Limits and exclusions
 

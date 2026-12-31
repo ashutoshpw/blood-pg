@@ -969,6 +969,13 @@ pub fn Scheduler.resolve(
     token: bloodpg.session.shared_owner.PublicationToken,
     outcome: bloodpg.session.shared_owner.PublicationOutcome,
 ) -> Transition<TerminalOutcome> {
+    if scheduler.fenced {
+        return Transition {
+            scheduler,
+            result: .Err(.Owner { error: .OwnerFenced }),
+            events: [],
+        }
+    }
     let pending_token = match scheduler.publication {
         .Some(value) => value,
         .None => return Transition { scheduler, result: .Err(.PublicationNotPending), events: [] },
