@@ -42,11 +42,20 @@ Repeatable Read, `COMMIT`, `ROLLBACK`, the bound one-column and ordered two-colu
 uses the scheduler's Read Committed visibility policy. A Repeatable Read write
 conflict returns `40001` and ReadyForQuery `E`. A later statement in that failed
 block returns `25P02`; `COMMIT` in the failed block performs rollback and emits
-the `ROLLBACK` tag with ReadyForQuery `I`.
+the `ROLLBACK` tag with ReadyForQuery `I`. Supported statements are rejected
+before binding when the block has failed, including missing-key `SELECT` and
+`UPDATE` forms.
 
 Unsupported SQL or a binding refusal returns a typed adapter error. This
 bounded layer does not encode those cases as SQL ErrorResponse frames or mark
 the transaction failed for them.
+
+If an implicit statement has already opened a transaction when a scheduler or
+result-encoding error occurs, the adapter attempts rollback and clears the peer
+handle before returning the typed error. Focused resource controls cover lock
+table and active-transaction capacity refusals. The two-peer fixture cannot
+fill a positive wait queue with multiple waiters, so it does not claim direct
+queue-capacity coverage.
 
 ## Publication boundary
 
@@ -90,12 +99,13 @@ BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --release src/session/concurr
 
 ## Local run record
 
-On 2026-12-31 with Blood 0.0.26, the focused test file passed 4/4 cases.
-Uncached default and release suites each passed 339/339 Blood tests. The full
-`scripts/check` run with `PG_BIN=/tmp/bpg-ref/pg/bin` passed, including 19
-multi-session offline controls, 3 lifecycle controls, and all 5 live
-PostgreSQL 18.6 reference schedules. Those five live schedules exercised only
-PostgreSQL; the shared Blood adapter evidence above is in-memory simulation.
+On 2026-12-31 with Blood 0.0.26, the focused test file passed 6/6 cases in
+default and release builds. The uncached default and release suites each passed
+341/341 Blood tests. The full `scripts/check` run with
+`PG_BIN=/tmp/bpg-ref/pg/bin` passed, including 19 multi-session offline
+controls, 3 lifecycle controls, and all 5 live PostgreSQL 18.6 reference
+schedules. Those five live schedules exercised only PostgreSQL; the shared
+Blood adapter evidence above is in-memory simulation.
 
 The signature inventory was checked with `blood guide std` and
 `blood map src/session/concurrent_session.blood

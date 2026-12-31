@@ -354,14 +354,91 @@ fn finish_update(
                 .Failed { .. } => true,
                 _ => false,
             }
-            scheduler_error(move state, id, was_failed, error.clone(), move events)
+            scheduler_error(move state, id, was_failed, true, error.clone(), move events)
         },
+    }
+}
+
+fn rollback_implicit_transaction(
+    move state: Shared,
+    id: SessionId,
+    move events: Vec<bloodpg.session.row_scheduler.Event>,
+) -> Result<
+    (Shared, Vec<bloodpg.session.row_scheduler.Event>),
+    (Shared, Error, Vec<bloodpg.session.row_scheduler.Event>),
+> {
+    let current = peer(state, id)
+    if current.explicit || current.handle.is_none() {
+        return .Ok((state, events))
+    }
+    let handle = match current.handle {
+        .Some(value) => value,
+        .None => return .Ok((state, events)),
+    }
+    let rolled_back = bloodpg.session.row_scheduler.Scheduler.rollback(
+        move state.scheduler,
+        handle,
+    )
+    state.scheduler = rolled_back.scheduler
+    let events = append_events(move events, rolled_back.events)
+    match rolled_back.result {
+        .Ok(()) => {
+            let cleaned = peer(state, id)
+            cleaned.handle = .None
+            cleaned.explicit = false
+            cleaned.pending = .None
+            set_peer(mut state, id, cleaned)
+            .Ok((state, events))
+        },
+        .Err(error) => .Err((state, .Scheduler { error }, events)),
+    }
+}
+
+fn statement_error(
+    move state: Shared,
+    id: SessionId,
+    implicit: bool,
+    move error: Error,
+    move events: Vec<bloodpg.session.row_scheduler.Event>,
+) -> Transition<Step> {
+    if !implicit { return error_result(move state, error, events) }
+    match rollback_implicit_transaction(move state, id, move events) {
+        .Ok((state, events)) => error_result(move state, error, events),
+        .Err((state, cleanup_error, events)) => error_result(move state, cleanup_error, events),
     }
 }
 
 fn scheduler_error(
     move state: Shared,
     id: SessionId,
+    was_failed: bool,
+    implicit: bool,
+    move error: bloodpg.session.row_scheduler.Error,
+    move events: Vec<bloodpg.session.row_scheduler.Event>,
+) -> Transition<Step> {
+    if implicit {
+        let is_serialization_conflict = match error.clone() {
+            .TransactionFailed { reason: .SerializationConflict { .. }, .. } if !was_failed => true,
+            _ => false,
+        }
+        match rollback_implicit_transaction(move state, id, move events) {
+            .Ok((state, events)) => {
+                if is_serialization_conflict {
+                    error_reply(move state, .ConcurrentUpdate, .Idle, events)
+                } else {
+                    error_result(move state, .Scheduler { error }, events)
+                }
+            },
+            .Err((state, cleanup_error, events)) =>
+                error_result(move state, cleanup_error, events),
+        }
+    } else {
+        scheduler_error_explicit(move state, was_failed, error, events)
+    }
+}
+
+fn scheduler_error_explicit(
+    move state: Shared,
     was_failed: bool,
     move error: bloodpg.session.row_scheduler.Error,
     move events: Vec<bloodpg.session.row_scheduler.Event>,
@@ -493,7 +570,7 @@ fn finish_select(
                 .Failed { .. } => true,
                 _ => false,
             }
-            scheduler_error(move state, id, was_failed, error.clone(), move events)
+            scheduler_error(move state, id, was_failed, true, error.clone(), move events)
         },
     }
 }
@@ -520,11 +597,11 @@ fn execute_plan(
                         row,
                     ) {
                         .Ok(value) => value,
-                        .Err(error) => return error_result(move state, error, events),
+                        .Err(error) => return statement_error(move state, id, implicit, error, events),
                     }
                     finish_select(move state, id, output, if row.is_some() { 1 } else { 0 }, implicit, events)
                 },
-                .Err(error) => scheduler_error(move state, id, was_failed, error.clone(), move events),
+                .Err(error) => scheduler_error(move state, id, was_failed, implicit, error.clone(), move events),
             }
         },
         .ScanOrderedTwo { projection } => {
@@ -533,7 +610,7 @@ fn execute_plan(
             let events = scanned.events
             let visible = match scanned.result {
                 .Ok(value) => value,
-                .Err(error) => return scheduler_error(move state, id, was_failed, error.clone(), move events),
+                .Err(error) => return scheduler_error(move state, id, was_failed, implicit, error.clone(), move events),
             }
             let projected = match bloodpg.session.concurrent_binding.project_sorted_scan(
                 state.binding,
@@ -541,7 +618,7 @@ fn execute_plan(
                 visible.view_of(),
             ) {
                 .Ok(value) => value,
-                .Err(error) => return error_result(move state, .Binding { error: error.clone() }, events),
+                .Err(error) => return statement_error(move state, id, implicit, .Binding { error }, events),
             }
             let row_count = projected.len()
             let output = match append_two_column_result(
@@ -551,7 +628,7 @@ fn execute_plan(
                 projected.view_of(),
             ) {
                 .Ok(value) => value,
-                .Err(error) => return error_result(move state, error, events),
+                .Err(error) => return statement_error(move state, id, implicit, error, events),
             }
             finish_select(move state, id, output, row_count, implicit, events)
         },
@@ -578,7 +655,7 @@ fn execute_plan(
                     })
                     Transition { state, result: .Ok(.Waiting { token, ticket }), events }
                 },
-                .Err(error) => scheduler_error(move state, id, was_failed, error.clone(), move events),
+                .Err(error) => scheduler_error(move state, id, was_failed, implicit, error.clone(), move events),
             }
         },
         .ReadNoMatch { column, key: _ } => {
@@ -598,12 +675,20 @@ fn execute_plan(
                         .None,
                     ) {
                         .Ok(value) => value,
-                        .Err(error) => return error_result(move state, error, events),
+                        .Err(error) => return statement_error(move state, id, implicit, error, events),
                     }
                     finish_select(move state, id, output, 0, implicit, events)
                 },
-                .Ok(_) => error_result(move state, .Binding { error: .ExpectedNoMatchPlan }, events),
-                .Err(error) => error_result(move state, .Binding { error: error.clone() }, events),
+                .Ok(_) => statement_error(
+                    move state,
+                    id,
+                    implicit,
+                    .Binding { error: .ExpectedNoMatchPlan },
+                    events,
+                ),
+                .Err(.Scheduler { error }) =>
+                    scheduler_error(move state, id, was_failed, implicit, error.clone(), move events),
+                .Err(error) => statement_error(move state, id, implicit, .Binding { error }, events),
             }
         },
         .UpdateNoMatch { key: _ } => {
@@ -616,8 +701,16 @@ fn execute_plan(
             let events = admitted.events
             match admitted.result {
                 .Ok(.UpdateZero { .. }) => finish_update(move state, id, 0, events),
-                .Ok(_) => error_result(move state, .Binding { error: .ExpectedNoMatchPlan }, events),
-                .Err(error) => error_result(move state, .Binding { error: error.clone() }, events),
+                .Ok(_) => statement_error(
+                    move state,
+                    id,
+                    implicit,
+                    .Binding { error: .ExpectedNoMatchPlan },
+                    events,
+                ),
+                .Err(.Scheduler { error }) =>
+                    scheduler_error(move state, id, was_failed, implicit, error.clone(), move events),
+                .Err(error) => statement_error(move state, id, implicit, .Binding { error }, events),
             }
         },
     }
@@ -662,7 +755,11 @@ pub fn Shared.step(
             }, [])
         },
     }
-    if was_failed && (parsed is .Begin) {
+    let failed_block_statement = match parsed {
+        .Begin { .. } | .Select(_) | .Update(_) => true,
+        .Commit | .Rollback => false,
+    }
+    if was_failed && failed_block_statement {
         return error_reply(move state, .FailedTransaction, .Failed, [])
     }
 
@@ -740,7 +837,7 @@ pub fn Shared.step(
                     })
                     Transition { state, result: .Ok(.PendingPublication { token }), events }
                 },
-                .Err(error) => scheduler_error(move state, id, was_failed, error.clone(), move events),
+                .Err(error) => scheduler_error(move state, id, was_failed, false, error.clone(), move events),
             }
         },
         .Rollback => {
@@ -762,7 +859,7 @@ pub fn Shared.step(
                     })
                     reply_result(move state, command_bytes(.Rollback, .Idle), events)
                 },
-                .Err(error) => scheduler_error(move state, id, was_failed, error.clone(), move events),
+                .Err(error) => scheduler_error(move state, id, was_failed, false, error.clone(), move events),
             }
         },
         .Select(_) | .Update(_) => {
@@ -810,8 +907,8 @@ pub fn Shared.resume(
         .Some(value) => value,
         .None => return error_result(move state, .MissingTransaction { session: id }, []),
     }
-    match current.pending {
-        .Some(value) if value.token == token => (),
+    let pending_implicit = match current.pending {
+        .Some(value) if value.token == token => value.implicit,
         _ => return error_result(move state, .PendingTokenMismatch { session: id }, []),
     }
     let was_failed = match scheduler_status(state.scheduler, handle) {
@@ -846,7 +943,14 @@ pub fn Shared.resume(
                 current.pending = .None
                 set_peer(mut state, id, current)
             }
-            scheduler_error(move state, id, was_failed, error.clone(), move events)
+            scheduler_error(
+                move state,
+                id,
+                was_failed,
+                pending_implicit && is_statement_failure,
+                error.clone(),
+                move events,
+            )
         },
     }
 }

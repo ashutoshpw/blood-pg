@@ -19,21 +19,32 @@ fn descriptor() -> storage.int4_catalog.Relation {
     }
 }
 
-fn limits() -> bloodpg.session.row_locks.Limits {
+fn limits(
+    active_transactions: u64,
+    live_keys: u64,
+    queued_requests: u64,
+) -> bloodpg.session.row_locks.Limits {
     bloodpg.session.row_locks.Limits {
-        active_transactions: 8,
-        live_keys: 8,
-        queued_requests: 8,
+        active_transactions,
+        live_keys,
+        queued_requests,
     }
 }
 
 fn new_shared(book_id: u64) -> Shared {
+    new_shared_with_limits(book_id, limits(8, 8, 8))
+}
+
+fn new_shared_with_limits(
+    book_id: u64,
+    lock_limits: bloodpg.session.row_locks.Limits,
+) -> Shared {
     match Shared.new(
         SCHEMA,
         descriptor(),
         bloodpg.session.visibility.BookId { value: book_id },
         64,
-        limits(),
+        lock_limits,
         [row(1, 10), row(2, 200)],
     ) {
         .Ok(value) => value,
@@ -479,12 +490,93 @@ test "one seeded shared scheduler replays the five reference schedules and reset
     let conflict = Shared.step(state, .A, "UPDATE ${SCHEMA}.items SET value = 12 WHERE id = 1")
     let state = expect_reply(conflict, expected_error(.ConcurrentUpdate, .Failed))
     assert Shared.session_status(state, .A) is .Failed { .. }
+    let failed_xid = session_xid(state, .A)
     let failed_select = Shared.step(state, .A, "SELECT value FROM ${SCHEMA}.items WHERE id = 1")
     let state = expect_reply(failed_select, expected_error(.FailedTransaction, .Failed))
+    assert Shared.session_xid(state, .A) == .Some(failed_xid)
+    assert Shared.session_status(state, .A) is .Failed { .. }
+    let missing_select = Shared.step(state, .A, "SELECT value FROM ${SCHEMA}.items WHERE id = 999")
+    let state = expect_reply(missing_select, expected_error(.FailedTransaction, .Failed))
+    assert Shared.session_xid(state, .A) == .Some(failed_xid)
+    assert Shared.session_status(state, .A) is .Failed { .. }
+    let missing_update = Shared.step(
+        state,
+        .A,
+        "UPDATE ${SCHEMA}.items SET value = 2 WHERE id = 999",
+    )
+    let state = expect_reply(missing_update, expected_error(.FailedTransaction, .Failed))
+    assert Shared.session_xid(state, .A) == .Some(failed_xid)
+    assert Shared.session_status(state, .A) is .Failed { .. }
     let state = command(state, .A, "COMMIT", .Rollback, .Idle)
     let state = select_rows(state, .B, 1, 11, 2, 200, .Idle)
     assert Shared.session_status(state, .A) == .Idle
     assert Shared.session_status(state, .B) == .Idle
+}
+
+test "implicit statement errors clean up transactions after lock and active-capacity refusal" {
+    let lock_limited = new_shared_with_limits(TEST_BOOK_ID + 7, limits(8, 1, 1))
+    let state = begin(lock_limited, .A, "READ COMMITTED")
+    let state = update(state, .A, 1, 11, .None, .InTransaction)
+    let refused = Shared.step(
+        state,
+        .B,
+        "UPDATE ${SCHEMA}.items SET value = 201 WHERE id = 2",
+    )
+    assert match refused.result {
+        .Err(.Scheduler { error: .Locks { error: .LockTableFull { capacity: 1 } } }) => true,
+        _ => false,
+    }
+    let state = refused.state
+    assert Shared.session_status(state, .B) == .Idle
+    let observation = Shared.observe(state)
+    assert observation.active_sessions == 1
+    assert observation.queued_requests == 0
+    assert observation.active_transactions == 1
+    assert observation.live_keys == 1
+    let state = command(state, .A, "ROLLBACK", .Rollback, .Idle)
+    let observation = Shared.observe(state)
+    assert observation.tracked_sessions == 0
+    assert observation.active_transactions == 0
+    assert observation.live_keys == 0
+
+    let active_limited = new_shared_with_limits(TEST_BOOK_ID + 8, limits(1, 8, 8))
+    let state = begin(active_limited, .A, "READ COMMITTED")
+    let refused = Shared.step(
+        state,
+        .B,
+        "UPDATE ${SCHEMA}.items SET value = 201 WHERE id = 2",
+    )
+    assert match refused.result {
+        .Err(.Scheduler { error: .Locks { error: .ActiveTransactionsFull { capacity: 1 } } }) => true,
+        _ => false,
+    }
+    let state = refused.state
+    assert Shared.session_status(state, .B) == .Idle
+    let observation = Shared.observe(state)
+    assert observation.active_sessions == 1
+    assert observation.active_transactions == 1
+    assert observation.live_keys == 0
+    let state = command(state, .A, "ROLLBACK", .Rollback, .Idle)
+    let observation = Shared.observe(state)
+    assert observation.tracked_sessions == 0
+    assert observation.active_transactions == 0
+    assert observation.live_keys == 0
+}
+
+test "failed Repeatable Read can also exit with explicit ROLLBACK" {
+    let state = begin(new_shared(TEST_BOOK_ID + 9), .A, "REPEATABLE READ")
+    let state = select_value(state, .A, 10, .InTransaction)
+    let state = begin(state, .B, "READ COMMITTED")
+    let state = update(state, .B, 1, 11, .None, .InTransaction)
+    let (state, _) = commit_explicit(state, .B)
+    let conflict = Shared.step(state, .A, "UPDATE ${SCHEMA}.items SET value = 12 WHERE id = 1")
+    let state = expect_reply(conflict, expected_error(.ConcurrentUpdate, .Failed))
+    let state = command(state, .A, "ROLLBACK", .Rollback, .Idle)
+    let state = select_value(state, .B, 11, .Idle)
+    let observation = Shared.observe(state)
+    assert observation.tracked_sessions == 0
+    assert observation.active_transactions == 0
+    assert observation.live_keys == 0
 }
 
 test "implicit wait cancellation and disconnect release the exact queued request" {
