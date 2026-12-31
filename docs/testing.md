@@ -515,3 +515,56 @@ Run `after_marker_write` and `recovery-write-interrupt`. Expect exit 1 and
 the complete lines `BPG:FAIL:commit-stop-marker-mismatch` and
 `BPG:FAIL:interrupt-stop-marker-mismatch` respectively. Retain the printed
 failure directories for the raw serial logs and stage evidence.
+
+## Partial writes across guest restart
+
+Use the [guest reproduction commands](../tests/guest_restart/README.md#reproduction)
+at `232364f` with generic CPU builds and a fresh private image per case.
+Run the PostgreSQL checks above and `"$BLOOD" test --release` with
+`BLOOD_NO_VERDICT_CACHE=1`. Record the exact marker, stopped process state
+`T`, SQL bytes and file measurements separately.
+
+For `recovery-partial-write`, the seed acknowledged COMMIT and synced a
+zeroed data file. The repair guest stopped before sync with no SQL output.
+Its 65,536 bytes matched every clean prefix length from 88 through 1,021
+followed by zeros. The bytes cannot identify the syscall count. On the next
+boot, data was all zero before SQL. Both reopens returned the new state
+defined above and the pinned clean image. An already clean input would
+leave this second repair unproven.
+
+For both partial publication events, require six setup replies and zero
+COMMIT bytes. Compare WAL, control and data before any recovery SQL.
+The observed WAL grew from 12,472 to 12,861 bytes at `partial_wal_write`.
+At `partial_body_write`, the control body matched prefix lengths 8 through
+11, the marker stayed zero and the WAL held all 24,912 bytes. Without an
+extra sync, the next boot saw the old WAL in the first case and old control
+with complete WAL in the second. In each sync control the guest synced
+after stopping the probe and before capture. The next boot retained the
+exact stopped target file. All four started with zero data. Each reopen
+returned `items=(7,70)` and SQLSTATE `42P01` for `created`, and rebuilt the
+[old image](../tests/guest_restart/README.md#clean-native-references).
+
+### Negative controls in disposable archives
+
+Use a separate `control=$(mktemp -d)` and
+`git archive "$head" | tar -x -C "$control"` for each experiment.
+Only modify the extracted copy.
+
+* At `f22f228`, set byte 65,535 of data to 1 after the native reopens
+  before `native_clean_reference` reads the layout, and before each guest
+  `measure_data after1` and `after2` in `verify:recovery-partial-write)`.
+  Run `recovery-partial-write`. The initial implementation accepted matching
+  corruption. The reviewed version rejected the native digest
+  `e37eafd44176c1d18f558d2bef47d6a75b183faf0e71aa9835902414f5254f2c`
+  before the guest comparison.
+* At `fb645b6`, insert the line below at the start of the shared partial
+  publication verification arm in `tests/guest_restart/guest_init.sh`.
+  Run only `--schedule partial-publication-sync-control --partial-event partial_wal_write`.
+
+~~~sh
+/bin/busybox truncate -s 12472 /mnt/db/runtime/database/wal || fail controlled-truncate
+~~~
+
+Both SQL reopens passed, and control and data matched. The changed WAL
+caused exit 1 with `partial_publication_sync_control.verified=false` in
+`ledger.json`. Checking derived data alone missed this difference.

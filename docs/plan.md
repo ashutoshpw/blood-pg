@@ -1,6 +1,6 @@
 # Milestones and evidence
 
-Integration snapshot on 2026-12-30. Each gate requires a dated commit, commands, environment, counts, failures and artifacts. A green library suite cannot advance a server gate.
+Integration snapshot on 2026-12-31. Each gate requires a dated commit, commands, environment, counts, failures and artifacts. A green library suite cannot advance a server gate.
 
 | Gate | State | Exit evidence |
 |---|---|---|
@@ -545,7 +545,20 @@ reported the complete guest error. The fragmented failure handling and
 the controller's earlier reporting failures are documented in the
 [guest notes](../tests/guest_restart/README.md#result).
 
-M3 remains open. Next test an interrupted partial repair across guest
-restart. The existing [bounded writes](../tests/linux_partial/README.md)
-exercise process stops with the kernel running. These guest checks leave
-the host page cache intact and provide no power-loss evidence.
+### M3 partial writes across guest restart on 2026-12-31
+
+| PR | Reviewed head | Merged main and hosted CI | Observed result |
+|---|---|---|---|
+| [#105](https://github.com/ashutoshpw/blood-pg/pull/105) | `f22f22819361250a0222b4898d1771aef4abf0b8` | [`3e36862955d33bbe2cf3a31336bde03e21148bc4`](https://github.com/ashutoshpw/blood-pg/actions/runs/52877171530) | After an acknowledged COMMIT, the interrupted repair left a visible prefix. The next guest started with zeros and recovered the published rows twice. |
+| [#106](https://github.com/ashutoshpw/blood-pg/pull/106) | `fb645b6a4c4e3747183a90d8077529676d65ac37` | [`232364f3c7f635c63b05af31d999e30d52b36e8f`](https://github.com/ashutoshpw/blood-pg/actions/runs/52887050248) | Both pre-marker stops emitted no COMMIT bytes. With and without an added guest sync, both reopens returned the old SQL state and reconstructed the old data image. |
+
+On merged main at `232364f`, 11 QEMU cases and 40 focused tests passed.
+Blood 0.0.26 passed 222 tests in each of the normal and release builds.
+With PostgreSQL 18.6, uncached `scripts/check` passed 119 history replies
+in 18 sessions, 93 DELETE queries in 42 sessions and the libpq smoke test.
+The [reproduction and negative controls](testing.md#partial-writes-across-guest-restart)
+separate the files present before SQL from the rows and images after recovery.
+
+M3 remains open. These bounded requests exercise guest interruption while
+the host page cache survives. They establish neither spontaneous short
+writes nor physical power-loss durability.
