@@ -584,25 +584,47 @@ write. An ordinary process commits the shorter retry on the same root.
 Check actual COMMIT bytes, the certified WAL prefix and retained suffix,
 and both repaired images independently.
 
-At `485775a`, restoring the old data on both roots after each final reopen
-passed the comparison even though SQL returned the new row. Reproduce in
-a disposable copy of `tests/linux_retry/check.py` beside the original.
-In `_run_final_reopens`, immediately before the retry snapshot, insert
+### Reproduce the stale-image false positive and fix
 
-~~~python
-        old = next(s.data for name, s in trace.snapshots if name.endswith("-old-reopen-2"))
-        check_linux._write_data_exact(trace.root / check_linux.DATABASE_NAME / "data", old)
-~~~
+From the repository root, run the standalone commands above, then use
+the same Bash shell so both probes in `$retry_build_dir` are still available.
+The two revisions share the same probe code. Extract the original checker
+(`485775a`) and the corrected checker (`ba04307`) with their own helpers.
 
-Run the copy with the same two probes. For a separate control, replace
-those two lines with
+~~~bash
+original=$(mktemp -d)
+corrected=$(mktemp -d)
+git archive 485775a0ed57bea76e919d6b3025f9fd468bb62e | tar -x -C "$original"
+git archive ba04307f706e053884754bcafb3893424a3e0f0f | tar -x -C "$corrected"
+python3 - "$original" "$corrected" <<'PYTHON'
+from pathlib import Path
+import sys
 
-~~~python
-        data = check_linux.read_layout(trace.root).data
-        wrong = data[:-1] + bytes([data[-1] ^ 1])
+anchor = '        after = _record_snapshot(trace, f"{label}-retry-reopen-{pass_number}")'
+for root in sys.argv[1:]:
+    checker = Path(root) / "tests/linux_retry/check.py"
+    source = checker.read_text()
+    if source.count(anchor) != 1:
+        raise SystemExit(f"unexpected snapshot site in {checker}")
+    for name, expression in (
+        ("stale", 'next(s.data for name, s in trace.snapshots if name.endswith("-old-reopen-2"))'),
+        ("wrong", "data[:-1] + bytes([data[-1] ^ 1])"),
+    ):
+        mutation = f"""        data = check_linux.read_layout(trace.root).data
+        wrong = {expression}
         check_linux._write_data_exact(trace.root / check_linux.DATABASE_NAME / "data", wrong)
+"""
+        checker.with_name(name + ".py").write_text(source.replace(anchor, mutation + anchor))
+PYTHON
+probes=("$retry_build_dir/staged-probe" "$retry_build_dir/ordinary-probe")
+python3 "$original/tests/linux_retry/stale.py" "${probes[@]}"
+python3 "$corrected/tests/linux_retry/stale.py" "${probes[@]}"
+python3 "$corrected/tests/linux_retry/wrong.py" "${probes[@]}"
 ~~~
 
-At `ba04307`, each control exited 1 on the first target retry reopen.
-The [pinned image digests](../tests/linux_retry/README.md#local-results)
-distinguish a correct repair from matching corruption on both roots.
+Run the last three commands individually if the shell exits on errors.
+The original checker exited 0 after both roots received the old image
+despite SQL returning the new row. The corrected checker exited 1 for
+each mutation on the first target retry reopen. Look for the derived
+image SHA-256 mismatch against the [pinned retry digest](../tests/linux_retry/README.md#local-results).
+The second mutation flips the last byte of the actual recovered image.
