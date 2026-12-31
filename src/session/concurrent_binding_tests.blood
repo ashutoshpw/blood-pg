@@ -495,11 +495,76 @@ test "missing SQL keys produce explicit no-match plans" {
     assert must_plan(
         seeded,
         "SELECT value FROM bloodpg_multisession.items WHERE id = 900",
-    ) == bloodpg.session.concurrent_binding.Plan.ReadNoMatch { column: .Second }
+    ) == bloodpg.session.concurrent_binding.Plan.ReadNoMatch { column: .Second, key: 900 }
     assert must_plan(
         seeded,
         "UPDATE bloodpg_multisession.items SET value = 11 WHERE id = 900",
     ) == bloodpg.session.concurrent_binding.Plan.UpdateNoMatch { key: 900 }
+}
+
+test "no-match admission rejects plans from fixtures where key exists" {
+    let plan_fixture = must_seed(BOOK_ID + 16, [row(2, 20)])
+    let current_fixture = must_seed(BOOK_ID + 17, [row(1, 10)])
+    let current_ids = bloodpg.session.row_scheduler.Scheduler.seeded_row_ids(
+        bloodpg.session.concurrent_binding.SeededBinding.scheduler(current_fixture),
+    )
+    let wrong_read = must_plan(
+        plan_fixture,
+        "SELECT value FROM bloodpg_multisession.items WHERE id = 1",
+    )
+    let wrong_update = must_plan(
+        plan_fixture,
+        "UPDATE bloodpg_multisession.items SET value = 11 WHERE id = 1",
+    )
+    let (scheduler, reader) = must_begin_isolation(
+        bloodpg.session.concurrent_binding.SeededBinding.scheduler(current_fixture),
+        .RepeatableRead,
+    )
+    let admitted_read = bloodpg.session.concurrent_binding.admit_no_match(
+        scheduler,
+        reader,
+        wrong_read,
+    )
+    assert match admitted_read.result {
+        .Err(.NoMatchKeyPresent { key: 1 }) => true,
+        _ => false,
+    }
+    let admitted_update = bloodpg.session.concurrent_binding.admit_no_match(
+        admitted_read.scheduler,
+        reader,
+        wrong_update,
+    )
+    assert match admitted_update.result {
+        .Err(.NoMatchKeyPresent { key: 1 }) => true,
+        _ => false,
+    }
+
+    let (scheduler, writer) = must_begin_isolation(admitted_update.scheduler, .ReadCommitted)
+    let update = bloodpg.session.row_scheduler.Scheduler.update_where(
+        scheduler,
+        writer,
+        current_ids[0],
+        bloodpg.session.row_scheduler.Predicate {
+            first_equals: .Some(1),
+            second_equals: .None,
+        },
+        bloodpg.session.row_scheduler.Assignment { column: .Second, value: 11 },
+    )
+    assert match update.result {
+        .Ok(.Staged { row_id, .. }) => row_id == current_ids[0],
+        _ => false,
+    }
+    let scheduler = must_commit_published(update.scheduler, writer)
+    let retained = bloodpg.session.row_scheduler.Scheduler.read(scheduler, reader, current_ids[0])
+    assert match retained.result {
+        .Ok(.Some(visible)) => visible.row == row(1, 10),
+        _ => false,
+    }
+    let ended = bloodpg.session.row_scheduler.Scheduler.commit(retained.scheduler, reader)
+    assert match ended.result {
+        .Ok(.CommittedNoChange) => true,
+        _ => false,
+    }
 }
 
 test "missing-key plans admit one scan and retain Repeatable Read snapshots" {

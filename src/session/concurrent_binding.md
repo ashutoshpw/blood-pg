@@ -53,8 +53,8 @@ construct row identities.
 | `ReadOne` | one `Scheduler.read` | One configured column, with `WHERE` equality on the configured first/key column |
 | `ScanOrderedTwo` | one `Scheduler.scan`, then `project_sorted_scan` on that result | Both configured columns, no predicate, `ORDER BY` the first/key column |
 | `UpdateOne` | one `Scheduler.update_where` | Assign the second/value column; require first/key equality and allow one second/value equality |
-| `ReadNoMatch` | one `Scheduler.scan` through `admit_no_match`; then return a typed empty result | A supported one-column key read whose key was absent from the immutable seed mapping |
-| `UpdateNoMatch` | one `Scheduler.scan` through `admit_no_match`; then return an update count of zero | A supported value update whose key was absent from the immutable seed mapping |
+| `ReadNoMatch` | one `Scheduler.scan` through `admit_no_match`; then return a typed empty result | A supported one-column key read whose key was absent from the immutable seed mapping and current scan |
+| `UpdateNoMatch` | one `Scheduler.scan` through `admit_no_match`; then return an update count of zero | A supported value update whose key was absent from the immutable seed mapping and current scan |
 
 The two equality predicates of an update can appear in either order. The
 binder resolves them by descriptor column name, rejects repeated predicates,
@@ -77,12 +77,16 @@ A missing key still represents a SQL statement. The adapter passes its
 `ReadNoMatch` or `UpdateNoMatch` plan to `admit_no_match` with the current
 scheduler and session handle. That helper performs exactly one
 `Scheduler.scan`, returns the replacement scheduler and events, and propagates
-scan errors. The caller must thread that returned scheduler even when the
-result is an error. On success, the helper discards the scan rows and returns
-the typed empty-read or zero-update outcome. The scan admits the statement and
-captures a Repeatable Read snapshot when this is the transaction's first
-statement. Failed or fenced sessions receive the scheduler error instead of
-a no-match result. No `update_where` call or second snapshot is made.
+scan errors. Both public plan variants carry the queried first-column key.
+The helper checks that key against the rows from this same scan before
+returning the typed empty-read or zero-update outcome. If a forged or
+cross-fixture plan names a key present in the current scheduler snapshot, it
+returns `NoMatchKeyPresent` instead of false success. The caller must thread
+the replacement scheduler even when the result is an error. The scan admits
+the statement and captures a Repeatable Read snapshot when this is the
+transaction's first statement. Failed or fenced sessions receive the
+scheduler error instead of a no-match result. No `update_where` call or
+second snapshot is made.
 
 The binder rejects transaction-control statements, other relations or
 schemas, unknown columns, non-key one-column predicates, two-column scans
@@ -103,8 +107,8 @@ from an ordinal.
   against the scheduler's 64-row cap before the duplicate-key scan; projection
   input is capped at the immutable mapping size before sorting.
 - Read and update plans resolve keys directly to scheduler-issued row IDs.
-  The scan helper validates against the same seed map and uses one provided
-  scan result.
+  The scan helper validates no-match keys against the same current scan result
+  and uses one provided scheduler transition.
 - The scheduler still owns transaction snapshots, row versions, wait queues,
   predicates, and publication fencing. This binder does not claim PostgreSQL
   execution or multi-connection behavior.
@@ -134,8 +138,10 @@ keys, insertion-order identity pairing, sorting independent of scheduler ID
 order, bad schema/relation/column names, unsupported shapes, missing-key
 plans, duplicate and missing scan identities, legitimate empty fixtures,
 scan identity failures, and missing-key statement admission under Repeatable
-Read across a concurrent commit. The admission checks also cover failed and
-fenced scheduler states.
+Read across a concurrent commit. Cross-fixture missing-key plans for both
+reads and updates are rejected when their key exists in the current scheduler
+snapshot, and the error path retains its admitted Repeatable Read snapshot.
+The admission checks also cover failed and fenced scheduler states.
 
 ## Provenance
 
@@ -153,14 +159,15 @@ or secrets are used.
 ## Local results
 
 On 2026-12-31 with Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`),
-the focused suite passed 11/11 tests in normal mode and 11/11 in release
+the focused suite passed 12/12 tests in normal mode and 12/12 in release
 mode. `BLOOD_NO_VERDICT_CACHE=1 /home/ashutosh/.blood/blood check`,
 `/home/ashutosh/.blood/blood map --in src/session/concurrent_binding.blood
 --sig --all`, `BLOOD=/home/ashutosh/.blood/blood
 BLOOD_NO_VERDICT_CACHE=1 scripts/check`, and `git diff --check` passed. The
-uncached full check passed 325 Blood tests, 20 transaction response checks,
-11 offline Blood client regressions, local Linux/process checks, and 31
-benchmark contract tests. `PG_BIN` was unset, so live PostgreSQL 18.6
-schedules were not run. The focused scan and admission regressions use the
-merged in-memory scheduler; they do not establish multi-connection BloodPG
-execution.
+uncached full check passed 326 Blood tests, 12 oracle fixtures, 3 extended
+exchanges, 20 transaction response checks, 44 protocol regressions, 19
+multisession offline checks, 11 offline Blood client regressions, local
+Linux/process checks, and 31 benchmark contract tests. `PG_BIN` was unset, so
+live PostgreSQL 18.6 schedules were not run. The focused scan and admission
+regressions use the merged in-memory scheduler; they do not establish
+multi-connection BloodPG execution.

@@ -40,13 +40,14 @@ pub enum Plan {
         predicate: bloodpg.session.row_scheduler.Predicate,
         assignment: bloodpg.session.row_scheduler.Assignment,
     },
-    /// Requires exactly one Scheduler.scan admission call. The scan rows are
-    /// discarded after its returned scheduler and any error are handled.
+    /// Requires exactly one Scheduler.scan admission call. The queried key is
+    /// checked against the rows from that scan before returning an empty read.
     ReadNoMatch {
         column: BoundColumn,
+        key: i32,
     },
-    /// Requires exactly one Scheduler.scan admission call. Do not call
-    /// update_where for a key absent from the immutable seed mapping.
+    /// Requires exactly one Scheduler.scan admission call. The same scan must
+    /// confirm the key is absent before returning an update count of zero.
     UpdateNoMatch {
         key: i32,
     },
@@ -105,6 +106,7 @@ pub enum Error {
     DuplicatePredicate { column: BoundColumn },
     KeyMutation,
     ExpectedNoMatchPlan,
+    NoMatchKeyPresent { key: i32 },
     ScanRowsTooLarge { requested: u64, maximum: u64 },
     DuplicateScanIdentity { row_id: bloodpg.session.shared_owner.RowId },
     MissingScanIdentity { row_id: bloodpg.session.shared_owner.RowId },
@@ -287,16 +289,16 @@ pub fn bind_statement(
 
 /// Admit a supported missing-key statement with exactly one scheduler scan.
 /// This preserves snapshot creation and the scheduler's failed/fenced checks.
-/// The returned scan rows are intentionally discarded because the key lookup
-/// already proved that the query cannot match the fixed seeded relation.
+/// The returned scan rows validate the plan's queried key against the current
+/// scheduler snapshot before an empty or zero-row outcome is reported.
 pub fn admit_no_match(
     move scheduler: bloodpg.session.row_scheduler.Scheduler,
     session: bloodpg.session.shared_owner.SessionHandle,
     plan: Plan,
 ) -> NoMatchTransition {
-    let outcome = match plan {
-        .ReadNoMatch { column } => NoMatchOutcome.ReadEmpty { column },
-        .UpdateNoMatch { key } => NoMatchOutcome.UpdateZero { key },
+    let (key, outcome) = match plan {
+        .ReadNoMatch { column, key } => (key, NoMatchOutcome.ReadEmpty { column }),
+        .UpdateNoMatch { key } => (key, NoMatchOutcome.UpdateZero { key }),
         _ => return NoMatchTransition {
             scheduler,
             result: .Err(.ExpectedNoMatchPlan),
@@ -307,10 +309,23 @@ pub fn admit_no_match(
     let next_scheduler = scan.scheduler
     let events = scan.events
     let result: Result<NoMatchOutcome, Error> = match scan.result {
-        .Ok(_) => .Ok(outcome),
+        .Ok(rows) => match scan_contains_key(rows, key) {
+            true => .Err(.NoMatchKeyPresent { key }),
+            false => .Ok(outcome),
+        },
         .Err(error) => .Err(.Scheduler { error }),
     }
     NoMatchTransition { scheduler: next_scheduler, result, events }
+}
+
+fn scan_contains_key(
+    rows: Vec<bloodpg.session.shared_owner.VisibleRow>,
+    key: i32,
+) -> bool {
+    for visible in rows {
+        if visible.row.first == key { return true }
+    }
+    false
 }
 
 fn bind_select(
@@ -334,7 +349,7 @@ fn bind_select(
             }
             match binding.key_to_row.lookup(predicate.value.value) {
                 .Some(row_id) => .Ok(.ReadOne { row_id, column }),
-                .None => .Ok(.ReadNoMatch { column }),
+                .None => .Ok(.ReadNoMatch { column, key: predicate.value.value }),
             }
         },
         .Two { first, second } => {
