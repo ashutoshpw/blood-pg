@@ -334,6 +334,89 @@ class GuestRestartControllerTests(unittest.TestCase):
                 old_data,
             )
 
+    def test_partial_publication_reboot_comparison_keeps_identical_data_separate_from_metadata(self) -> None:
+        old_control = bytes(guest_restart.check_linux.CONTROL_BYTES)
+        old_wal = b"native old WAL"
+        old_data = b"o" * guest_restart.DATA_BYTES
+        reboot_data = b"r" * guest_restart.DATA_BYTES
+        complete_control_mutable = bytearray(old_control)
+        slot = guest_restart.PARTIAL_PUBLICATION_SLOT
+        complete_control_mutable[slot : slot + 8] = bytes(range(1, 9))
+        complete_control_mutable[slot + 11] = 12
+        complete_control_mutable[slot + 39] = 0xA5
+        complete_control = bytes(complete_control_mutable)
+        complete_wal = old_wal + bytes(range(1, 80))
+        complete_data = b"c" * guest_restart.DATA_BYTES
+        old_layout = SimpleNamespace(control=old_control, wal=old_wal, data=old_data)
+        complete_layout = SimpleNamespace(control=complete_control, wal=complete_wal, data=complete_data)
+
+        stopped_wal = complete_wal[: len(old_wal) + 3]
+        wal_result = guest_restart.compare_partial_publication_reboot_files(
+            "partial_wal_write",
+            {"control": old_control, "wal": stopped_wal, "data": reboot_data},
+            {"control": old_control, "wal": old_wal, "data": reboot_data},
+            old_layout,
+            complete_layout,
+            old_data,
+            complete_data,
+        )
+        self.assertTrue(wal_result["files"]["data"]["matches_stopped_guest"])
+        self.assertFalse(wal_result["files"]["data"]["matches_native_old"])
+        self.assertFalse(wal_result["files"]["data"]["matches_native_complete"])
+        self.assertFalse(wal_result["files"]["wal"]["matches_stopped_guest"])
+        self.assertTrue(wal_result["files"]["wal"]["matches_native_old"])
+        self.assertEqual(
+            wal_result["target_file_relationship"],
+            "exact native old file image is present; stopped-guest image is absent",
+        )
+
+        stopped_control = complete_control[: slot + 4] + old_control[slot + 4 :]
+        body_result = guest_restart.compare_partial_publication_reboot_files(
+            "partial_body_write",
+            {"control": stopped_control, "wal": complete_wal, "data": reboot_data},
+            {"control": old_control, "wal": complete_wal, "data": reboot_data},
+            old_layout,
+            complete_layout,
+            old_data,
+            complete_data,
+        )
+        self.assertTrue(body_result["files"]["data"]["matches_stopped_guest"])
+        self.assertFalse(body_result["files"]["control"]["matches_stopped_guest"])
+        self.assertTrue(body_result["files"]["control"]["matches_native_old"])
+        self.assertTrue(body_result["files"]["wal"]["matches_stopped_guest"])
+        self.assertTrue(body_result["files"]["wal"]["matches_native_complete"])
+
+        unrelated_control = old_control[:100] + b"\x01" + old_control[101:]
+        unrelated_result = guest_restart.compare_partial_publication_reboot_files(
+            "partial_body_write",
+            {"control": stopped_control, "wal": complete_wal, "data": reboot_data},
+            {"control": unrelated_control, "wal": complete_wal, "data": reboot_data},
+            old_layout,
+            complete_layout,
+            old_data,
+            complete_data,
+        )
+        self.assertEqual(unrelated_result["files"]["control"]["exact_matches"], [])
+        self.assertEqual(
+            unrelated_result["target_file_relationship"],
+            "new-boot file matches none of the exact known images",
+        )
+
+        synced_result = guest_restart.compare_partial_publication_reboot_files(
+            "partial_wal_write",
+            {"control": old_control, "wal": stopped_wal, "data": reboot_data},
+            {"control": old_control, "wal": stopped_wal, "data": reboot_data},
+            old_layout,
+            complete_layout,
+            old_data,
+            complete_data,
+        )
+        self.assertTrue(synced_result["target_file_matches_stopped_guest"])
+        self.assertEqual(
+            synced_result["target_file_relationship"],
+            "exact stopped-guest file image is present on new boot",
+        )
+
     def test_partial_publication_reopens_require_the_pinned_old_image_twice(self) -> None:
         old = bytes((index % 237) + 1 for index in range(guest_restart.DATA_BYTES))
         committed = bytes((index % 239) + 1 for index in range(guest_restart.DATA_BYTES))
@@ -945,6 +1028,22 @@ class GuestRestartControllerTests(unittest.TestCase):
             "guest_event=partial_wal_write",
             partial_publication[partial_publication.index("-append") + 1],
         )
+        partial_sync_control = guest_restart.qemu_command(
+            Path("/usr/bin/qemu-system-x86_64"),
+            Path("/tmp/kernel"),
+            Path("/tmp/partial-publication-initramfs"),
+            Path("/tmp/private-ext4.img"),
+            Path("/tmp/bpg/seed-sync.sock"),
+            "seed",
+            275,
+            guest_restart.PARTIAL_PUBLICATION_SYNC_CONTROL_SCHEDULE,
+            partial_event="partial_body_write",
+        )
+        self.assertIn(
+            "guest_stage=seed guest_schedule=partial-publication-sync-control guest_input_bytes=275 "
+            "guest_event=partial_body_write",
+            partial_sync_control[partial_sync_control.index("-append") + 1],
+        )
         with self.assertRaisesRegex(guest_restart.GuestRestartError, "requires a supported write event"):
             guest_restart.qemu_command(
                 Path("/usr/bin/qemu-system-x86_64"),
@@ -1036,6 +1135,21 @@ class GuestRestartControllerTests(unittest.TestCase):
         self.assertEqual(partial_publication.schedule, guest_restart.PARTIAL_PUBLICATION_INTERRUPT_SCHEDULE)
         self.assertEqual(partial_publication.partial_probe, Path("/tmp/probe-partial"))
         self.assertEqual(partial_publication.partial_event, "partial_body_write")
+        partial_sync_control = guest_restart._arguments(
+            [
+                *required,
+                "--schedule",
+                guest_restart.PARTIAL_PUBLICATION_SYNC_CONTROL_SCHEDULE,
+                "--partial-probe",
+                "/tmp/probe-partial",
+                "--partial-event",
+                "partial_wal_write",
+            ]
+        )
+        self.assertEqual(
+            partial_sync_control.schedule, guest_restart.PARTIAL_PUBLICATION_SYNC_CONTROL_SCHEDULE
+        )
+        self.assertEqual(partial_sync_control.partial_event, "partial_wal_write")
         commit_interrupted = guest_restart._arguments(
             [
                 *required,
@@ -1175,7 +1289,7 @@ class GuestRestartControllerTests(unittest.TestCase):
         self.assertLess(default_verify.index("run_probe reopen1"), default_verify.index("measure_data after1"))
         self.assertLess(default_verify.index("run_probe reopen2"), default_verify.index("measure_data after2"))
 
-    def test_guest_init_partial_publication_captures_exact_marker_and_files_without_sync(self) -> None:
+    def test_guest_init_partial_publication_sync_control_runs_after_stop_before_file_capture(self) -> None:
         init = Path(__file__).with_name("guest_init.sh").read_text(encoding="utf-8")
         start = init.index("run_partial_publication_interrupt() {")
         end = init.index("\n}\n", start) + 3
@@ -1189,10 +1303,26 @@ class GuestRestartControllerTests(unittest.TestCase):
             "emit_file_hex control stopped",
             "emit_file_hex wal stopped",
             "emit_data_hex stopped",
+            'if [ "$sync_after_stop" = yes ]',
+            "/bin/busybox sync || fail partial-publication-post-stop-sync",
+            "BPG:PARTIAL-PUBLICATION-SYNC-COMPLETE:%s",
         ):
             with self.subTest(expected=expected):
                 self.assertIn(expected, function)
-        self.assertNotIn("busybox sync", function)
+        self.assertLess(function.index("confirm_stopped_probe"), function.index("busybox sync"))
+        self.assertLess(function.index("verify_stop_marker"), function.index("busybox sync"))
+        self.assertLess(
+            function.index("BPG:PARTIAL-PUBLICATION-STOPPED:%s"),
+            function.index("BPG:PARTIAL-PUBLICATION-SYNC-COMPLETE:%s"),
+        )
+        self.assertLess(function.index("busybox sync"), function.index("emit_file_hex control stopped"))
+
+        verify_start = init.index("verify:partial-publication-interrupt|verify:partial-publication-sync-control)")
+        verify_end = init.index("\n        ;;", verify_start)
+        verify = init[verify_start:verify_end]
+        self.assertLess(verify.index("emit_file_hex control restart_input"), verify.index("run_probe reopen1"))
+        self.assertLess(verify.index("emit_file_hex wal restart_input"), verify.index("run_probe reopen1"))
+        self.assertLess(verify.index("emit_data_hex restart_input"), verify.index("run_probe reopen1"))
 
     def test_guest_materializes_serial_input_to_a_regular_file_for_eof(self) -> None:
         init = Path(__file__).with_name("guest_init.sh").read_text(encoding="utf-8")

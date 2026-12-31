@@ -167,6 +167,7 @@ run_partial_repair_interrupt() {
 
 run_partial_publication_interrupt() {
     event=$1
+    sync_after_stop=$2
     case "$event" in
         partial_wal_write|partial_body_write) ;;
         *) fail invalid-partial-publication-event ;;
@@ -182,12 +183,20 @@ run_partial_publication_interrupt() {
         < /tmp/probe-input > /tmp/probe-output 2> /tmp/probe-stderr &
     probe_pid=$!
     confirm_stopped_probe "$probe_pid" partial-publication
+    verify_stop_marker partial-publication "STOP $event" /tmp/probe-stderr
+    if [ "$sync_after_stop" = yes ]; then
+        /bin/busybox sync || fail partial-publication-post-stop-sync
+    elif [ "$sync_after_stop" != no ]; then
+        fail invalid-partial-publication-sync-mode
+    fi
     stdout_bytes=$(/bin/busybox wc -c < /tmp/probe-output | /bin/busybox tr -d '[:space:]') || fail partial-publication-stdout-size
     [ "$stdout_bytes" -le 393216 ] || fail partial-publication-output-exceeds-six-response-bound
-    verify_stop_marker partial-publication "STOP $event" /tmp/probe-stderr
     /bin/busybox cat /tmp/probe-output || fail partial-publication-prefix-copy
     printf 'BPG:PARTIAL-PUBLICATION-STOPPED:%s:pid=%s:state=%s:stdout=%s:stderr=%s\n' \
         "$event" "$probe_pid" "$state" "$stdout_bytes" "$stderr_bytes"
+    if [ "$sync_after_stop" = yes ]; then
+        printf 'BPG:PARTIAL-PUBLICATION-SYNC-COMPLETE:%s\n' "$event"
+    fi
     printf 'BPG:PARTIAL-PUBLICATION-MARKER-BEGIN:%s\n' "$event"
     /bin/busybox cat /tmp/probe-stderr || fail partial-publication-marker-copy
     printf 'BPG:PARTIAL-PUBLICATION-MARKER-END:%s\n' "$event"
@@ -217,10 +226,14 @@ case "$stage:$schedule" in
         /bin/busybox mkdir -m 0700 /mnt/db/runtime || fail make-root
         run_commit_interrupt "$event"
         ;;
-    seed:partial-publication-interrupt)
+    seed:partial-publication-interrupt|seed:partial-publication-sync-control)
         [ ! -e /mnt/db/runtime ] || fail seed-root-exists
         /bin/busybox mkdir -m 0700 /mnt/db/runtime || fail make-root
-        run_partial_publication_interrupt "$event"
+        if [ "$schedule" = partial-publication-sync-control ]; then
+            run_partial_publication_interrupt "$event" yes
+        else
+            run_partial_publication_interrupt "$event" no
+        fi
         ;;
     verify:synced-dirty-repair|verify:recovery-write-interrupt|verify:commit-interrupt)
         [ -d /mnt/db/runtime/database ] || fail missing-recovery-root
@@ -243,9 +256,11 @@ case "$stage:$schedule" in
         emit_data_hex after2
         printf 'BPG:PHASE-COMPLETE:verify\n'
         ;;
-    verify:partial-publication-interrupt)
+    verify:partial-publication-interrupt|verify:partial-publication-sync-control)
         [ -d /mnt/db/runtime/database ] || fail missing-recovery-root
         measure_data restart_input
+        emit_file_hex control restart_input /mnt/db/runtime/database/control
+        emit_file_hex wal restart_input /mnt/db/runtime/database/wal
         emit_data_hex restart_input
         run_probe reopen1 reopen
         measure_data after1
