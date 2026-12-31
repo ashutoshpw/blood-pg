@@ -1,8 +1,9 @@
 # QEMU guest restart check
 
 Status: the default synced dirty-repair, explicit commit-stop,
-`recovery-write-interrupt`, `recovery-partial-write`, and three
-`commit-interrupt` event schedules passed
+`recovery-write-interrupt`, `recovery-partial-write`, three `commit-interrupt`
+event schedules, both `partial-publication-interrupt` events, and both separate
+post-stop guest-sync controls passed
 bounded guest-to-guest SQL restarts with Blood 0.0.26 built for
 `BLOOD_CPU=generic`, QEMU 6.2 TCG, Ubuntu's 5.15.0-198 guest kernel, and private
 64 MiB ext4 images. The interrupt schedules used the hash-pinned staged probe.
@@ -138,6 +139,60 @@ published after marker sync. At `after_marker_write`, the ledger accepts either
 state only when both tables and both reopen processes agree. The controller
 selects the pinned native image reference from that independently decoded SQL
 state, then requires both post-reopen images to match it exactly.
+
+## Partial WAL and control-body publication interruptions
+
+`--schedule partial-publication-interrupt --partial-event partial_wal_write`
+and `--partial-event partial_body_write` run separate fresh private ext4
+images with the staged generic probe from `tests/linux_partial/build.py`.
+The original clean generic probe creates independent native references for
+the six-operation unpublished state and the acknowledged COMMIT state. Both
+references use two clean SQL reopens through the process ledger, and their
+data images must match the pinned unpublished and committed digests.
+
+The seed guest confirms the exact SQL input length and SHA-256 separately from
+its stopped-process observations. The staged process must stop at the
+requested event in `/proc` state `T`; guest init checks the exact stop marker
+with `cmp`, copies that marker to serial for byte-for-byte host validation,
+and reports the six real SQL replies. The host compares those replies with the
+clean six-response prefix and requires an empty, disconnected COMMIT entry.
+While the process remains stopped, the guest returns complete control, WAL,
+and data images for comparison with the native layouts.
+
+For `partial_wal_write`, the observed WAL must be a strict append prefix of
+the native committed WAL, no longer than the 389-byte request cap. Its
+file-size delta reports the bytes present in the append. Control and data
+must match the native old layout. For `partial_body_write`, the WAL must
+already match the native committed WAL; the third control body must be a
+strict in-place prefix of at most 11 bytes, all bytes outside the body remain
+old, and the marker remains zero. When unchanged body bytes make multiple
+prefix lengths equivalent, the check reports every candidate and does not
+claim an actual syscall byte count.
+
+After capturing those stopped-guest bytes, the controller kills only its
+direct QEMU child without another guest-wide sync. A new guest captures
+complete bounded `control`, `wal`, and `data` images before its first SQL
+reopen. For each file, the controller reports size, SHA-256, and exact byte
+matches against the stopped guest, native old layout, and native complete
+layout. Data is compared with the native data images after their clean SQL
+reopens, not with the pre-reopen data bytes in the file snapshots. If an input
+matches none of those exact images, the report leaves it unmatched; it does
+not infer a prefix from a difference.
+
+Both clean SQL reopens must show the wholly unpublished old state through the
+independent `PRE_MARKER` ledger, and both full post-reopen data images must
+match the pinned old native digest.
+
+`--schedule partial-publication-sync-control` is a distinct private control
+for both `--partial-event` values. It confirms the target process is stopped
+and verifies the exact stop marker, calls guest `/bin/busybox sync` once, then
+captures the probe replies and stopped `control`, `wal`, and `data` images.
+The host kills the direct QEMU child only after those captures. On the next
+boot it records all three input files before SQL and compares them by exact
+byte equality with the stopped and native images. The two clean SQL reopens
+still have to show `PRE_MARKER` and reproduce the pinned old data digest.
+This control demonstrates how an explicit guest-wide sync changes the
+guest-visible next-boot input; it makes no host-crash or power-loss claim.
 
 ## Result
 
@@ -587,8 +642,9 @@ Build the clean and staged probes in the same private scratch directory, then
 run the opt-in controller from the repository root. Replace `$scratch` with
 the same private directory used for the package downloads and build. The first
 command preserves the original default schedule; the second selects immediate
-stop; the next commands run repair interruptions; the final loop runs all
-three in-flight COMMIT events, with a new private ext4 image for each invocation:
+stop; the next commands run repair interruptions and both partial-publication
+events; the final loop runs all three in-flight COMMIT events, with a new
+private ext4 image for each invocation:
 
 ~~~bash
 PYTHONDONTWRITEBYTECODE=1 python3 tests/guest_restart/check.py \
@@ -629,6 +685,30 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/guest_restart/check.py \
   --partial-probe "$scratch/probe-partial" \
   --busybox /usr/bin/busybox \
   --qemu /usr/bin/qemu-system-x86_64
+
+for event in partial_wal_write partial_body_write; do
+  PYTHONDONTWRITEBYTECODE=1 python3 tests/guest_restart/check.py \
+    --schedule partial-publication-interrupt \
+    --partial-event "$event" \
+    --kernel-image-deb "$scratch/pkgs/linux-image-5.15.0-198-generic_5.15.0-198.208_amd64.deb" \
+    --kernel-modules-deb "$scratch/pkgs/linux-modules-5.15.0-198-generic_5.15.0-198.208_amd64.deb" \
+    --probe "$scratch/probe-generic" \
+    --partial-probe "$scratch/probe-partial" \
+    --busybox /usr/bin/busybox \
+    --qemu /usr/bin/qemu-system-x86_64
+done
+
+for event in partial_wal_write partial_body_write; do
+  PYTHONDONTWRITEBYTECODE=1 python3 tests/guest_restart/check.py \
+    --schedule partial-publication-sync-control \
+    --partial-event "$event" \
+    --kernel-image-deb "$scratch/pkgs/linux-image-5.15.0-198-generic_5.15.0-198.208_amd64.deb" \
+    --kernel-modules-deb "$scratch/pkgs/linux-modules-5.15.0-198-generic_5.15.0-198.208_amd64.deb" \
+    --probe "$scratch/probe-generic" \
+    --partial-probe "$scratch/probe-partial" \
+    --busybox /usr/bin/busybox \
+    --qemu /usr/bin/qemu-system-x86_64
+  done
 
 for event in before_marker_write after_marker_write after_marker_sync; do
   PYTHONDONTWRITEBYTECODE=1 python3 tests/guest_restart/check.py \
@@ -794,27 +874,80 @@ license is asserted here because this checkout has no project `LICENSE`,
 - The clean native reference command above passed twice with the hash-pinned
   generic probe; both reopen hashes were
   `0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`.
+- All four partial-publication guest runs passed with a fresh private ext4
+  image per run. Each stopped at the exact requested event in state `T`,
+  returned the exact stop marker and six validated SQL replies, and emitted no
+  COMMIT bytes. The unsynced schedule killed the direct QEMU child after the
+  stopped file capture without another guest-wide sync. The separate sync
+  control confirmed the stop, called guest `/bin/busybox sync`, then captured
+  the files before the direct QEMU kill.
+- Each recovery guest captured `control`, `wal`, and `data` before its first
+  SQL reopen. It printed size, SHA-256, and exact matches against the stopped
+  guest, native old, and native complete images for each file. A file matching
+  none of those exact byte images is reported as unmatched, without a prefix
+  classification. The per-file boot inputs were:
+
+  ```text
+  unsynced partial_wal_write
+    control size=65536 sha256=9c5d9832fa52747618e9c5f96a2aeab740cb21d82551b7ac10d792052fa6fc8f exact=stopped_guest,native_old
+    wal     size=12472 sha256=ee421565819c4340064127f59084e95d8003b665ad286b8ffbe74191ac79a33b exact=native_old
+    data    size=65536 sha256=de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31 exact=stopped_guest
+
+  unsynced partial_body_write
+    control size=65536 sha256=9c5d9832fa52747618e9c5f96a2aeab740cb21d82551b7ac10d792052fa6fc8f exact=native_old
+    wal     size=24912 sha256=6bba3a17323abf953100fce20cafbd8237299064f09b596d246b099eaa848c26 exact=stopped_guest,native_complete
+    data    size=65536 sha256=de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31 exact=stopped_guest
+
+  synced partial_wal_write
+    control size=65536 sha256=9c5d9832fa52747618e9c5f96a2aeab740cb21d82551b7ac10d792052fa6fc8f exact=stopped_guest,native_old
+    wal     size=12861 sha256=7d4c4e0fda79152a48ddfa2801d4907e7db2e850aa6d9ad98952f5a636b8a888 exact=stopped_guest
+    data    size=65536 sha256=de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31 exact=stopped_guest
+
+  synced partial_body_write
+    control size=65536 sha256=9b967948dd1421b83bbc9db363472bdf6592237ca770720e526e697308dc1c8f exact=stopped_guest
+    wal     size=24912 sha256=6bba3a17323abf953100fce20cafbd8237299064f09b596d246b099eaa848c26 exact=stopped_guest,native_complete
+    data    size=65536 sha256=de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31 exact=stopped_guest
+  ```
+
+  The unsynced WAL append was 389 bytes and the next boot showed the 12,472-byte
+  native old WAL, so that stopped append was absent from the observed reboot
+  input. With the explicit guest sync, the next boot showed the exact 12,861-
+  byte stopped WAL. For the body event, the unsynced reboot showed the exact
+  native old control image while retaining the complete WAL; the sync control
+  showed the exact stopped partial control image and the complete WAL. The
+  pre-reopen data input was the same zero image in all four cases, matching the
+  stopped guest but not either final native data image. The independent
+  `PRE_MARKER` ledger classified two clean SQL reopens in every run as the
+  wholly unpublished old state, and both post-reopen data images matched the
+  pinned old native digest
+  `a65ea7a1542f4404591259940b3ba25014ce24a45f62f30eda3a9ef5fef96f21`. The
+  body write still reports image-equivalent prefix candidates 8, 9, 10, and
+  11, not an actual syscall byte count. These observations cover guest-visible
+  bytes and later guest recovery; they do not establish a physical tear, host
+  crash, or power loss.
 - An offline false-pass regression supplies the same stable but wrong 65,536-byte
   image after both simulated native SQL reopens. The native reference rejects
   its SHA-256 against the pinned clean digest before that image can be used as
   the comparison target. Separate offline cases classify an already-clean
   restart input as unchanged and a different input followed by the exact
   reference image as an observed repair transition.
-- Thirty-four focused `tests/guest_restart/test_controller.py` tests passed,
+- Forty focused `tests/guest_restart/test_controller.py` tests passed,
   including invalid or incomplete COMMIT, wrong recovery images, dirty and
   intermediate image controls, malformed or output-bearing stop reports,
   exact pre-marker, post-write, and post-sync stop controls, six-response
   negative controls, both accepted `MARKER_UNCERTAIN` recovery states,
   mixed-state and drifting-reopen rejection, wrong digest on either reopen,
-  fragmented failure diagnostics, stage evidence, and schedule-specific
-  init-script controls.
+  fragmented failure diagnostics, stage evidence, schedule-specific init-script
+  controls, exact partial-publication markers and input hashes, strict WAL and
+  control prefixes, and wrong data on either old-state reopen.
 - `BLOOD=$HOME/.blood/blood BLOOD_NO_VERDICT_CACHE=1 scripts/check` passed on
   the task branch. Blood passed 222/222, the process-ledger suite passed 44/44,
   offline oracle checks passed 12 fixtures, 3 extended exchanges, 20
   transaction queries and 44 protocol regressions, and benchmark contracts
-  passed 31/31. The guest-restart suite passed 34/34. Linux interruption
-  smoke passed all 18 staged stops. `PG_BIN` was unset, so live PostgreSQL
-  checks did not run.
+  passed 31/31. The guest-restart suite passed 40/40. Linux interruption
+  smoke passed all 18 staged stops, and the linux-partial smoke passed both
+  publication events plus repair. `PG_BIN` was unset, so live PostgreSQL checks
+  did not run.
 
 Reproduce the focused offline regressions with:
 

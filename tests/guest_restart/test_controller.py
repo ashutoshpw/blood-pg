@@ -57,6 +57,21 @@ def partial_repair_stop_line(
     ).encode("ascii")
 
 
+def partial_publication_stop_line(
+    event: str,
+    prefix: bytes | None = None,
+    *,
+    pid: int = 42,
+    state: str = "T",
+) -> bytes:
+    response_prefix = interrupted_seed_prefix() if prefix is None else prefix
+    marker_size = len(guest_restart.PARTIAL_PUBLICATION_STOP_STDERR[event])
+    return (
+        f"BPG:PARTIAL-PUBLICATION-STOPPED:{event}:pid={pid}:state={state}:"
+        f"stdout={len(response_prefix)}:stderr={marker_size}\n"
+    ).encode("ascii")
+
+
 def frame(kind: bytes, payload: bytes) -> bytes:
     return kind + struct.pack("!I", len(payload) + 4) + payload
 
@@ -173,6 +188,246 @@ class GuestRestartControllerTests(unittest.TestCase):
         ):
             with self.subTest(invalid=invalid), self.assertRaises(guest_restart.GuestRestartError):
                 guest_restart.validate_partial_repair_stop(b"", invalid)
+
+    def test_partial_publication_stop_requires_exact_event_marker_and_six_sql_replies(self) -> None:
+        clean = committed_seed_replies()
+        prefix = interrupted_seed_prefix()
+        for event in guest_restart.PARTIAL_PUBLICATION_EVENTS:
+            marker = guest_restart.PARTIAL_PUBLICATION_STOP_STDERR[event]
+            operations, stopped = guest_restart.validate_partial_publication_stop(
+                prefix,
+                partial_publication_stop_line(event, prefix),
+                marker,
+                event,
+                clean,
+            )
+            self.assertEqual(len(operations), 7)
+            self.assertEqual(
+                tuple(operation.operation for operation in operations[:6]),
+                guest_restart.ledger.OPERATION_PREFIX,
+            )
+            self.assertEqual(operations[-1].raw, b"")
+            self.assertTrue(operations[-1].disconnected_after)
+            self.assertEqual(stopped["event"], event)
+            self.assertEqual(stopped["state"], "T")
+            self.assertEqual(stopped["response_count"], 6)
+            self.assertEqual(stopped["stop_marker"], marker.decode("ascii").rstrip("\n"))
+
+            for invalid_marker in (marker[:-1] + b"\0", marker + b"extra"):
+                with self.subTest(event=event, marker=invalid_marker), self.assertRaisesRegex(
+                    guest_restart.GuestRestartError, "marker bytes differ"
+                ):
+                    guest_restart.validate_partial_publication_stop(
+                        prefix,
+                        partial_publication_stop_line(event, prefix),
+                        invalid_marker,
+                        event,
+                        clean,
+                    )
+            for invalid_line in (
+                partial_publication_stop_line(event, prefix, state="R"),
+                partial_publication_stop_line("partial_body_write" if event == "partial_wal_write" else "partial_wal_write", prefix),
+                partial_publication_stop_line(event, prefix).replace(
+                    f"stderr={len(marker)}".encode(), b"stderr=0"
+                ),
+            ):
+                with self.subTest(event=event, line=invalid_line), self.assertRaises(
+                    guest_restart.GuestRestartError
+                ):
+                    guest_restart.validate_partial_publication_stop(
+                        prefix, invalid_line, marker, event, clean
+                    )
+
+        for invalid_prefix in (
+            prefix + command_reply("COMMIT", "I"),
+            prefix[:-len(command_reply("INSERT 0 1", "T"))],
+            prefix[: -1],
+        ):
+            with self.subTest(invalid_prefix=invalid_prefix[-16:]), self.assertRaises(
+                guest_restart.GuestRestartError
+            ):
+                guest_restart.validate_partial_publication_stop(
+                    invalid_prefix,
+                    partial_publication_stop_line("partial_wal_write", invalid_prefix),
+                    guest_restart.PARTIAL_PUBLICATION_STOP_STDERR["partial_wal_write"],
+                    "partial_wal_write",
+                    clean,
+                )
+
+    def test_partial_publication_input_is_checked_separately_from_stop_output(self) -> None:
+        digest = hashlib.sha256(b"six SQL operations and COMMIT").hexdigest()
+        line = f"BPG:PARTIAL-PUBLICATION-INPUT:28:{digest}\n".encode("ascii")
+        self.assertEqual(
+            guest_restart.validate_partial_publication_input(
+                line, expected_bytes=28, expected_sha256=digest
+            ),
+            {"bytes": 28, "sha256": digest, "checked_separately_from_stop_output": True},
+        )
+        for invalid in (
+            line.replace(b":28:", b":27:"),
+            line.replace(digest.encode(), b"0" * 64),
+            line.replace(b"28", b"x", 1),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(guest_restart.GuestRestartError):
+                guest_restart.validate_partial_publication_input(
+                    invalid, expected_bytes=28, expected_sha256=digest
+                )
+
+    def test_partial_publication_layout_checks_strict_wal_and_ambiguous_body_prefixes(self) -> None:
+        old_control = bytes(guest_restart.check_linux.CONTROL_BYTES)
+        old_data = bytes(guest_restart.DATA_BYTES)
+        old_wal = b"pinned old WAL"
+        committed_control = bytearray(old_control)
+        slot = guest_restart.PARTIAL_PUBLICATION_SLOT
+        committed_control[slot : slot + 8] = bytes(range(1, 9))
+        committed_control[slot + 11] = 12
+        marker_offset = slot + guest_restart.linux_partial_check.CONTROL_SLOT_BYTES - 1
+        committed_control[marker_offset] = 0xA5
+        committed_wal = old_wal + bytes(range(1, 100))
+        old_layout = SimpleNamespace(control=old_control, wal=old_wal, data=old_data)
+        committed_layout = SimpleNamespace(
+            control=bytes(committed_control), wal=committed_wal, data=b"c" * guest_restart.DATA_BYTES
+        )
+
+        wal_result = guest_restart.validate_partial_publication_layout(
+            "partial_wal_write",
+            old_layout,
+            committed_layout,
+            old_control,
+            committed_wal[: len(old_wal) + 37],
+            old_data,
+        )
+        self.assertEqual(wal_result["observed_wal_append_prefix_bytes"], 37)
+        self.assertIn("file-size delta", wal_result["byte_evidence"])
+
+        body_result = guest_restart.validate_partial_publication_layout(
+            "partial_body_write",
+            old_layout,
+            committed_layout,
+            bytes(committed_control[: slot + 11] + old_control[slot + 11 :]),
+            committed_wal,
+            old_data,
+        )
+        self.assertEqual(body_result["image_equivalent_prefix_lengths"], list(range(8, 12)))
+        self.assertEqual(
+            body_result["actual_syscall_byte_count"], "not measured by this file-image comparison"
+        )
+
+        with self.assertRaisesRegex(guest_restart.GuestRestartError, "marker"):
+            bad_control = bytearray(committed_control[: slot + 11] + old_control[slot + 11 :])
+            bad_control[marker_offset] = 0xA5
+            guest_restart.validate_partial_publication_layout(
+                "partial_body_write",
+                old_layout,
+                committed_layout,
+                bytes(bad_control),
+                committed_wal,
+                old_data,
+            )
+        with self.assertRaisesRegex(guest_restart.GuestRestartError, "direct prefix"):
+            guest_restart.validate_partial_publication_layout(
+                "partial_wal_write",
+                old_layout,
+                committed_layout,
+                old_control,
+                old_wal + b"x" + committed_wal[len(old_wal) + 1 : len(old_wal) + 37],
+                old_data,
+            )
+
+    def test_partial_publication_reboot_comparison_keeps_identical_data_separate_from_metadata(self) -> None:
+        old_control = bytes(guest_restart.check_linux.CONTROL_BYTES)
+        old_wal = b"native old WAL"
+        old_data = b"o" * guest_restart.DATA_BYTES
+        reboot_data = b"r" * guest_restart.DATA_BYTES
+        complete_control_mutable = bytearray(old_control)
+        slot = guest_restart.PARTIAL_PUBLICATION_SLOT
+        complete_control_mutable[slot : slot + 8] = bytes(range(1, 9))
+        complete_control_mutable[slot + 11] = 12
+        complete_control_mutable[slot + 39] = 0xA5
+        complete_control = bytes(complete_control_mutable)
+        complete_wal = old_wal + bytes(range(1, 80))
+        complete_data = b"c" * guest_restart.DATA_BYTES
+        old_layout = SimpleNamespace(control=old_control, wal=old_wal, data=old_data)
+        complete_layout = SimpleNamespace(control=complete_control, wal=complete_wal, data=complete_data)
+
+        stopped_wal = complete_wal[: len(old_wal) + 3]
+        wal_result = guest_restart.compare_partial_publication_reboot_files(
+            "partial_wal_write",
+            {"control": old_control, "wal": stopped_wal, "data": reboot_data},
+            {"control": old_control, "wal": old_wal, "data": reboot_data},
+            old_layout,
+            complete_layout,
+            old_data,
+            complete_data,
+        )
+        self.assertTrue(wal_result["files"]["data"]["matches_stopped_guest"])
+        self.assertFalse(wal_result["files"]["data"]["matches_native_old"])
+        self.assertFalse(wal_result["files"]["data"]["matches_native_complete"])
+        self.assertFalse(wal_result["files"]["wal"]["matches_stopped_guest"])
+        self.assertTrue(wal_result["files"]["wal"]["matches_native_old"])
+        self.assertEqual(
+            wal_result["target_file_relationship"],
+            "exact native old file image is present; stopped-guest image is absent",
+        )
+
+        stopped_control = complete_control[: slot + 4] + old_control[slot + 4 :]
+        body_result = guest_restart.compare_partial_publication_reboot_files(
+            "partial_body_write",
+            {"control": stopped_control, "wal": complete_wal, "data": reboot_data},
+            {"control": old_control, "wal": complete_wal, "data": reboot_data},
+            old_layout,
+            complete_layout,
+            old_data,
+            complete_data,
+        )
+        self.assertTrue(body_result["files"]["data"]["matches_stopped_guest"])
+        self.assertFalse(body_result["files"]["control"]["matches_stopped_guest"])
+        self.assertTrue(body_result["files"]["control"]["matches_native_old"])
+        self.assertTrue(body_result["files"]["wal"]["matches_stopped_guest"])
+        self.assertTrue(body_result["files"]["wal"]["matches_native_complete"])
+
+        unrelated_control = old_control[:100] + b"\x01" + old_control[101:]
+        unrelated_result = guest_restart.compare_partial_publication_reboot_files(
+            "partial_body_write",
+            {"control": stopped_control, "wal": complete_wal, "data": reboot_data},
+            {"control": unrelated_control, "wal": complete_wal, "data": reboot_data},
+            old_layout,
+            complete_layout,
+            old_data,
+            complete_data,
+        )
+        self.assertEqual(unrelated_result["files"]["control"]["exact_matches"], [])
+        self.assertEqual(
+            unrelated_result["target_file_relationship"],
+            "new-boot file matches none of the exact known images",
+        )
+
+        synced_result = guest_restart.compare_partial_publication_reboot_files(
+            "partial_wal_write",
+            {"control": old_control, "wal": stopped_wal, "data": reboot_data},
+            {"control": old_control, "wal": stopped_wal, "data": reboot_data},
+            old_layout,
+            complete_layout,
+            old_data,
+            complete_data,
+        )
+        self.assertTrue(synced_result["target_file_matches_stopped_guest"])
+        self.assertEqual(
+            synced_result["target_file_relationship"],
+            "exact stopped-guest file image is present on new boot",
+        )
+
+    def test_partial_publication_reopens_require_the_pinned_old_image_twice(self) -> None:
+        old = bytes((index % 237) + 1 for index in range(guest_restart.DATA_BYTES))
+        committed = bytes((index % 239) + 1 for index in range(guest_restart.DATA_BYTES))
+        # Use the pinned image itself as the native reference and verify both full bytes.
+        with patch.object(guest_restart, "EXPECTED_UNPUBLISHED_DATA_SHA256", hashlib.sha256(old).hexdigest()):
+            result = guest_restart.validate_partial_publication_reopens(old, old, old, old, old)
+            self.assertTrue(result["both_reopens_match_old_native_reference"])
+            with self.assertRaisesRegex(guest_restart.GuestRestartError, "first clean recovery reopen"):
+                guest_restart.validate_partial_publication_reopens(old, old, committed, old, old)
+            with self.assertRaisesRegex(guest_restart.GuestRestartError, "second clean recovery reopen"):
+                guest_restart.validate_partial_publication_reopens(old, old, old, committed, old)
 
     def test_partial_repair_prefix_matches_exact_clean_prefix_and_unchanged_suffix(self) -> None:
         before = bytes(guest_restart.DATA_BYTES)
@@ -757,6 +1012,49 @@ class GuestRestartControllerTests(unittest.TestCase):
             "guest_event=after_marker_write",
             after_marker_write[after_marker_write.index("-append") + 1],
         )
+        partial_publication = guest_restart.qemu_command(
+            Path("/usr/bin/qemu-system-x86_64"),
+            Path("/tmp/kernel"),
+            Path("/tmp/partial-publication-initramfs"),
+            Path("/tmp/private-ext4.img"),
+            Path("/tmp/bpg/seed.sock"),
+            "seed",
+            275,
+            guest_restart.PARTIAL_PUBLICATION_INTERRUPT_SCHEDULE,
+            partial_event="partial_wal_write",
+        )
+        self.assertIn(
+            "guest_stage=seed guest_schedule=partial-publication-interrupt guest_input_bytes=275 "
+            "guest_event=partial_wal_write",
+            partial_publication[partial_publication.index("-append") + 1],
+        )
+        partial_sync_control = guest_restart.qemu_command(
+            Path("/usr/bin/qemu-system-x86_64"),
+            Path("/tmp/kernel"),
+            Path("/tmp/partial-publication-initramfs"),
+            Path("/tmp/private-ext4.img"),
+            Path("/tmp/bpg/seed-sync.sock"),
+            "seed",
+            275,
+            guest_restart.PARTIAL_PUBLICATION_SYNC_CONTROL_SCHEDULE,
+            partial_event="partial_body_write",
+        )
+        self.assertIn(
+            "guest_stage=seed guest_schedule=partial-publication-sync-control guest_input_bytes=275 "
+            "guest_event=partial_body_write",
+            partial_sync_control[partial_sync_control.index("-append") + 1],
+        )
+        with self.assertRaisesRegex(guest_restart.GuestRestartError, "requires a supported write event"):
+            guest_restart.qemu_command(
+                Path("/usr/bin/qemu-system-x86_64"),
+                Path("/tmp/kernel"),
+                Path("/tmp/initramfs"),
+                Path("/tmp/private-ext4.img"),
+                Path("/tmp/bpg/seed.sock"),
+                "seed",
+                275,
+                guest_restart.PARTIAL_PUBLICATION_INTERRUPT_SCHEDULE,
+            )
         with self.assertRaisesRegex(guest_restart.GuestRestartError, "requires a supported marker event"):
             guest_restart.qemu_command(
                 Path("/usr/bin/qemu-system-x86_64"),
@@ -823,6 +1121,35 @@ class GuestRestartControllerTests(unittest.TestCase):
         )
         self.assertEqual(partial_interrupted.schedule, guest_restart.PARTIAL_REPAIR_RESTART_SCHEDULE)
         self.assertEqual(partial_interrupted.partial_probe, Path("/tmp/probe-partial"))
+        partial_publication = guest_restart._arguments(
+            [
+                *required,
+                "--schedule",
+                guest_restart.PARTIAL_PUBLICATION_INTERRUPT_SCHEDULE,
+                "--partial-probe",
+                "/tmp/probe-partial",
+                "--partial-event",
+                "partial_body_write",
+            ]
+        )
+        self.assertEqual(partial_publication.schedule, guest_restart.PARTIAL_PUBLICATION_INTERRUPT_SCHEDULE)
+        self.assertEqual(partial_publication.partial_probe, Path("/tmp/probe-partial"))
+        self.assertEqual(partial_publication.partial_event, "partial_body_write")
+        partial_sync_control = guest_restart._arguments(
+            [
+                *required,
+                "--schedule",
+                guest_restart.PARTIAL_PUBLICATION_SYNC_CONTROL_SCHEDULE,
+                "--partial-probe",
+                "/tmp/probe-partial",
+                "--partial-event",
+                "partial_wal_write",
+            ]
+        )
+        self.assertEqual(
+            partial_sync_control.schedule, guest_restart.PARTIAL_PUBLICATION_SYNC_CONTROL_SCHEDULE
+        )
+        self.assertEqual(partial_sync_control.partial_event, "partial_wal_write")
         commit_interrupted = guest_restart._arguments(
             [
                 *required,
@@ -905,6 +1232,7 @@ class GuestRestartControllerTests(unittest.TestCase):
         interrupted_seed = branch("seed:recovery-write-interrupt")
         self.assertEqual(default_seed, interrupted_seed)
         self.assertLess(default_seed.index("run_probe seed fresh"), default_seed.index("/dev/zero"))
+
         self.assertLess(default_seed.index("/dev/zero"), default_seed.index("/bin/busybox sync"))
         self.assertLess(default_seed.index("/bin/busybox sync"), default_seed.index("measure_data dirty"))
 
@@ -960,6 +1288,41 @@ class GuestRestartControllerTests(unittest.TestCase):
         self.assertLess(default_verify.index("measure_data before"), default_verify.index("run_probe reopen1"))
         self.assertLess(default_verify.index("run_probe reopen1"), default_verify.index("measure_data after1"))
         self.assertLess(default_verify.index("run_probe reopen2"), default_verify.index("measure_data after2"))
+
+    def test_guest_init_partial_publication_sync_control_runs_after_stop_before_file_capture(self) -> None:
+        init = Path(__file__).with_name("guest_init.sh").read_text(encoding="utf-8")
+        start = init.index("run_partial_publication_interrupt() {")
+        end = init.index("\n}\n", start) + 3
+        function = init[start:end]
+        for expected in (
+            "partial_wal_write|partial_body_write",
+            "verify_stop_marker partial-publication",
+            "BPG:PARTIAL-PUBLICATION-STOPPED:%s",
+            "BPG:PARTIAL-PUBLICATION-MARKER-BEGIN:%s",
+            "BPG:PARTIAL-PUBLICATION-MARKER-END:%s",
+            "emit_file_hex control stopped",
+            "emit_file_hex wal stopped",
+            "emit_data_hex stopped",
+            'if [ "$sync_after_stop" = yes ]',
+            "/bin/busybox sync || fail partial-publication-post-stop-sync",
+            "BPG:PARTIAL-PUBLICATION-SYNC-COMPLETE:%s",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, function)
+        self.assertLess(function.index("confirm_stopped_probe"), function.index("busybox sync"))
+        self.assertLess(function.index("verify_stop_marker"), function.index("busybox sync"))
+        self.assertLess(
+            function.index("BPG:PARTIAL-PUBLICATION-STOPPED:%s"),
+            function.index("BPG:PARTIAL-PUBLICATION-SYNC-COMPLETE:%s"),
+        )
+        self.assertLess(function.index("busybox sync"), function.index("emit_file_hex control stopped"))
+
+        verify_start = init.index("verify:partial-publication-interrupt|verify:partial-publication-sync-control)")
+        verify_end = init.index("\n        ;;", verify_start)
+        verify = init[verify_start:verify_end]
+        self.assertLess(verify.index("emit_file_hex control restart_input"), verify.index("run_probe reopen1"))
+        self.assertLess(verify.index("emit_file_hex wal restart_input"), verify.index("run_probe reopen1"))
+        self.assertLess(verify.index("emit_data_hex restart_input"), verify.index("run_probe reopen1"))
 
     def test_guest_materializes_serial_input_to_a_regular_file_for_eof(self) -> None:
         init = Path(__file__).with_name("guest_init.sh").read_text(encoding="utf-8")

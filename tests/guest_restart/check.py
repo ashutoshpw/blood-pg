@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,14 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PROCESS_LEDGER_DIR = REPO_ROOT / "tests" / "process_ledger"
 if str(PROCESS_LEDGER_DIR) not in sys.path:
     sys.path.insert(0, str(PROCESS_LEDGER_DIR))
+
+LINUX_PARTIAL_CHECK_PATH = REPO_ROOT / "tests" / "linux_partial" / "check.py"
+LINUX_PARTIAL_SPEC = importlib.util.spec_from_file_location("bpg_linux_partial_check", LINUX_PARTIAL_CHECK_PATH)
+if LINUX_PARTIAL_SPEC is None or LINUX_PARTIAL_SPEC.loader is None:
+    raise RuntimeError(f"cannot load shared partial-write checks from {LINUX_PARTIAL_CHECK_PATH}")
+linux_partial_check = importlib.util.module_from_spec(LINUX_PARTIAL_SPEC)
+sys.modules[LINUX_PARTIAL_SPEC.name] = linux_partial_check
+LINUX_PARTIAL_SPEC.loader.exec_module(linux_partial_check)
 
 import check_linux  # noqa: E402
 import ledger  # noqa: E402
@@ -64,12 +73,20 @@ COMMIT_STOP_SCHEDULE = "commit-stop"
 RECOVERY_WRITE_INTERRUPT_SCHEDULE = "recovery-write-interrupt"
 PARTIAL_REPAIR_RESTART_SCHEDULE = "recovery-partial-write"
 COMMIT_INTERRUPT_SCHEDULE = "commit-interrupt"
+PARTIAL_PUBLICATION_INTERRUPT_SCHEDULE = "partial-publication-interrupt"
+PARTIAL_PUBLICATION_SYNC_CONTROL_SCHEDULE = "partial-publication-sync-control"
+PARTIAL_PUBLICATION_SCHEDULES = (
+    PARTIAL_PUBLICATION_INTERRUPT_SCHEDULE,
+    PARTIAL_PUBLICATION_SYNC_CONTROL_SCHEDULE,
+)
 SCHEDULES = (
     DEFAULT_SCHEDULE,
     COMMIT_STOP_SCHEDULE,
     RECOVERY_WRITE_INTERRUPT_SCHEDULE,
     PARTIAL_REPAIR_RESTART_SCHEDULE,
     COMMIT_INTERRUPT_SCHEDULE,
+    PARTIAL_PUBLICATION_INTERRUPT_SCHEDULE,
+    PARTIAL_PUBLICATION_SYNC_CONTROL_SCHEDULE,
 )
 INTERRUPT_EVENT = "after_repair_write"
 INTERRUPT_STOP_STDERR = b"STOP after_repair_write\n"
@@ -77,6 +94,21 @@ PARTIAL_REPAIR_EVENT = "partial_repair_write"
 PARTIAL_REPAIR_WRITE_REQUEST_CAP = 1021
 PARTIAL_REPAIR_STOP_STDERR = b"STOP partial_repair_write\n"
 PARTIAL_PROBE_SHA256 = "952badefc399c26098ebfc9de548e99ce62ae24d7dca6fe73a28fa97add6bb44"
+PARTIAL_PUBLICATION_EVENTS = ("partial_wal_write", "partial_body_write")
+PARTIAL_PUBLICATION_WRITE_CAPS = {
+    "partial_wal_write": linux_partial_check.WAL_WRITE_REQUEST_CAP,
+    "partial_body_write": linux_partial_check.BODY_WRITE_REQUEST_CAP,
+}
+PARTIAL_PUBLICATION_STOP_PREFIX = b"BPG:PARTIAL-PUBLICATION-STOPPED:"
+PARTIAL_PUBLICATION_STOP_MARKER_BEGIN_PREFIX = b"BPG:PARTIAL-PUBLICATION-MARKER-BEGIN:"
+PARTIAL_PUBLICATION_STOP_MARKER_END_PREFIX = b"BPG:PARTIAL-PUBLICATION-MARKER-END:"
+PARTIAL_PUBLICATION_SYNC_COMPLETE_PREFIX = b"BPG:PARTIAL-PUBLICATION-SYNC-COMPLETE:"
+PARTIAL_PUBLICATION_SLOT = (
+    linux_partial_check.CONTROL_HEADER_BYTES + 2 * linux_partial_check.CONTROL_SLOT_BYTES
+)
+PARTIAL_PUBLICATION_STOP_STDERR = {
+    event: f"STOP {event}\n".encode("ascii") for event in PARTIAL_PUBLICATION_EVENTS
+}
 COMMIT_INTERRUPT_EVENTS = (
     "before_marker_write",
     "after_marker_write",
@@ -444,6 +476,7 @@ def qemu_command(
     input_bytes: int,
     schedule: str = DEFAULT_SCHEDULE,
     commit_event: str | None = None,
+    partial_event: str | None = None,
 ) -> list[str]:
     if stage not in {"seed", "interrupt", "verify"}:
         raise GuestRestartError(f"unsupported guest stage {stage!r}")
@@ -459,6 +492,11 @@ def qemu_command(
             raise GuestRestartError("commit-interrupt seed stage requires a supported marker event")
     elif commit_event is not None:
         raise GuestRestartError("commit event is only valid for the commit-interrupt seed stage")
+    if schedule in PARTIAL_PUBLICATION_SCHEDULES and stage == "seed":
+        if partial_event not in PARTIAL_PUBLICATION_EVENTS:
+            raise GuestRestartError("partial-publication seed stage requires a supported write event")
+    elif partial_event is not None:
+        raise GuestRestartError("partial-publication event is only valid for the partial-publication seed stage")
     if not 0 < input_bytes <= MAX_INPUT_BYTES:
         raise GuestRestartError(f"guest input length {input_bytes} exceeds 1..{MAX_INPUT_BYTES} bytes")
     if len(os.fsencode(str(serial_socket))) > 100:
@@ -467,8 +505,9 @@ def qemu_command(
         "console=ttyS0,115200n8 quiet loglevel=0 panic=1 rdinit=/init "
         f"guest_stage={stage} guest_schedule={schedule} guest_input_bytes={input_bytes}"
     )
-    if commit_event is not None:
-        append += f" guest_event={commit_event}"
+    guest_event = commit_event if commit_event is not None else partial_event
+    if guest_event is not None:
+        append += f" guest_event={guest_event}"
     return [
         str(qemu),
         "-no-user-config",
@@ -610,18 +649,29 @@ def validate_interrupted_repair(
 
 
 def decode_data_hex(raw: bytes, tag: str) -> bytes:
+    data = decode_guest_file_hex(raw, tag, expected_size=DATA_BYTES)
+    return data
+
+
+def decode_guest_file_hex(raw: bytes, tag: str, *, expected_size: int | None = None) -> bytes:
     try:
         rendered = raw.decode("ascii")
     except UnicodeDecodeError as error:
-        raise GuestRestartError(f"guest data image {tag} is not ASCII hex") from error
+        raise GuestRestartError(f"guest file image {tag} is not ASCII hex") from error
     if any(character not in "0123456789abcdefABCDEF \t\r\n" for character in rendered):
-        raise GuestRestartError(f"guest data image {tag} contains non-hex output")
+        raise GuestRestartError(f"guest file image {tag} contains non-hex output")
     try:
         data = bytes.fromhex(rendered)
     except ValueError as error:
-        raise GuestRestartError(f"guest data image {tag} has malformed hex") from error
-    if len(data) != DATA_BYTES:
-        raise GuestRestartError(f"guest data image {tag} has {len(data)} bytes, expected {DATA_BYTES}")
+        raise GuestRestartError(f"guest file image {tag} has malformed hex") from error
+    if expected_size is not None and len(data) != expected_size:
+        raise GuestRestartError(
+            f"guest file image {tag} has {len(data)} bytes, expected {expected_size}"
+        )
+    if len(data) > check_linux.MAX_WAL_BYTES:
+        raise GuestRestartError(
+            f"guest file image {tag} has {len(data)} bytes, above the {check_linux.MAX_WAL_BYTES}-byte bound"
+        )
     return data
 
 
@@ -669,6 +719,284 @@ def validate_partial_repair_stop(
         "state": "T",
         "stdout_bytes": 0,
         "stderr_bytes": stderr_bytes,
+    }
+
+
+def validate_partial_publication_stop(
+    response_prefix: bytes,
+    stop_line: bytes,
+    stop_marker: bytes,
+    expected_event: str,
+    clean_commit_response: bytes,
+) -> tuple[tuple[ledger.OperationResponse, ...], dict[str, int | str]]:
+    if expected_event not in PARTIAL_PUBLICATION_EVENTS:
+        raise GuestRestartError(f"unsupported partial-publication event {expected_event!r}")
+    expected_marker = PARTIAL_PUBLICATION_STOP_STDERR[expected_event]
+    if stop_marker != expected_marker:
+        raise GuestRestartError(
+            f"partial-publication marker bytes differ for {expected_event}: {stop_marker!r}"
+        )
+    try:
+        rendered = stop_line.decode("ascii")
+    except UnicodeDecodeError as error:
+        raise GuestRestartError("partial-publication stop status is not ASCII") from error
+    match = re.fullmatch(
+        rf"BPG:PARTIAL-PUBLICATION-STOPPED:{re.escape(expected_event)}:"
+        r"pid=([1-9][0-9]{0,6}):state=T:stdout=([0-9]{1,6}):stderr=([0-9]{1,3})\n",
+        rendered,
+    )
+    if match is None:
+        raise GuestRestartError(
+            f"guest did not report the exact stopped partial-publication event {expected_event}: {rendered!r}"
+        )
+    pid_text, stdout_text, stderr_text = match.groups()
+    stdout_bytes = int(stdout_text)
+    stderr_bytes = int(stderr_text)
+    if stdout_bytes != len(response_prefix):
+        raise GuestRestartError(
+            f"guest captured {stdout_bytes} SQL stdout bytes, controller received {len(response_prefix)}"
+        )
+    if stdout_bytes > 393_216:
+        raise GuestRestartError("partial-publication SQL prefix exceeds the 393216-byte bound")
+    if stderr_bytes != len(expected_marker):
+        raise GuestRestartError(
+            f"partial-publication stop marker length was {stderr_bytes}, expected {len(expected_marker)}"
+        )
+    try:
+        expected_replies = check_linux.split_at_ready(
+            clean_commit_response, 7, "clean COMMIT reference for partial publication"
+        )
+        replies = check_linux.split_at_ready(
+            response_prefix, 6, "partial-publication stopped SQL response prefix"
+        )
+        if response_prefix != b"".join(expected_replies[:6]):
+            raise GuestRestartError(
+                "partial-publication prefix differs from the clean six-response SQL input prefix"
+            )
+        operations = tuple(
+            ledger.OperationResponse(name, reply)
+            for name, reply in zip(ledger.OPERATION_PREFIX, replies, strict=True)
+        ) + (ledger.OperationResponse("commit", b"", disconnected_after=True),)
+        ledger._validate_operation_prefix(operations)
+    except (check_linux.CheckError, ledger.LedgerMismatch) as error:
+        raise GuestRestartError(
+            "partial-publication stop did not contain exactly six real SQL replies and no COMMIT bytes: "
+            f"{error}"
+        ) from error
+    return operations, {
+        "event": expected_event,
+        "pid": int(pid_text),
+        "state": "T",
+        "stdout_bytes": stdout_bytes,
+        "stderr_bytes": stderr_bytes,
+        "response_count": len(replies),
+        "stop_marker": stop_marker.decode("ascii").rstrip("\n"),
+    }
+
+
+def validate_partial_publication_input(
+    line: bytes, *, expected_bytes: int, expected_sha256: str
+) -> dict[str, int | str]:
+    try:
+        rendered = line.decode("ascii")
+    except UnicodeDecodeError as error:
+        raise GuestRestartError("partial-publication seed input report is not ASCII") from error
+    match = re.fullmatch(r"BPG:PARTIAL-PUBLICATION-INPUT:([0-9]{1,5}):([0-9a-f]{64})\n", rendered)
+    if match is None:
+        raise GuestRestartError(f"guest did not report an exact partial-publication input: {rendered!r}")
+    byte_count = int(match.group(1))
+    digest = match.group(2)
+    if not 0 < byte_count <= MAX_INPUT_BYTES:
+        raise GuestRestartError(f"partial-publication seed input length {byte_count} exceeds its bound")
+    if byte_count != expected_bytes or digest != expected_sha256:
+        raise GuestRestartError(
+            "guest seed input differs from the separately recorded controller input "
+            f"(bytes={byte_count}, sha256={digest})"
+        )
+    return {"bytes": byte_count, "sha256": digest, "checked_separately_from_stop_output": True}
+
+
+def validate_partial_publication_layout(
+    event: str,
+    old_layout: check_linux.FileSnapshot,
+    committed_layout: check_linux.FileSnapshot,
+    observed_control: bytes,
+    observed_wal: bytes,
+    observed_data: bytes,
+) -> dict[str, object]:
+    if event not in PARTIAL_PUBLICATION_EVENTS:
+        raise GuestRestartError(f"unsupported partial-publication layout event {event!r}")
+    if len(observed_control) != check_linux.CONTROL_BYTES:
+        raise GuestRestartError(
+            f"stopped guest control image has {len(observed_control)} bytes, expected {check_linux.CONTROL_BYTES}"
+        )
+    if not 0 < len(observed_wal) <= check_linux.MAX_WAL_BYTES:
+        raise GuestRestartError(
+            f"stopped guest WAL image has {len(observed_wal)} bytes, outside 1..{check_linux.MAX_WAL_BYTES}"
+        )
+    if len(observed_data) != DATA_BYTES:
+        raise GuestRestartError(
+            f"stopped guest data image has {len(observed_data)} bytes, expected {DATA_BYTES}"
+        )
+    marker_offset = PARTIAL_PUBLICATION_SLOT + linux_partial_check.CONTROL_SLOT_BYTES - 1
+    if old_layout.control[marker_offset] != 0 or committed_layout.control[marker_offset] != 0xA5:
+        raise GuestRestartError("native clean reference does not have the expected old and committed marker bytes")
+    if observed_data != old_layout.data:
+        raise GuestRestartError("partial publication changed guest-visible old data bytes")
+
+    try:
+        if event == "partial_wal_write":
+            if observed_control != old_layout.control:
+                raise GuestRestartError("partial WAL stop changed native old control bytes")
+            appended = linux_partial_check.append_prefix_length(
+                old_layout.wal,
+                committed_layout.wal,
+                observed_wal,
+                PARTIAL_PUBLICATION_WRITE_CAPS[event],
+                event,
+            )
+            return {
+                "event": event,
+                "write_request_cap": PARTIAL_PUBLICATION_WRITE_CAPS[event],
+                "observed_wal_append_prefix_bytes": appended,
+                "byte_evidence": "observed WAL append length from the guest-visible file-size delta",
+            }
+
+        if observed_wal != committed_layout.wal:
+            raise GuestRestartError("partial body stop did not leave the complete committed WAL bytes")
+        slot = PARTIAL_PUBLICATION_SLOT
+        old_body = old_layout.control[slot : slot + linux_partial_check.CONTROL_BODY_BYTES]
+        complete_body = committed_layout.control[slot : slot + linux_partial_check.CONTROL_BODY_BYTES]
+        observed_body = observed_control[slot : slot + linux_partial_check.CONTROL_BODY_BYTES]
+        candidates = linux_partial_check.in_place_prefix_lengths(
+            old_body,
+            complete_body,
+            observed_body,
+            PARTIAL_PUBLICATION_WRITE_CAPS[event],
+            event,
+        )
+        if observed_control[:slot] != old_layout.control[:slot]:
+            raise GuestRestartError("partial control body stop changed earlier control slots")
+        if observed_control[marker_offset] != 0:
+            raise GuestRestartError("partial control body stop changed the third publication marker")
+        body_end = slot + linux_partial_check.CONTROL_BODY_BYTES
+        if observed_control[body_end:] != old_layout.control[body_end:]:
+            raise GuestRestartError("partial control body stop changed bytes outside the third slot body")
+        return {
+            "event": event,
+            "write_request_cap": PARTIAL_PUBLICATION_WRITE_CAPS[event],
+            "image_equivalent_prefix_lengths": list(candidates),
+            "image_equivalent_prefix_length_count": len(candidates),
+            "actual_syscall_byte_count": "not measured by this file-image comparison",
+        }
+    except linux_partial_check.CheckError as error:
+        raise GuestRestartError(f"native partial-publication layout comparison failed: {error}") from error
+
+
+def validate_partial_publication_reopens(
+    restart_input: bytes,
+    stopped_data: bytes,
+    after1: bytes,
+    after2: bytes,
+    old_native_reference: bytes,
+) -> dict[str, bool | str]:
+    images = (restart_input, stopped_data, after1, after2, old_native_reference)
+    if any(len(image) != DATA_BYTES for image in images):
+        raise GuestRestartError(f"partial-publication data images must each be exactly {DATA_BYTES} bytes")
+    old_digest = sha256_bytes(old_native_reference)
+    if old_digest != EXPECTED_UNPUBLISHED_DATA_SHA256:
+        raise GuestRestartError(
+            f"old native reference SHA-256 {old_digest} does not match the pinned unpublished image"
+        )
+    if after1 != old_native_reference:
+        raise GuestRestartError("first clean recovery reopen did not produce the exact pinned old native image")
+    if after2 != old_native_reference:
+        raise GuestRestartError("second clean recovery reopen did not produce the exact pinned old native image")
+    return {
+        "classification": "two_reopens_match_pinned_unpublished_old_state",
+        "restart_input_matches_stopped_guest_data": restart_input == stopped_data,
+        "restart_input_matches_old_native_reference": restart_input == old_native_reference,
+        "both_reopens_match_old_native_reference": True,
+    }
+
+
+def compare_partial_publication_reboot_files(
+    event: str,
+    stopped_files: dict[str, bytes],
+    reboot_files: dict[str, bytes],
+    old_layout: check_linux.FileSnapshot,
+    committed_layout: check_linux.FileSnapshot,
+    old_native_data: bytes,
+    committed_native_data: bytes,
+) -> dict[str, object]:
+    if event not in PARTIAL_PUBLICATION_EVENTS:
+        raise GuestRestartError(f"unsupported partial-publication reboot event {event!r}")
+    expected_names = {"control", "wal", "data"}
+    if set(stopped_files) != expected_names or set(reboot_files) != expected_names:
+        raise GuestRestartError("partial-publication reboot comparison requires control, WAL, and data images")
+    native_old = {
+        "control": old_layout.control,
+        "wal": old_layout.wal,
+        "data": old_native_data,
+    }
+    native_complete = {
+        "control": committed_layout.control,
+        "wal": committed_layout.wal,
+        "data": committed_native_data,
+    }
+    expected_sizes = {
+        "control": check_linux.CONTROL_BYTES,
+        "data": DATA_BYTES,
+    }
+    file_evidence: dict[str, object] = {}
+    for name in ("control", "wal", "data"):
+        stopped = stopped_files[name]
+        reboot = reboot_files[name]
+        if name in expected_sizes and len(reboot) != expected_sizes[name]:
+            raise GuestRestartError(
+                f"new-boot {name} image has {len(reboot)} bytes, expected {expected_sizes[name]}"
+            )
+        if name == "wal" and not 0 < len(reboot) <= check_linux.MAX_WAL_BYTES:
+            raise GuestRestartError(
+                f"new-boot WAL image has {len(reboot)} bytes, outside 1..{check_linux.MAX_WAL_BYTES}"
+            )
+        exact_matches = [
+            label
+            for label, reference in (
+                ("stopped_guest", stopped),
+                ("native_old", native_old[name]),
+                ("native_complete", native_complete[name]),
+            )
+            if reboot == reference
+        ]
+        file_evidence[name] = {
+            "size": len(reboot),
+            "sha256": sha256_bytes(reboot),
+            "matches_stopped_guest": reboot == stopped,
+            "matches_native_old": reboot == native_old[name],
+            "matches_native_complete": reboot == native_complete[name],
+            "exact_matches": exact_matches,
+        }
+
+    target_file = "wal" if event == "partial_wal_write" else "control"
+    target = file_evidence[target_file]
+    if not isinstance(target, dict):
+        raise GuestRestartError("partial-publication target file evidence is malformed")
+    if target["matches_stopped_guest"]:
+        target_relationship = "exact stopped-guest file image is present on new boot"
+    elif target["matches_native_old"]:
+        target_relationship = "exact native old file image is present; stopped-guest image is absent"
+    elif target["matches_native_complete"]:
+        target_relationship = "exact native complete file image is present; stopped-guest image is absent"
+    else:
+        target_relationship = "new-boot file matches none of the exact known images"
+    return {
+        "event": event,
+        "target_file": target_file,
+        "target_file_relationship": target_relationship,
+        "target_file_matches_stopped_guest": target["matches_stopped_guest"],
+        "files": file_evidence,
+        "classification_uses_exact_byte_equality_only": True,
     }
 
 
@@ -796,6 +1124,96 @@ def native_clean_reference(
         "commit_acknowledged": report.commit_acknowledged,
         "recovery_pass_count": report.recovery_pass_count,
     }
+
+
+def native_partial_publication_references(
+    probe: Path,
+    parent: Path,
+) -> tuple[
+    check_linux.FileSnapshot,
+    check_linux.FileSnapshot,
+    bytes,
+    bytes,
+    bytes,
+]:
+    """Use the clean probe's three-argument CLI for native old and committed layouts."""
+
+    def capture(
+        label: str,
+        queries: tuple[str, ...],
+        outcome: ledger.Outcome,
+        expected_sha256: str,
+    ) -> tuple[check_linux.FileSnapshot, bytes, bytes]:
+        root = parent / f"native-{label}-reference"
+        check_linux._create_empty_root(root)
+        raw = check_linux.run_child(probe, "fresh", root, queries)
+        if outcome is ledger.Outcome.CLEAN:
+            operations = validate_seed_acknowledgment(raw)
+            check_linux.split_at_ready(raw, 7, f"native {label} COMMIT reference")
+        else:
+            replies = check_linux.split_at_ready(raw, 6, f"native {label} old-state prefix")
+            operations = tuple(
+                ledger.OperationResponse(name, reply)
+                for name, reply in zip(ledger.OPERATION_PREFIX, replies, strict=True)
+            ) + (ledger.OperationResponse("commit", b"", disconnected_after=True),)
+            ledger._validate_operation_prefix(operations)
+        layout = check_linux.read_layout(root)
+        recoveries: list[ledger.RecoveryObservation] = []
+        repaired_data: bytes | None = None
+        for pass_number in (1, 2):
+            reopen_raw = check_linux.run_child(probe, "reopen", root, check_linux.RECOVERY_QUERIES)
+            reopen_replies = check_linux.split_at_ready(
+                reopen_raw, 2, f"native {label} recovery observation {pass_number}"
+            )
+            after = check_linux.read_layout(root)
+            if after.control != layout.control or after.wal != layout.wal:
+                raise GuestRestartError(
+                    f"native {label} control or WAL changed during recovery observation {pass_number}"
+                )
+            if repaired_data is None:
+                repaired_data = after.data
+            elif after.data != repaired_data:
+                raise GuestRestartError(f"native {label} data image changed between clean reopens")
+            recoveries.append(ledger.RecoveryObservation(reopen_replies[0], reopen_replies[1]))
+        report = ledger.evaluate_process_run(
+            ledger.ProcessRun(outcome, operations, tuple(recoveries))
+        )
+        expected_state = (
+            ledger.RecoveryState.UNPUBLISHED
+            if outcome is ledger.Outcome.PRE_MARKER
+            else ledger.RecoveryState.PUBLISHED
+        )
+        expected_ack = outcome is ledger.Outcome.CLEAN
+        if (
+            report.outcome is not outcome
+            or report.recovered_state is not expected_state
+            or report.commit_acknowledged != expected_ack
+            or report.recovery_pass_count != 2
+        ):
+            raise GuestRestartError(f"native {label} reference ledger rejected clean reopens: {report}")
+        if repaired_data is None or sha256_bytes(repaired_data) != expected_sha256:
+            actual = "missing" if repaired_data is None else sha256_bytes(repaired_data)
+            raise GuestRestartError(
+                f"native {label} data SHA-256 {actual} does not match pinned reference {expected_sha256}"
+            )
+        return layout, raw, repaired_data
+
+    try:
+        old_layout, _, old_data = capture(
+            "old",
+            check_linux.QUERY_PREFIX,
+            ledger.Outcome.PRE_MARKER,
+            EXPECTED_UNPUBLISHED_DATA_SHA256,
+        )
+        committed_layout, committed_response, committed_data = capture(
+            "committed",
+            check_linux.QUERY_PREFIX + ("COMMIT",),
+            ledger.Outcome.CLEAN,
+            EXPECTED_REOPEN_DATA_SHA256,
+        )
+    except (check_linux.CheckError, ledger.LedgerMismatch) as error:
+        raise GuestRestartError(f"native partial-publication reference failed SQL validation: {error}") from error
+    return old_layout, committed_layout, committed_response, old_data, committed_data
 
 
 def validate_interrupt_stop(serial_gap: bytes, stop_line: bytes) -> dict[str, int | str]:
@@ -1100,11 +1518,18 @@ class QemuGuest:
         return parse_data_measurement(line, tag)
 
     def data_image(self, tag: str) -> bytes:
-        begin = f"BPG:DATA-HEX-BEGIN:{tag}\n".encode("ascii")
-        end = f"BPG:DATA-HEX-END:{tag}\n".encode("ascii")
+        return self.file_image("data", tag, expected_size=DATA_BYTES)
+
+    def file_image(self, name: str, tag: str, *, expected_size: int | None = None) -> bytes:
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", name):
+            raise GuestRestartError(f"invalid guest file name {name!r}")
+        begin = f"BPG:FILE-HEX-BEGIN:{name}:{tag}\n".encode("ascii")
+        end = f"BPG:FILE-HEX-END:{name}:{tag}\n".encode("ascii")
         begin_end = self.wait_for(begin) + len(begin)
         end_start = self.wait_for(end, start=begin_end)
-        return decode_data_hex(bytes(self.serial[begin_end:end_start]), tag)
+        return decode_guest_file_hex(
+            bytes(self.serial[begin_end:end_start]), f"{name}/{tag}", expected_size=expected_size
+        )
 
     def complete(self, stage: str) -> None:
         self.wait_for(f"BPG:PHASE-COMPLETE:{stage}\n".encode("ascii"))
@@ -1196,6 +1621,7 @@ def _run_guest_stage(
     input_bytes: int,
     schedule: str = DEFAULT_SCHEDULE,
     commit_event: str | None = None,
+    partial_event: str | None = None,
 ) -> QemuGuest:
     serial_socket = workspace / f"{stage}.serial.sock"
     command = qemu_command(
@@ -1208,6 +1634,7 @@ def _run_guest_stage(
         input_bytes,
         schedule,
         commit_event,
+        partial_event,
     )
     return QemuGuest(command, serial_socket, workspace, stage)
 
@@ -1227,6 +1654,7 @@ def run_guest_restart(
     interrupt_probe: Path | None = None,
     partial_probe: Path | None = None,
     commit_event: str | None = None,
+    partial_event: str | None = None,
 ) -> None:
     if schedule not in SCHEDULES:
         raise GuestRestartError(f"unsupported guest schedule {schedule!r}")
@@ -1259,10 +1687,10 @@ def run_guest_restart(
         raise GuestRestartError(
             "--interrupt-probe is valid only for recovery-write-interrupt or commit-interrupt"
         )
-    if schedule == PARTIAL_REPAIR_RESTART_SCHEDULE:
+    if schedule in {PARTIAL_REPAIR_RESTART_SCHEDULE, *PARTIAL_PUBLICATION_SCHEDULES}:
         if partial_probe is None:
             raise GuestRestartError(
-                "the recovery-partial-write schedule requires the staged tests/linux_partial/build.py probe"
+                f"the {schedule} schedule requires the staged tests/linux_partial/build.py probe"
             )
         partial_probe = _resolve_file(partial_probe, "staged capped partial-write probe", executable=True)
         _checked_hash(
@@ -1273,7 +1701,7 @@ def run_guest_restart(
         )
     elif partial_probe is not None:
         raise GuestRestartError(
-            "--partial-probe is valid only for the recovery-partial-write schedule"
+            "--partial-probe is valid only for recovery-partial-write or a partial-publication schedule"
         )
     if schedule == COMMIT_INTERRUPT_SCHEDULE:
         if commit_event not in COMMIT_INTERRUPT_EVENTS:
@@ -1283,6 +1711,16 @@ def run_guest_restart(
             )
     elif commit_event is not None:
         raise GuestRestartError("--commit-event is valid only for the commit-interrupt schedule")
+    if schedule in PARTIAL_PUBLICATION_SCHEDULES:
+        if partial_event not in PARTIAL_PUBLICATION_EVENTS:
+            raise GuestRestartError(
+                f"the {schedule} schedule requires --partial-event "
+                "partial_wal_write or partial_body_write"
+            )
+    elif partial_event is not None:
+        raise GuestRestartError(
+            "--partial-event is valid only for a partial-publication schedule"
+        )
     busybox = _resolve_file(busybox, "static BusyBox", executable=True)
     _checked_hash(busybox, "static BusyBox", BUSYBOX_SHA256, 8 * 1024 * 1024)
     qemu = _resolve_file(qemu, "QEMU system emulator", executable=True)
@@ -1311,6 +1749,8 @@ def run_guest_restart(
     }
     if schedule != COMMIT_INTERRUPT_SCHEDULE:
         evidence["expected_recovery_data_sha256"] = expected_reopen_data_sha256
+    if schedule in PARTIAL_PUBLICATION_SCHEDULES:
+        evidence["expected_recovery_data_sha256"] = EXPECTED_UNPUBLISHED_DATA_SHA256
     if schedule == RECOVERY_WRITE_INTERRUPT_SCHEDULE:
         evidence["interrupt_probe_sha256"] = INTERRUPT_PROBE_SHA256
         evidence["interrupt_event"] = INTERRUPT_EVENT
@@ -1318,6 +1758,15 @@ def run_guest_restart(
         evidence["partial_probe_sha256"] = PARTIAL_PROBE_SHA256
         evidence["partial_repair_event"] = PARTIAL_REPAIR_EVENT
         evidence["partial_repair_write_request_cap"] = PARTIAL_REPAIR_WRITE_REQUEST_CAP
+    elif schedule in PARTIAL_PUBLICATION_SCHEDULES:
+        evidence["partial_probe_sha256"] = PARTIAL_PROBE_SHA256
+        evidence["partial_publication_event"] = partial_event
+        evidence["partial_publication_sync_control"] = (
+            schedule == PARTIAL_PUBLICATION_SYNC_CONTROL_SCHEDULE
+        )
+        evidence["partial_publication_write_request_cap"] = PARTIAL_PUBLICATION_WRITE_CAPS.get(
+            partial_event or "", 0
+        )
     elif schedule == COMMIT_INTERRUPT_SCHEDULE:
         evidence["interrupt_probe_sha256"] = INTERRUPT_PROBE_SHA256
         evidence["commit_interrupt_event"] = commit_event
@@ -1372,6 +1821,40 @@ def run_guest_restart(
             )
             evidence["native_clean_reference"] = native_reference_evidence
             _write_private_json(workspace / "ledger.json", evidence)
+        elif schedule in PARTIAL_PUBLICATION_SCHEDULES:
+            set_stage("native-partial-publication-references")
+            (
+                partial_publication_old_layout,
+                partial_publication_committed_layout,
+                partial_publication_commit_response,
+                partial_publication_old_data,
+                partial_publication_committed_data,
+            ) = native_partial_publication_references(probe, workspace)
+            old_digest = sha256_bytes(partial_publication_old_data)
+            committed_digest = sha256_bytes(partial_publication_committed_data)
+            if old_digest != EXPECTED_UNPUBLISHED_DATA_SHA256:
+                raise GuestRestartError(
+                    f"native old reference SHA-256 {old_digest} does not match the pinned unpublished image "
+                    f"{EXPECTED_UNPUBLISHED_DATA_SHA256}"
+                )
+            if committed_digest != expected_reopen_data_sha256:
+                raise GuestRestartError(
+                    f"native committed reference SHA-256 {committed_digest} does not match the pinned clean image "
+                    f"{expected_reopen_data_sha256}"
+                )
+            evidence["native_partial_publication_references"] = {
+                "old_data_sha256": old_digest,
+                "old_data_size": len(partial_publication_old_data),
+                "committed_data_sha256": committed_digest,
+                "committed_data_size": len(partial_publication_committed_data),
+                "old_control_sha256": sha256_bytes(partial_publication_old_layout.control),
+                "old_wal_sha256": sha256_bytes(partial_publication_old_layout.wal),
+                "committed_control_sha256": sha256_bytes(partial_publication_committed_layout.control),
+                "committed_wal_sha256": sha256_bytes(partial_publication_committed_layout.wal),
+                "ledger_state": ledger.RecoveryState.UNPUBLISHED.value,
+                "recovery_pass_count": 2,
+            }
+            _write_private_json(workspace / "ledger.json", evidence)
 
         set_stage("build-private-initramfs")
         initramfs = _create_initramfs(
@@ -1394,7 +1877,7 @@ def run_guest_restart(
                 name=("commit-interrupt" if schedule == COMMIT_INTERRUPT_SCHEDULE else "interrupt"),
             )
         partial_initramfs: Path | None = None
-        if schedule == PARTIAL_REPAIR_RESTART_SCHEDULE:
+        if schedule in {PARTIAL_REPAIR_RESTART_SCHEDULE, *PARTIAL_PUBLICATION_SCHEDULES}:
             if partial_probe is None:
                 raise GuestRestartError("staged partial probe was not retained after validation")
             partial_initramfs = _create_initramfs(
@@ -1403,7 +1886,11 @@ def run_guest_restart(
                 busybox=busybox,
                 module=module,
                 cpio=cpio,
-                name="partial-repair",
+                name=(
+                    "partial-publication"
+                    if schedule in PARTIAL_PUBLICATION_SCHEDULES
+                    else "partial-repair"
+                ),
             )
         set_stage("format-private-ext4-image")
         image = _create_ext4_image(workspace, mkfs)
@@ -1423,15 +1910,26 @@ def run_guest_restart(
         seed = _run_guest_stage(
             qemu=qemu,
             kernel=kernel,
-            initramfs=(interrupt_initramfs if schedule == COMMIT_INTERRUPT_SCHEDULE else initramfs),
+            initramfs=(
+                interrupt_initramfs
+                if schedule == COMMIT_INTERRUPT_SCHEDULE
+                else partial_initramfs
+                if schedule in PARTIAL_PUBLICATION_SCHEDULES
+                else initramfs
+            ),
             image=image,
             workspace=workspace,
             stage="seed",
             input_bytes=len(seed_input),
             schedule=schedule,
             commit_event=commit_event,
+            partial_event=partial_event,
         )
         seed_operations: tuple[ledger.OperationResponse, ...] | None = None
+        stopped_control: bytes | None = None
+        stopped_wal: bytes | None = None
+        stopped_data: bytes | None = None
+        partial_publication_reboot_file_evidence: dict[str, object] | None = None
         try:
             set_stage("seed-sql-exchange")
             if schedule == COMMIT_INTERRUPT_SCHEDULE:
@@ -1476,6 +1974,152 @@ def run_guest_restart(
                 print(
                     f"seed guest: process stopped at {commit_event}; six SQL responses validated, "
                     "COMMIT response empty; direct QEMU child received SIGKILL (-9)"
+                )
+            elif schedule in PARTIAL_PUBLICATION_SCHEDULES:
+                if partial_event not in PARTIAL_PUBLICATION_EVENTS:
+                    raise GuestRestartError("partial-publication event was not retained after validation")
+                sync_control = schedule == PARTIAL_PUBLICATION_SYNC_CONTROL_SCHEDULE
+                begin_marker = f"BPG:PARTIAL-PUBLICATION-BEGIN:{partial_event}\n".encode("ascii")
+                begin_end = seed.wait_for(begin_marker) + len(begin_marker)
+                seed.send(seed_input)
+
+                input_prefix = b"BPG:PARTIAL-PUBLICATION-INPUT:"
+                input_start = seed.wait_for(input_prefix, start=begin_end)
+                if input_start != begin_end:
+                    raise GuestRestartError("unexpected serial bytes appeared before seed input confirmation")
+                input_end = seed.wait_for(b"\n", start=input_start) + 1
+                input_evidence = validate_partial_publication_input(
+                    bytes(seed.serial[input_start:input_end]),
+                    expected_bytes=len(seed_input),
+                    expected_sha256=sha256_bytes(seed_input),
+                )
+                evidence["partial_publication_seed_input"] = input_evidence
+                _write_private_json(workspace / "ledger.json", evidence)
+
+                stop_start = seed.wait_for(PARTIAL_PUBLICATION_STOP_PREFIX, start=input_end)
+                stop_end = seed.wait_for(b"\n", start=stop_start) + 1
+                response_prefix = bytes(seed.serial[input_end:stop_start])
+                stop_line = bytes(seed.serial[stop_start:stop_end])
+                sync_line = b""
+                marker_capture_start = stop_end
+                if sync_control:
+                    expected_sync_line = (
+                        PARTIAL_PUBLICATION_SYNC_COMPLETE_PREFIX
+                        + partial_event.encode("ascii")
+                        + b"\n"
+                    )
+                    sync_start = seed.wait_for(expected_sync_line, start=stop_end)
+                    if sync_start != stop_end:
+                        raise GuestRestartError("serial bytes appeared before the explicit post-stop guest sync")
+                    sync_line = expected_sync_line
+                    marker_capture_start = sync_start + len(sync_line)
+                marker_begin = (
+                    PARTIAL_PUBLICATION_STOP_MARKER_BEGIN_PREFIX
+                    + partial_event.encode("ascii")
+                    + b"\n"
+                )
+                marker_begin_start = seed.wait_for(marker_begin, start=marker_capture_start)
+                if marker_begin_start != marker_capture_start:
+                    raise GuestRestartError("serial bytes appeared before the stopped marker capture")
+                marker_content_start = marker_begin_start + len(marker_begin)
+                marker_end = (
+                    PARTIAL_PUBLICATION_STOP_MARKER_END_PREFIX
+                    + partial_event.encode("ascii")
+                    + b"\n"
+                )
+                marker_end_start = seed.wait_for(marker_end, start=marker_content_start)
+                stop_marker = bytes(seed.serial[marker_content_start:marker_end_start])
+                operations, stopped = validate_partial_publication_stop(
+                    response_prefix,
+                    stop_line,
+                    stop_marker,
+                    partial_event,
+                    partial_publication_commit_response,
+                )
+                if seed.serial[stop_end:marker_end_start] != sync_line + marker_begin + stop_marker:
+                    raise GuestRestartError("partial-publication stop marker capture has unexpected serial bytes")
+                evidence["partial_publication_stop"] = stopped
+                evidence["partial_publication_response_prefix_hex"] = response_prefix.hex()
+                evidence["seed_operations"] = [
+                    {
+                        "operation": operation.operation,
+                        "raw_hex": operation.raw.hex(),
+                        "disconnected_after": operation.disconnected_after,
+                    }
+                    for operation in operations
+                ]
+                seed_operations = operations
+
+                stopped_control = seed.file_image(
+                    "control", "stopped", expected_size=check_linux.CONTROL_BYTES
+                )
+                stopped_wal = seed.file_image("wal", "stopped")
+                stopped_data = seed.file_image("data", "stopped", expected_size=DATA_BYTES)
+                layout_evidence = validate_partial_publication_layout(
+                    partial_event,
+                    partial_publication_old_layout,
+                    partial_publication_committed_layout,
+                    stopped_control,
+                    stopped_wal,
+                    stopped_data,
+                )
+                evidence["partial_publication_stopped_layout"] = {
+                    **layout_evidence,
+                    "control_sha256": sha256_bytes(stopped_control),
+                    "control_size": len(stopped_control),
+                    "wal_sha256": sha256_bytes(stopped_wal),
+                    "wal_size": len(stopped_wal),
+                    "data_sha256": sha256_bytes(stopped_data),
+                    "data_size": len(stopped_data),
+                    "old_native_data_sha256": sha256_bytes(partial_publication_old_data),
+                    "committed_native_data_sha256": sha256_bytes(partial_publication_committed_data),
+                }
+                evidence["partial_publication_sync_control"] = {
+                    "enabled": sync_control,
+                    "guest_sync_completed_after_stop_before_file_capture": sync_control,
+                    "sync_completion_line": (
+                        sync_line.decode("ascii").rstrip("\n") if sync_line else None
+                    ),
+                }
+                seed.complete("seed")
+                _write_private_json(workspace / "ledger.json", evidence)
+                set_stage("partial-publication-stop-and-layout-validated")
+                print(
+                    f"partial-publication seed: event={stopped['event']} state=T "
+                    f"six SQL replies validated; exact marker={stopped['stop_marker']!r}; "
+                    f"guest_sync_after_stop={str(sync_control).lower()}"
+                )
+                if partial_event == "partial_wal_write":
+                    print(
+                        "stopped guest layout: observed WAL append prefix "
+                        f"{layout_evidence['observed_wal_append_prefix_bytes']} bytes; "
+                        "control and data match native old layout"
+                    )
+                else:
+                    print(
+                        "stopped guest layout: control body image-equivalent prefix candidates "
+                        f"{layout_evidence['image_equivalent_prefix_lengths']}; "
+                        "actual syscall byte count not measured; marker unchanged"
+                    )
+                seed_return_code = seed.kill_direct_child(require_live=True)
+                stop_point = (
+                    "after exact stopped marker and guest-visible layout capture; no extra guest-wide sync"
+                    if not sync_control
+                    else "after exact stopped marker, explicit guest-wide sync, and guest-visible layout capture"
+                )
+                evidence["partial_publication_qemu_stop"] = {
+                    "direct_qemu_return_code": seed_return_code,
+                    "target_process_state_at_stop": "T",
+                    "point": stop_point,
+                }
+                set_stage("partial-publication-seed-child-killed")
+                print(
+                    "partial-publication seed: direct QEMU child received SIGKILL (-9) "
+                    + (
+                        "after the explicit guest sync control"
+                        if sync_control
+                        else "without an extra guest-wide sync"
+                    )
                 )
             elif schedule == COMMIT_STOP_SCHEDULE:
                 seed_raw = seed.exchange("seed", seed_input)
@@ -1720,6 +2364,8 @@ def run_guest_restart(
         try:
             before: DataMeasurement | None = None
             restart_input_image: bytes | None = None
+            restart_control_image: bytes | None = None
+            restart_wal_image: bytes | None = None
             after1_image: bytes | None = None
             after2_image: bytes | None = None
             if schedule in {
@@ -1740,24 +2386,95 @@ def run_guest_restart(
                         "a writeback before measurement leaves the witness unavailable and is not "
                         "by itself a database-correctness verdict"
                     )
-            if schedule == PARTIAL_REPAIR_RESTART_SCHEDULE:
+            if schedule in {PARTIAL_REPAIR_RESTART_SCHEDULE, *PARTIAL_PUBLICATION_SCHEDULES}:
                 restart_input = verify.measurement("restart_input")
+                if schedule in PARTIAL_PUBLICATION_SCHEDULES:
+                    restart_control_image = verify.file_image(
+                        "control", "restart_input", expected_size=check_linux.CONTROL_BYTES
+                    )
+                    restart_wal_image = verify.file_image("wal", "restart_input")
                 restart_input_image = verify.data_image("restart_input")
                 validate_data_image(restart_input, restart_input_image, "new-boot pre-recovery image")
-                evidence["new_boot_recovery_input"] = {
-                    "sha256": sha256_bytes(restart_input_image),
-                    "size": len(restart_input_image),
-                    "matches_clean_native_reference": (
-                        restart_input_image == native_data_reference
-                        if native_data_reference is not None
-                        else False
-                    ),
-                }
+                if schedule in PARTIAL_PUBLICATION_SCHEDULES:
+                    if (
+                        stopped_control is None
+                        or stopped_wal is None
+                        or stopped_data is None
+                        or restart_control_image is None
+                        or restart_wal_image is None
+                        or partial_publication_old_layout is None
+                        or partial_publication_committed_layout is None
+                    ):
+                        raise GuestRestartError(
+                            "partial-publication schedule is missing one of its exact stop or reboot file images"
+                        )
+                    partial_publication_reboot_file_evidence = compare_partial_publication_reboot_files(
+                        partial_event,
+                        {
+                            "control": stopped_control,
+                            "wal": stopped_wal,
+                            "data": stopped_data,
+                        },
+                        {
+                            "control": restart_control_image,
+                            "wal": restart_wal_image,
+                            "data": restart_input_image,
+                        },
+                        partial_publication_old_layout,
+                        partial_publication_committed_layout,
+                        partial_publication_old_data,
+                        partial_publication_committed_data,
+                    )
+                    evidence["new_boot_recovery_data_input"] = {
+                        "size": len(restart_input_image),
+                        "sha256": sha256_bytes(restart_input_image),
+                        "matches_stopped_guest": restart_input_image == stopped_data,
+                        "matches_native_old": restart_input_image == partial_publication_old_data,
+                        "matches_native_complete": restart_input_image == partial_publication_committed_data,
+                    }
+                    evidence["partial_publication_reboot_files"] = (
+                        partial_publication_reboot_file_evidence
+                    )
+                    files = partial_publication_reboot_file_evidence["files"]
+                    if not isinstance(files, dict):
+                        raise GuestRestartError("new-boot partial-publication file evidence is malformed")
+                    for name in ("control", "wal", "data"):
+                        file_evidence = files[name]
+                        if not isinstance(file_evidence, dict):
+                            raise GuestRestartError(f"new-boot {name} file evidence is malformed")
+                        matches = file_evidence["exact_matches"]
+                        match_text = ",".join(matches) if isinstance(matches, list) and matches else "none"
+                        print(
+                            f"new-boot {name}: size={file_evidence['size']} "
+                            f"sha256={file_evidence['sha256']} "
+                            f"matches_stopped={str(file_evidence['matches_stopped_guest']).lower()} "
+                            f"matches_native_old={str(file_evidence['matches_native_old']).lower()} "
+                            f"matches_native_complete={str(file_evidence['matches_native_complete']).lower()} "
+                            f"exact_matches={match_text}"
+                        )
+                    print(
+                        "new-boot partial target relationship: "
+                        f"{partial_publication_reboot_file_evidence['target_file']} "
+                        f"{partial_publication_reboot_file_evidence['target_file_relationship']}"
+                    )
+                else:
+                    evidence["new_boot_recovery_input"] = {
+                        "sha256": sha256_bytes(restart_input_image),
+                        "size": len(restart_input_image),
+                        "matches_interrupted_guest_image": (
+                            restart_input_image == partial_intermediate_image
+                        ),
+                        "matches_clean_native_reference": (
+                            restart_input_image == native_data_reference
+                            if native_data_reference is not None
+                            else False
+                        ),
+                    }
                 _write_private_json(workspace / "ledger.json", evidence)
             set_stage("recovery-reopen1")
             first_raw = verify.exchange("reopen1", recovery_input)
             after1 = verify.measurement("after1")
-            if schedule == PARTIAL_REPAIR_RESTART_SCHEDULE:
+            if schedule in {PARTIAL_REPAIR_RESTART_SCHEDULE, *PARTIAL_PUBLICATION_SCHEDULES}:
                 after1_image = verify.data_image("after1")
                 validate_data_image(after1, after1_image, "first clean recovery reopen image")
             evidence["recovery_reopen1"] = {
@@ -1768,7 +2485,7 @@ def run_guest_restart(
             set_stage("recovery-reopen2")
             second_raw = verify.exchange("reopen2", recovery_input)
             after2 = verify.measurement("after2")
-            if schedule == PARTIAL_REPAIR_RESTART_SCHEDULE:
+            if schedule in {PARTIAL_REPAIR_RESTART_SCHEDULE, *PARTIAL_PUBLICATION_SCHEDULES}:
                 after2_image = verify.data_image("after2")
                 validate_data_image(after2, after2_image, "second clean recovery reopen image")
             evidence["recovery_reopen2"] = {
@@ -1789,6 +2506,8 @@ def run_guest_restart(
                     "after_marker_write": ledger.Outcome.MARKER_UNCERTAIN,
                     "after_marker_sync": ledger.Outcome.MARKER_SYNCED_REPLY_LOST,
                 }[commit_event]
+            elif schedule in PARTIAL_PUBLICATION_SCHEDULES:
+                process_outcome = ledger.Outcome.PRE_MARKER
             report = ledger.evaluate_process_run(
                 ledger.ProcessRun(
                     process_outcome,
@@ -1812,7 +2531,10 @@ def run_guest_restart(
                 ledger.Outcome.MARKER_SYNCED_REPLY_LOST: ledger.RecoveryState.PUBLISHED,
                 ledger.Outcome.CLEAN: ledger.RecoveryState.PUBLISHED,
             }[process_outcome]
-            expected_acknowledgment = schedule != COMMIT_INTERRUPT_SCHEDULE
+            expected_acknowledgment = schedule not in {
+                COMMIT_INTERRUPT_SCHEDULE,
+                *PARTIAL_PUBLICATION_SCHEDULES,
+            }
             if (
                 report.outcome is not process_outcome
                 or (expected_state is not None and report.recovered_state is not expected_state)
@@ -1908,6 +2630,65 @@ def run_guest_restart(
                         "observed repair transition: new-boot input differed from the clean native reference; "
                         "the first of two independent SQL reopens produced the exact full reference image"
                     )
+            elif schedule in PARTIAL_PUBLICATION_SCHEDULES:
+                if (
+                    restart_input_image is None
+                    or after1_image is None
+                    or after2_image is None
+                    or partial_publication_old_data is None
+                    or partial_publication_reboot_file_evidence is None
+                ):
+                    raise GuestRestartError(
+                        "partial-publication schedule is missing an exact reboot or recovery image"
+                    )
+                recovery_images = validate_partial_publication_reopens(
+                    restart_input_image,
+                    stopped_data,
+                    after1_image,
+                    after2_image,
+                    partial_publication_old_data,
+                )
+                evidence["recovery_image_validation"] = {
+                    "expected_sha256": EXPECTED_UNPUBLISHED_DATA_SHA256,
+                    "first_reopen_exact_match": True,
+                    "second_reopen_exact_match": True,
+                    "matched_reopen_count": 2,
+                    "matches_stopped_guest_data": recovery_images["restart_input_matches_stopped_guest_data"],
+                    "restart_input_matches_old_native_reference": (
+                        recovery_images["restart_input_matches_old_native_reference"]
+                    ),
+                }
+                evidence["partial_publication_recovery"] = recovery_images
+                target_matches_stopped = partial_publication_reboot_file_evidence[
+                    "target_file_matches_stopped_guest"
+                ]
+                sync_evidence = evidence.get("partial_publication_sync_control")
+                if isinstance(sync_evidence, dict):
+                    sync_evidence["target_file_matches_stopped_guest_after_reboot"] = target_matches_stopped
+                    sync_evidence["verified"] = (
+                        target_matches_stopped is True
+                        if schedule == PARTIAL_PUBLICATION_SYNC_CONTROL_SCHEDULE
+                        else None
+                    )
+                _write_private_json(workspace / "ledger.json", evidence)
+                if (
+                    schedule == PARTIAL_PUBLICATION_SYNC_CONTROL_SCHEDULE
+                    and target_matches_stopped is not True
+                ):
+                    raise GuestRestartError(
+                        "post-stop guest sync control did not make the exact stopped target file image "
+                        "visible on the new boot after two PRE_MARKER SQL reopens"
+                    )
+                set_stage("partial-publication-old-image-validated")
+                print(
+                    "partial-publication recovery: independent PRE_MARKER ledger confirmed the wholly "
+                    "unpublished old SQL state across two clean reopens"
+                )
+                print(
+                    f"pinned old native data image: {sha256_bytes(partial_publication_old_data)}; "
+                    f"new-boot data matches stopped guest={str(recovery_images['restart_input_matches_stopped_guest_data']).lower()}; "
+                    "both post-reopen data images match the pinned old native digest"
+                )
             else:
                 if before is None:
                     raise GuestRestartError("dirty-repair schedule is missing its pre-reopen measurement")
@@ -1980,6 +2761,7 @@ def _arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--partial-probe", type=Path)
     parser.add_argument("--schedule", choices=SCHEDULES, default=DEFAULT_SCHEDULE)
     parser.add_argument("--commit-event", choices=COMMIT_INTERRUPT_EVENTS)
+    parser.add_argument("--partial-event", choices=PARTIAL_PUBLICATION_EVENTS)
     parser.add_argument("--busybox", type=Path, default=Path("/usr/bin/busybox"))
     parser.add_argument("--qemu", type=Path, default=Path("/usr/bin/qemu-system-x86_64"))
     parser.add_argument("--mkfs", type=Path, default=Path(shutil.which("mkfs.ext4") or "/usr/sbin/mkfs.ext4"))
@@ -2005,6 +2787,7 @@ def main(argv: list[str] | None = None) -> int:
             interrupt_probe=arguments.interrupt_probe,
             partial_probe=arguments.partial_probe,
             commit_event=arguments.commit_event,
+            partial_event=arguments.partial_event,
         )
     except (
         GuestRestartError,
