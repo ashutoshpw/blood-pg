@@ -61,9 +61,9 @@ BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check
 git diff --check
 ```
 
-`scripts/check` retains all M3 and earlier checks. The new named entry and
-controller are run separately because this slice does not edit shared scripts
-or CI.
+On Linux, `scripts/check` builds the probe in its temporary directory and
+runs all five controller cases even when `PG_BIN` is unset. The standalone
+commands above reproduce this part of the gate.
 
 ## Evidence and limits
 

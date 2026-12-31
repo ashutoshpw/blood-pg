@@ -38,6 +38,16 @@ Check that cleanup completed without errors and `data/postmaster.pid` is absent.
 These results describe PostgreSQL. Replaying the schedules on BloodPG requires
 a shared owner serving independent sessions.
 
+## M4 two-client transport
+
+On Linux, `scripts/check` runs the [two-client probe](../tests/int4/multiplex.md)
+without a PostgreSQL installation. One Blood process serves two inherited
+Unix sockets. The controller checks startup and literal `SELECT 42` replies
+byte for byte. It requires B to finish while A has an incomplete startup,
+an incomplete query or a blocked send. Two EOF cases check cleanup and
+delivery of a completed reply. These checks cover transport only. Shared
+transaction waits need separate evidence from the scheduler.
+
 ## Differential gates
 
 Use identical fresh fixtures, role, search_path, UTC, DateStyle, encoding, collation and deterministic seeds. Verify server_version_num before capture. Store raw frames and normalized transcripts separately. Compare message order, descriptor fields, bytes, NULLs, row multiplicity, tags, notices, severity, SQLSTATE, message, detail, hint, position, constraint identity, transaction status and next command. Sort only explicitly unordered results. Remap volatile IDs consistently, retaining originals. Require a reviewed reason for every exclusion. Run PG src/test/regress and src/test/isolation subsets against both endpoints, list all skipped cases and expand to full suites. Never regenerate expected output from BloodPG.
