@@ -4,6 +4,116 @@ namespace bloodpg.session.row_scheduler
 /// existing per-transaction write-set bound.
 pub const MAX_SEED_ROWS: u64 = bloodpg.session.shared_owner.MAX_WRITE_SET
 
+/// Supported scheduler isolation requests. Read Uncommitted follows the
+/// owner's Read Committed snapshot policy; Serializable is rejected.
+@derive(Copy, Eq)
+pub enum Isolation {
+    ReadUncommitted,
+    ReadCommitted,
+    RepeatableRead,
+    Serializable,
+}
+
+/// Conjunctive equality checks for the two fields in the fixed int4 row.
+@derive(Copy, Eq)
+pub struct Predicate {
+    pub first_equals: Option<i32>,
+    pub second_equals: Option<i32>,
+}
+
+/// Assign one field while preserving the other field from the latest row.
+@derive(Copy, Eq)
+pub struct Assignment {
+    pub column: storage.int4_heap.Column,
+    pub value: i32,
+}
+
+@derive(Copy, Eq)
+pub enum FailureReason {
+    DeadlockVictim,
+    SerializationConflict {
+        row_id: u64,
+        expected: Option<bloodpg.session.shared_owner.VersionId>,
+        found: Option<bloodpg.session.shared_owner.VersionId>,
+    },
+    StatementError,
+}
+
+/// Read-only status of one tracked transaction.
+@derive(Copy, Eq)
+pub enum SessionStatus {
+    Active,
+    Waiting { token: bloodpg.session.row_locks.WaitToken },
+    PendingRecheck { token: bloodpg.session.row_locks.WaitToken },
+    Failed { reason: FailureReason },
+    PublicationPending { token: bloodpg.session.shared_owner.PublicationToken },
+}
+
+@derive(Eq)
+pub struct SessionObservation {
+    pub transaction: bloodpg.session.row_locks.TxnRef,
+    pub status: SessionStatus,
+}
+
+@derive(Copy, Eq)
+pub enum UpdateResult {
+    NoMatch,
+    Staged {
+        row_id: bloodpg.session.shared_owner.RowId,
+        stage: bloodpg.session.shared_owner.StageResult,
+    },
+    Waiting {
+        token: bloodpg.session.row_locks.WaitToken,
+        blocker: bloodpg.session.row_locks.TxnRef,
+        key: bloodpg.session.row_locks.RowKey,
+        ticket: u64,
+    },
+}
+
+@derive(Copy, Eq)
+pub enum CommitResult {
+    CommittedNoChange,
+    PublicationPending { token: bloodpg.session.shared_owner.PublicationToken },
+}
+
+@derive(Copy, Eq)
+pub enum TerminalOutcome {
+    Committed,
+    Aborted,
+    Disconnected,
+}
+
+@derive(Copy, Eq)
+pub enum Event {
+    Blocked {
+        token: bloodpg.session.row_locks.WaitToken,
+        waiter: bloodpg.session.row_locks.TxnRef,
+        blocker: bloodpg.session.row_locks.TxnRef,
+        key: bloodpg.session.row_locks.RowKey,
+        ticket: u64,
+    },
+    WakePendingRecheck {
+        token: bloodpg.session.row_locks.WaitToken,
+        transaction: bloodpg.session.row_locks.TxnRef,
+    },
+    RecheckAccepted {
+        token: bloodpg.session.row_locks.WaitToken,
+        row_id: u64,
+    },
+    RecheckRejected {
+        token: bloodpg.session.row_locks.WaitToken,
+        row_id: u64,
+    },
+    WaitCancelled { token: bloodpg.session.row_locks.WaitToken },
+    DeadlockVictim { transaction: bloodpg.session.row_locks.TxnRef },
+    TransactionTerminal {
+        transaction: bloodpg.session.row_locks.TxnRef,
+        outcome: TerminalOutcome,
+    },
+    PublicationPending { token: bloodpg.session.shared_owner.PublicationToken },
+    PublicationFenced { token: bloodpg.session.shared_owner.PublicationToken },
+}
+
 /// One authoritative value for this bounded scheduler lifetime. The shared
 /// owner remains the only row/version store; the lock book tracks only locks.
 @derive(Eq)
@@ -15,6 +125,9 @@ pub struct Scheduler {
     priv locks: bloodpg.session.row_locks.Book,
     priv seed_complete: bool,
     priv seeded_rows: Vec<bloodpg.session.shared_owner.RowId>,
+    priv sessions: Vec<SessionRecord>,
+    priv publication: Option<bloodpg.session.shared_owner.PublicationToken>,
+    priv fenced: bool,
 }
 
 /// A scheduler operation returns its one replacement state and typed result.
@@ -22,16 +135,25 @@ pub struct Scheduler {
 pub struct Transition<T> {
     pub scheduler: Scheduler,
     pub result: Result<T, Error>,
+    pub events: Vec<Event>,
 }
 
 /// Read-only state exposed for deterministic scheduler tests and adapters.
 @derive(Eq)
 pub struct Observation {
+    pub tracked_sessions: u64,
+    pub active_sessions: u64,
+    pub waiting_sessions: u64,
+    pub pending_rechecks: u64,
+    pub failed_sessions: u64,
+    pub publication_pending_sessions: u64,
+    pub fenced: bool,
     pub active_transactions: u64,
     pub live_keys: u64,
     pub queued_requests: u64,
     pub wait_edges: Vec<bloodpg.session.row_locks.WaitEdge>,
     pub seeded_rows: u64,
+    pub sessions: Vec<SessionObservation>,
 }
 
 @derive(Eq)
@@ -46,6 +168,44 @@ pub enum Error {
     SeedCommitAborted,
     ForeignRowBook { expected: u64, found: u64 },
     UnknownSeededRow { row_id: u64 },
+    UnsupportedIsolation { level: Isolation },
+    OwnerFenced,
+    PublicationPending,
+    UnknownSession { xid: u64 },
+    TransactionFailed { xid: u64, reason: FailureReason },
+    SessionWaiting { xid: u64 },
+    StaleWaitToken { ticket: u64 },
+    WaitNotReady { ticket: u64 },
+    WaitTokenSessionMismatch { ticket: u64 },
+    WakeWithoutPendingSession { ticket: u64 },
+    PublicationNotPending,
+}
+
+@derive(Copy, Eq)
+priv enum SessionPhase {
+    Active,
+    Failed { reason: FailureReason },
+    PublicationPending { token: bloodpg.session.shared_owner.PublicationToken },
+}
+
+@derive(Copy, Eq)
+priv struct PendingStatement {
+    token: bloodpg.session.row_locks.WaitToken,
+    ready: bool,
+    context: bloodpg.session.shared_owner.StatementContext,
+    original: bloodpg.session.shared_owner.VisibleRow,
+    predicate: Predicate,
+    assignment: Assignment,
+}
+
+@derive(Copy, Eq)
+priv struct SessionRecord {
+    handle: bloodpg.session.shared_owner.SessionHandle,
+    transaction: bloodpg.session.row_locks.TxnRef,
+    phase: SessionPhase,
+    locks_registered: bool,
+    owner_finished: bool,
+    pending: Option<PendingStatement>,
 }
 
 /// Create one scheduler lifetime around a validated, fixed relation.
@@ -87,6 +247,9 @@ pub fn Scheduler.new(
         locks,
         seed_complete: false,
         seeded_rows: Vec.new<bloodpg.session.shared_owner.RowId>(),
+        sessions: Vec.new<SessionRecord>(),
+        publication: .None,
+        fenced: false,
     })
 }
 
@@ -110,6 +273,854 @@ pub fn Scheduler.seeded_row_ids(
     scheduler.seeded_rows.clone()
 }
 
+/// Begin an owner transaction and register its owner-issued XID with the
+/// matching lock book. Read Uncommitted follows Read Committed; Serializable
+/// is rejected before either book changes.
+pub fn Scheduler.begin(
+    move scheduler: Scheduler,
+    isolation: Isolation,
+) -> Transition<bloodpg.session.shared_owner.SessionHandle> {
+    if scheduler.fenced {
+        return Transition { scheduler, result: .Err(.OwnerFenced), events: [] }
+    }
+    if scheduler.publication.is_some() {
+        return Transition { scheduler, result: .Err(.PublicationPending), events: [] }
+    }
+    let owner_isolation = match isolation {
+        .ReadUncommitted | .ReadCommitted => bloodpg.session.shared_owner.IsolationLevel.ReadCommitted,
+        .RepeatableRead => bloodpg.session.shared_owner.IsolationLevel.RepeatableRead,
+        .Serializable => return Transition {
+            scheduler,
+            result: .Err(.UnsupportedIsolation { level: isolation }),
+            events: [],
+        },
+    }
+    let begun = bloodpg.session.shared_owner.Owner.begin_with_isolation(
+        scheduler.owner.clone(),
+        owner_isolation,
+    )
+    let owner = begun.owner
+    let handle = match begun.result {
+        .Ok(value) => value,
+        .Err(error) => return Transition { scheduler, result: .Err(.Owner { error }), events: [] },
+    }
+    let transaction = match bloodpg.session.row_locks.TxnRef.new(
+        scheduler.book_id,
+        bloodpg.session.shared_owner.SessionHandle.xid(handle),
+    ) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { scheduler, result: .Err(.Locks { error }), events: [] },
+    }
+    let locks = match bloodpg.session.row_locks.register_transaction(
+        scheduler.locks.clone(),
+        transaction,
+    ) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { scheduler, result: .Err(.Locks { error }), events: [] },
+    }
+    scheduler.owner = owner
+    scheduler.locks = locks
+    scheduler.sessions.push(SessionRecord {
+        handle,
+        transaction,
+        phase: .Active,
+        locks_registered: true,
+        owner_finished: false,
+        pending: .None,
+    })
+    Transition { scheduler, result: .Ok(handle), events: [] }
+}
+
+/// Start one statement and read one seeded stable row under its selected
+/// snapshot. A pending wait or failed transaction must be resumed or rolled
+/// back before another statement can start.
+pub fn Scheduler.read(
+    move scheduler: Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+    row_id: bloodpg.session.shared_owner.RowId,
+) -> Transition<Option<bloodpg.session.shared_owner.VisibleRow>> {
+    if scheduler.fenced {
+        return Transition { scheduler, result: .Err(.OwnerFenced), events: [] }
+    }
+    if scheduler.publication.is_some() {
+        return Transition { scheduler, result: .Err(.PublicationPending), events: [] }
+    }
+    let index = match session_index(scheduler, session) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { scheduler, result: .Err(error), events: [] },
+    }
+    match ready_for_statement(scheduler.sessions[index], session) {
+        .Ok(()) => (),
+        .Err(error) => return Transition { scheduler, result: .Err(error), events: [] },
+    }
+    if !scheduler.seeded_rows.contains(row_id) {
+        let error = if row_id.book_id != scheduler.book_id {
+            Error.ForeignRowBook { expected: scheduler.book_id.value, found: row_id.book_id.value }
+        } else {
+            Error.UnknownSeededRow { row_id: row_id.value }
+        }
+        return Transition { scheduler, result: .Err(error), events: [] }
+    }
+    let before = scheduler.clone()
+    let begun = bloodpg.session.shared_owner.Owner.begin_statement(scheduler.owner.clone(), session)
+    let owner = begun.owner
+    let context = match begun.result {
+        .Ok(value) => value,
+        .Err(error) => return Transition { scheduler: before, result: .Err(.Owner { error }), events: [] },
+    }
+    let read = bloodpg.session.shared_owner.Owner.read(owner, session, row_id)
+    match read {
+        .Ok(value) => {
+            scheduler.owner = owner
+            Transition { scheduler, result: .Ok(value), events: [] }
+        },
+        .Err(error) => {
+            let _ = context
+            Transition { scheduler: before, result: .Err(.Owner { error }), events: [] }
+        },
+    }
+}
+
+/// Start one statement and return rows in stable RowId order from the shared
+/// owner. Each call uses one owner-selected statement snapshot.
+pub fn Scheduler.scan(
+    move scheduler: Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+) -> Transition<Vec<bloodpg.session.shared_owner.VisibleRow>> {
+    if scheduler.fenced {
+        return Transition { scheduler, result: .Err(.OwnerFenced), events: [] }
+    }
+    if scheduler.publication.is_some() {
+        return Transition { scheduler, result: .Err(.PublicationPending), events: [] }
+    }
+    let index = match session_index(scheduler, session) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { scheduler, result: .Err(error), events: [] },
+    }
+    match ready_for_statement(scheduler.sessions[index], session) {
+        .Ok(()) => (),
+        .Err(error) => return Transition { scheduler, result: .Err(error), events: [] },
+    }
+    let before = scheduler.clone()
+    let begun = bloodpg.session.shared_owner.Owner.begin_statement(scheduler.owner.clone(), session)
+    let owner = begun.owner
+    match begun.result {
+        .Ok(_) => (),
+        .Err(error) => return Transition { scheduler: before, result: .Err(.Owner { error }), events: [] },
+    }
+    match bloodpg.session.shared_owner.Owner.scan(owner, session) {
+        .Ok(value) => {
+            scheduler.owner = owner
+            Transition { scheduler, result: .Ok(value), events: [] }
+        },
+        .Err(error) => Transition { scheduler: before, result: .Err(.Owner { error }), events: [] },
+    }
+}
+
+/// Conditionally update one stable row. The original predicate is checked
+/// before acquiring its key. A grant, immediate or after a wake, rechecks only
+/// that target through Owner and applies the assignment to its latest value.
+pub fn Scheduler.update_where(
+    move scheduler: Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+    row_id: bloodpg.session.shared_owner.RowId,
+    predicate: Predicate,
+    assignment: Assignment,
+) -> Transition<UpdateResult> {
+    if scheduler.fenced {
+        return Transition { scheduler, result: .Err(.OwnerFenced), events: [] }
+    }
+    if scheduler.publication.is_some() {
+        return Transition { scheduler, result: .Err(.PublicationPending), events: [] }
+    }
+    let before = scheduler.clone()
+    let index = match session_index(scheduler, session) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { scheduler: before, result: .Err(error), events: [] },
+    }
+    match ready_for_statement(scheduler.sessions[index], session) {
+        .Ok(()) => (),
+        .Err(error) => return Transition { scheduler: before, result: .Err(error), events: [] },
+    }
+    if !scheduler.seeded_rows.contains(row_id) {
+        let error = if row_id.book_id != scheduler.book_id {
+            Error.ForeignRowBook { expected: scheduler.book_id.value, found: row_id.book_id.value }
+        } else {
+            Error.UnknownSeededRow { row_id: row_id.value }
+        }
+        return Transition { scheduler: before, result: .Err(error), events: [] }
+    }
+    let begun = bloodpg.session.shared_owner.Owner.begin_statement(scheduler.owner.clone(), session)
+    let owner = begun.owner
+    let context = match begun.result {
+        .Ok(value) => value,
+        .Err(error) => return Transition { scheduler: before, result: .Err(.Owner { error }), events: [] },
+    }
+    let observed = match bloodpg.session.shared_owner.Owner.read(owner, session, row_id) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { scheduler: before, result: .Err(.Owner { error }), events: [] },
+    }
+    let observed = match observed {
+        .Some(value) => value,
+        .None => {
+            scheduler.owner = owner
+            return Transition { scheduler, result: .Ok(.NoMatch), events: [] }
+        },
+    }
+    if !predicate_matches(predicate, observed.row) {
+        scheduler.owner = owner
+        return Transition { scheduler, result: .Ok(.NoMatch), events: [] }
+    }
+    let key = match Scheduler.row_key(scheduler, row_id) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { scheduler: before, result: .Err(error), events: [] },
+    }
+    let transaction = match bloodpg.session.row_locks.TxnRef.new(
+        scheduler.book_id,
+        bloodpg.session.shared_owner.SessionHandle.xid(session),
+    ) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { scheduler: before, result: .Err(.Locks { error }), events: [] },
+    }
+    let acquired = match bloodpg.session.row_locks.acquire_exclusive(
+        scheduler.locks.clone(),
+        transaction,
+        key,
+    ) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { scheduler: before, result: .Err(.Locks { error }), events: [] },
+    }
+    match acquired.kind {
+        .Waiting { token, blocker, deadlock_victim } => {
+            scheduler.owner = owner
+            scheduler.locks = acquired.book
+            scheduler.sessions[index].pending = .Some(PendingStatement {
+                token,
+                ready: false,
+                context,
+                original: observed,
+                predicate,
+                assignment,
+            })
+            let events: Vec<Event> = []
+            events.push(.Blocked { token, waiter: transaction, blocker, key, ticket: bloodpg.session.row_locks.wait_ticket(token) })
+            match deadlock_victim {
+                .None => Transition {
+                    scheduler,
+                    result: .Ok(.Waiting {
+                        token,
+                        blocker,
+                        key,
+                        ticket: bloodpg.session.row_locks.wait_ticket(token),
+                    }),
+                    events,
+                },
+                .Some(victim) => {
+                    let cleaned = cleanup_deadlock_victim(scheduler, victim)
+                    match cleaned {
+                        .Err(error) => Transition { scheduler: before, result: .Err(error), events: [] },
+                        .Ok(value) => {
+                            let scheduler = value.0
+                            let events = append_events(events, value.1)
+                            if victim == transaction {
+                                Transition {
+                                    scheduler,
+                                    result: .Err(.TransactionFailed {
+                                        xid: bloodpg.session.row_locks.runtime_xid(transaction).value,
+                                        reason: .DeadlockVictim,
+                                    }),
+                                    events,
+                                }
+                            } else {
+                                Transition {
+                                    scheduler,
+                                    result: .Ok(.Waiting {
+                                        token,
+                                        blocker,
+                                        key,
+                                        ticket: bloodpg.session.row_locks.wait_ticket(token),
+                                    }),
+                                    events,
+                                }
+                            }
+                        },
+                    }
+                },
+            }
+        },
+        .Acquired { .. } => {
+            scheduler.owner = owner
+            scheduler.locks = acquired.book
+            match bloodpg.session.shared_owner.Owner.recheck_after_wait(
+                scheduler.owner.clone(),
+                session,
+                context,
+                observed,
+            ) {
+                .Err(error) => match error {
+                    .WriteConflict { row_id, expected, found } => {
+                        let reason = FailureReason.SerializationConflict { row_id, expected, found }
+                        scheduler.sessions[index].phase = .Failed { reason }
+                        Transition {
+                            scheduler,
+                            result: .Err(.TransactionFailed {
+                                xid: bloodpg.session.row_locks.runtime_xid(transaction).value,
+                                reason,
+                            }),
+                            events: [],
+                        }
+                    },
+                    .PublicationPending => Transition {
+                        scheduler: before,
+                        result: .Err(.PublicationPending),
+                        events: [],
+                    },
+                    .OwnerFenced => Transition {
+                        scheduler: before,
+                        result: .Err(.OwnerFenced),
+                        events: [],
+                    },
+                    _ => Transition {
+                        scheduler: before,
+                        result: .Err(.Owner { error }),
+                        events: [],
+                    },
+                },
+                .Ok(.None) => Transition { scheduler, result: .Ok(.NoMatch), events: [] },
+                .Ok(.Some(rechecked)) => {
+                    let latest = bloodpg.session.shared_owner.RecheckedRow.visible(rechecked)
+                    if !predicate_matches(predicate, latest.row) {
+                        return Transition { scheduler, result: .Ok(.NoMatch), events: [] }
+                    }
+                    let replacement = apply_assignment(latest.row, assignment)
+                    let staged = bloodpg.session.shared_owner.Owner.update_rechecked(
+                        scheduler.owner.clone(),
+                        session,
+                        context,
+                        rechecked,
+                        replacement,
+                    )
+                    scheduler.owner = staged.owner
+                    match staged.result {
+                        .Ok(stage) => Transition {
+                            scheduler,
+                            result: .Ok(.Staged { row_id, stage }),
+                            events: [],
+                        },
+                        .Err(error) => {
+                            let reason = failure_reason(error)
+                            scheduler.sessions[index].phase = .Failed { reason }
+                            Transition {
+                                scheduler,
+                                result: .Err(.TransactionFailed {
+                                    xid: bloodpg.session.row_locks.runtime_xid(transaction).value,
+                                    reason,
+                                }),
+                                events: [],
+                            }
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Resume exactly one handed-off wait token. The original statement context,
+/// observed row, predicate, and assignment are used without a new snapshot.
+pub fn Scheduler.resume(
+    move scheduler: Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+    token: bloodpg.session.row_locks.WaitToken,
+) -> Transition<UpdateResult> {
+    if scheduler.fenced {
+        return Transition { scheduler, result: .Err(.OwnerFenced), events: [] }
+    }
+    if scheduler.publication.is_some() {
+        return Transition { scheduler, result: .Err(.PublicationPending), events: [] }
+    }
+    let before = scheduler.clone()
+    let index = match session_index(scheduler, session) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { scheduler: before, result: .Err(error), events: [] },
+    }
+    match ready_for_statement(scheduler.sessions[index], session) {
+        .Err(.SessionWaiting { .. }) => (),
+        .Err(error) => return Transition { scheduler: before, result: .Err(error), events: [] },
+        .Ok(()) => return Transition {
+            scheduler: before,
+            result: .Err(.StaleWaitToken { ticket: bloodpg.session.row_locks.wait_ticket(token) }),
+            events: [],
+        },
+    }
+    if bloodpg.session.row_locks.wait_transaction(token) != scheduler.sessions[index].transaction {
+        return Transition {
+            scheduler: before,
+            result: .Err(.WaitTokenSessionMismatch { ticket: bloodpg.session.row_locks.wait_ticket(token) }),
+            events: [],
+        }
+    }
+    let pending = match scheduler.sessions[index].pending {
+        .Some(value) => value,
+        .None => return Transition {
+            scheduler: before,
+            result: .Err(.StaleWaitToken { ticket: bloodpg.session.row_locks.wait_ticket(token) }),
+            events: [],
+        },
+    }
+    if pending.token != token {
+        return Transition {
+            scheduler: before,
+            result: .Err(.StaleWaitToken { ticket: bloodpg.session.row_locks.wait_ticket(token) }),
+            events: [],
+        }
+    }
+    if !pending.ready {
+        return Transition {
+            scheduler: before,
+            result: .Err(.WaitNotReady { ticket: bloodpg.session.row_locks.wait_ticket(token) }),
+            events: [],
+        }
+    }
+
+    match bloodpg.session.shared_owner.Owner.recheck_after_wait(
+        scheduler.owner.clone(),
+        session,
+        pending.context,
+        pending.original,
+    ) {
+        .Err(.PublicationPending) => Transition {
+            scheduler: before,
+            result: .Err(.PublicationPending),
+            events: [],
+        },
+        .Err(.OwnerFenced) => Transition {
+            scheduler: before,
+            result: .Err(.OwnerFenced),
+            events: [],
+        },
+        .Err(.WriteConflict { row_id, expected, found }) => {
+            let resolved = match bloodpg.session.row_locks.finish_wake_recheck(
+                scheduler.locks.clone(),
+                token,
+                true,
+            ) {
+                .Ok(value) => value,
+                .Err(error) => return Transition {
+                    scheduler: before,
+                    result: .Err(.Locks { error }),
+                    events: [],
+                },
+            }
+            let reason = FailureReason.SerializationConflict { row_id, expected, found }
+            scheduler.locks = resolved.book
+            scheduler.sessions[index].pending = .None
+            scheduler.sessions[index].phase = .Failed { reason }
+            Transition {
+                scheduler,
+                result: .Err(.TransactionFailed {
+                    xid: bloodpg.session.row_locks.runtime_xid(
+                        scheduler.sessions[index].transaction,
+                    ).value,
+                    reason,
+                }),
+                events: [.RecheckAccepted { token, row_id }],
+            }
+        },
+        .Err(error) => Transition {
+            scheduler: before,
+            result: .Err(.Owner { error }),
+            events: [],
+        },
+        .Ok(.None) => reject_recheck(scheduler, index, pending, token),
+        .Ok(.Some(rechecked)) => {
+            let latest = bloodpg.session.shared_owner.RecheckedRow.visible(rechecked)
+            if !predicate_matches(pending.predicate, latest.row) {
+                return reject_recheck(scheduler, index, pending, token)
+            }
+            let accepted = match bloodpg.session.row_locks.finish_wake_recheck(
+                scheduler.locks.clone(),
+                token,
+                true,
+            ) {
+                .Ok(value) => value,
+                .Err(error) => return Transition {
+                    scheduler: before,
+                    result: .Err(.Locks { error }),
+                    events: [],
+                },
+            }
+            scheduler.locks = accepted.book
+            let replacement = apply_assignment(latest.row, pending.assignment)
+            let staged = bloodpg.session.shared_owner.Owner.update_rechecked(
+                scheduler.owner.clone(),
+                session,
+                pending.context,
+                rechecked,
+                replacement,
+            )
+            scheduler.owner = staged.owner
+            scheduler.sessions[index].pending = .None
+            match staged.result {
+                .Ok(stage) => Transition {
+                    scheduler,
+                    result: .Ok(.Staged { row_id: pending.original.row_id, stage }),
+                    events: [.RecheckAccepted { token, row_id: pending.original.row_id.value }],
+                },
+                .Err(.PublicationPending) => Transition {
+                    scheduler: before,
+                    result: .Err(.PublicationPending),
+                    events: [],
+                },
+                .Err(.OwnerFenced) => Transition {
+                    scheduler: before,
+                    result: .Err(.OwnerFenced),
+                    events: [],
+                },
+                .Err(error) => {
+                    let reason = failure_reason(error)
+                    scheduler.sessions[index].phase = .Failed { reason }
+                    Transition {
+                        scheduler,
+                        result: .Err(.TransactionFailed {
+                            xid: bloodpg.session.row_locks.runtime_xid(
+                                scheduler.sessions[index].transaction,
+                            ).value,
+                            reason,
+                        }),
+                        events: [.RecheckAccepted { token, row_id: pending.original.row_id.value }],
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Cancel one exact queued or handed-off request. A stale token never changes
+/// the owner, lock book, pending predicate, or another session's wake state.
+pub fn Scheduler.cancel_wait(
+    move scheduler: Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+    token: bloodpg.session.row_locks.WaitToken,
+) -> Transition<()> {
+    if scheduler.fenced {
+        return Transition { scheduler, result: .Err(.OwnerFenced), events: [] }
+    }
+    if scheduler.publication.is_some() {
+        return Transition { scheduler, result: .Err(.PublicationPending), events: [] }
+    }
+    let before = scheduler.clone()
+    let index = match session_index(scheduler, session) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { scheduler: before, result: .Err(error), events: [] },
+    }
+    match scheduler.sessions[index].phase {
+        .Active => (),
+        .Failed { reason } => return Transition {
+            scheduler: before,
+            result: .Err(.TransactionFailed {
+                xid: bloodpg.session.shared_owner.SessionHandle.xid(session).value,
+                reason,
+            }),
+            events: [],
+        },
+        .PublicationPending { .. } => return Transition {
+            scheduler: before,
+            result: .Err(.PublicationPending),
+            events: [],
+        },
+    }
+    if bloodpg.session.row_locks.wait_transaction(token) != scheduler.sessions[index].transaction {
+        return Transition {
+            scheduler: before,
+            result: .Err(.WaitTokenSessionMismatch { ticket: bloodpg.session.row_locks.wait_ticket(token) }),
+            events: [],
+        }
+    }
+    let pending = match scheduler.sessions[index].pending {
+        .Some(value) => value,
+        .None => return Transition {
+            scheduler: before,
+            result: .Err(.StaleWaitToken { ticket: bloodpg.session.row_locks.wait_ticket(token) }),
+            events: [],
+        },
+    }
+    if pending.token != token {
+        return Transition {
+            scheduler: before,
+            result: .Err(.StaleWaitToken { ticket: bloodpg.session.row_locks.wait_ticket(token) }),
+            events: [],
+        }
+    }
+    let cleanup = match bloodpg.session.row_locks.cancel_wait(scheduler.locks.clone(), token) {
+        .Ok(value) => value,
+        .Err(error) => return Transition {
+            scheduler: before,
+            result: .Err(.Locks { error }),
+            events: [],
+        },
+    }
+    scheduler.locks = cleanup.book
+    scheduler.sessions[index].pending = .None
+    let marked = match mark_wakes(scheduler, cleanup.wakes.view_of()) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { scheduler: before, result: .Err(error), events: [] },
+    }
+    let mut_events: Vec<Event> = [.WaitCancelled { token }]
+    let events = append_events(mut_events, marked.1)
+    Transition { scheduler: marked.0, result: .Ok(()), events }
+}
+
+/// Prepare the transaction's current owner write set. A changed write set
+/// returns its exact in-memory publication token and keeps every row lock
+/// registered until resolve confirms a definite outcome.
+pub fn Scheduler.commit(
+    move scheduler: Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+) -> Transition<CommitResult> {
+    if scheduler.fenced {
+        return Transition { scheduler, result: .Err(.OwnerFenced), events: [] }
+    }
+    if scheduler.publication.is_some() {
+        return Transition { scheduler, result: .Err(.PublicationPending), events: [] }
+    }
+    let before = scheduler.clone()
+    let index = match session_index(scheduler, session) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { scheduler: before, result: .Err(error), events: [] },
+    }
+    match ready_for_statement(scheduler.sessions[index], session) {
+        .Ok(()) => (),
+        .Err(error) => return Transition { scheduler: before, result: .Err(error), events: [] },
+    }
+
+    let prepared = bloodpg.session.shared_owner.Owner.prepare(scheduler.owner.clone(), session)
+    let owner = prepared.owner
+    match prepared.result {
+        .Err(error) => {
+            if error == .OwnerFenced || error == .PublicationPending {
+                scheduler.owner = owner
+                scheduler.fenced = true
+                return Transition {
+                    scheduler,
+                    result: .Err(if error == .OwnerFenced { .OwnerFenced } else { .PublicationPending }),
+                    events: [],
+                }
+            }
+            let reason = failure_reason(error)
+            scheduler.owner = owner
+            scheduler.sessions[index].phase = .Failed { reason }
+            if reason is .SerializationConflict { .. } {
+                Transition {
+                    scheduler,
+                    result: .Err(.TransactionFailed {
+                        xid: bloodpg.session.shared_owner.SessionHandle.xid(session).value,
+                        reason,
+                    }),
+                    events: [],
+                }
+            } else {
+                Transition { scheduler, result: .Err(.Owner { error }), events: [] }
+            }
+        },
+        .Ok(.NoChange) => match finish_terminal(scheduler, index, owner, .Committed) {
+            .Err(error) => Transition { scheduler: before, result: .Err(error), events: [] },
+            .Ok((scheduler, events)) => Transition {
+                scheduler,
+                result: .Ok(.CommittedNoChange),
+                events,
+            },
+        },
+        .Ok(.Pending { token }) => {
+            scheduler.owner = owner
+            scheduler.publication = .Some(token)
+            scheduler.sessions[index].phase = .PublicationPending { token }
+            Transition {
+                scheduler,
+                result: .Ok(.PublicationPending { token }),
+                events: [.PublicationPending { token }],
+            }
+        },
+    }
+}
+
+/// Resolve one exact owner-issued publication token. Locks and their waiters
+/// remain untouched on an uncertain or mismatched outcome.
+pub fn Scheduler.resolve(
+    move scheduler: Scheduler,
+    token: bloodpg.session.shared_owner.PublicationToken,
+    outcome: bloodpg.session.shared_owner.PublicationOutcome,
+) -> Transition<TerminalOutcome> {
+    let pending_token = match scheduler.publication {
+        .Some(value) => value,
+        .None => return Transition { scheduler, result: .Err(.PublicationNotPending), events: [] },
+    }
+    let before = scheduler.clone()
+    let resolved = bloodpg.session.shared_owner.Owner.resolve(
+        scheduler.owner.clone(),
+        token,
+        outcome,
+    )
+    let owner = resolved.owner
+    match resolved.result {
+        .Err(error) => {
+            scheduler.owner = owner
+            scheduler.fenced = true
+            Transition {
+                scheduler,
+                result: .Err(.Owner { error }),
+                events: [.PublicationFenced { token: pending_token }],
+            }
+        },
+        .Ok(result) => {
+            if token != pending_token {
+                scheduler.owner = owner
+                scheduler.fenced = true
+                return Transition {
+                    scheduler,
+                    result: .Err(.PublicationNotPending),
+                    events: [.PublicationFenced { token: pending_token }],
+                }
+            }
+            let xid = bloodpg.session.shared_owner.PublicationToken.xid(token)
+            let transaction = match bloodpg.session.row_locks.TxnRef.new(scheduler.book_id, xid) {
+                .Ok(value) => value,
+                .Err(error) => {
+                    scheduler.owner = owner
+                    scheduler.fenced = true
+                    return Transition {
+                        scheduler,
+                        result: .Err(.Locks { error }),
+                        events: [.PublicationFenced { token: pending_token }],
+                    }
+                },
+            }
+            let index = match session_index_for_transaction(scheduler, transaction) {
+                .Some(value) => value,
+                .None => {
+                    scheduler.owner = owner
+                    scheduler.fenced = true
+                    return Transition {
+                        scheduler,
+                        result: .Err(.UnknownSession { xid: xid.value }),
+                        events: [.PublicationFenced { token: pending_token }],
+                    }
+                },
+            }
+            let record = scheduler.sessions[index]
+            match record.phase {
+                .PublicationPending { token: record_token } if record_token == pending_token => (),
+                _ => {
+                    scheduler.owner = owner
+                    scheduler.fenced = true
+                    return Transition {
+                        scheduler,
+                        result: .Err(.PublicationNotPending),
+                        events: [.PublicationFenced { token: pending_token }],
+                    }
+                },
+            }
+            let terminal = match result {
+                .Committed => TerminalOutcome.Committed,
+                .Aborted => TerminalOutcome.Aborted,
+            }
+            scheduler.publication = .None
+            match finish_terminal(scheduler, index, owner, terminal) {
+                .Err(error) => Transition {
+                    scheduler: before,
+                    result: .Err(error),
+                    events: [],
+                },
+                .Ok((scheduler, events)) => Transition {
+                    scheduler,
+                    result: .Ok(terminal),
+                    events,
+                },
+            }
+        },
+    }
+}
+
+/// Roll back an active or failed transaction and release all of its requests
+/// and locks. Failed sessions remain blocked until this transition succeeds.
+pub fn Scheduler.rollback(
+    move scheduler: Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+) -> Transition<()> {
+    if scheduler.fenced {
+        return Transition { scheduler, result: .Err(.OwnerFenced), events: [] }
+    }
+    if scheduler.publication.is_some() {
+        return Transition { scheduler, result: .Err(.PublicationPending), events: [] }
+    }
+    let before = scheduler.clone()
+    let index = match session_index(scheduler, session) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { scheduler: before, result: .Err(error), events: [] },
+    }
+    let record = scheduler.sessions[index]
+    if record.phase is .PublicationPending { .. } {
+        return Transition { scheduler: before, result: .Err(.PublicationPending), events: [] }
+    }
+    let owner = if record.owner_finished {
+        scheduler.owner.clone()
+    } else {
+        let rolled_back = bloodpg.session.shared_owner.Owner.rollback(scheduler.owner.clone(), session)
+        match rolled_back.result {
+            .Ok(()) => rolled_back.owner,
+            .Err(error) => return Transition {
+                scheduler: before,
+                result: .Err(.Owner { error }),
+                events: [],
+            },
+        }
+    }
+    match finish_terminal(scheduler, index, owner, .Aborted) {
+        .Err(error) => Transition { scheduler: before, result: .Err(error), events: [] },
+        .Ok((scheduler, events)) => Transition { scheduler, result: .Ok(()), events },
+    }
+}
+
+/// Disconnect aborts an active/failed session and performs the same lock
+/// cleanup as rollback. An unresolved publication remains fenced and locked.
+pub fn Scheduler.disconnect(
+    move scheduler: Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+) -> Transition<()> {
+    if scheduler.fenced {
+        return Transition { scheduler, result: .Err(.OwnerFenced), events: [] }
+    }
+    if scheduler.publication.is_some() {
+        return Transition { scheduler, result: .Err(.PublicationPending), events: [] }
+    }
+    let before = scheduler.clone()
+    let index = match session_index(scheduler, session) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { scheduler: before, result: .Err(error), events: [] },
+    }
+    let record = scheduler.sessions[index]
+    if record.phase is .PublicationPending { .. } {
+        return Transition { scheduler: before, result: .Err(.PublicationPending), events: [] }
+    }
+    let owner = if record.owner_finished {
+        scheduler.owner.clone()
+    } else {
+        let rolled_back = bloodpg.session.shared_owner.Owner.rollback(scheduler.owner.clone(), session)
+        match rolled_back.result {
+            .Ok(()) => rolled_back.owner,
+            .Err(error) => return Transition {
+                scheduler: before,
+                result: .Err(.Owner { error }),
+                events: [],
+            },
+        }
+    }
+    match finish_terminal(scheduler, index, owner, .Disconnected) {
+        .Err(error) => Transition { scheduler: before, result: .Err(error), events: [] },
+        .Ok((scheduler, events)) => Transition { scheduler, result: .Ok(()), events },
+    }
+}
+
 /// Seed the fixed relation once, through the merged owner transaction API.
 /// Every identity comes from Owner.insert. Failure discards the complete trial
 /// owner and lock books, including any earlier inserts in this batch.
@@ -118,38 +1129,39 @@ pub fn Scheduler.seed(
     rows: [storage.int4_heap.Row],
 ) -> Transition<Vec<bloodpg.session.shared_owner.RowId>> {
     if scheduler.seed_complete {
-        return Transition { scheduler, result: .Err(.SeedAlreadyComplete) }
+        return Transition { scheduler, result: .Err(.SeedAlreadyComplete), events: [] }
     }
     if rows.len() > MAX_SEED_ROWS {
         return Transition {
             scheduler,
             result: .Err(.SeedTooLarge { requested: rows.len(), maximum: MAX_SEED_ROWS }),
+            events: [],
         }
     }
     let active = bloodpg.session.row_locks.active_count(scheduler.locks)
     if active != 0 {
-        return Transition { scheduler, result: .Err(.SeedWhileActive { active }) }
+        return Transition { scheduler, result: .Err(.SeedWhileActive { active }), events: [] }
     }
 
     let begun = bloodpg.session.shared_owner.Owner.begin(scheduler.owner.clone())
     let owner = begun.owner
     let handle = match begun.result {
         .Ok(value) => value,
-        .Err(error) => return Transition { scheduler, result: .Err(.Owner { error }) },
+        .Err(error) => return Transition { scheduler, result: .Err(.Owner { error }), events: [] },
     }
     let transaction = match bloodpg.session.row_locks.TxnRef.new(
         scheduler.book_id,
         bloodpg.session.shared_owner.SessionHandle.xid(handle),
     ) {
         .Ok(value) => value,
-        .Err(error) => return Transition { scheduler, result: .Err(.Locks { error }) },
+        .Err(error) => return Transition { scheduler, result: .Err(.Locks { error }), events: [] },
     }
     let locks = match bloodpg.session.row_locks.register_transaction(
         scheduler.locks.clone(),
         transaction,
     ) {
         .Ok(value) => value,
-        .Err(error) => return Transition { scheduler, result: .Err(.Locks { error }) },
+        .Err(error) => return Transition { scheduler, result: .Err(.Locks { error }), events: [] },
     }
 
     let seeded_rows: Vec<bloodpg.session.shared_owner.RowId> =
@@ -159,7 +1171,7 @@ pub fn Scheduler.seed(
         owner = inserted.owner
         match inserted.result {
             .Ok(row_id) => seeded_rows.push(row_id),
-            .Err(error) => return Transition { scheduler, result: .Err(.Owner { error }) },
+            .Err(error) => return Transition { scheduler, result: .Err(.Owner { error }), events: [] },
         }
     }
 
@@ -179,22 +1191,23 @@ pub fn Scheduler.seed(
                 .Ok(.Aborted) => return Transition {
                     scheduler,
                     result: .Err(.SeedCommitAborted),
+                    events: [],
                 },
-                .Err(error) => return Transition { scheduler, result: .Err(.Owner { error }) },
+                .Err(error) => return Transition { scheduler, result: .Err(.Owner { error }), events: [] },
             }
         },
-        .Err(error) => return Transition { scheduler, result: .Err(.Owner { error }) },
+        .Err(error) => return Transition { scheduler, result: .Err(.Owner { error }), events: [] },
     }
 
     let finished = match bloodpg.session.row_locks.finish_transaction(locks, transaction) {
         .Ok(value) => value,
-        .Err(error) => return Transition { scheduler, result: .Err(.Locks { error }) },
+        .Err(error) => return Transition { scheduler, result: .Err(.Locks { error }), events: [] },
     }
     scheduler.owner = owner
     scheduler.locks = finished.book
     scheduler.seed_complete = true
     scheduler.seeded_rows = seeded_rows.clone()
-    Transition { scheduler, result: .Ok(seeded_rows) }
+    Transition { scheduler, result: .Ok(seeded_rows), events: [] }
 }
 
 /// Convert an owner-issued seeded row ID to a lock key in this exact book and
@@ -238,11 +1251,307 @@ pub fn Scheduler.row_key(
 
 /// Return counts and wait edges without exposing either internal book.
 pub fn Scheduler.observe(scheduler: Scheduler) -> Observation {
+    let active_sessions = 0u64
+    let waiting_sessions = 0u64
+    let pending_rechecks = 0u64
+    let failed_sessions = 0u64
+    let publication_pending_sessions = 0u64
+    let sessions: Vec<SessionObservation> = []
+    for record in scheduler.sessions {
+        let status = match record.phase {
+            .Active => {
+                active_sessions += 1
+                match record.pending {
+                    .Some(pending) if pending.ready => {
+                        pending_rechecks += 1
+                        SessionStatus.PendingRecheck { token: pending.token }
+                    },
+                    .Some(pending) => {
+                        waiting_sessions += 1
+                        SessionStatus.Waiting { token: pending.token }
+                    },
+                    .None => SessionStatus.Active,
+                }
+            },
+            .Failed { reason } => {
+                failed_sessions += 1
+                SessionStatus.Failed { reason }
+            },
+            .PublicationPending { token } => {
+                publication_pending_sessions += 1
+                SessionStatus.PublicationPending { token }
+            },
+        }
+        sessions.push(SessionObservation { transaction: record.transaction, status })
+    }
     Observation {
+        tracked_sessions: scheduler.sessions.len(),
+        active_sessions,
+        waiting_sessions,
+        pending_rechecks,
+        failed_sessions,
+        publication_pending_sessions,
+        fenced: scheduler.fenced,
         active_transactions: bloodpg.session.row_locks.active_count(scheduler.locks),
         live_keys: bloodpg.session.row_locks.live_key_count(scheduler.locks),
         queued_requests: bloodpg.session.row_locks.queued_request_count(scheduler.locks),
         wait_edges: bloodpg.session.row_locks.wait_edges(scheduler.locks),
         seeded_rows: scheduler.seeded_rows.len(),
+        sessions,
     }
+}
+
+fn session_index(
+    scheduler: Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+) -> Result<u64, Error> {
+    let book_id = bloodpg.session.shared_owner.SessionHandle.book_id(session)
+    let xid = bloodpg.session.shared_owner.SessionHandle.xid(session)
+    if book_id != scheduler.book_id {
+        return .Err(.UnknownSession { xid: xid.value })
+    }
+    let index = 0u64
+    while index < scheduler.sessions.len() {
+        if scheduler.sessions[index].handle == session { return .Ok(index) }
+        index += 1
+    }
+    .Err(.UnknownSession { xid: xid.value })
+}
+
+fn session_index_for_transaction(
+    scheduler: Scheduler,
+    transaction: bloodpg.session.row_locks.TxnRef,
+) -> Option<u64> {
+    let index = 0u64
+    while index < scheduler.sessions.len() {
+        if scheduler.sessions[index].transaction == transaction { return .Some(index) }
+        index += 1
+    }
+    .None
+}
+
+fn ready_for_statement(
+    record: SessionRecord,
+    session: bloodpg.session.shared_owner.SessionHandle,
+) -> Result<(), Error> {
+    match record.phase {
+        .Active => match record.pending {
+            .Some(_) => .Err(.SessionWaiting {
+                xid: bloodpg.session.shared_owner.SessionHandle.xid(session).value,
+            }),
+            .None => .Ok(()),
+        },
+        .Failed { reason } => .Err(.TransactionFailed {
+            xid: bloodpg.session.shared_owner.SessionHandle.xid(session).value,
+            reason,
+        }),
+        .PublicationPending { .. } => .Err(.PublicationPending),
+    }
+}
+
+fn predicate_matches(predicate: Predicate, row: storage.int4_heap.Row) -> bool {
+    let first_matches = match predicate.first_equals {
+        .Some(value) => row.first == value,
+        .None => true,
+    }
+    let second_matches = match predicate.second_equals {
+        .Some(value) => row.second == value,
+        .None => true,
+    }
+    first_matches && second_matches
+}
+
+fn apply_assignment(
+    row: storage.int4_heap.Row,
+    assignment: Assignment,
+) -> storage.int4_heap.Row {
+    match assignment.column {
+        .First => storage.int4_heap.Row { first: assignment.value, second: row.second },
+        .Second => storage.int4_heap.Row { first: row.first, second: assignment.value },
+    }
+}
+
+fn failure_reason(error: bloodpg.session.shared_owner.Error) -> FailureReason {
+    match error {
+        .WriteConflict { row_id, expected, found } =>
+            .SerializationConflict { row_id, expected, found },
+        _ => .StatementError,
+    }
+}
+
+fn append_events(move first: Vec<Event>, move second: Vec<Event>) -> Vec<Event> {
+    let events = first
+    for event in second { events.push(event.clone()) }
+    events
+}
+
+fn reject_recheck(
+    move scheduler: Scheduler,
+    index: u64,
+    pending: PendingStatement,
+    token: bloodpg.session.row_locks.WaitToken,
+) -> Transition<UpdateResult> {
+    let before = scheduler.clone()
+    let rejected = match bloodpg.session.row_locks.finish_wake_recheck(
+        scheduler.locks.clone(),
+        token,
+        false,
+    ) {
+        .Ok(value) => value,
+        .Err(error) => return Transition {
+            scheduler: before,
+            result: .Err(.Locks { error }),
+            events: [],
+        },
+    }
+    let wake = match rejected.kind {
+        .Rejected { wake } => wake,
+        .Accepted => return Transition {
+            scheduler: before,
+            result: .Err(.WakeWithoutPendingSession {
+                ticket: bloodpg.session.row_locks.wait_ticket(token),
+            }),
+            events: [],
+        },
+    }
+    scheduler.locks = rejected.book
+    scheduler.sessions[index].pending = .None
+    let wakes: Vec<bloodpg.session.row_locks.WaitToken> = []
+    match wake {
+        .Some(value) => wakes.push(value),
+        .None => (),
+    }
+    let marked = match mark_wakes(scheduler, wakes.view_of()) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { scheduler: before, result: .Err(error), events: [] },
+    }
+    Transition {
+        scheduler: marked.0,
+        result: .Ok(.NoMatch),
+        events: append_events(
+            [.RecheckRejected { token, row_id: pending.original.row_id.value }],
+            marked.1,
+        ),
+    }
+}
+
+fn finish_terminal(
+    move scheduler: Scheduler,
+    index: u64,
+    move owner: bloodpg.session.shared_owner.Owner,
+    outcome: TerminalOutcome,
+) -> Result<(Scheduler, Vec<Event>), Error> {
+    let record = scheduler.sessions[index]
+    let events: Vec<Event> = [.TransactionTerminal {
+        transaction: record.transaction,
+        outcome,
+    }]
+    if record.locks_registered {
+        let finished = match bloodpg.session.row_locks.finish_transaction(
+            scheduler.locks.clone(),
+            record.transaction,
+        ) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(.Locks { error }),
+        }
+        scheduler.locks = finished.book
+        let marked = mark_wakes(scheduler, finished.wakes.view_of())?
+        scheduler = marked.0
+        events = append_events(events, marked.1)
+    }
+    scheduler.owner = owner
+    scheduler.sessions = remove_session(scheduler.sessions, index)
+    .Ok((scheduler, events))
+}
+
+fn remove_session(
+    sessions: Vec<SessionRecord>,
+    removed: u64,
+) -> Vec<SessionRecord> {
+    let remaining: Vec<SessionRecord> = []
+    let index = 0u64
+    for record in sessions {
+        if index != removed { remaining.push(record.clone()) }
+        index += 1
+    }
+    remaining
+}
+
+fn mark_wakes(
+    move scheduler: Scheduler,
+    wakes: [bloodpg.session.row_locks.WaitToken],
+) -> Result<(Scheduler, Vec<Event>), Error> {
+    let events: Vec<Event> = []
+    for token in wakes {
+        let transaction = bloodpg.session.row_locks.wait_transaction(token)
+        let index = match session_index_for_transaction(scheduler, transaction) {
+            .Some(value) => value,
+            .None => return .Err(.WakeWithoutPendingSession {
+                ticket: bloodpg.session.row_locks.wait_ticket(token),
+            }),
+        }
+        let record = scheduler.sessions[index]
+        let pending = match record.pending {
+            .Some(value) if value.token == token && !value.ready => value,
+            _ => return .Err(.WakeWithoutPendingSession {
+                ticket: bloodpg.session.row_locks.wait_ticket(token),
+            }),
+        }
+        scheduler.sessions[index].pending = .Some(PendingStatement {
+            token: pending.token,
+            ready: true,
+            context: pending.context,
+            original: pending.original,
+            predicate: pending.predicate,
+            assignment: pending.assignment,
+        })
+        events.push(.WakePendingRecheck { token, transaction })
+    }
+    .Ok((scheduler, events))
+}
+
+fn cleanup_deadlock_victim(
+    move scheduler: Scheduler,
+    victim: bloodpg.session.row_locks.TxnRef,
+) -> Result<(Scheduler, Vec<Event>), Error> {
+    let index = match session_index_for_transaction(scheduler, victim) {
+        .Some(value) => value,
+        .None => return .Err(.UnknownSession {
+            xid: bloodpg.session.row_locks.runtime_xid(victim).value,
+        }),
+    }
+    let record = scheduler.sessions[index]
+    let events: Vec<Event> = []
+    let owner = if record.owner_finished {
+        scheduler.owner.clone()
+    } else {
+        let rolled_back = bloodpg.session.shared_owner.Owner.rollback(
+            scheduler.owner.clone(),
+            record.handle,
+        )
+        match rolled_back.result {
+            .Ok(()) => rolled_back.owner,
+            .Err(error) => return .Err(.Owner { error }),
+        }
+    }
+    if record.locks_registered {
+        let cleanup = match bloodpg.session.row_locks.finish_transaction(
+            scheduler.locks.clone(),
+            victim,
+        ) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(.Locks { error }),
+        }
+        scheduler.locks = cleanup.book
+        let marked = mark_wakes(scheduler, cleanup.wakes.view_of())?
+        scheduler = marked.0
+        events = append_events(events, marked.1)
+    }
+    scheduler.owner = owner
+    scheduler.sessions[index].phase = .Failed { reason: .DeadlockVictim }
+    scheduler.sessions[index].locks_registered = false
+    scheduler.sessions[index].owner_finished = true
+    scheduler.sessions[index].pending = .None
+    events.push(.DeadlockVictim { transaction: victim })
+    .Ok((scheduler, events))
 }

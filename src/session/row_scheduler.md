@@ -1,87 +1,151 @@
-# Fixed-relation scheduler foundation
+# Fixed relation transaction scheduler
 
-`row_scheduler.blood` starts the M4 scheduler integration on top of the merged
-`shared_owner`, `row_locks`, `visibility`, and `int4_catalog` modules. It owns
-one fixed validated relation, one shared owner, one matching lock book, and
-the stable row IDs returned by its one-time fixture seed. The `Scheduler`
-value is the only public state handle. Callers cannot mutate either internal
-book or replace the descriptor.
+`row_scheduler.blood` joins the merged `shared_owner` and `row_locks` state
+machines for one catalog-validated two-int4 relation. `Scheduler` is the one
+state value threaded through each transition. The shared owner holds all row,
+version, snapshot, and write-set state; the lock book holds only row locks and
+wait requests. Session records retain an in-flight statement's original row,
+statement context, predicate, assignment, and exact wait token.
 
-## Fixed descriptor and identity
+This is a deterministic model integration. It does not execute SQL, start
+threads, model client sockets, publish WAL, perform file I/O, or establish
+durability or real concurrent-connection behavior.
 
-`Scheduler.new` validates the supplied descriptor by creating a one-relation
-`int4_catalog.Catalog`. The relation and its catalog lookup are read-only for
-the lifetime of this value. This module has no DDL path.
+## Fixed descriptor and seed
 
-`Scheduler.row_key` accepts only row IDs returned by a successful seed for
-this scheduler. It checks the BookId, asks `shared_owner.Owner.lock_target`
-for the fixed relation target, and converts the owner RowId to a scoped
-`row_locks.RelationId`, `StableRowId`, and `RowKey`. The scheduler does not
-derive row IDs from values, ordinals, or heap positions. Duplicate row values
-therefore receive distinct stable IDs and lock keys.
+`Scheduler.new` creates a one-entry `int4_catalog.Catalog`, retrieves the
+descriptor from that catalog, and constructs both owner and lock books with
+the same nonzero `BookId`. The descriptor cannot be replaced and there is no
+DDL API. `Scheduler.seed` accepts one batch of at most
+`shared_owner.MAX_WRITE_SET` rows. It gets stable identities from
+`Owner.insert` and installs the owner, lock book, and IDs only after the
+complete seed transaction succeeds. Duplicate row values remain distinct.
 
-## Initial fixture seed
+`Scheduler.row_key` accepts only an ID retained from that successful seed. It
+asks the owner for the fixed relation target and then creates a book-scoped
+lock key. Values, ordinals, and heap positions are never lock identities.
 
-`Scheduler.seed` is allowed once and accepts at most
-`shared_owner.MAX_WRITE_SET` rows. It begins one owner transaction, registers
-the owner-issued XID with the matching lock book, inserts every row through
-`Owner.insert`, prepares and resolves a changed candidate through the owner,
-then finishes the lock transaction. Empty seeding still uses and finishes one
-owner transaction. The seed does not fabricate IDs or write owner internals.
+## Public operations
 
-The method runs the complete operation against trial owner and lock values.
-Only after every owner and lock transition succeeds does it install those
-values and mark the seed complete. A failed capacity check or transition
-returns the original scheduler without partially installed rows, IDs, or lock
-state. The returned and retained row IDs come from `Owner.insert`.
+- `begin` creates an explicit-isolation owner transaction and registers its
+  owner-issued xid with the matching lock book. Read Uncommitted maps to Read
+  Committed. Repeatable Read captures its snapshot at the first statement.
+  Serializable is rejected before either book changes.
+- `read` and `scan` each start one statement and read through the owner. Read
+  Committed refreshes at the next statement; Repeatable Read reuses the first
+  statement's transaction snapshot. Neither can observe another transaction's
+  private write set.
+- `update_where` accepts one optional equality for each int4 field and one
+  column-specific assignment. It checks the original statement-visible row
+  before requesting its row lock. An immediate grant and a woken grant both
+  call `Owner.recheck_after_wait` with the original statement context and row.
+  The owner rechecks only that stable target. A matching update applies its
+  assignment to the latest target value, preserving the other field.
+- A blocked update returns the exact wait token, blocker, key, and ticket, and
+  emits `Event.Blocked`. Once a lock is handed off,
+  `Event.WakePendingRecheck` makes the wake observable. `resume` and
+  `cancel_wait` require the same session and exact token. A wake is not
+  accepted until `resume` rechecks the original target and predicate.
+- `commit` prepares the write set. No-change commits clean up immediately. A
+  changed write set returns the owner's exact in-memory publication token and
+  retains every lock. `resolve` releases locks and emits wakes only after the
+  owner reports Committed or DefinitelyNotPublished. Uncertain or mismatched
+  outcomes fence the scheduler and retain the publication token and locks.
+- `rollback` aborts an active or failed transaction and cleans up its waits
+  and locks. `disconnect` does the same cleanup with a distinct terminal
+  event. A session in a failed state remains unable to read, update, commit,
+  or cancel until rollback or disconnect. A deadlock victim's write set and
+  locks are aborted immediately while its failed session state remains until
+  rollback or disconnect.
 
-`Scheduler.observe` reports active lock transactions, live keys, queued
-requests, wait edges, and seeded row count. The seed transaction is terminal
-before `seed` returns, so a successful seed has zero active lock transactions,
-keys, queued requests, and edges.
+`Scheduler.observe` reports tracked, active, waiting, pending-recheck, failed,
+and publication-pending sessions, their per-session statuses, lock and queue
+counts, wait edges, the fixed seed count, and the global fence. Waiting and
+pending-recheck sessions are included in `active_sessions`; the failed and
+publication-pending counts are separate. Terminal session records are removed
+after cleanup, while terminal outcomes are returned and emitted as events.
 
-## Limits and scope
+## State and failure rules
 
-- One descriptor and at most 64 seed rows in one initial transaction.
-- Catalog validation uses the existing 63-byte folded ASCII identifier,
-  relation OID, two distinct column names, and heap-page bounds.
-- Lock limits are validated by `row_locks.Book.new`: at most 16 active
-  transactions, 512 live keys, and 16 queued requests.
-- Owner visibility, version, and row bounds remain those of
-  `shared_owner.Owner` and `visibility.Book`.
-- This slice does not expose user transaction begin, read, write, commit,
-  rollback, wait, cancellation, or disconnect operations. Those require the
-  owner snapshot/recheck contract accepted for the next implementation slice.
-- It does not execute SQL, mutate DDL, enforce uniqueness, publish WAL, perform
-  file I/O, or make durability or real concurrent-connection claims.
+Owner-issued xids are registered in increasing order. Lock identities bind the
+same `BookId`, fixed relation OID, and stable `RowId`. The lock book provides
+FIFO queues, a deterministic greatest-xid cycle victim, and one pending
+recheck per waiter. Disjoint row writes stay in separate owner write sets;
+prepare applies each write set to the current committed versions so a later
+disjoint commit does not replace another transaction's change.
 
-The scheduler is original BloodPG code using Blood 0.0.26 `Vec`, `Option`, and
-`Result` and the merged BloodPG owner, lock, catalog, and visibility APIs. No
-PostgreSQL or pgrust code, fixtures, tests, generated translations, or external
-data were copied.
+Each public operation computes against replacement values. Preflight errors,
+stale tokens, wrong-session tokens, and queue-capacity errors return the input
+scheduler without a partial owner or lock transition. Owner write conflicts
+and bounded owner errors put that transaction in the failed state. Rollback
+then removes its private write set and releases its locks. Ticket, xid,
+version, snapshot-history, write-set, row, and version bounds remain checked by
+their owning modules; counters do not wrap.
+
+A pending publication blocks new statements and lock transitions that could
+hand a key to another waiter. Matching definite resolution updates the owner
+first and then finishes the publisher's lock transaction. Mismatched and
+uncertain outcomes do not release locks or wake waiters. The publication token
+is an in-memory owner token, not a WAL record, storage receipt, or durable
+commit acknowledgment.
+
+## Limits and exclusions
+
+- One fixed relation, seeded once with at most 64 rows. There is no runtime
+  insert, delete, DDL, index, uniqueness, or catalog-mutation operation.
+- The merged row-lock book caps live transactions at 16, live keys at 512,
+  and queued requests at 16. Callers may configure smaller limits. Owner
+  snapshot-history, row-version, and write-set bounds remain in force.
+- The owner allows one staged write intent per stable row in a transaction;
+  updating that same row again is an owner error. Writes to separate rows are
+  supported within the owner write-set bound.
+- Scheduler calls are deterministic value transitions. They report waits and
+  wakes; they do not block or schedule threads.
+- Serializable is unsupported. Isolation behavior is limited to the explicit
+  Read Committed and Repeatable Read snapshot/recheck paths described above.
+- No SQL parser or executor path uses this module. It makes no SQLSTATE,
+  PostgreSQL conformance, WAL publication, crash recovery, durability,
+  performance, or production database claim.
 
 ## Focused checks
 
 Run with the pinned Blood 0.0.26 toolchain:
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test src/session/row_scheduler_tests.blood --show-output
-BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --release src/session/row_scheduler_tests.blood --show-output
-BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" check
-"$HOME/.blood/blood" map --in src/session --sig --all
+/home/ashutosh/.blood/blood test src/session/row_scheduler_tests.blood --show-output
+/home/ashutosh/.blood/blood test --release src/session/row_scheduler_tests.blood --show-output
+/home/ashutosh/.blood/blood check
+/home/ashutosh/.blood/blood map --in src/session --sig --all
+BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 scripts/check
 git diff --check
 ```
 
-The focused tests cover descriptor and limit validation, one-time fixed
-relation lookup, owner-issued seed identities, distinct duplicate-valued rows,
-typed scoped row-key conversion, oversized-seed failure atomicity, repeat-seed
-refusal, and zero leaked lock state. They do not test scheduler waits or
-isolation behavior.
+The focused suite checks descriptor and seed validation; unsupported isolation;
+Read Uncommitted aliasing; disjoint commits; field preservation; no dirty
+reads; exact blocker, key, ticket, and wake tokens; commit and rollback
+predicate rechecks; Repeatable Read conflict failure; failed-state blocking;
+deadlock victim cleanup; queued and pending cancellation and disconnect;
+stale and cross-session tokens; queue and active-session capacity; no-match
+lock avoidance; terminal cleanup; and fencing on uncertain or mismatched
+publication outcomes. `tests/pg_multisession` remains a separate PostgreSQL
+reference and is not evidence that this model implements SQL.
 
 ## Local results
 
-Environment: Linux x86-64, Blood 0.0.26 (`#9278c48e`, store vintage
-`#33f2e756`). The focused target passed 6/6 tests in normal mode and 6/6 in
-release mode. `blood check`, `blood map --in src/session --sig --all`, and
-`git diff --check` all exited 0. The repository `scripts/check` and live
-PostgreSQL reference schedules were not run for this foundation slice.
+On 2026-12-31 with Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`), the
+focused scheduler suite passed 19/19 tests in normal mode and 19/19 in release
+mode. `blood check`, `blood map --in src/session --sig --all`, and
+`git diff --check` passed. The uncached `scripts/check` passed 294 Blood tests,
+19 offline multi-session controls, the 12 offline oracle fixtures, 3 extended
+exchanges, 20 transaction checks, 44 protocol regressions, local Linux and
+process checks, and 31 benchmark contract checks. `PG_BIN` was unset, so live
+PostgreSQL schedules were not run in this command. No performance trial was
+run.
+
+## Provenance
+
+This is original BloodPG code using Blood 0.0.26 `Vec`, `Option`, and `Result`
+and the merged BloodPG owner, lock, visibility, catalog, and heap APIs. The
+Blood standard guide and `blood map --sig` were used to check the signatures.
+No PostgreSQL implementation, pgrust code, fixtures, generated translations,
+third-party packages, production data, or secrets are included.
