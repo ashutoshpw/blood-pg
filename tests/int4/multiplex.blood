@@ -1,0 +1,584 @@
+namespace int4_probe.multiplex
+
+const INPUT_LIMIT: u64 = 8192
+const OUTPUT_LIMIT: u64 = 8192
+const MAX_REPLY_BYTES: u64 = 1024
+const READ_BUDGET: u64 = 4096
+const WRITE_BUDGET: u64 = 8192
+const FRAME_BUDGET: u64 = 16
+const POLL_SLICE_NS: u64 = 50_000_000
+const RUN_LIMIT_NS: u64 = 5_000_000_000
+
+@derive(Show)
+enum TransportError {
+    Arguments { count: u64 }
+    InvalidDescriptor { fd: i32 }
+    SameDescriptor
+    BadToken { token: u64 }
+    InputLimit { token: u64 }
+    OutputLimit { token: u64 }
+    InvalidProgress { token: u64, consumed: u64, available: u64 }
+    TrailingAfterTerminate { token: u64 }
+    NoSendProgress { token: u64 }
+    NoInterest { token: u64 }
+    InvalidPendingTicket { token: u64 }
+    InvalidResume { token: u64 }
+    Deadline
+}
+
+enum DispatchStep {
+    NeedMore { minimum: u64 }
+    Reply { consumed: u64, bytes: Vec<u8> }
+    Pending { consumed: u64, ticket: u64 }
+    Terminate { consumed: u64 }
+}
+
+enum SocketStep {
+    Count { n: u64 }
+    Blocked
+    Eof
+    Failed { error: std.sys.IoError }
+}
+
+struct Peer {
+    fd: i32
+    token: u64
+    input: std.bytes.Bytes
+    output: std.bytes.Bytes
+    sent: u64
+    stage: bloodpg.session.TestStartupStage
+    ready: bool
+    dispatch_ticket: u64
+    input_eof: bool
+    terminating: bool
+    closed: bool
+    startup_partial_reported: bool
+    query_partial_reported: bool
+    blocked_reported: bool
+}
+
+struct Stats {
+    partial_sends: u64
+    send_would_block: u64
+    eof_count: u64
+    disconnect_count: u64
+    closed_count: u64
+    startup_partial: u64
+    query_partial: u64
+    truncated_count: u64
+    pending_disconnects: u64
+    pending_overflows: u64
+}
+
+fn Peer.new(fd: i32, token: u64) -> Peer {
+    Peer {
+        fd: fd,
+        token: token,
+        input: std.bytes.Bytes.with_capacity(INPUT_LIMIT),
+        output: std.bytes.Bytes.with_capacity(OUTPUT_LIMIT),
+        sent: 0,
+        stage: .Initial,
+        ready: false,
+        dispatch_ticket: 0,
+        input_eof: false,
+        terminating: false,
+        closed: false,
+        startup_partial_reported: false,
+        query_partial_reported: false,
+        blocked_reported: false,
+    }
+}
+
+fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+fn pending_output(peer: Peer) -> u64 {
+    peer.output.len() - peer.sent
+}
+
+fn can_read(peer: Peer) -> bool {
+    !peer.closed && !peer.input_eof && !peer.terminating &&
+        (peer.input.len() < INPUT_LIMIT || peer.dispatch_ticket != 0) &&
+        (pending_output(peer) <= OUTPUT_LIMIT - MAX_REPLY_BYTES || peer.dispatch_ticket != 0)
+}
+
+fn write_need_more(token: u64, phase: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "MUX_NEED_MORE token="
+    std.text.push_u64(mut line, token)
+    line.push(" phase=")
+    line.push(phase)
+    line.push("\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(line))?
+}
+
+fn write_blocked(token: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "MUX_BLOCKED token="
+    std.text.push_u64(mut line, token)
+    line.push("\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(line))?
+}
+
+fn append_output(mut peer: Peer, bytes: [u8]) fails { TransportError } {
+    if bytes.len() > MAX_REPLY_BYTES {
+        fail .OutputLimit { token: peer.token }
+    }
+    let pending = pending_output(peer)
+    if pending > OUTPUT_LIMIT - bytes.len() {
+        fail .OutputLimit { token: peer.token }
+    }
+    peer.output.push_bytes(bytes)
+}
+
+fn dispatch_query(input: [u8]) -> DispatchStep fails {
+    bloodpg.session.SessionError, std.Malformed,
+} {
+    // Keep the synchronous test handler behind one bounded dispatch call. The
+    // poll loop never waits for a peer or a query result inside this adapter.
+    match bloodpg.session.step(input)? {
+        .NeedMore { minimum } => .NeedMore { minimum },
+        .Reply { consumed, bytes } => .Reply { consumed, bytes },
+        .Terminate { consumed } => .Terminate { consumed },
+    }
+}
+
+fn resume_pending(mut peer: Peer, ticket: u64, bytes: [u8]) fails { TransportError } {
+    if ticket == 0 || peer.dispatch_ticket != ticket || peer.closed || peer.input_eof || peer.terminating {
+        fail .InvalidResume { token: peer.token }
+    }
+    append_output(mut peer, bytes)?
+    peer.dispatch_ticket = 0
+}
+
+fn advance_protocol(
+    mut peer: Peer,
+    mut stats: Stats,
+) -> bool needs { std.sys.Stdio } fails {
+    TransportError,
+    std.sys.IoError,
+    std.Malformed,
+    bloodpg.session.TestStartupError,
+    bloodpg.session.SessionError,
+} {
+    let completed: u64 = 0
+    loop {
+        if peer.closed || peer.terminating || peer.dispatch_ticket != 0 ||
+            completed >= FRAME_BUDGET || peer.input.is_empty() {
+            return completed >= FRAME_BUDGET && !peer.input.is_empty()
+        }
+        if pending_output(peer) > OUTPUT_LIMIT - MAX_REPLY_BYTES {
+            return false
+        }
+
+        if !peer.ready {
+            match bloodpg.session.test_startup_step(
+                peer.input.view_of(),
+                b"synthetic-user",
+                true,
+                peer.stage,
+            )? {
+                .NeedMore { minimum } => {
+                    stats.startup_partial += 1
+                    if !peer.startup_partial_reported {
+                        write_need_more(peer.token, "startup")?
+                        peer.startup_partial_reported = true
+                    }
+                    if peer.input_eof {
+                        peer.input.clear()
+                        peer.terminating = true
+                        stats.truncated_count += 1
+                        return false
+                    }
+                    if minimum > INPUT_LIMIT || peer.input.len() >= INPUT_LIMIT {
+                        fail .InputLimit { token: peer.token }
+                    }
+                    return false
+                },
+                .SslRefused { consumed, bytes } => {
+                    if consumed == 0 || consumed > peer.input.len() {
+                        fail .InvalidProgress {
+                            token: peer.token,
+                            consumed,
+                            available: peer.input.len(),
+                        }
+                    }
+                    append_output(mut peer, bytes)?
+                    peer.input.consume(consumed)
+                    peer.stage = .AfterSslRefusal
+                },
+                .StartupComplete { consumed, bytes } => {
+                    if consumed == 0 || consumed > peer.input.len() {
+                        fail .InvalidProgress {
+                            token: peer.token,
+                            consumed,
+                            available: peer.input.len(),
+                        }
+                    }
+                    append_output(mut peer, bytes)?
+                    peer.input.consume(consumed)
+                    peer.ready = true
+                },
+            }
+        } else {
+            match dispatch_query(peer.input.view_of())? {
+                .NeedMore { minimum } => {
+                    stats.query_partial += 1
+                    if !peer.query_partial_reported {
+                        write_need_more(peer.token, "query")?
+                        peer.query_partial_reported = true
+                    }
+                    if peer.input_eof {
+                        peer.input.clear()
+                        peer.terminating = true
+                        stats.truncated_count += 1
+                        return false
+                    }
+                    if minimum > INPUT_LIMIT || peer.input.len() >= INPUT_LIMIT {
+                        fail .InputLimit { token: peer.token }
+                    }
+                    return false
+                },
+                .Reply { consumed, bytes } => {
+                    if consumed == 0 || consumed > peer.input.len() {
+                        fail .InvalidProgress {
+                            token: peer.token,
+                            consumed,
+                            available: peer.input.len(),
+                        }
+                    }
+                    append_output(mut peer, bytes)?
+                    peer.input.consume(consumed)
+                },
+                .Pending { consumed, ticket } => {
+                    if consumed == 0 || consumed > peer.input.len() {
+                        fail .InvalidProgress {
+                            token: peer.token,
+                            consumed,
+                            available: peer.input.len(),
+                        }
+                    }
+                    if ticket == 0 {
+                        fail .InvalidPendingTicket { token: peer.token }
+                    }
+                    peer.input.consume(consumed)
+                    peer.dispatch_ticket = ticket
+                    return false
+                },
+                .Terminate { consumed } => {
+                    if consumed == 0 || consumed > peer.input.len() {
+                        fail .InvalidProgress {
+                            token: peer.token,
+                            consumed,
+                            available: peer.input.len(),
+                        }
+                    }
+                    if consumed != peer.input.len() {
+                        fail .TrailingAfterTerminate { token: peer.token }
+                    }
+                    peer.input.consume(consumed)
+                    peer.terminating = true
+                    return false
+                },
+            }
+        }
+        completed += 1
+    }
+}
+
+fn receive_once(fd: i32, mut into: std.bytes.Bytes, maximum: u64) -> SocketStep needs { std.sys.Net } {
+    let socket = std.os.from_raw(fd)
+    let result: SocketStep = try {
+        let n = std.sys.Net.recv_upto(socket, mut into, maximum)?
+        if n == 0 { .Eof } else { .Count { n } }
+    } catch {
+        error => match error.kind {
+            .WouldBlock => .Blocked,
+            _ => .Failed { error },
+        },
+    }
+    let _ = std.os.into_raw(move socket)
+    result
+}
+
+fn send_once(fd: i32, bytes: std.bytes.Bytes, from: u64, maximum: u64) -> SocketStep needs { std.sys.Net } {
+    let packet = std.bytes.Bytes.with_capacity(maximum)
+    packet.push_bytes(bytes.view_range(from, from + maximum))
+    let socket = std.os.from_raw(fd)
+    let result: SocketStep = try {
+        .Count { n: std.sys.Net.send_from(socket, packet, 0)? }
+    } catch {
+        error => match error.kind {
+            .WouldBlock => .Blocked,
+            _ => .Failed { error },
+        },
+    }
+    let _ = std.os.into_raw(move socket)
+    result
+}
+
+fn rebase_output(mut peer: Peer) {
+    if peer.sent == peer.output.len() {
+        peer.output.clear()
+        peer.sent = 0
+    } else if peer.sent > 0 {
+        let remaining = peer.output.len() - peer.sent
+        let output = std.bytes.Bytes.with_capacity(remaining)
+        output.push_bytes(peer.output.view_range(peer.sent, peer.output.len()))
+        peer.output = output
+        peer.sent = 0
+    }
+}
+
+fn flush_pending(
+    mut peer: Peer,
+    mut stats: Stats,
+) needs { std.sys.Net, std.sys.Stdio } fails {
+    std.sys.IoError, TransportError,
+} {
+    let budget = WRITE_BUDGET
+    loop {
+        let remaining = pending_output(peer)
+        if remaining == 0 || budget == 0 {
+            rebase_output(mut peer)
+            return
+        }
+        let offered = min_u64(remaining, budget)
+        match send_once(peer.fd, peer.output, peer.sent, offered) {
+            .Count { n } => {
+                if n == 0 {
+                    fail .NoSendProgress { token: peer.token }
+                }
+                if n > offered {
+                    fail .InvalidProgress {
+                        token: peer.token,
+                        consumed: n,
+                        available: offered,
+                    }
+                }
+                if n < offered { stats.partial_sends += 1 }
+                peer.sent += n
+                budget -= n
+            },
+            .Blocked => {
+                stats.send_would_block += 1
+                if !peer.blocked_reported {
+                    write_blocked(peer.token)?
+                    peer.blocked_reported = true
+                }
+                rebase_output(mut peer)
+                return
+            },
+            .Eof => fail .NoSendProgress { token: peer.token },
+            .Failed { error } => match error.kind {
+                .BrokenPipe => {
+                    peer.input.clear()
+                    peer.output.clear()
+                    peer.sent = 0
+                    peer.input_eof = true
+                    peer.terminating = true
+                    stats.disconnect_count += 1
+                    return
+                },
+                _ => fail error,
+            },
+        }
+    }
+}
+
+fn read_ready(mut peer: Peer, event: std.sys.PollEvent, mut stats: Stats) needs { std.sys.Net } fails {
+    std.sys.IoError, TransportError,
+} {
+    if !can_read(peer) || !(event.readable || event.hangup || event.error) { return }
+    let room = INPUT_LIMIT - peer.input.len()
+    let maximum = min_u64(room, READ_BUDGET)
+    if maximum == 0 && peer.dispatch_ticket != 0 {
+        let probe = std.bytes.Bytes.with_capacity(1)
+        match receive_once(peer.fd, mut probe, 1) {
+            .Count { n: _ } => {
+                peer.input.clear()
+                peer.output.clear()
+                peer.sent = 0
+                peer.dispatch_ticket = 0
+                peer.terminating = true
+                stats.pending_overflows += 1
+            },
+            .Blocked => (),
+            .Eof => {
+                peer.input_eof = true
+                stats.eof_count += 1
+            },
+            .Failed { error } => fail error,
+        }
+        return
+    }
+    if maximum == 0 { return }
+    match receive_once(peer.fd, mut peer.input, maximum) {
+        .Count { n: _ } => (),
+        .Blocked => (),
+        .Eof => {
+            peer.input_eof = true
+            stats.eof_count += 1
+        },
+        .Failed { error } => fail error,
+    }
+}
+
+fn update_interest(mut poll: std.sys.Poller, peer: Peer) needs { std.sys.Poll } fails { std.sys.IoError, TransportError } {
+    if peer.closed { return }
+    let readable = can_read(peer)
+    let writable = pending_output(peer) > 0
+    let interest = if readable {
+        if writable {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+    } else if writable {
+        std.sys.Interest.of(.Writable)
+    } else {
+        fail .NoInterest { token: peer.token }
+    }
+    std.sys.Poll.modify(mut poll, peer.fd, std.sys.Token { raw: peer.token }, interest)?
+}
+
+fn close_if_done(mut poll: std.sys.Poller, mut peer: Peer, mut stats: Stats) needs { std.sys.Net, std.sys.Poll } fails {
+    std.sys.IoError,
+} {
+    if peer.closed || !(peer.terminating || peer.input_eof) || pending_output(peer) > 0 { return }
+    if peer.dispatch_ticket != 0 {
+        stats.pending_disconnects += 1
+        peer.dispatch_ticket = 0
+    }
+    peer.input.clear()
+    std.sys.Poll.deregister(mut poll, peer.fd)?
+    std.sys.Net.close(std.os.from_raw(peer.fd))?
+    peer.closed = true
+    stats.closed_count += 1
+}
+
+fn serve(a_fd: i32, b_fd: i32) needs {
+    std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio,
+} fails {
+    TransportError,
+    std.sys.IoError,
+    std.Malformed,
+    std.Overflow,
+    bloodpg.session.TestStartupError,
+    bloodpg.session.SessionError,
+} {
+    if a_fd < 0 { fail .InvalidDescriptor { fd: a_fd } }
+    if b_fd < 0 { fail .InvalidDescriptor { fd: b_fd } }
+    if a_fd == b_fd { fail .SameDescriptor }
+
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll)?
+
+    let a = Peer.new(a_fd, 1)
+    let b = Peer.new(b_fd, 2)
+    std.sys.Poll.register(mut poll, a.fd, std.sys.Token { raw: a.token }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register(mut poll, b.fd, std.sys.Token { raw: b.token }, std.sys.Interest.of(.Readable))?
+
+    let events = std.Vec.with_capacity<std.sys.PollEvent>(8)
+    let stats = Stats {
+        partial_sends: 0,
+        send_would_block: 0,
+        eof_count: 0,
+        disconnect_count: 0,
+        closed_count: 0,
+        startup_partial: 0,
+        query_partial: 0,
+        truncated_count: 0,
+        pending_disconnects: 0,
+        pending_overflows: 0,
+    }
+    let deadline = std.sys.Clock.now() + RUN_LIMIT_NS
+
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail .Deadline }
+
+        let a_more = if !a.closed { advance_protocol(mut a, mut stats)? } else { false }
+        let b_more = if !b.closed { advance_protocol(mut b, mut stats)? } else { false }
+        if !a.closed { flush_pending(mut a, mut stats)? }
+        if !b.closed { flush_pending(mut b, mut stats)? }
+        if !a.closed { close_if_done(mut poll, mut a, mut stats)? }
+        if !b.closed { close_if_done(mut poll, mut b, mut stats)? }
+        if stats.closed_count == 2 { break }
+        if a_more || b_more { continue }
+
+        if !a.closed { update_interest(mut poll, a)? }
+        if !b.closed { update_interest(mut poll, b)? }
+
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail .Deadline }
+        let remaining = deadline - now
+        let timeout = min_u64(remaining, POLL_SLICE_NS)
+        let count = std.sys.Poll.wait(mut poll, mut events, .Some(timeout))?
+        let a_read = false
+        let b_read = false
+        for i in 0..count {
+            let event = events[i]
+            if event.token.raw == a.token {
+                if !a.closed && !a_read && (event.readable || event.hangup || event.error) {
+                    read_ready(mut a, event, mut stats)?
+                    a_read = true
+                }
+            } else if event.token.raw == b.token {
+                if !b.closed && !b_read && (event.readable || event.hangup || event.error) {
+                    read_ready(mut b, event, mut stats)?
+                    b_read = true
+                }
+            } else {
+                fail .BadToken { token: event.token.raw }
+            }
+        }
+    }
+
+    let report = "MUX_OK partial_sends="
+    std.text.push_u64(mut report, stats.partial_sends)
+    report.push(" send_would_block=")
+    std.text.push_u64(mut report, stats.send_would_block)
+    report.push(" eof=")
+    std.text.push_u64(mut report, stats.eof_count)
+    report.push(" disconnects=")
+    std.text.push_u64(mut report, stats.disconnect_count)
+    report.push(" startup_partial=")
+    std.text.push_u64(mut report, stats.startup_partial)
+    report.push(" query_partial=")
+    std.text.push_u64(mut report, stats.query_partial)
+    report.push(" truncated=")
+    std.text.push_u64(mut report, stats.truncated_count)
+    report.push(" pending_disconnects=")
+    std.text.push_u64(mut report, stats.pending_disconnects)
+    report.push(" pending_overflows=")
+    std.text.push_u64(mut report, stats.pending_overflows)
+    report.push(" closed=")
+    std.text.push_u64(mut report, stats.closed_count)
+    report.push("\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(report))?
+}
+
+// The parent supplies two distinct already-connected AF_UNIX stream sockets.
+// Both descriptors must already be nonblocking. No listener is opened here.
+pub fn main() fails {
+    std.Malformed,
+    std.Overflow,
+    std.sys.IoError,
+    TransportError,
+    bloodpg.session.TestStartupError,
+    bloodpg.session.SessionError,
+} {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+    } {
+        let args = std.os.args()
+        if args.len() != 2 { fail .Arguments { count: args.len() } }
+        let a_fd = std.num.parse_i32(args[0])?
+        let b_fd = std.num.parse_i32(args[1])?
+        serve(a_fd, b_fd)?
+    }
+}
