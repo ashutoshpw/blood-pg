@@ -13,6 +13,7 @@ import pwd
 import shlex
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -32,6 +33,10 @@ OBSERVER_QUERY_TIMEOUT_SECONDS = 3.0
 BLOCK_WAIT_TIMEOUT_SECONDS = 6.0
 DISJOINT_QUERY_TIMEOUT_SECONDS = 5.0
 SERVER_STATEMENT_TIMEOUT_MS = 15000
+STARTUP_RECONCILE_GRACE_SECONDS = 5.0
+SERVER_STOP_VERIFY_SECONDS = 0.25
+SERVER_CLEANUP_TIMEOUT_SECONDS = 20.0
+PG_CTL_STATUS_TIMEOUT_SECONDS = 1.5
 MAX_MESSAGE_SIZE = 64 * 1024 * 1024
 SCHEMA = "bloodpg_multisession"
 TABLE = f"{SCHEMA}.items"
@@ -67,17 +72,45 @@ def _deadline(timeout: float, context: str) -> float:
     return time.monotonic() + timeout
 
 
-def _receive_message(connection: socket.socket, deadline: float, context: str) -> tuple[bytes, bytes, bytes]:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
+def _receive_exact_until(
+    connection: socket.socket,
+    count: int,
+    deadline: float,
+    context: str,
+) -> bytes:
+    if count < 0:
+        fail(f"{context}: negative receive length {count}")
+    if time.monotonic() > deadline:
         fail(f"{context}: deadline expired while waiting for PostgreSQL")
-    connection.settimeout(remaining)
-    try:
-        return oracle.receive_message(connection)
-    except socket.timeout as error:
-        raise HarnessError(f"{context}: deadline expired while waiting for PostgreSQL") from error
-    except OSError as error:
-        raise HarnessError(f"{context}: PostgreSQL socket read failed: {error}") from error
+    chunks = bytearray()
+    while len(chunks) < count:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            fail(f"{context}: deadline expired while waiting for PostgreSQL")
+        connection.settimeout(remaining)
+        try:
+            part = connection.recv(count - len(chunks))
+        except socket.timeout as error:
+            raise HarnessError(f"{context}: deadline expired while waiting for PostgreSQL") from error
+        except OSError as error:
+            raise HarnessError(f"{context}: PostgreSQL socket read failed: {error}") from error
+        if time.monotonic() > deadline:
+            fail(f"{context}: deadline expired while receiving PostgreSQL bytes")
+        if not part:
+            fail(f"{context}: PostgreSQL closed the local socket before a complete protocol message")
+        chunks.extend(part)
+    return bytes(chunks)
+
+
+def _receive_message(connection: socket.socket, deadline: float, context: str) -> tuple[bytes, bytes, bytes]:
+    kind = _receive_exact_until(connection, 1, deadline, context)
+    size_bytes = _receive_exact_until(connection, 4, deadline, context)
+    size = struct.unpack("!I", size_bytes)[0]
+    if size < 4 or size > MAX_MESSAGE_SIZE:
+        fail(f"{context}: invalid PostgreSQL message length {size}")
+    payload = _receive_exact_until(connection, size - 4, deadline, context)
+    frame = kind + size_bytes + payload
+    return kind, payload, frame
 
 
 class Trace:
@@ -141,6 +174,7 @@ class Session:
         self.active_worker: QueryWorker | None = None
         try:
             self.connection.connect(str(socket_path))
+            startup_deadline = _deadline(10.0, f"{name} startup")
             parameters = {
                 "user": user,
                 "database": "postgres",
@@ -155,8 +189,11 @@ class Session:
                 key.encode("utf-8") + b"\0" + value.encode("utf-8") + b"\0"
                 for key, value in parameters.items()
             ) + b"\0"
+            self.connection.settimeout(max(0.0, startup_deadline - time.monotonic()))
             self.connection.sendall(struct.pack("!I", len(body) + 4) + body)
-            self._read_startup(_deadline(10.0, f"{name} startup"))
+            if time.monotonic() > startup_deadline:
+                fail(f"{name} startup: deadline expired while sending StartupMessage")
+            self._read_startup(startup_deadline)
         except BaseException:
             self.connection.close()
             self.closed = True
@@ -201,7 +238,13 @@ class Session:
         frame = b"Q" + struct.pack("!I", len(encoded) + 5) + encoded + b"\0"
         deadline = _deadline(timeout, f"{self.name} query")
         try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                fail(f"{self.name} query: deadline expired before sending Query")
+            self.connection.settimeout(remaining)
             self.connection.sendall(frame)
+            if time.monotonic() > deadline:
+                fail(f"{self.name} query: deadline expired while sending Query")
             self.trace.record("query_sent", session=self.name, pid=self.backend_pid, sql=sql)
             if sent is not None:
                 sent.set()
@@ -682,6 +725,130 @@ def run_tool(command: list[str], environment: dict[str, str], timeout: int) -> s
         raise HarnessError(str(error)) from error
 
 
+def pg_ctl_server_running(pg_ctl: Path, data_dir: Path, environment: dict[str, str]) -> bool:
+    command = [str(pg_ctl), "--pgdata", str(data_dir), "status"]
+    try:
+        result = subprocess.run(
+            command,
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=environment,
+            timeout=PG_CTL_STATUS_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise HarnessError(f"could not inspect owned PostgreSQL cluster status: {error}") from error
+    if result.returncode == 0:
+        return True
+    if result.returncode == 3:
+        return False
+    output = (result.stdout + result.stderr).strip()
+    fail(f"pg_ctl status returned {result.returncode} for owned cluster: {output}")
+
+
+def reconcile_private_cluster(
+    pg_ctl: Path,
+    data_dir: Path,
+    environment: dict[str, str],
+    trace: Trace,
+    *,
+    startup_result_received: bool,
+) -> None:
+    """Stop only this data directory and verify it stays stopped through startup grace."""
+    deadline = _deadline(SERVER_CLEANUP_TIMEOUT_SECONDS, "private PostgreSQL cleanup")
+    late_start_deadline = time.monotonic() + (
+        0.0 if startup_result_received else STARTUP_RECONCILE_GRACE_SECONDS
+    )
+    pid_file = data_dir / "postmaster.pid"
+    no_server_since: float | None = None
+    stop_requested = False
+    stop_attempts = 0
+    cleanup_diagnostics: list[str] = []
+
+    def request_stop(mode: str) -> bool:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        timeout = max(1, min(5, int(remaining)))
+        try:
+            run_tool(
+                [str(pg_ctl), "--pgdata", str(data_dir), f"--mode={mode}", "--wait", "stop"],
+                environment,
+                timeout=timeout,
+            )
+            trace.record("server_stop_requested", details={"mode": mode})
+            return True
+        except BaseException as error:
+            diagnostic = f"pg_ctl {mode} stop failed: {type(error).__name__}: {error}"
+            cleanup_diagnostics.append(diagnostic)
+            try:
+                trace.record("server_stop_error", details={"mode": mode}, error=diagnostic)
+            except BaseException as trace_error:
+                cleanup_diagnostics.append(
+                    f"could not record stop failure: {type(trace_error).__name__}: {trace_error}"
+                )
+            return False
+
+    while time.monotonic() < deadline:
+        now = time.monotonic()
+        try:
+            running = pg_ctl_server_running(pg_ctl, data_dir, environment)
+        except BaseException as error:
+            cleanup_diagnostics.append(f"status check failed: {type(error).__name__}: {error}")
+            no_server_since = None
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+            continue
+
+        try:
+            pid_file_exists = pid_file.exists()
+        except OSError as error:
+            cleanup_diagnostics.append(f"could not inspect owned postmaster.pid: {error}")
+            pid_file_exists = True
+
+        if running:
+            no_server_since = None
+            if not stop_requested and stop_attempts < 3:
+                mode = "fast" if stop_attempts == 0 else "immediate"
+                stop_attempts += 1
+                # Retry a bounded number of times because pg_ctl may observe a
+                # postmaster during its startup transition on the first attempt.
+                stop_requested = request_stop(mode)
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+            continue
+
+        if pid_file_exists or now < late_start_deadline:
+            no_server_since = None
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+            continue
+
+        if no_server_since is None:
+            no_server_since = now
+        elif now - no_server_since >= SERVER_STOP_VERIFY_SECONDS:
+            try:
+                trace.record(
+                    "server_stopped_verified",
+                    details={
+                        "startup_result_received": startup_result_received,
+                        "late_start_grace_seconds": STARTUP_RECONCILE_GRACE_SECONDS,
+                        "postmaster_pid_file_absent": True,
+                    },
+                )
+            except BaseException as error:
+                cleanup_diagnostics.append(f"could not record verified shutdown: {error}")
+            if cleanup_diagnostics:
+                tail = "; ".join(cleanup_diagnostics[-5:])
+                fail(f"private PostgreSQL stopped, but cleanup reported errors: {tail}")
+            return
+        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
+    tail = "; ".join(cleanup_diagnostics[-5:])
+    if not tail:
+        tail = "owned postmaster remained present or status never stabilized"
+    fail(f"could not verify private PostgreSQL shutdown within {SERVER_CLEANUP_TIMEOUT_SECONDS:.1f}s: {tail}")
+
+
 def validate_pg_bin(pg_bin: Path, environment: dict[str, str]) -> dict[str, Path]:
     names = ("postgres", "initdb", "pg_ctl", "pg_config")
     paths = {name: pg_bin / name for name in names}
@@ -735,12 +902,17 @@ def run_live(pg_bin: Path, evidence_dir: Path) -> dict[str, Any]:
         )
     )
     log_path = evidence_dir / "postgres.log"
-    started = False
+    start_attempted = False
+    startup_result_received = False
     trace = Trace(evidence_dir / "trace.jsonl")
     observer: Session | None = None
     session_a: Session | None = None
     session_b: Session | None = None
+    report: dict[str, Any] | None = None
     try:
+        # Set this before invoking pg_ctl. Its result can be lost after the
+        # server has started, and subprocess timeout can leave the postmaster.
+        start_attempted = True
         run_tool(
             [
                 str(tools["pg_ctl"]),
@@ -756,7 +928,7 @@ def run_live(pg_bin: Path, evidence_dir: Path) -> dict[str, Any]:
             environment,
             timeout=60,
         )
-        started = True
+        startup_result_received = True
         socket_path = socket_dir / f".s.PGSQL.{PORT}"
         observer = Session(socket_path, user, "O", trace)
         session_a = Session(socket_path, user, "A", trace)
@@ -803,10 +975,9 @@ def run_live(pg_bin: Path, evidence_dir: Path) -> dict[str, Any]:
             "tcp_listener": False,
             "trace": str(evidence_dir / "trace.jsonl"),
         }
-        write_json(evidence_dir / "summary.json", report)
-        return report
     finally:
         original_error = sys.exc_info()[1]
+        cleanup_errors: list[str] = []
         for holder in (session_a, session_b):
             if (
                 holder is not None
@@ -819,7 +990,12 @@ def run_live(pg_bin: Path, evidence_dir: Path) -> dict[str, Any]:
                     if result.get("error") is None and result.get("command") == "ROLLBACK":
                         trace.record("cleanup_rollback", session=holder.name, pid=holder.backend_pid)
                 except BaseException as error:
-                    trace.record("cleanup_error", session=holder.name, pid=holder.backend_pid, error=f"{type(error).__name__}: {error}")
+                    message = f"{holder.name} rollback cleanup failed: {type(error).__name__}: {error}"
+                    cleanup_errors.append(message)
+                    try:
+                        trace.record("cleanup_error", session=holder.name, pid=holder.backend_pid, error=message)
+                    except BaseException as trace_error:
+                        cleanup_errors.append(f"could not record rollback cleanup failure: {trace_error}")
         active_workers = [
             session.active_worker
             for session in (session_b, session_a, observer)
@@ -827,42 +1003,52 @@ def run_live(pg_bin: Path, evidence_dir: Path) -> dict[str, Any]:
         ]
         for session in (session_b, session_a, observer):
             if session is not None:
-                session.close()
-        stop_failure: BaseException | None = None
-        if started:
+                try:
+                    session.close()
+                except BaseException as error:
+                    cleanup_errors.append(
+                        f"{session.name} socket close failed: {type(error).__name__}: {error}"
+                    )
+        if start_attempted:
             try:
-                run_tool(
-                    [str(tools["pg_ctl"]), "--pgdata", str(data_dir), "--mode=fast", "--wait", "stop"],
+                reconcile_private_cluster(
+                    tools["pg_ctl"],
+                    data_dir,
                     environment,
-                    timeout=60,
+                    trace,
+                    startup_result_received=startup_result_received,
                 )
             except BaseException as error:
-                trace.record("server_stop_error", error=f"{type(error).__name__}: {error}")
-                try:
-                    run_tool(
-                        [
-                            str(tools["pg_ctl"]),
-                            "--pgdata",
-                            str(data_dir),
-                            "--mode=immediate",
-                            "--wait",
-                            "stop",
-                        ],
-                        environment,
-                        timeout=60,
-                    )
-                    trace.record("server_stop_fallback", details={"mode": "immediate"})
-                except BaseException as fallback_error:
-                    trace.record(
-                        "server_stop_fallback_error",
-                        error=f"{type(fallback_error).__name__}: {fallback_error}",
-                    )
-                    stop_failure = fallback_error
+                cleanup_errors.append(f"private cluster shutdown failed: {type(error).__name__}: {error}")
         for worker in active_workers:
             worker.thread.join(2.0)
-        trace.close()
-        if stop_failure is not None and original_error is None:
-            raise HarnessError(f"private PostgreSQL server could not be stopped: {stop_failure}") from stop_failure
+            if worker.thread.is_alive():
+                cleanup_errors.append(f"{worker.session.name} background query did not exit after cluster shutdown")
+        try:
+            trace.record(
+                "cleanup_complete",
+                details={
+                    "startup_attempted": start_attempted,
+                    "startup_result_received": startup_result_received,
+                    "cleanup_errors": len(cleanup_errors),
+                },
+            )
+        except BaseException as error:
+            cleanup_errors.append(f"could not record cleanup completion: {type(error).__name__}: {error}")
+        try:
+            trace.close()
+        except BaseException as error:
+            cleanup_errors.append(f"trace close failed: {type(error).__name__}: {error}")
+        if cleanup_errors:
+            message = "private PostgreSQL cleanup failed: " + "; ".join(cleanup_errors)
+            if original_error is not None:
+                message += f"; original operation error: {type(original_error).__name__}: {original_error}"
+            raise HarnessError(message)
+
+    if report is None:
+        fail("private PostgreSQL run completed without a report")
+    write_json(evidence_dir / "summary.json", report)
+    return report
 
 
 def write_failure(evidence_dir: Path, error: BaseException) -> None:
@@ -883,7 +1069,7 @@ def make_evidence_dir(requested: str | None) -> Path:
 
 
 def offline_check() -> int:
-    cases = unittest.defaultTestLoader.discover(str(Path(__file__).parent), pattern="test_*.py")
+    cases = unittest.defaultTestLoader.discover(str(Path(__file__).parent), pattern="test_check.py")
     result = unittest.TextTestRunner(verbosity=2).run(cases)
     if not result.wasSuccessful():
         return 1

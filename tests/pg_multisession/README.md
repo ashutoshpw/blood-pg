@@ -11,7 +11,7 @@ no BloodPG concurrency claim.
 Run the offline assertion and mutation controls without PostgreSQL:
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+PG_BIN= PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
   -s tests/pg_multisession -p 'test_*.py'
 PYTHONDONTWRITEBYTECODE=1 python3 tests/pg_multisession/check.py --offline
 ```
@@ -81,7 +81,26 @@ control.
 Offline controls mutate PIDs, blocker sets, query text, wait type, tags, frame
 order, SQLSTATE, error message and ReadyForQuery status. A local socketpair
 control checks that deadline expiry returns and that session cleanup sends only
-Terminate before closing the owned socket.
+Terminate before closing the owned socket. Fragmented-message controls send a
+ReadyForQuery frame one byte at a time: a slow stream must expire against one
+absolute monotonic deadline across its header and payload, while a timely stream
+must still parse successfully. Startup and query reads share this receive path,
+and startup applies one deadline across all startup messages.
+
+With `PG_BIN` set, the unittest discovery command also runs three live
+lifecycle controls against private clusters. One loses the successful
+`pg_ctl start` result after the real server starts; another delays an owned
+start until after the caller reports a startup timeout. Both require the
+private `pg_ctl status` check to report the data directory stopped and require
+`postmaster.pid` to be absent before passing. The third runs the five schedules
+and verifies that a success summary does not appear until private server
+shutdown has been verified. The delayed start runs only against the test's
+private data directory and Unix socket. Run the live unittest controls with:
+
+```sh
+PG_BIN=/tmp/bpg-ref/pg/bin PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s tests/pg_multisession -p 'test_*.py'
+```
 
 ## Provenance and limits
 
@@ -143,3 +162,30 @@ It exited 0 with all 222 Blood checks passing, existing live PostgreSQL oracle
 checks passing, and the Linux/process/recovery checks completing. This shared
 gate remains independent of the standalone multi-session oracle. No performance
 trial was run.
+
+### Review follow-up on 2026-12-31
+
+After adding absolute receive deadlines and startup cleanup reconciliation, the
+updated offline suite passed 15 tests with both the `test_check.py` unittest
+command and `check.py --offline`. With `PG_BIN=/tmp/bpg-ref/pg/bin`, unittest
+discovery passed all 18 tests, including the three live lifecycle controls.
+The startup cleanup evidence is retained at
+`/tmp/bloodpg-ms-startup-cleanup-m_d8y9ku` and
+`/tmp/bloodpg-ms-startup-cleanup-w8q_5q61`; each trace records verified
+shutdown after its injected startup failure. The success-summary ordering
+control retains its private trace and summary at
+`/tmp/bloodpg-ms-startup-cleanup-2pcikrnz`.
+
+The five live schedules passed again against PostgreSQL 18.6. Evidence is
+retained at `/tmp/bloodpg-multisession-9pljb7p0`; the trace records two exact
+blocker observations, the commit and rollback predicate rechecks, and SQLSTATE
+`40001`. The uncached repository check below also exited 0 after running the
+live oracle, 222/222 Blood checks, Linux and process checks, and 31 benchmark
+contract tests:
+
+```sh
+BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 \
+  PG_BIN=/tmp/bpg-ref/pg/bin scripts/check
+```
+
+The benchmark contracts were validated, but no benchmark trial was run.

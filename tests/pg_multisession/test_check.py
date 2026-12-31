@@ -3,11 +3,22 @@ from __future__ import annotations
 import socket
 import struct
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 
 import check
+
+
+def send_fragments(peer: socket.socket, frame: bytes, interval: float) -> None:
+    for offset in range(len(frame)):
+        try:
+            peer.sendall(frame[offset : offset + 1])
+        except OSError:
+            return
+        if offset + 1 < len(frame):
+            time.sleep(interval)
 
 
 class BlockerValidationTests(unittest.TestCase):
@@ -157,6 +168,59 @@ class ResponseValidationTests(unittest.TestCase):
 
 
 class DeadlineAndCleanupTests(unittest.TestCase):
+    def test_slow_fragments_cannot_extend_the_absolute_message_deadline(self) -> None:
+        client, peer = socket.socketpair()
+        frame = b"Z\x00\x00\x00\x05I"
+        sender = threading.Thread(target=send_fragments, args=(peer, frame, 0.025))
+        started = time.monotonic()
+        sender.start()
+        try:
+            with self.assertRaisesRegex(check.HarnessError, "deadline expired"):
+                check._receive_message(client, started + 0.06, "offline slow-fragment control")
+            self.assertLess(time.monotonic() - started, 0.5)
+        finally:
+            client.close()
+            sender.join(timeout=1.0)
+            peer.close()
+        self.assertFalse(sender.is_alive(), "slow-fragment sender did not exit")
+
+    def test_timely_fragments_complete_a_message_before_its_deadline(self) -> None:
+        client, peer = socket.socketpair()
+        frame = b"Z\x00\x00\x00\x05I"
+        sender = threading.Thread(target=send_fragments, args=(peer, frame, 0.005))
+        deadline = time.monotonic() + 1.0
+        sender.start()
+        try:
+            self.assertEqual(
+                check._receive_message(client, deadline, "offline timely-fragment control"),
+                (b"Z", b"I", frame),
+            )
+        finally:
+            client.close()
+            sender.join(timeout=1.0)
+            peer.close()
+        self.assertFalse(sender.is_alive(), "timely-fragment sender did not exit")
+
+    def test_startup_messages_share_one_absolute_deadline(self) -> None:
+        client, peer = socket.socketpair()
+        startup_frames = b"R\x00\x00\x00\x08\x00\x00\x00\x00Z\x00\x00\x00\x05I"
+        sender = threading.Thread(target=send_fragments, args=(peer, startup_frames, 0.005))
+        session = object.__new__(check.Session)
+        session.name = "startup-timeout-control"
+        session.connection = client
+        session.ready_status = "?"
+        started = time.monotonic()
+        sender.start()
+        try:
+            with self.assertRaisesRegex(check.HarnessError, "deadline expired"):
+                session._read_startup(started + 0.055)
+            self.assertLess(time.monotonic() - started, 0.5)
+        finally:
+            client.close()
+            sender.join(timeout=1.0)
+            peer.close()
+        self.assertFalse(sender.is_alive(), "startup-fragment sender did not exit")
+
     def test_socket_read_expires_at_its_deadline(self) -> None:
         client, peer = socket.socketpair()
         try:
