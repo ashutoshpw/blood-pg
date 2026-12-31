@@ -1,0 +1,458 @@
+namespace bloodpg.session.concurrent_binding
+
+/// A SQL field in the scheduler's fixed two-int4 relation descriptor.
+@derive(Copy, Eq)
+pub enum BoundColumn {
+    First,
+    Second,
+}
+
+/// Output field order for a two-column scan. The SQL key remains the sort key
+/// even when callers request the value column first.
+@derive(Copy, Eq)
+pub struct OrderedProjection {
+    pub first: BoundColumn,
+    pub second: BoundColumn,
+}
+
+/// Values in the order requested by the SQL projection.
+@derive(Copy, Eq)
+pub struct ProjectedValues {
+    pub first: i32,
+    pub second: i32,
+}
+
+/// A call-ready plan for the bounded shared SQL adapter.
+///
+/// Each nonempty plan maps to one scheduler method call. The two empty plans
+/// describe SQL's zero-row and zero-update outcomes without a scheduler call.
+@derive(Copy, Eq)
+pub enum Plan {
+    ReadOne {
+        row_id: bloodpg.session.shared_owner.RowId,
+        column: BoundColumn,
+    },
+    ScanOrderedTwo {
+        projection: OrderedProjection,
+    },
+    UpdateOne {
+        row_id: bloodpg.session.shared_owner.RowId,
+        predicate: bloodpg.session.row_scheduler.Predicate,
+        assignment: bloodpg.session.row_scheduler.Assignment,
+    },
+    ReadNoMatch {
+        column: BoundColumn,
+    },
+    UpdateNoMatch {
+        key: i32,
+    },
+}
+
+/// Binding and scheduler configuration before the one-time fixture seed.
+/// The scheduler owns the only catalog copy.
+@derive(Eq)
+pub struct Binding {
+    schema: str,
+    scheduler: bloodpg.session.row_scheduler.Scheduler,
+}
+
+/// The fixed scheduler and one private immutable SQL-key-to-RowId mapping.
+/// The mapping is built only from successful Scheduler.seed return values.
+pub struct SeededBinding {
+    schema: str,
+    scheduler: bloodpg.session.row_scheduler.Scheduler,
+    key_to_row: Map<i32, bloodpg.session.shared_owner.RowId>,
+}
+
+/// Binding failures are explicit so a later SQL adapter can map them to
+/// structured SQL errors without guessing from a partial plan.
+@derive(Eq)
+pub enum Error {
+    InvalidConfiguration,
+    Scheduler { error: bloodpg.session.row_scheduler.Error },
+    DuplicateSeedKey { key: i32 },
+    SeedIdentityCount { input_rows: u64, returned_ids: u64 },
+    SchemaMismatch { expected: str, found: str },
+    RelationMismatch { expected: str, found: str },
+    UnknownColumn { name: str },
+    UnsupportedStatement,
+    UnsupportedSelectShape,
+    TwoColumnProjectionRequired,
+    OrderedScanRequired,
+    OrderByMustUseKey,
+    PredicateMustUseKey,
+    MissingKeyPredicate,
+    DuplicatePredicate { column: BoundColumn },
+    KeyMutation,
+    ScanRowsTooLarge { requested: u64, maximum: u64 },
+    VisibleRelationMismatch { expected: u32, found: u32 },
+    UnknownVisibleKey { key: i32 },
+    VisibleRowIdentityMismatch {
+        key: i32,
+        expected: bloodpg.session.shared_owner.RowId,
+        found: bloodpg.session.shared_owner.RowId,
+    },
+}
+
+@derive(Copy, Eq)
+struct BoundPredicates {
+    key: Option<i32>,
+    second: Option<i32>,
+}
+
+struct SortEntry {
+    key: i32,
+    projected: ProjectedValues,
+}
+
+/// Validate the configured schema and let the scheduler validate the sole
+/// two-int4 relation descriptor. The schema is stored in the parser's folded
+/// form for unquoted SQL identifiers.
+pub fn Binding.new(
+    schema: str,
+    relation: storage.int4_catalog.Relation,
+    book_id: bloodpg.session.visibility.BookId,
+    history_capacity: u64,
+    lock_limits: bloodpg.session.row_locks.Limits,
+) -> Result<Binding, Error> {
+    if schema.is_empty() || schema.len() > storage.int4_catalog.MAX_NAME_BYTES {
+        return .Err(.InvalidConfiguration)
+    }
+    let scheduler = match bloodpg.session.row_scheduler.Scheduler.new(
+        book_id,
+        relation,
+        history_capacity,
+        lock_limits,
+    ) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(.Scheduler { error }),
+    }
+    let fixed_relation = bloodpg.session.row_scheduler.Scheduler.relation(scheduler)
+    let configured_names = "SELECT ${fixed_relation.first_column}, ${fixed_relation.second_column} FROM ${schema}.${fixed_relation.name} ORDER BY ${fixed_relation.first_column}"
+    let schema = match sql.parse_concurrent_statement(configured_names) {
+        .Ok(sql.ConcurrentStatement.Select(selected)) => {
+            let parsed_schema = match selected.relation.schema {
+                .Some(found) => found.name,
+                .None => return .Err(.InvalidConfiguration),
+            }
+            let relation_matches = selected.relation.name.name == fixed_relation.name
+            let columns_match = match selected.projection {
+                .Two { first, second } =>
+                    first.name == fixed_relation.first_column &&
+                    second.name == fixed_relation.second_column,
+                _ => false,
+            }
+            let order_matches = match selected.order_by {
+                .Some(found) => found.name == fixed_relation.first_column,
+                .None => false,
+            }
+            if !relation_matches || !columns_match || !order_matches {
+                return .Err(.InvalidConfiguration)
+            }
+            parsed_schema
+        },
+        _ => return .Err(.InvalidConfiguration),
+    }
+    match bloodpg.session.row_scheduler.Scheduler.lookup_relation(
+        scheduler,
+        fixed_relation.name,
+    ) {
+        .Some(found) if found == fixed_relation => (),
+        _ => return .Err(.InvalidConfiguration),
+    }
+    .Ok(Binding { schema, scheduler })
+}
+
+/// Return the normalized configured schema without exposing catalog mutation.
+pub fn Binding.schema(binding: Binding) -> str {
+    binding.schema.clone()
+}
+
+/// Seed distinct first-column keys once. Duplicate validation happens before
+/// Scheduler.seed, so a rejected fixture cannot partially seed owner state.
+pub fn Binding.seed(
+    binding: Binding,
+    rows: [storage.int4_heap.Row],
+) -> Result<SeededBinding, Error> {
+    if rows.len() > bloodpg.session.row_scheduler.MAX_SEED_ROWS {
+        return .Err(.Scheduler {
+            error: .SeedTooLarge {
+                requested: rows.len(),
+                maximum: bloodpg.session.row_scheduler.MAX_SEED_ROWS,
+            },
+        })
+    }
+    let index = 0u64
+    while index < rows.len() {
+        let earlier = 0u64
+        while earlier < index {
+            if rows[earlier].first == rows[index].first {
+                return .Err(.DuplicateSeedKey { key: rows[index].first })
+            }
+            earlier += 1
+        }
+        index += 1
+    }
+
+    let transition = bloodpg.session.row_scheduler.Scheduler.seed(
+        binding.scheduler.clone(),
+        rows,
+    )
+    let scheduler = transition.scheduler
+    let ids = match transition.result {
+        .Ok(value) => value,
+        .Err(error) => return .Err(.Scheduler { error }),
+    }
+    if ids.len() != rows.len() {
+        return .Err(.SeedIdentityCount { input_rows: rows.len(), returned_ids: ids.len() })
+    }
+
+    let key_to_row: Map<i32, bloodpg.session.shared_owner.RowId> = Map.new()
+    let index = 0u64
+    while index < rows.len() {
+        key_to_row.insert(rows[index].first, ids[index])
+        index += 1
+    }
+    .Ok(SeededBinding {
+        schema: binding.schema.clone(),
+        scheduler,
+        key_to_row,
+    })
+}
+
+/// Return the configured schema without exposing catalog mutation.
+pub fn SeededBinding.schema(binding: SeededBinding) -> str {
+    binding.schema.clone()
+}
+
+/// Return the scheduler's catalog-validated descriptor.
+pub fn SeededBinding.relation(
+    binding: SeededBinding,
+) -> storage.int4_catalog.Relation {
+    bloodpg.session.row_scheduler.Scheduler.relation(binding.scheduler.clone())
+}
+
+/// Return the seeded scheduler value for one later transition.
+pub fn SeededBinding.scheduler(
+    binding: SeededBinding,
+) -> bloodpg.session.row_scheduler.Scheduler {
+    binding.scheduler.clone()
+}
+
+/// Read one immutable seed mapping entry. Row IDs are copied from the exact
+/// successful Scheduler.seed result and are never derived from SQL keys.
+pub fn SeededBinding.row_id_for_key(
+    binding: SeededBinding,
+    key: i32,
+) -> Option<bloodpg.session.shared_owner.RowId> {
+    binding.key_to_row.lookup(key)
+}
+
+/// Bind a parsed concurrent statement to one scheduler call or an explicit
+/// SQL no-match plan.
+pub fn bind_statement(
+    binding: SeededBinding,
+    statement: sql.ConcurrentStatement,
+) -> Result<Plan, Error> {
+    match statement {
+        .Select(selected) => bind_select(binding, selected),
+        .Update(updated) => bind_update(binding, updated),
+        _ => .Err(.UnsupportedStatement),
+    }
+}
+
+fn bind_select(
+    binding: SeededBinding,
+    selected: sql.ConcurrentSelect,
+) -> Result<Plan, Error> {
+    bind_relation(binding, selected.relation)?
+    match selected.projection {
+        .One(projected) => {
+            let column = bind_column(binding, projected)?
+            let predicate = match selected.predicate {
+                .Some(value) => value,
+                .None => return .Err(.UnsupportedSelectShape),
+            }
+            if bind_column(binding, predicate.column)? != .First {
+                return .Err(.PredicateMustUseKey)
+            }
+            match selected.order_by {
+                .Some(order_by) => { bind_column(binding, order_by)?; },
+                .None => (),
+            }
+            match binding.key_to_row.lookup(predicate.value.value) {
+                .Some(row_id) => .Ok(.ReadOne { row_id, column }),
+                .None => .Ok(.ReadNoMatch { column }),
+            }
+        },
+        .Two { first, second } => {
+            if selected.predicate.is_some() { return .Err(.UnsupportedSelectShape) }
+            let first_column = bind_column(binding, first)?
+            let second_column = bind_column(binding, second)?
+            if first_column == second_column ||
+                (first_column != .First && second_column != .First) ||
+                (first_column != .Second && second_column != .Second) {
+                return .Err(.TwoColumnProjectionRequired)
+            }
+            let order_by = match selected.order_by {
+                .Some(value) => bind_column(binding, value)?,
+                .None => return .Err(.OrderedScanRequired),
+            }
+            if order_by != .First { return .Err(.OrderByMustUseKey) }
+            .Ok(.ScanOrderedTwo {
+                projection: OrderedProjection { first: first_column, second: second_column },
+            })
+        },
+    }
+}
+
+fn bind_update(
+    binding: SeededBinding,
+    updated: sql.ConcurrentUpdate,
+) -> Result<Plan, Error> {
+    bind_relation(binding, updated.relation)?
+    let assignment_column = bind_column(binding, updated.assignment.column)?
+    if assignment_column == .First { return .Err(.KeyMutation) }
+
+    let initial = BoundPredicates { key: .None, second: .None }
+    let predicates = add_predicate(binding, initial, updated.first_predicate)?
+    let predicates = match updated.second_predicate {
+        .Some(value) => add_predicate(binding, predicates, value)?,
+        .None => predicates,
+    }
+    let key = match predicates.key {
+        .Some(value) => value,
+        .None => return .Err(.MissingKeyPredicate),
+    }
+    let predicate = bloodpg.session.row_scheduler.Predicate {
+        first_equals: .Some(key),
+        second_equals: predicates.second,
+    }
+    let assignment = bloodpg.session.row_scheduler.Assignment {
+        column: storage.int4_heap.Column.Second,
+        value: updated.assignment.value.value,
+    }
+    match binding.key_to_row.lookup(key) {
+        .Some(row_id) => .Ok(.UpdateOne { row_id, predicate, assignment }),
+        .None => .Ok(.UpdateNoMatch { key }),
+    }
+}
+
+fn add_predicate(
+    binding: SeededBinding,
+    current: BoundPredicates,
+    input: sql.Int4ColumnValue,
+) -> Result<BoundPredicates, Error> {
+    let column = bind_column(binding, input.column)?
+    match column {
+        .First => match current.key {
+            .Some(_) => .Err(.DuplicatePredicate { column }),
+            .None => .Ok(BoundPredicates { key: .Some(input.value.value), second: current.second }),
+        },
+        .Second => match current.second {
+            .Some(_) => .Err(.DuplicatePredicate { column }),
+            .None => .Ok(BoundPredicates { key: current.key, second: .Some(input.value.value) }),
+        },
+    }
+}
+
+fn bind_relation(
+    binding: SeededBinding,
+    relation: sql.QualifiedRelation,
+) -> Result<(), Error> {
+    let configured = bloodpg.session.row_scheduler.Scheduler.relation(binding.scheduler.clone())
+    match relation.schema {
+        .Some(found) if found.name != binding.schema => return .Err(.SchemaMismatch {
+            expected: binding.schema.clone(),
+            found: found.name.clone(),
+        }),
+        _ => (),
+    }
+    if relation.name.name != configured.name {
+        return .Err(.RelationMismatch {
+            expected: configured.name.clone(),
+            found: relation.name.name.clone(),
+        })
+    }
+    .Ok(())
+}
+
+fn bind_column(
+    binding: SeededBinding,
+    column: sql.Identifier,
+) -> Result<BoundColumn, Error> {
+    let configured = bloodpg.session.row_scheduler.Scheduler.relation(binding.scheduler.clone())
+    if column.name == configured.first_column { return .Ok(.First) }
+    if column.name == configured.second_column { return .Ok(.Second) }
+    .Err(.UnknownColumn { name: column.name.clone() })
+}
+
+/// Project the result of the one scan described by `ScanOrderedTwo`, checking
+/// each stable identity against the original key mapping and sorting by signed
+/// SQL key rather than scheduler RowId allocation order.
+pub fn project_sorted_scan(
+    binding: SeededBinding,
+    projection: OrderedProjection,
+    scanned: [bloodpg.session.shared_owner.VisibleRow],
+) -> Result<Vec<ProjectedValues>, Error> {
+    if projection.first == projection.second {
+        return .Err(.TwoColumnProjectionRequired)
+    }
+    if scanned.len() > binding.key_to_row.len() {
+        return .Err(.ScanRowsTooLarge {
+            requested: scanned.len(),
+            maximum: binding.key_to_row.len(),
+        })
+    }
+    let relation = bloodpg.session.row_scheduler.Scheduler.relation(binding.scheduler.clone())
+    let entries: Vec<SortEntry> = []
+    for visible in scanned {
+        if visible.relation_oid != relation.relation_oid {
+            return .Err(.VisibleRelationMismatch {
+                expected: relation.relation_oid,
+                found: visible.relation_oid,
+            })
+        }
+        let expected = match binding.key_to_row.lookup(visible.row.first) {
+            .Some(value) => value,
+            .None => return .Err(.UnknownVisibleKey { key: visible.row.first }),
+        }
+        if expected != visible.row_id {
+            return .Err(.VisibleRowIdentityMismatch {
+                key: visible.row.first,
+                expected,
+                found: visible.row_id,
+            })
+        }
+        entries.push(SortEntry {
+            key: visible.row.first,
+            projected: ProjectedValues {
+                first: project_column(visible.row, projection.first),
+                second: project_column(visible.row, projection.second),
+            },
+        })
+    }
+
+    let index = 1u64
+    while index < entries.len() {
+        let cursor = index
+        while cursor > 0 && entries[cursor - 1].key > entries[cursor].key {
+            let before = entries[cursor - 1]
+            entries[cursor - 1] = entries[cursor]
+            entries[cursor] = before
+            cursor -= 1
+        }
+        index += 1
+    }
+
+    let projected: Vec<ProjectedValues> = []
+    for entry in entries { projected.push(entry.projected) }
+    .Ok(projected)
+}
+
+fn project_column(row: storage.int4_heap.Row, column: BoundColumn) -> i32 {
+    match column {
+        .First => row.first,
+        .Second => row.second,
+    }
+}
