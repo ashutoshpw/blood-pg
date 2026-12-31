@@ -1,0 +1,1037 @@
+namespace bloodpg.session.concurrent_session
+
+/// The two named peers driven by this deterministic adapter.
+@derive(Copy, Eq)
+pub enum SessionId {
+    A,
+    B,
+}
+/// Observable adapter state for one peer.
+@derive(Copy, Eq)
+pub enum SessionStatus {
+    Idle,
+    Active,
+    Waiting { token: bloodpg.session.row_locks.WaitToken },
+    PendingRecheck { token: bloodpg.session.row_locks.WaitToken },
+    Failed { reason: bloodpg.session.row_scheduler.FailureReason },
+    PublicationPending { token: bloodpg.session.shared_owner.PublicationToken },
+    Disconnected,
+    Unknown,
+}
+
+/// One result from the synchronous pure dispatcher.
+///
+/// Waiting and PendingPublication contain no bytes. The caller must retain the
+/// peer and exact token and must not invent a successful SQL response.
+pub enum Step {
+    Reply { bytes: Vec<u8> },
+    Waiting {
+        token: bloodpg.session.row_locks.WaitToken,
+        ticket: u64,
+    },
+    PendingPublication {
+        token: bloodpg.session.shared_owner.PublicationToken,
+    },
+    PublicationAborted,
+    Cancelled { token: bloodpg.session.row_locks.WaitToken },
+    Disconnected,
+}
+
+/// Adapter and scheduler state returned by every operation, including errors.
+pub struct Transition<T> {
+    pub state: Shared,
+    pub result: Result<T, Error>,
+    pub events: Vec<bloodpg.session.row_scheduler.Event>,
+}
+
+/// Errors that do not have a supported SQL wire representation.
+///
+/// Scheduler failures still return their replacement scheduler in `Transition`.
+pub enum Error {
+    Binding { error: bloodpg.session.concurrent_binding.Error },
+    Scheduler { error: bloodpg.session.row_scheduler.Error },
+    Wire { error: bloodpg.wire.EncodeError },
+    UnsupportedStatement { position: u64 },
+    SyntaxError { position: u64 },
+    DisconnectedPeer { session: SessionId },
+    StatementStillPending { session: SessionId },
+    PublicationStillPending,
+    TransactionAlreadyOpen { session: SessionId },
+    MissingTransaction { session: SessionId },
+    PendingTokenMismatch { session: SessionId },
+    PublicationTokenMismatch,
+    SessionNotTracked { session: SessionId },
+    UnsupportedCancellationWireResponse,
+    UnsupportedSchedulerFailure {
+        error: bloodpg.session.row_scheduler.Error,
+    },
+}
+
+@derive(Copy, Eq)
+struct Peer {
+    connected: bool,
+    explicit: bool,
+    handle: Option<bloodpg.session.shared_owner.SessionHandle>,
+    pending: Option<PendingStatement>,
+}
+
+@derive(Copy, Eq)
+struct PendingStatement {
+    token: bloodpg.session.row_locks.WaitToken,
+    implicit: bool,
+}
+
+@derive(Copy, Eq)
+enum DeferredTag {
+    Commit,
+    Update { rows: u64 },
+}
+
+@derive(Copy, Eq)
+struct PendingPublication {
+    session: SessionId,
+    token: bloodpg.session.shared_owner.PublicationToken,
+    tag: DeferredTag,
+}
+
+/// One fixed seeded relation and one authoritative scheduler for both peers.
+///
+/// `binding` is retained only for immutable SQL-to-RowId plans and projection.
+/// `scheduler` is the sole live scheduler value and is threaded through every
+/// transition. The seeded scheduler held by the binding is never restored or
+/// used as the source for a later transition.
+pub struct Shared {
+    priv binding: bloodpg.session.concurrent_binding.SeededBinding,
+    priv relation: storage.int4_catalog.Relation,
+    priv scheduler: bloodpg.session.row_scheduler.Scheduler,
+    priv peer_a: Peer,
+    priv peer_b: Peer,
+    priv pending_publication: Option<PendingPublication>,
+}
+
+fn peer(state: Shared, id: SessionId) -> Peer {
+    match id {
+        .A => state.peer_a,
+        .B => state.peer_b,
+    }
+}
+
+fn set_peer(mut state: Shared, id: SessionId, value: Peer) {
+    match id {
+        .A => state.peer_a = value,
+        .B => state.peer_b = value,
+    }
+}
+
+fn scheduler_status(
+    scheduler: bloodpg.session.row_scheduler.Scheduler,
+    handle: bloodpg.session.shared_owner.SessionHandle,
+) -> SessionStatus {
+    let target_xid = bloodpg.session.shared_owner.SessionHandle.xid(handle).value
+    let observed = bloodpg.session.row_scheduler.Scheduler.observe(scheduler)
+    for session in observed.sessions {
+        if bloodpg.session.row_locks.runtime_xid(session.transaction).value == target_xid {
+            return match session.status {
+                .Active => .Active,
+                .Waiting { token } => .Waiting { token },
+                .PendingRecheck { token } => .PendingRecheck { token },
+                .Failed { reason } => .Failed { reason },
+                .PublicationPending { token } => .PublicationPending { token },
+            }
+        }
+    }
+    .Unknown
+}
+
+/// Create one scheduler lifetime and seed the supplied rows exactly once.
+pub fn Shared.new(
+    schema: str,
+    relation: storage.int4_catalog.Relation,
+    book_id: bloodpg.session.visibility.BookId,
+    history_capacity: u64,
+    lock_limits: bloodpg.session.row_locks.Limits,
+    rows: [storage.int4_heap.Row],
+) -> Result<Shared, Error> {
+    let configured = match bloodpg.session.concurrent_binding.Binding.new(
+        schema,
+        relation,
+        book_id,
+        history_capacity,
+        lock_limits,
+    ) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(.Binding { error }),
+    }
+    let seeded = match bloodpg.session.concurrent_binding.Binding.seed(configured, rows) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(.Binding { error }),
+    }
+    // This is the one handoff from the seed result to the live scheduler. No
+    // later operation reads a scheduler value back from `seeded`.
+    let scheduler = bloodpg.session.concurrent_binding.SeededBinding.scheduler(seeded)
+    let relation = bloodpg.session.concurrent_binding.SeededBinding.relation(seeded)
+    .Ok(Shared {
+        binding: seeded,
+        relation,
+        scheduler,
+        peer_a: Peer { connected: true, explicit: false, handle: .None, pending: .None },
+        peer_b: Peer { connected: true, explicit: false, handle: .None, pending: .None },
+        pending_publication: .None,
+    })
+}
+
+/// Return the descriptor validated by the fixed scheduler catalog.
+pub fn Shared.relation(state: Shared) -> storage.int4_catalog.Relation {
+    state.relation.clone()
+}
+
+/// Return the current scheduler observation without exposing mutable books.
+pub fn Shared.observe(state: Shared) -> bloodpg.session.row_scheduler.Observation {
+    bloodpg.session.row_scheduler.Scheduler.observe(state.scheduler)
+}
+
+/// Return the current runtime xid for one live peer, if it has a transaction.
+pub fn Shared.session_xid(state: Shared, id: SessionId) -> Option<u64> {
+    match peer(state, id).handle {
+        .Some(handle) => .Some(
+            bloodpg.session.shared_owner.SessionHandle.xid(handle).value,
+        ),
+        .None => .None,
+    }
+}
+
+/// Return the adapter and scheduler status for one peer.
+pub fn Shared.session_status(state: Shared, id: SessionId) -> SessionStatus {
+    let current = peer(state, id)
+    if !current.connected { return .Disconnected }
+    match current.handle {
+        .None => .Idle,
+        .Some(handle) => scheduler_status(state.scheduler, handle),
+    }
+}
+
+fn append_events(
+    move first: Vec<bloodpg.session.row_scheduler.Event>,
+    second: [bloodpg.session.row_scheduler.Event],
+) -> Vec<bloodpg.session.row_scheduler.Event> {
+    for event in second { first.push(event) }
+    first
+}
+
+fn error_result<T>(
+    move state: Shared,
+    move error: Error,
+    move events: Vec<bloodpg.session.row_scheduler.Event>,
+) -> Transition<T> {
+    Transition { state, result: .Err(error), events }
+}
+
+fn reply_result(
+    move state: Shared,
+    move bytes: Vec<u8>,
+    move events: Vec<bloodpg.session.row_scheduler.Event>,
+) -> Transition<Step> {
+    Transition { state, result: .Ok(.Reply { bytes }), events }
+}
+
+fn complete_bytes(
+    prefix: [u8],
+    command: bloodpg.wire.CommandComplete,
+    status: bloodpg.wire.TransactionStatus,
+) -> Vec<u8> {
+    let output = std.bytes.Bytes.with_capacity(prefix.len() + 64)
+    output.push_bytes(prefix)
+    output.push_bytes(bloodpg.wire.encode_command_complete(command))
+    output.push_bytes(bloodpg.wire.encode_ready_for_query(status))
+    output.into_vec()
+}
+
+fn command_bytes(
+    command: bloodpg.wire.CommandComplete,
+    status: bloodpg.wire.TransactionStatus,
+) -> Vec<u8> {
+    complete_bytes([], command, status)
+}
+
+fn error_bytes(
+    error: bloodpg.wire.ErrorResponse,
+    status: bloodpg.wire.TransactionStatus,
+) -> Result<Vec<u8>, Error> {
+    let encoded = match bloodpg.wire.encode_error_response(error) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(.Wire { error }),
+    }
+    let output = std.bytes.Bytes.with_capacity(encoded.len() + 7)
+    output.push_bytes(encoded)
+    output.push_bytes(bloodpg.wire.encode_ready_for_query(status))
+    .Ok(output.into_vec())
+}
+
+fn error_reply(
+    move state: Shared,
+    error: bloodpg.wire.ErrorResponse,
+    status: bloodpg.wire.TransactionStatus,
+    move events: Vec<bloodpg.session.row_scheduler.Event>,
+) -> Transition<Step> {
+    match error_bytes(error, status) {
+        .Ok(bytes) => reply_result(move state, bytes, move events),
+        .Err(error) => error_result(move state, error, move events),
+    }
+}
+
+fn begin_session(
+    move state: Shared,
+    id: SessionId,
+    isolation: bloodpg.session.row_scheduler.Isolation,
+    explicit: bool,
+) -> Transition<bloodpg.session.shared_owner.SessionHandle> {
+    let current = peer(state, id)
+    if !current.connected {
+        return error_result(move state, .DisconnectedPeer { session: id }, [])
+    }
+    if current.handle.is_some() {
+        return error_result(move state, .TransactionAlreadyOpen { session: id }, [])
+    }
+    let begun = bloodpg.session.row_scheduler.Scheduler.begin(move state.scheduler, isolation)
+    state.scheduler = begun.scheduler
+    let events = begun.events
+    match begun.result {
+        .Ok(handle) => {
+            set_peer(mut state, id, Peer {
+                connected: current.connected,
+                explicit,
+                handle: .Some(handle),
+                pending: .None,
+            })
+            Transition { state, result: .Ok(handle), events }
+        },
+        .Err(error) => error_result(move state, .Scheduler { error }, events),
+    }
+}
+
+fn finish_update(
+    move state: Shared,
+    id: SessionId,
+    rows: u64,
+    move events: Vec<bloodpg.session.row_scheduler.Event>,
+) -> Transition<Step> {
+    let current = peer(state, id)
+    if current.explicit {
+        return reply_result(
+            move state,
+            command_bytes(.Update { rows }, .InTransaction),
+            events,
+        )
+    }
+    let handle = match current.handle {
+        .Some(value) => value,
+        .None => return error_result(move state, .MissingTransaction { session: id }, move events),
+    }
+    let committed = bloodpg.session.row_scheduler.Scheduler.commit(move state.scheduler, handle)
+    state.scheduler = committed.scheduler
+    let events = append_events(move events, committed.events)
+    let result = move committed.result
+    match result {
+        .Ok(.CommittedNoChange) => {
+            set_peer(mut state, id, Peer {
+                connected: current.connected,
+                explicit: false,
+                handle: .None,
+                pending: .None,
+            })
+            reply_result(move state, command_bytes(.Update { rows }, .Idle), events)
+        },
+        .Ok(.PublicationPending { token }) => {
+            state.pending_publication = .Some(PendingPublication {
+                session: id,
+                token,
+                tag: .Update { rows },
+            })
+            Transition { state, result: .Ok(.PendingPublication { token }), events }
+        },
+        .Err(error) => {
+            let was_failed = match scheduler_status(state.scheduler, handle) {
+                .Failed { .. } => true,
+                _ => false,
+            }
+            scheduler_error(move state, id, was_failed, error.clone(), move events)
+        },
+    }
+}
+
+fn scheduler_error(
+    move state: Shared,
+    id: SessionId,
+    was_failed: bool,
+    move error: bloodpg.session.row_scheduler.Error,
+    move events: Vec<bloodpg.session.row_scheduler.Event>,
+) -> Transition<Step> {
+    match error {
+        .TransactionFailed { reason: .SerializationConflict { .. }, .. } if !was_failed =>
+            error_reply(move state, .ConcurrentUpdate, .Failed, move events),
+        .TransactionFailed { .. } if was_failed =>
+            error_reply(move state, .FailedTransaction, .Failed, move events),
+        _ => error_result(move state, .Scheduler { error }, move events),
+    }
+}
+
+fn column_name(relation: storage.int4_catalog.Relation, column: bloodpg.session.concurrent_binding.BoundColumn) -> str {
+    match column {
+        .First => relation.first_column.clone(),
+        .Second => relation.second_column.clone(),
+    }
+}
+
+fn column_attribute(column: bloodpg.session.concurrent_binding.BoundColumn) -> u16 {
+    match column {
+        .First => 1,
+        .Second => 2,
+    }
+}
+
+fn append_one_column_result(
+    move output: std.bytes.Bytes,
+    relation: storage.int4_catalog.Relation,
+    column: bloodpg.session.concurrent_binding.BoundColumn,
+    row: Option<bloodpg.session.shared_owner.VisibleRow>,
+) -> Result<Vec<u8>, Error> {
+    let description = match bloodpg.wire.encode_int4_sourced_row_description(
+        std.bytes.of_str(column_name(relation, column)),
+        relation.relation_oid,
+        column_attribute(column),
+    ) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(.Wire { error }),
+    }
+    output.push_bytes(description)
+    match row {
+        .Some(visible) => {
+            let value = match column {
+                .First => visible.row.first,
+                .Second => visible.row.second,
+            }
+            output.push_bytes(bloodpg.wire.encode_int4_data_row(value))
+            .Ok(output.into_vec())
+        },
+        .None => .Ok(output.into_vec()),
+    }
+}
+
+fn append_two_column_result(
+    move output: std.bytes.Bytes,
+    relation: storage.int4_catalog.Relation,
+    projection: bloodpg.session.concurrent_binding.OrderedProjection,
+    rows: [bloodpg.session.concurrent_binding.ProjectedValues],
+) -> Result<Vec<u8>, Error> {
+    let description = match bloodpg.wire.encode_int4_pair_row_description(
+        std.bytes.of_str(column_name(relation, projection.first)),
+        std.bytes.of_str(column_name(relation, projection.second)),
+        relation.relation_oid,
+        column_attribute(projection.first),
+        column_attribute(projection.second),
+    ) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(.Wire { error }),
+    }
+    output.push_bytes(description)
+    for row in rows {
+        output.push_bytes(bloodpg.wire.encode_int4_pair_data_row(row.first, row.second))
+    }
+    .Ok(output.into_vec())
+}
+
+fn finish_select(
+    move state: Shared,
+    id: SessionId,
+    move prefix: Vec<u8>,
+    rows: u64,
+    implicit: bool,
+    move events: Vec<bloodpg.session.row_scheduler.Event>,
+) -> Transition<Step> {
+    let current = peer(state, id)
+    if !implicit {
+        return reply_result(
+            move state,
+            complete_bytes(prefix, .Select { rows }, .InTransaction),
+            events,
+        )
+    }
+    let handle = match current.handle {
+        .Some(value) => value,
+        .None => return error_result(move state, .MissingTransaction { session: id }, move events),
+    }
+    let committed = bloodpg.session.row_scheduler.Scheduler.commit(move state.scheduler, handle)
+    state.scheduler = committed.scheduler
+    let events = append_events(move events, committed.events)
+    let result = move committed.result
+    match result {
+        .Ok(.CommittedNoChange) => {
+            set_peer(mut state, id, Peer {
+                connected: current.connected,
+                explicit: false,
+                handle: .None,
+                pending: .None,
+            })
+            reply_result(move state, complete_bytes(prefix, .Select { rows }, .Idle), events)
+        },
+        .Ok(.PublicationPending { token }) => {
+            // Read-only statements should never produce a publication token.
+            // Retain a typed failure rather than manufacture a response.
+            state.pending_publication = .Some(PendingPublication {
+                session: id,
+                token,
+                tag: .Commit,
+            })
+            error_result(
+                move state,
+                .UnsupportedSchedulerFailure { error: .PublicationPending },
+                events,
+            )
+        },
+        .Err(error) => {
+            let was_failed = match scheduler_status(state.scheduler, handle) {
+                .Failed { .. } => true,
+                _ => false,
+            }
+            scheduler_error(move state, id, was_failed, error.clone(), move events)
+        },
+    }
+}
+
+fn execute_plan(
+    move state: Shared,
+    id: SessionId,
+    handle: bloodpg.session.shared_owner.SessionHandle,
+    plan: bloodpg.session.concurrent_binding.Plan,
+    implicit: bool,
+    was_failed: bool,
+) -> Transition<Step> {
+    match plan {
+        .ReadOne { row_id, column } => {
+            let read = bloodpg.session.row_scheduler.Scheduler.read(move state.scheduler, handle, row_id)
+            state.scheduler = read.scheduler
+            let events = read.events
+            match read.result {
+                .Ok(row) => {
+                    let output = match append_one_column_result(
+                        move std.bytes.Bytes.new(),
+                        state.relation,
+                        column,
+                        row,
+                    ) {
+                        .Ok(value) => value,
+                        .Err(error) => return error_result(move state, error, events),
+                    }
+                    finish_select(move state, id, output, if row.is_some() { 1 } else { 0 }, implicit, events)
+                },
+                .Err(error) => scheduler_error(move state, id, was_failed, error.clone(), move events),
+            }
+        },
+        .ScanOrderedTwo { projection } => {
+            let scanned = bloodpg.session.row_scheduler.Scheduler.scan(move state.scheduler, handle)
+            state.scheduler = scanned.scheduler
+            let events = scanned.events
+            let visible = match scanned.result {
+                .Ok(value) => value,
+                .Err(error) => return scheduler_error(move state, id, was_failed, error.clone(), move events),
+            }
+            let projected = match bloodpg.session.concurrent_binding.project_sorted_scan(
+                state.binding,
+                projection,
+                visible.view_of(),
+            ) {
+                .Ok(value) => value,
+                .Err(error) => return error_result(move state, .Binding { error: error.clone() }, events),
+            }
+            let row_count = projected.len()
+            let output = match append_two_column_result(
+                move std.bytes.Bytes.new(),
+                state.relation,
+                projection,
+                projected.view_of(),
+            ) {
+                .Ok(value) => value,
+                .Err(error) => return error_result(move state, error, events),
+            }
+            finish_select(move state, id, output, row_count, implicit, events)
+        },
+        .UpdateOne { row_id, predicate, assignment } => {
+            let updated = bloodpg.session.row_scheduler.Scheduler.update_where(
+                move state.scheduler,
+                handle,
+                row_id,
+                predicate,
+                assignment,
+            )
+            state.scheduler = updated.scheduler
+            let events = updated.events
+            match updated.result {
+                .Ok(.NoMatch) => finish_update(move state, id, 0, events),
+                .Ok(.Staged { .. }) => finish_update(move state, id, 1, events),
+                .Ok(.Waiting { token, ticket, .. }) => {
+                    let current = peer(state, id)
+                    set_peer(mut state, id, Peer {
+                        connected: current.connected,
+                        explicit: current.explicit,
+                        handle: current.handle,
+                        pending: .Some(PendingStatement { token, implicit }),
+                    })
+                    Transition { state, result: .Ok(.Waiting { token, ticket }), events }
+                },
+                .Err(error) => scheduler_error(move state, id, was_failed, error.clone(), move events),
+            }
+        },
+        .ReadNoMatch { column, key: _ } => {
+            let admitted = bloodpg.session.concurrent_binding.admit_no_match(
+                move state.scheduler,
+                handle,
+                plan,
+            )
+            state.scheduler = admitted.scheduler
+            let events = admitted.events
+            match admitted.result {
+                .Ok(.ReadEmpty { column }) => {
+                    let output = match append_one_column_result(
+                        move std.bytes.Bytes.new(),
+                        state.relation,
+                        column,
+                        .None,
+                    ) {
+                        .Ok(value) => value,
+                        .Err(error) => return error_result(move state, error, events),
+                    }
+                    finish_select(move state, id, output, 0, implicit, events)
+                },
+                .Ok(_) => error_result(move state, .Binding { error: .ExpectedNoMatchPlan }, events),
+                .Err(error) => error_result(move state, .Binding { error: error.clone() }, events),
+            }
+        },
+        .UpdateNoMatch { key: _ } => {
+            let admitted = bloodpg.session.concurrent_binding.admit_no_match(
+                move state.scheduler,
+                handle,
+                plan,
+            )
+            state.scheduler = admitted.scheduler
+            let events = admitted.events
+            match admitted.result {
+                .Ok(.UpdateZero { .. }) => finish_update(move state, id, 0, events),
+                .Ok(_) => error_result(move state, .Binding { error: .ExpectedNoMatchPlan }, events),
+                .Err(error) => error_result(move state, .Binding { error: error.clone() }, events),
+            }
+        },
+    }
+}
+
+/// Parse, bind, and execute one bounded SQL statement for one peer.
+///
+/// This API has no transport state and never blocks. It returns a wait token
+/// or publication token when another deterministic transition is required.
+pub fn Shared.step(
+    move state: Shared,
+    id: SessionId,
+    query: str,
+) -> Transition<Step> {
+    let current = peer(state, id)
+    if !current.connected {
+        return error_result(move state, .DisconnectedPeer { session: id }, [])
+    }
+    if current.pending.is_some() {
+        return error_result(move state, .StatementStillPending { session: id }, [])
+    }
+    if state.pending_publication.is_some() {
+        return error_result(move state, .PublicationStillPending, [])
+    }
+    let was_failed = match current.handle {
+        .Some(handle) => match scheduler_status(state.scheduler, handle) {
+            .Failed { .. } => true,
+            _ => false,
+        },
+        .None => false,
+    }
+    let parsed = match sql.parse_concurrent_statement(query) {
+        .Ok(value) => value,
+        .Err(error) => {
+            if was_failed {
+                return error_reply(move state, .FailedTransaction, .Failed, [])
+            }
+            return error_result(move state, if error.kind is .Syntax {
+                .SyntaxError { position: error.position }
+            } else {
+                .UnsupportedStatement { position: error.position }
+            }, [])
+        },
+    }
+    if was_failed && (parsed is .Begin) {
+        return error_reply(move state, .FailedTransaction, .Failed, [])
+    }
+
+    match parsed {
+        .Begin { isolation } => {
+            let isolation = match isolation {
+                .None | .Some(.ReadCommitted) => bloodpg.session.row_scheduler.Isolation.ReadCommitted,
+                .Some(.ReadUncommitted) => bloodpg.session.row_scheduler.Isolation.ReadUncommitted,
+                .Some(.RepeatableRead) => bloodpg.session.row_scheduler.Isolation.RepeatableRead,
+            }
+            let begun = begin_session(move state, id, isolation, true)
+            let state = begun.state
+            let events = begun.events
+            match begun.result {
+                .Ok(_) => reply_result(move state, command_bytes(.Begin, .InTransaction), events),
+                .Err(.TransactionAlreadyOpen { .. }) => error_result(
+                    move state,
+                    .TransactionAlreadyOpen { session: id },
+                    events,
+                ),
+                .Err(error) => error_result(move state, error, events),
+            }
+        },
+        .Commit => {
+            let current = peer(state, id)
+            let handle = match current.handle {
+                .Some(value) => value,
+                .None => return reply_result(move state, command_bytes(.Commit, .Idle), []),
+            }
+            // PostgreSQL treats COMMIT in a failed transaction block as a
+            // rollback. Preserve that terminal transition and return the
+            // corresponding ROLLBACK tag rather than leaving the peer failed.
+            if was_failed {
+                let rolled_back = bloodpg.session.row_scheduler.Scheduler.rollback(
+                    move state.scheduler,
+                    handle,
+                )
+                state.scheduler = rolled_back.scheduler
+                let events = rolled_back.events
+                match rolled_back.result {
+                    .Ok(()) => {
+                        set_peer(mut state, id, Peer {
+                            connected: current.connected,
+                            explicit: false,
+                            handle: .None,
+                            pending: .None,
+                        })
+                        return reply_result(move state, command_bytes(.Rollback, .Idle), events)
+                    },
+                    .Err(error) => return error_result(
+                        move state,
+                        .Scheduler { error },
+                        events,
+                    ),
+                }
+            }
+            let committed = bloodpg.session.row_scheduler.Scheduler.commit(move state.scheduler, handle)
+            state.scheduler = committed.scheduler
+            let events = committed.events
+            match committed.result {
+                .Ok(.CommittedNoChange) => {
+                    set_peer(mut state, id, Peer {
+                        connected: current.connected,
+                        explicit: false,
+                        handle: .None,
+                        pending: .None,
+                    })
+                    reply_result(move state, command_bytes(.Commit, .Idle), events)
+                },
+                .Ok(.PublicationPending { token }) => {
+                    state.pending_publication = .Some(PendingPublication {
+                        session: id,
+                        token,
+                        tag: .Commit,
+                    })
+                    Transition { state, result: .Ok(.PendingPublication { token }), events }
+                },
+                .Err(error) => scheduler_error(move state, id, was_failed, error.clone(), move events),
+            }
+        },
+        .Rollback => {
+            let current = peer(state, id)
+            let handle = match current.handle {
+                .Some(value) => value,
+                .None => return reply_result(move state, command_bytes(.Rollback, .Idle), []),
+            }
+            let rolled_back = bloodpg.session.row_scheduler.Scheduler.rollback(move state.scheduler, handle)
+            state.scheduler = rolled_back.scheduler
+            let events = rolled_back.events
+            match rolled_back.result {
+                .Ok(()) => {
+                    set_peer(mut state, id, Peer {
+                        connected: current.connected,
+                        explicit: false,
+                        handle: .None,
+                        pending: .None,
+                    })
+                    reply_result(move state, command_bytes(.Rollback, .Idle), events)
+                },
+                .Err(error) => scheduler_error(move state, id, was_failed, error.clone(), move events),
+            }
+        },
+        .Select(_) | .Update(_) => {
+            let implicit = current.handle.is_none()
+            let plan = match bloodpg.session.concurrent_binding.bind_statement(state.binding, parsed) {
+                .Ok(value) => value,
+                .Err(error) => return error_result(move state, .Binding { error }, []),
+            }
+            let state = if implicit {
+                let begun = begin_session(
+                    move state,
+                    id,
+                    bloodpg.session.row_scheduler.Isolation.ReadCommitted,
+                    false,
+                )
+                let next_state = begun.state
+                let events = begun.events
+                match begun.result {
+                    .Ok(_) => next_state,
+                    .Err(error) => return error_result(move next_state, error, events),
+                }
+            } else {
+                state
+            }
+            let handle = match peer(state, id).handle {
+                .Some(value) => value,
+                .None => return error_result(move state, .MissingTransaction { session: id }, []),
+            }
+            execute_plan(move state, id, handle, plan, implicit, was_failed)
+        },
+    }
+}
+
+/// Resume one exact token after the scheduler exposes its wake.
+pub fn Shared.resume(
+    move state: Shared,
+    id: SessionId,
+    token: bloodpg.session.row_locks.WaitToken,
+) -> Transition<Step> {
+    let current = peer(state, id)
+    if !current.connected {
+        return error_result(move state, .DisconnectedPeer { session: id }, [])
+    }
+    let handle = match current.handle {
+        .Some(value) => value,
+        .None => return error_result(move state, .MissingTransaction { session: id }, []),
+    }
+    match current.pending {
+        .Some(value) if value.token == token => (),
+        _ => return error_result(move state, .PendingTokenMismatch { session: id }, []),
+    }
+    let was_failed = match scheduler_status(state.scheduler, handle) {
+        .Failed { .. } => true,
+        _ => false,
+    }
+    let resumed = bloodpg.session.row_scheduler.Scheduler.resume(move state.scheduler, handle, token)
+    state.scheduler = resumed.scheduler
+    let events = resumed.events
+    match resumed.result {
+        .Ok(.Waiting { token, ticket, .. }) =>
+            Transition { state, result: .Ok(.Waiting { token, ticket }), events },
+        .Ok(.NoMatch) => {
+            let current = peer(state, id)
+            current.pending = .None
+            set_peer(mut state, id, current)
+            finish_update(move state, id, 0, move events)
+        },
+        .Ok(.Staged { .. }) => {
+            let current = peer(state, id)
+            current.pending = .None
+            set_peer(mut state, id, current)
+            finish_update(move state, id, 1, move events)
+        },
+        .Err(error) => {
+            let is_statement_failure = match error {
+                .TransactionFailed { .. } => true,
+                _ => false,
+            }
+            if is_statement_failure {
+                let current = peer(state, id)
+                current.pending = .None
+                set_peer(mut state, id, current)
+            }
+            scheduler_error(move state, id, was_failed, error.clone(), move events)
+        },
+    }
+}
+
+/// Cancel one queued or handed-off wait. Cancellation has no SQL reply frame.
+pub fn Shared.cancel_wait(
+    move state: Shared,
+    id: SessionId,
+    token: bloodpg.session.row_locks.WaitToken,
+) -> Transition<Step> {
+    let current = peer(state, id)
+    if !current.connected {
+        return error_result(move state, .DisconnectedPeer { session: id }, [])
+    }
+    let handle = match current.handle {
+        .Some(value) => value,
+        .None => return error_result(move state, .MissingTransaction { session: id }, []),
+    }
+    let pending_implicit = match current.pending {
+        .Some(value) if value.token == token => value.implicit,
+        _ => false,
+    }
+    let cancelled = bloodpg.session.row_scheduler.Scheduler.cancel_wait(move state.scheduler, handle, token)
+    state.scheduler = cancelled.scheduler
+    let events = cancelled.events
+    match cancelled.result {
+        .Ok(()) => {
+            let current = peer(state, id)
+            if current.pending is .Some(pending) && pending.token == token {
+                current.pending = .None
+            }
+            set_peer(mut state, id, current)
+            if pending_implicit {
+                let rolled_back = bloodpg.session.row_scheduler.Scheduler.rollback(
+                    move state.scheduler,
+                    handle,
+                )
+                state.scheduler = rolled_back.scheduler
+                let events = append_events(move events, rolled_back.events)
+                match rolled_back.result {
+                    .Ok(()) => {
+                        let cleaned = peer(state, id)
+                        cleaned.handle = .None
+                        cleaned.explicit = false
+                        set_peer(mut state, id, cleaned)
+                        return Transition {
+                            state,
+                            result: .Ok(.Cancelled { token }),
+                            events,
+                        }
+                    },
+                    .Err(error) => return error_result(move state, .Scheduler { error }, events),
+                }
+            }
+            Transition { state, result: .Ok(.Cancelled { token }), events }
+        },
+        .Err(error) => error_result(move state, .Scheduler { error }, events),
+    }
+}
+
+/// Return the typed refusal for the unsupported PostgreSQL cancellation reply.
+pub fn cancellation_response() -> Result<Vec<u8>, Error> {
+    .Err(.UnsupportedCancellationWireResponse)
+}
+
+/// Disconnect a peer. An unresolved publication remains pending in the shared
+/// scheduler; the detached peer receives no response if it later resolves.
+pub fn Shared.disconnect(move state: Shared, id: SessionId) -> Transition<Step> {
+    let current = peer(state, id)
+    if !current.connected {
+        return Transition { state, result: .Ok(.Disconnected), events: [] }
+    }
+    let disconnected = current
+    disconnected.connected = false
+    disconnected.pending = .None
+    set_peer(mut state, id, disconnected)
+    if state.pending_publication.is_some() {
+        return Transition { state, result: .Ok(.Disconnected), events: [] }
+    }
+    let handle = match current.handle {
+        .Some(value) => value,
+        .None => return Transition { state, result: .Ok(.Disconnected), events: [] },
+    }
+    let result = bloodpg.session.row_scheduler.Scheduler.disconnect(move state.scheduler, handle)
+    state.scheduler = result.scheduler
+    let events = result.events
+    match result.result {
+        .Ok(()) => {
+            let cleaned = peer(state, id)
+            cleaned.handle = .None
+            cleaned.explicit = false
+            set_peer(mut state, id, cleaned)
+            Transition { state, result: .Ok(.Disconnected), events }
+        },
+        .Err(error) => error_result(move state, .Scheduler { error }, events),
+    }
+}
+
+fn cleanup_disconnected_peer(
+    move state: Shared,
+    id: SessionId,
+    move events: Vec<bloodpg.session.row_scheduler.Event>,
+) -> Result<
+    (Shared, Vec<bloodpg.session.row_scheduler.Event>),
+    (Shared, Error, Vec<bloodpg.session.row_scheduler.Event>),
+> {
+    let current = peer(state, id)
+    if current.connected || current.handle.is_none() {
+        return .Ok((state, events))
+    }
+    let handle = match current.handle {
+        .Some(value) => value,
+        .None => return .Ok((state, events)),
+    }
+    let disconnected = bloodpg.session.row_scheduler.Scheduler.disconnect(move state.scheduler, handle)
+    state.scheduler = disconnected.scheduler
+    let events = append_events(move events, disconnected.events)
+    match disconnected.result {
+        .Ok(()) => {
+            let cleaned = peer(state, id)
+            cleaned.handle = .None
+            cleaned.explicit = false
+            cleaned.pending = .None
+            set_peer(mut state, id, cleaned)
+            .Ok((state, events))
+        },
+        .Err(error) => .Err((state, .Scheduler { error }, events)),
+    }
+}
+
+fn deferred_command(tag: DeferredTag) -> bloodpg.wire.CommandComplete {
+    match tag {
+        .Commit => .Commit,
+        .Update { rows } => .Update { rows },
+    }
+}
+
+/// Consume the exact resolved scheduler successor and release its deferred
+/// response only after definite simulated or certified resolution.
+///
+/// This private consumer is the common handoff for a future publication owner
+/// in this namespace. Test-only code may call Scheduler.resolve and pass that
+/// transition here; production code has no caller-selected success shortcut.
+fn consume_publication_resolution(
+    move state: Shared,
+    token: bloodpg.session.shared_owner.PublicationToken,
+    move resolved: bloodpg.session.row_scheduler.Transition<bloodpg.session.row_scheduler.TerminalOutcome>,
+) -> Transition<Step> {
+    let pending = match state.pending_publication {
+        .Some(value) if value.token == token => value,
+        _ => return error_result(move state, .PublicationTokenMismatch, []),
+    }
+    state.scheduler = resolved.scheduler
+    let events = resolved.events
+    let terminal = match resolved.result {
+        .Ok(value) => value,
+        .Err(error) => return error_result(move state, .Scheduler { error }, events),
+    }
+    state.pending_publication = .None
+    let current = peer(state, pending.session)
+    let completed = current
+    completed.handle = .None
+    completed.explicit = false
+    completed.pending = .None
+    set_peer(mut state, pending.session, completed)
+
+    // If the other peer disconnected while publication was pending, its
+    // scheduler transaction is cleaned after the publisher transition.
+    let other = if pending.session is .A { SessionId.B } else { SessionId.A }
+    let cleanup = match cleanup_disconnected_peer(move state, other, move events) {
+        .Ok(value) => value,
+        .Err((state, error, events)) => return error_result(move state, error, events),
+    }
+    state = cleanup.0
+    let events = cleanup.1
+    if !current.connected {
+        return Transition { state, result: .Ok(.Disconnected), events }
+    }
+    match terminal {
+        .Committed => reply_result(
+            move state,
+            command_bytes(deferred_command(pending.tag), .Idle),
+            events,
+        ),
+        .Aborted => Transition { state, result: .Ok(.PublicationAborted), events },
+        .Disconnected => error_result(move state, .PublicationTokenMismatch, events),
+    }
+}

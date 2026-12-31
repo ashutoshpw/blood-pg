@@ -1,0 +1,680 @@
+namespace bloodpg.session.concurrent_session
+
+const TEST_BOOK_ID: u64 = 9_401
+const SCHEMA: str = "bloodpg_multisession"
+const RELATION_OID: u32 = 16_400
+const HEAP_PAGE_ID: u64 = 1
+
+fn row(first: i32, second: i32) -> storage.int4_heap.Row {
+    storage.int4_heap.Row { first, second }
+}
+
+fn descriptor() -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: "items".clone(),
+        first_column: "id".clone(),
+        second_column: "value".clone(),
+        relation_oid: RELATION_OID,
+        heap_page_id: HEAP_PAGE_ID,
+    }
+}
+
+fn limits() -> bloodpg.session.row_locks.Limits {
+    bloodpg.session.row_locks.Limits {
+        active_transactions: 8,
+        live_keys: 8,
+        queued_requests: 8,
+    }
+}
+
+fn new_shared(book_id: u64) -> Shared {
+    match Shared.new(
+        SCHEMA,
+        descriptor(),
+        bloodpg.session.visibility.BookId { value: book_id },
+        64,
+        limits(),
+        [row(1, 10), row(2, 200)],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; new_shared(book_id + 1) },
+    }
+}
+
+fn fallback_wait_token(book_id: u64) -> bloodpg.session.row_locks.WaitToken {
+    let state = new_shared(book_id)
+    let state = begin(state, .A, "READ COMMITTED")
+    let state = update(state, .A, 1, 11, .None, .InTransaction)
+    let state = begin(state, .B, "READ COMMITTED")
+    let blocked = Shared.step(
+        state,
+        .B,
+        "UPDATE ${SCHEMA}.items SET value = 20 WHERE id = 1 AND value = 10",
+    )
+    match blocked.result {
+        .Ok(.Waiting { token, .. }) => token,
+        _ => { assert false; fallback_wait_token(book_id + 1) },
+    }
+}
+
+fn fallback_publication_token(book_id: u64) -> bloodpg.session.shared_owner.PublicationToken {
+    let pending = Shared.step(
+        new_shared(book_id),
+        .A,
+        "UPDATE ${SCHEMA}.items SET value = 99 WHERE id = 1",
+    )
+    match pending.result {
+        .Ok(.PendingPublication { token }) => token,
+        _ => { assert false; fallback_publication_token(book_id + 1) },
+    }
+}
+
+fn expected_value_select(
+    name: str,
+    attribute: u16,
+    value: i32,
+    status: bloodpg.wire.TransactionStatus,
+) -> Vec<u8> {
+    let output = std.bytes.Bytes.new()
+    let description = match bloodpg.wire.encode_int4_sourced_row_description(
+        std.bytes.of_str(name),
+        RELATION_OID,
+        attribute,
+    ) {
+        .Ok(bytes) => bytes,
+        .Err(_) => { assert false; Vec.new<u8>() },
+    }
+    output.push_bytes(description)
+    output.push_bytes(bloodpg.wire.encode_int4_data_row(value))
+    output.push_bytes(bloodpg.wire.encode_command_complete(.Select { rows: 1 }))
+    output.push_bytes(bloodpg.wire.encode_ready_for_query(status))
+    output.into_vec()
+}
+
+fn expected_error(
+    error: bloodpg.wire.ErrorResponse,
+    status: bloodpg.wire.TransactionStatus,
+) -> Vec<u8> {
+    match error_bytes(error, status) {
+        .Ok(bytes) => bytes,
+        .Err(_) => { assert false; Vec.new<u8>() },
+    }
+}
+
+fn expected_pair_select(
+    first_a: i32,
+    second_a: i32,
+    first_b: i32,
+    second_b: i32,
+    status: bloodpg.wire.TransactionStatus,
+) -> Vec<u8> {
+    let output = std.bytes.Bytes.new()
+    let description = match bloodpg.wire.encode_int4_pair_row_description(
+        b"id",
+        b"value",
+        RELATION_OID,
+        1,
+        2,
+    ) {
+        .Ok(bytes) => bytes,
+        .Err(_) => { assert false; Vec.new<u8>() },
+    }
+    output.push_bytes(description)
+    output.push_bytes(bloodpg.wire.encode_int4_pair_data_row(first_a, second_a))
+    output.push_bytes(bloodpg.wire.encode_int4_pair_data_row(first_b, second_b))
+    output.push_bytes(bloodpg.wire.encode_command_complete(.Select { rows: 2 }))
+    output.push_bytes(bloodpg.wire.encode_ready_for_query(status))
+    output.into_vec()
+}
+
+fn expect_reply(move transition: Transition<Step>, expected: Vec<u8>) -> Shared {
+    let state = transition.state
+    match transition.result {
+        .Ok(.Reply { bytes }) => assert bytes == expected,
+        _ => assert false,
+    }
+    state
+}
+
+fn must_wait(move transition: Transition<Step>) -> (Shared, bloodpg.session.row_locks.WaitToken, u64, Vec<bloodpg.session.row_scheduler.Event>) {
+    let state = transition.state
+    let events = transition.events
+    match transition.result {
+        .Ok(.Waiting { token, ticket }) => (state, token, ticket, events),
+        _ => { assert false; (state, fallback_wait_token(TEST_BOOK_ID + 100), 0, events) },
+    }
+}
+
+fn command(
+    move state: Shared,
+    id: SessionId,
+    query: str,
+    command_tag: bloodpg.wire.CommandComplete,
+    status: bloodpg.wire.TransactionStatus,
+) -> Shared {
+    expect_reply(
+        Shared.step(move state, id, query),
+        command_bytes(command_tag, status),
+    )
+}
+
+fn begin(move state: Shared, id: SessionId, isolation: str) -> Shared {
+    command(
+        move state,
+        id,
+        "BEGIN ISOLATION LEVEL ${isolation}",
+        .Begin,
+        .InTransaction,
+    )
+}
+
+fn update(
+    move state: Shared,
+    id: SessionId,
+    key: i32,
+    value: i32,
+    predicate_value: Option<i32>,
+    status: bloodpg.wire.TransactionStatus,
+) -> Shared {
+    let query = match predicate_value {
+        .Some(expected) =>
+            "UPDATE ${SCHEMA}.items SET value = ${value} WHERE id = ${key} AND value = ${expected}",
+        .None => "UPDATE ${SCHEMA}.items SET value = ${value} WHERE id = ${key}",
+    }
+    command(move state, id, query, .Update { rows: 1 }, status)
+}
+
+fn select_value(
+    move state: Shared,
+    id: SessionId,
+    value: i32,
+    status: bloodpg.wire.TransactionStatus,
+) -> Shared {
+    expect_reply(
+        Shared.step(move state, id, "SELECT value FROM ${SCHEMA}.items WHERE id = 1"),
+        expected_value_select("value", 2, value, status),
+    )
+}
+
+fn select_rows(
+    move state: Shared,
+    id: SessionId,
+    row1: i32,
+    row1_value: i32,
+    row2: i32,
+    row2_value: i32,
+    status: bloodpg.wire.TransactionStatus,
+) -> Shared {
+    expect_reply(
+        Shared.step(move state, id, "SELECT id, value FROM ${SCHEMA}.items ORDER BY id"),
+        expected_pair_select(row1, row1_value, row2, row2_value, status),
+    )
+}
+
+fn simulation_result(
+    move state: Shared,
+    token: bloodpg.session.shared_owner.PublicationToken,
+    outcome: bloodpg.session.shared_owner.PublicationOutcome,
+) -> Transition<Step> {
+    let resolved = bloodpg.session.row_scheduler.Scheduler.resolve(
+        state.scheduler.clone(),
+        token,
+        outcome,
+    )
+    consume_publication_resolution(move state, token, resolved)
+}
+
+fn commit_published(
+    move state: Shared,
+    token: bloodpg.session.shared_owner.PublicationToken,
+    tag: bloodpg.wire.CommandComplete,
+) -> (Shared, Vec<bloodpg.session.row_scheduler.Event>) {
+    let resolved = simulation_result(move state, token, .Committed)
+    let state = resolved.state
+    let events = resolved.events
+    match resolved.result {
+        .Ok(.Reply { bytes }) => assert bytes == command_bytes(tag, .Idle),
+        _ => assert false,
+    }
+    (state, events)
+}
+
+fn commit_explicit(move state: Shared, id: SessionId) -> (Shared, Vec<bloodpg.session.row_scheduler.Event>) {
+    let committed = Shared.step(move state, id, "COMMIT")
+    let state = committed.state
+    let events = committed.events
+    match committed.result {
+        .Ok(.Reply { bytes }) => {
+            assert bytes == command_bytes(.Commit, .Idle)
+            (state, events)
+        },
+        .Ok(.PendingPublication { token }) => {
+            assert Shared.session_status(state, id) == .PublicationPending { token }
+            commit_published(state, token, .Commit)
+        },
+        _ => { assert false; (state, events) },
+    }
+}
+
+fn implicit_update(move state: Shared, id: SessionId, key: i32, value: i32) -> Shared {
+    let query = "UPDATE ${SCHEMA}.items SET value = ${value} WHERE id = ${key}"
+    let updated = Shared.step(move state, id, query)
+    let state = updated.state
+    match updated.result {
+        .Ok(.Reply { bytes }) => {
+            assert bytes == command_bytes(.Update { rows: 1 }, .Idle)
+            state
+        },
+        .Ok(.PendingPublication { token }) => {
+            assert Shared.session_status(state, id) == .PublicationPending { token }
+            commit_published(state, token, .Update { rows: 1 }).0
+        },
+        _ => { assert false; state },
+    }
+}
+
+fn reset_pair(move state: Shared) -> Shared {
+    let state = implicit_update(move state, .A, 1, 10)
+    implicit_update(move state, .A, 2, 200)
+}
+
+fn session_xid(state: Shared, id: SessionId) -> u64 {
+    match Shared.session_xid(state, id) {
+        .Some(value) => value,
+        .None => { assert false; 0 },
+    }
+}
+
+fn assert_blocked(
+    events: Vec<bloodpg.session.row_scheduler.Event>,
+    token: bloodpg.session.row_locks.WaitToken,
+    ticket: u64,
+    waiter_xid: u64,
+    blocker_xid: u64,
+) {
+    assert events.len() == 1
+    match events[0] {
+        .Blocked { token: observed, waiter, blocker, key, ticket: observed_ticket } => {
+            assert observed == token
+            assert observed_ticket == ticket
+            assert ticket == bloodpg.session.row_locks.wait_ticket(token)
+            assert waiter == bloodpg.session.row_locks.wait_transaction(token)
+            assert key == bloodpg.session.row_locks.wait_key(token)
+            assert bloodpg.session.row_locks.runtime_xid(waiter).value == waiter_xid
+            assert bloodpg.session.row_locks.runtime_xid(blocker).value == blocker_xid
+        },
+        _ => assert false,
+    }
+}
+
+fn assert_terminal_wake(
+    events: Vec<bloodpg.session.row_scheduler.Event>,
+    token: bloodpg.session.row_locks.WaitToken,
+    blocker_xid: u64,
+    waiter_xid: u64,
+) {
+    assert events.len() == 2
+    match events[0] {
+        .TransactionTerminal { transaction, outcome: .Committed } =>
+            assert bloodpg.session.row_locks.runtime_xid(transaction).value == blocker_xid,
+        _ => assert false,
+    }
+    match events[1] {
+        .WakePendingRecheck { token: observed, transaction } => {
+            assert observed == token
+            assert bloodpg.session.row_locks.runtime_xid(transaction).value == waiter_xid
+        },
+        _ => assert false,
+    }
+}
+
+fn assert_recheck(
+    events: Vec<bloodpg.session.row_scheduler.Event>,
+    token: bloodpg.session.row_locks.WaitToken,
+    accepted: bool,
+) {
+    assert events.len() == 1
+    match events[0] {
+        .RecheckAccepted { token: observed, row_id: 1 } if accepted => assert observed == token,
+        .RecheckRejected { token: observed, row_id: 1 } if !accepted => assert observed == token,
+        _ => assert false,
+    }
+}
+
+test "one seeded shared scheduler replays the five reference schedules and reset SQL" {
+    let state = new_shared(TEST_BOOK_ID)
+    assert Shared.relation(state) == descriptor()
+    assert bloodpg.session.row_scheduler.Scheduler.observe(state.scheduler).seeded_rows == 2
+    assert Shared.session_status(state, .A) == .Idle
+    assert Shared.session_status(state, .B) == .Idle
+
+    // The reference harness performs six reset pairs. Every one of these
+    // twelve changes is a real implicit SQL UPDATE through this one state.
+    let state = reset_pair(state)
+
+    // Disjoint-row control: B commits row 2 while A's row 1 transaction stays open.
+    let state = begin(state, .A, "READ COMMITTED")
+    let state = update(state, .A, 1, 11, .None, .InTransaction)
+    let state = begin(state, .B, "READ COMMITTED")
+    let row2 = Shared.step(state, .B, "UPDATE ${SCHEMA}.items SET value = 201 WHERE id = 2")
+    let row2_had_events = !row2.events.is_empty()
+    let state = expect_reply(row2, command_bytes(.Update { rows: 1 }, .InTransaction))
+    assert !row2_had_events
+    let (state, _) = commit_explicit(state, .B)
+    assert Shared.session_status(state, .A) == .Active
+    let state = select_rows(state, .B, 1, 10, 2, 201, .Idle)
+    let state = command(state, .A, "ROLLBACK", .Rollback, .Idle)
+    let state = select_rows(state, .B, 1, 10, 2, 201, .Idle)
+
+    let state = reset_pair(state)
+
+    // Read Committed predicate recheck after holder commit.
+    let state = begin(state, .A, "READ COMMITTED")
+    let state = update(state, .A, 1, 11, .None, .InTransaction)
+    let state = begin(state, .B, "READ COMMITTED")
+    let a_xid = session_xid(state, .A)
+    let b_xid = session_xid(state, .B)
+    let blocked = Shared.step(
+        state,
+        .B,
+        "UPDATE ${SCHEMA}.items SET value = 20 WHERE id = 1 AND value = 10",
+    )
+    let (blocked_state, token, ticket, blocked_events) = must_wait(blocked)
+    assert Shared.session_status(blocked_state, .B) == .Waiting { token }
+    assert Shared.session_status(blocked_state, .A) == .Active
+    assert_blocked(blocked_events, token, ticket, b_xid, a_xid)
+    let state = blocked_state
+    assert Shared.observe(state).queued_requests == 1
+    let wrong_peer = Shared.resume(state, .A, token)
+    assert match wrong_peer.result {
+        .Err(.PendingTokenMismatch { session: .A }) => true,
+        _ => false,
+    }
+    let (state, release_events) = commit_explicit(wrong_peer.state, .A)
+    assert_terminal_wake(release_events, token, a_xid, b_xid)
+    assert Shared.session_status(state, .B) == .PendingRecheck { token }
+    let resumed = Shared.resume(state, .B, token)
+    let recheck_events = resumed.events.clone()
+    let state = expect_reply(resumed, command_bytes(.Update { rows: 0 }, .InTransaction))
+    assert_recheck(recheck_events, token, false)
+    let state = command(state, .B, "COMMIT", .Commit, .Idle)
+    let state = select_value(state, .B, 11, .Idle)
+
+    let state = reset_pair(state)
+
+    // Read Committed predicate recheck after holder rollback.
+    let state = begin(state, .A, "READ COMMITTED")
+    let state = update(state, .A, 1, 11, .None, .InTransaction)
+    let state = begin(state, .B, "READ COMMITTED")
+    let a_xid = session_xid(state, .A)
+    let b_xid = session_xid(state, .B)
+    let blocked = Shared.step(
+        state,
+        .B,
+        "UPDATE ${SCHEMA}.items SET value = 20 WHERE id = 1 AND value = 10",
+    )
+    let (blocked_state, token, ticket, blocked_events) = must_wait(blocked)
+    assert_blocked(blocked_events, token, ticket, b_xid, a_xid)
+    let state = blocked_state
+    let release = Shared.step(state, .A, "ROLLBACK")
+    let release_events = release.events.clone()
+    let state = expect_reply(release, command_bytes(.Rollback, .Idle))
+    assert release_events.len() == 2
+    match release_events[0] {
+        .TransactionTerminal { transaction, outcome: .Aborted } =>
+            assert bloodpg.session.row_locks.runtime_xid(transaction).value == a_xid,
+        _ => assert false,
+    }
+    match release_events[1] {
+        .WakePendingRecheck { token: observed, transaction } => {
+            assert observed == token
+            assert bloodpg.session.row_locks.runtime_xid(transaction).value == b_xid
+        },
+        _ => assert false,
+    }
+    assert Shared.session_status(state, .B) == .PendingRecheck { token }
+    let resumed = Shared.resume(state, .B, token)
+    let recheck_events = resumed.events.clone()
+    let state = expect_reply(resumed, command_bytes(.Update { rows: 1 }, .InTransaction))
+    assert_recheck(recheck_events, token, true)
+    let committed = Shared.step(state, .B, "COMMIT")
+    let token = match committed.result {
+        .Ok(.PendingPublication { token }) => token,
+        _ => { assert false; fallback_publication_token(TEST_BOOK_ID + 101) },
+    }
+    let (state, _) = commit_published(committed.state, token, .Commit)
+    let state = select_rows(state, .B, 1, 20, 2, 200, .Idle)
+
+    let state = reset_pair(state)
+
+    // READ UNCOMMITTED keeps committed visibility and refreshes on its next statement.
+    let state = begin(state, .A, "READ COMMITTED")
+    let state = update(state, .A, 1, 77, .None, .InTransaction)
+    let state = begin(state, .B, "READ UNCOMMITTED")
+    let state = select_value(state, .B, 10, .InTransaction)
+    let (state, _) = commit_explicit(state, .A)
+    let state = select_value(state, .B, 77, .InTransaction)
+    let state = command(state, .B, "COMMIT", .Commit, .Idle)
+
+    let state = reset_pair(state)
+
+    // READ COMMITTED also sees no dirty value and sees the next committed statement.
+    let state = begin(state, .A, "READ COMMITTED")
+    let state = update(state, .A, 1, 88, .None, .InTransaction)
+    let state = begin(state, .B, "READ COMMITTED")
+    let state = select_value(state, .B, 10, .InTransaction)
+    let (state, _) = commit_explicit(state, .A)
+    let state = select_value(state, .B, 88, .InTransaction)
+    let state = command(state, .B, "COMMIT", .Commit, .Idle)
+
+    let state = reset_pair(state)
+
+    // Repeatable Read retains its original snapshot, fails with 40001, then COMMIT rolls back.
+    let state = begin(state, .A, "REPEATABLE READ")
+    let state = select_value(state, .A, 10, .InTransaction)
+    let state = begin(state, .B, "READ COMMITTED")
+    let state = update(state, .B, 1, 11, .None, .InTransaction)
+    let (state, _) = commit_explicit(state, .B)
+    let state = select_value(state, .A, 10, .InTransaction)
+    let conflict = Shared.step(state, .A, "UPDATE ${SCHEMA}.items SET value = 12 WHERE id = 1")
+    let state = expect_reply(conflict, expected_error(.ConcurrentUpdate, .Failed))
+    assert Shared.session_status(state, .A) is .Failed { .. }
+    let failed_select = Shared.step(state, .A, "SELECT value FROM ${SCHEMA}.items WHERE id = 1")
+    let state = expect_reply(failed_select, expected_error(.FailedTransaction, .Failed))
+    let state = command(state, .A, "COMMIT", .Rollback, .Idle)
+    let state = select_rows(state, .B, 1, 11, 2, 200, .Idle)
+    assert Shared.session_status(state, .A) == .Idle
+    assert Shared.session_status(state, .B) == .Idle
+}
+
+test "implicit wait cancellation and disconnect release the exact queued request" {
+    let state = new_shared(TEST_BOOK_ID + 1)
+    let state = begin(state, .A, "READ COMMITTED")
+    let state = update(state, .A, 1, 11, .None, .InTransaction)
+    let waiting = Shared.step(
+        state,
+        .B,
+        "UPDATE ${SCHEMA}.items SET value = 20 WHERE id = 1 AND value = 10",
+    )
+    let (waiting_state, token, _, _) = must_wait(waiting)
+    assert Shared.session_status(waiting_state, .B) == .Waiting { token }
+    let cancelled = Shared.cancel_wait(waiting_state, .B, token)
+    let state = cancelled.state
+    assert match cancelled.result {
+        .Ok(.Cancelled { token: observed }) => observed == token,
+        _ => false,
+    }
+    assert cancelled.events.len() == 2
+    match cancelled.events[0] {
+        .WaitCancelled { token: observed } => assert observed == token,
+        _ => assert false,
+    }
+    match cancelled.events[1] {
+        .TransactionTerminal { transaction, outcome: .Aborted } =>
+            assert bloodpg.session.row_locks.runtime_xid(transaction).value ==
+                bloodpg.session.row_locks.runtime_xid(bloodpg.session.row_locks.wait_transaction(token)).value,
+        _ => assert false,
+    }
+    assert Shared.session_status(state, .B) == .Idle
+    assert Shared.observe(state).queued_requests == 0
+    let stale = Shared.resume(state, .B, token)
+    assert match stale.result {
+        .Err(.MissingTransaction { session: .B }) => true,
+        _ => false,
+    }
+
+    let state = begin(stale.state, .B, "READ COMMITTED")
+    let explicit_wait = Shared.step(
+        state,
+        .B,
+        "UPDATE ${SCHEMA}.items SET value = 20 WHERE id = 1 AND value = 10",
+    )
+    let (explicit_wait_state, explicit_token, _, _) = must_wait(explicit_wait)
+    let explicit_cancel = Shared.cancel_wait(explicit_wait_state, .B, explicit_token)
+    let state = explicit_cancel.state
+    assert explicit_cancel.events.len() == 1
+    assert match explicit_cancel.result {
+        .Ok(.Cancelled { token: observed }) => observed == explicit_token,
+        _ => false,
+    }
+    assert Shared.session_status(state, .B) == .Active
+    let stale_explicit = Shared.resume(state, .B, explicit_token)
+    assert match stale_explicit.result {
+        .Err(.PendingTokenMismatch { session: .B }) => true,
+        _ => false,
+    }
+    let state = command(stale_explicit.state, .B, "ROLLBACK", .Rollback, .Idle)
+
+    let second_wait = Shared.step(
+        state,
+        .B,
+        "UPDATE ${SCHEMA}.items SET value = 20 WHERE id = 1 AND value = 10",
+    )
+    let (second_wait_state, second_token, _, _) = must_wait(second_wait)
+    let disconnected = Shared.disconnect(second_wait_state, .B)
+    let state = disconnected.state
+    assert disconnected.result is .Ok(.Disconnected)
+    assert Shared.session_status(state, .B) == .Disconnected
+    assert Shared.observe(state).queued_requests == 0
+    assert second_token != token
+    let state = command(state, .A, "ROLLBACK", .Rollback, .Idle)
+    let observation = Shared.observe(state)
+    assert observation.active_sessions == 0
+    assert observation.waiting_sessions == 0
+    assert observation.live_keys == 0
+    assert match bloodpg.session.concurrent_session.cancellation_response() {
+        .Err(.UnsupportedCancellationWireResponse) => true,
+        _ => false,
+    }
+}
+
+test "publisher disconnect stays silent and cleanup waits for exact publication resolution" {
+    let state = new_shared(TEST_BOOK_ID + 2)
+    let state = begin(state, .A, "READ COMMITTED")
+    let state = begin(state, .B, "READ COMMITTED")
+    let state = update(state, .A, 1, 12, .None, .InTransaction)
+    let pending = Shared.step(state, .A, "COMMIT")
+    let token = match pending.result {
+        .Ok(.PendingPublication { token }) => token,
+        _ => { assert false; fallback_publication_token(TEST_BOOK_ID + 102) },
+    }
+    assert Shared.session_status(pending.state, .A) == .PublicationPending { token }
+    let disconnected_a = Shared.disconnect(pending.state, .A)
+    assert disconnected_a.result is .Ok(.Disconnected)
+    assert Shared.session_status(disconnected_a.state, .A) == .Disconnected
+    let disconnected_b = Shared.disconnect(disconnected_a.state, .B)
+    assert disconnected_b.result is .Ok(.Disconnected)
+    assert Shared.observe(disconnected_b.state).publication_pending_sessions == 1
+
+    let resolved = bloodpg.session.row_scheduler.Scheduler.resolve(
+        disconnected_b.state.scheduler.clone(),
+        token,
+        .Committed,
+    )
+    let completed = consume_publication_resolution(disconnected_b.state, token, resolved)
+    let state = completed.state
+    assert completed.result is .Ok(.Disconnected)
+    assert match completed.result {
+        .Ok(.Disconnected) => true,
+        _ => false,
+    }
+    assert Shared.session_status(state, .A) == .Disconnected
+    assert Shared.session_status(state, .B) == .Disconnected
+    let observation = Shared.observe(state)
+    assert observation.tracked_sessions == 0
+    assert observation.active_transactions == 0
+    assert observation.live_keys == 0
+    assert observation.publication_pending_sessions == 0
+}
+
+test "publication abort, token mismatch, and uncertainty never manufacture success" {
+    let aborted = Shared.step(
+        new_shared(TEST_BOOK_ID + 3),
+        .A,
+        "UPDATE ${SCHEMA}.items SET value = 99 WHERE id = 1",
+    )
+    let abort_token = match aborted.result {
+        .Ok(.PendingPublication { token }) => token,
+        _ => { assert false; fallback_publication_token(TEST_BOOK_ID + 103) },
+    }
+    let abort = simulation_result(aborted.state, abort_token, .DefinitelyNotPublished)
+    let abort_state = abort.state
+    assert abort.result is .Ok(.PublicationAborted)
+    assert Shared.session_status(abort_state, .A) == .Idle
+    let abort_state = select_value(abort_state, .A, 10, .Idle)
+
+    let pending = Shared.step(
+        new_shared(TEST_BOOK_ID + 4),
+        .A,
+        "UPDATE ${SCHEMA}.items SET value = 55 WHERE id = 1",
+    )
+    let token = match pending.result {
+        .Ok(.PendingPublication { token }) => token,
+        _ => { assert false; fallback_publication_token(TEST_BOOK_ID + 104) },
+    }
+    let foreign = Shared.step(
+        new_shared(TEST_BOOK_ID + 5),
+        .A,
+        "UPDATE ${SCHEMA}.items SET value = 56 WHERE id = 1",
+    )
+    let foreign_token = match foreign.result {
+        .Ok(.PendingPublication { token }) => token,
+        _ => { assert false; fallback_publication_token(TEST_BOOK_ID + 105) },
+    }
+    let resolved = bloodpg.session.row_scheduler.Scheduler.resolve(
+        pending.state.scheduler.clone(),
+        token,
+        .Committed,
+    )
+    let mismatch = consume_publication_resolution(pending.state, foreign_token, resolved)
+    let state = mismatch.state
+    assert mismatch.result is .Err(.PublicationTokenMismatch)
+    assert Shared.session_status(state, .A) == .PublicationPending { token }
+    assert Shared.observe(state).publication_pending_sessions == 1
+    let (state, _) = commit_published(state, token, .Update { rows: 1 })
+    let state = select_value(state, .A, 55, .Idle)
+
+    let pending = Shared.step(
+        new_shared(TEST_BOOK_ID + 6),
+        .A,
+        "UPDATE ${SCHEMA}.items SET value = 101 WHERE id = 1",
+    )
+    let token = match pending.result {
+        .Ok(.PendingPublication { token }) => token,
+        _ => { assert false; fallback_publication_token(TEST_BOOK_ID + 106) },
+    }
+    let uncertain = simulation_result(pending.state, token, .Uncertain)
+    let state = uncertain.state
+    assert match uncertain.result {
+        .Err(.Scheduler { .. }) => true,
+        _ => false,
+    }
+    assert Shared.observe(state).fenced
+    assert uncertain.events.len() == 1
+    match uncertain.events[0] {
+        .PublicationFenced { token: observed } => assert observed == token,
+        _ => assert false,
+    }
+    assert Shared.session_status(state, .A) == .PublicationPending { token }
+    assert Shared.session_status(abort_state, .A) == .Idle
+}
