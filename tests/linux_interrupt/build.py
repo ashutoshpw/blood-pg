@@ -68,8 +68,8 @@ def patch_package_manifest(stage: Path) -> None:
     manifest = stage / "tests/int4/package.blood"
     replace_exact(
         manifest,
-        "caps: [.Env, .Fs, .Stdio]",
-        "caps: [.Env, .Fs, .Stdio, .Process]",
+        "caps: [.Env, .Fs, .Stdio, .Net, .Clock]",
+        "caps: [.Env, .Fs, .Stdio, .Net, .Clock, .Process]",
         "test-only process capability",
     )
     replace_exact(
