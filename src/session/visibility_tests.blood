@@ -1,0 +1,476 @@
+namespace bloodpg.session.visibility_tests
+
+fn new_book(book_id: u64, capacity: u64) -> bloodpg.session.visibility.Book {
+    let .Ok(book) = bloodpg.session.visibility.Book.new(
+        bloodpg.session.visibility.BookId { value: book_id },
+        capacity,
+    ) else { assert false }
+    book
+}
+
+fn start(book: bloodpg.session.visibility.Book) -> bloodpg.session.visibility.Started {
+    let .Ok(started) = bloodpg.session.visibility.begin(book) else { assert false }
+    started
+}
+
+fn commit(
+    book: bloodpg.session.visibility.Book,
+    xid: bloodpg.session.visibility.RuntimeXid,
+    order: u64,
+) -> bloodpg.session.visibility.Book {
+    let .Ok(updated) = bloodpg.session.visibility.record_published_change(
+        book,
+        xid,
+        bloodpg.session.visibility.PublicationOrder { value: order },
+    ) else { assert false }
+    updated
+}
+
+fn snapshot(
+    book: bloodpg.session.visibility.Book,
+    owner: bloodpg.session.visibility.RuntimeXid,
+) -> bloodpg.session.visibility.Snapshot {
+    let .Ok(value) = bloodpg.session.visibility.capture_snapshot(book, owner) else { assert false }
+    value
+}
+
+fn row_version(
+    xid: bloodpg.session.visibility.RuntimeXid,
+    cmin: u64,
+    deleted: Option<bloodpg.session.visibility.CommandRef>,
+) -> bloodpg.session.visibility.TupleVersion {
+    bloodpg.session.visibility.TupleVersion {
+        inserted: bloodpg.session.visibility.CommandRef {
+            xid,
+            command_id: bloodpg.session.visibility.CommandId { value: cmin },
+        },
+        deleted,
+    }
+}
+
+fn visible(
+    book: bloodpg.session.visibility.Book,
+    snapshot: bloodpg.session.visibility.Snapshot,
+    current_command: u64,
+    tuple: bloodpg.session.visibility.TupleVersion,
+) -> bool {
+    match bloodpg.session.visibility.tuple_visible(
+        book,
+        snapshot,
+        bloodpg.session.visibility.CommandId { value: current_command },
+        tuple,
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; false },
+    }
+}
+
+test "own insert and delete follow strict command order" {
+    let owner = start(new_book(11, 8))
+    let point = snapshot(owner.book, owner.xid)
+    let inserted = row_version(owner.xid, 0, .None)
+
+    assert !visible(owner.book, point, 0, inserted)
+    assert visible(owner.book, point, 1, inserted)
+
+    let deleted = row_version(
+        owner.xid,
+        0,
+        .Some(bloodpg.session.visibility.CommandRef {
+            xid: owner.xid,
+            command_id: bloodpg.session.visibility.CommandId { value: 1 },
+        }),
+    )
+    assert visible(owner.book, point, 1, deleted)
+    assert !visible(owner.book, point, 2, deleted)
+}
+
+test "committed insert is visible and aborted insert or delete has no effect" {
+    let inserted = start(new_book(12, 12))
+    let book = commit(inserted.book, inserted.xid, 4)
+    let owner = start(book)
+    let point = snapshot(owner.book, owner.xid)
+    assert visible(owner.book, point, 0, row_version(inserted.xid, 0, .None))
+
+    let aborted_insert = start(owner.book)
+    let book = match bloodpg.session.visibility.abort(aborted_insert.book, aborted_insert.xid) {
+        .Ok(updated) => updated,
+        .Err(_) => { assert false; owner.book },
+    }
+    let fresh = snapshot(book, owner.xid)
+    assert !visible(book, fresh, 0, row_version(aborted_insert.xid, 0, .None))
+
+    let aborted_delete = start(book)
+    let book = match bloodpg.session.visibility.abort(aborted_delete.book, aborted_delete.xid) {
+        .Ok(updated) => updated,
+        .Err(_) => { assert false; book },
+    }
+    let fresh = snapshot(book, owner.xid)
+    let old_row = row_version(
+        inserted.xid,
+        0,
+        .Some(bloodpg.session.visibility.CommandRef {
+            xid: aborted_delete.xid,
+            command_id: bloodpg.session.visibility.CommandId { value: 0 },
+        }),
+    )
+    assert visible(book, fresh, 1, old_row)
+}
+
+test "committed delete hides a row only in snapshots taken after publication" {
+    let inserted = start(new_book(22, 8))
+    let committed_insert = commit(inserted.book, inserted.xid, 2)
+    let observer = start(committed_insert)
+    let before_delete = snapshot(observer.book, observer.xid)
+    let deleter = start(observer.book)
+    let committed_delete = commit(deleter.book, deleter.xid, 7)
+    let tuple = row_version(
+        inserted.xid,
+        0,
+        .Some(bloodpg.session.visibility.CommandRef {
+            xid: deleter.xid,
+            command_id: bloodpg.session.visibility.CommandId { value: 0 },
+        }),
+    )
+
+    assert visible(committed_delete, before_delete, 1, tuple)
+    let after_delete = snapshot(committed_delete, observer.xid)
+    assert !visible(committed_delete, after_delete, 1, tuple)
+}
+
+test "publication order is independent of begin order and snapshots remain stable" {
+    let older = start(new_book(13, 16))
+    let newer = start(older.book)
+    let observer = start(newer.book)
+    let retained = snapshot(observer.book, observer.xid)
+
+    let after_newer_commit = commit(observer.book, newer.xid, 1)
+    let middle = snapshot(after_newer_commit, observer.xid)
+    let after_older_commit = commit(after_newer_commit, older.xid, 2)
+
+    let newer_tuple = row_version(newer.xid, 0, .None)
+    let older_tuple = row_version(older.xid, 0, .None)
+    assert visible(after_older_commit, middle, 1, newer_tuple)
+    assert !visible(after_older_commit, middle, 1, older_tuple)
+
+    let transaction_selected = match bloodpg.session.visibility.select_snapshot(
+        after_older_commit,
+        observer.xid,
+        .Transaction { retained: retained.clone() },
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; retained.clone() },
+    }
+    assert !visible(after_older_commit, transaction_selected, 1, newer_tuple)
+    assert !visible(after_older_commit, transaction_selected, 1, older_tuple)
+
+    let statement_selected = match bloodpg.session.visibility.select_snapshot(
+        after_older_commit,
+        observer.xid,
+        .Statement,
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; retained },
+    }
+    assert visible(after_older_commit, statement_selected, 1, newer_tuple)
+    assert visible(after_older_commit, statement_selected, 1, older_tuple)
+}
+
+test "active at capture stays invisible after commit and statement refresh sees it" {
+    let in_flight = start(new_book(14, 8))
+    let observer = start(in_flight.book)
+    let old = snapshot(observer.book, observer.xid)
+
+    let committed = commit(observer.book, in_flight.xid, 9)
+    let tuple = row_version(in_flight.xid, 0, .None)
+    assert !visible(committed, old, 1, tuple)
+
+    let refreshed = match bloodpg.session.visibility.select_snapshot(
+        committed,
+        observer.xid,
+        .Statement,
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; old },
+    }
+    assert visible(committed, refreshed, 1, tuple)
+}
+
+test "unchanged completion has no publication stamp and does not advance the order" {
+    let first = start(new_book(15, 8))
+    let unchanged = match bloodpg.session.visibility.finish_unchanged(first.book, first.xid) {
+        .Ok(updated) => updated,
+        .Err(_) => { assert false; new_book(15, 8) },
+    }
+    let changed = start(unchanged)
+    let published = commit(changed.book, changed.xid, 1)
+    let observer = start(published)
+    let point = snapshot(observer.book, observer.xid)
+
+    assert visible(
+        observer.book,
+        point,
+        1,
+        row_version(changed.xid, 0, .None),
+    )
+    assert match bloodpg.session.visibility.tuple_visible(
+        observer.book,
+        point,
+        bloodpg.session.visibility.CommandId { value: 1 },
+        row_version(first.xid, 0, .None),
+    ) {
+        .Err(.TupleReferencesUnchangedTransaction { value: 1 }) => true,
+        _ => false,
+    }
+}
+
+test "unchanged creator is rejected even when it was active at capture" {
+    let owner = start(new_book(23, 8))
+    let other = start(owner.book)
+    let retained = snapshot(other.book, owner.xid)
+    let finished = match bloodpg.session.visibility.finish_unchanged(other.book, other.xid) {
+        .Ok(updated) => updated,
+        .Err(_) => { assert false; other.book },
+    }
+
+    assert match bloodpg.session.visibility.tuple_visible(
+        finished,
+        retained,
+        bloodpg.session.visibility.CommandId { value: 1 },
+        row_version(other.xid, 0, .None),
+    ) {
+        .Err(.TupleReferencesUnchangedTransaction { value: 2 }) => true,
+        _ => false,
+    }
+}
+
+test "unchanged delete is rejected before an invisible own insert short-circuits" {
+    let other = start(new_book(24, 8))
+    let finished = match bloodpg.session.visibility.finish_unchanged(other.book, other.xid) {
+        .Ok(updated) => updated,
+        .Err(_) => { assert false; other.book },
+    }
+    let owner = start(finished)
+    let point = snapshot(owner.book, owner.xid)
+    let tuple = row_version(
+        owner.xid,
+        0,
+        .Some(bloodpg.session.visibility.CommandRef {
+            xid: other.xid,
+            command_id: bloodpg.session.visibility.CommandId { value: 0 },
+        }),
+    )
+
+    assert match bloodpg.session.visibility.tuple_visible(
+        owner.book,
+        point,
+        bloodpg.session.visibility.CommandId { value: 0 },
+        tuple,
+    ) {
+        .Err(.TupleReferencesUnchangedTransaction { value: 1 }) => true,
+        _ => false,
+    }
+}
+
+test "unchanged future creator is rejected before the snapshot horizon shortcut" {
+    let owner = start(new_book(25, 8))
+    let point = snapshot(owner.book, owner.xid)
+    let other = start(owner.book)
+    let finished = match bloodpg.session.visibility.finish_unchanged(other.book, other.xid) {
+        .Ok(updated) => updated,
+        .Err(_) => { assert false; other.book },
+    }
+
+    assert match bloodpg.session.visibility.tuple_visible(
+        finished,
+        point,
+        bloodpg.session.visibility.CommandId { value: 1 },
+        row_version(other.xid, 0, .None),
+    ) {
+        .Err(.TupleReferencesUnchangedTransaction { value: 2 }) => true,
+        _ => false,
+    }
+}
+
+test "unchanged deleter is rejected for an otherwise visible committed row" {
+    let creator = start(new_book(26, 8))
+    let committed = commit(creator.book, creator.xid, 1)
+    let other = start(committed)
+    let finished = match bloodpg.session.visibility.finish_unchanged(other.book, other.xid) {
+        .Ok(updated) => updated,
+        .Err(_) => { assert false; other.book },
+    }
+    let owner = start(finished)
+    let point = snapshot(owner.book, owner.xid)
+    let tuple = row_version(
+        creator.xid,
+        0,
+        .Some(bloodpg.session.visibility.CommandRef {
+            xid: other.xid,
+            command_id: bloodpg.session.visibility.CommandId { value: 0 },
+        }),
+    )
+
+    assert match bloodpg.session.visibility.tuple_visible(
+        owner.book,
+        point,
+        bloodpg.session.visibility.CommandId { value: 1 },
+        tuple,
+    ) {
+        .Err(.TupleReferencesUnchangedTransaction { value: 2 }) => true,
+        _ => false,
+    }
+}
+
+test "snapshot owner and book lifetime are validated" {
+    let owner = start(new_book(16, 8))
+    let second_owner = start(owner.book)
+    let other_book_owner = start(new_book(17, 8))
+    let point = snapshot(owner.book, owner.xid)
+
+    assert match bloodpg.session.visibility.select_snapshot(
+        other_book_owner.book,
+        other_book_owner.xid,
+        .Transaction { retained: point.clone() },
+    ) {
+        .Err(.WrongBook { expected: 17, found: 16 }) => true,
+        _ => false,
+    }
+    assert match bloodpg.session.visibility.select_snapshot(
+        owner.book,
+        second_owner.xid,
+        .Transaction { retained: point.clone() },
+    ) {
+        .Err(.WrongSnapshotOwner { expected: 2, found: 1 }) => true,
+        _ => false,
+    }
+
+    let .Ok(ended) = bloodpg.session.visibility.abort(owner.book, owner.xid) else { assert false }
+    assert match bloodpg.session.visibility.tuple_visible(
+        ended,
+        point,
+        bloodpg.session.visibility.CommandId { value: 1 },
+        row_version(owner.xid, 0, .None),
+    ) {
+        .Err(.OwnerNotActive { value: 1 }) => true,
+        _ => false,
+    }
+}
+
+test "invalid tuple references and publication order fail without changing the book" {
+    let inserted = start(new_book(18, 8))
+    let owner = start(inserted.book)
+    let published = commit(owner.book, owner.xid, 3)
+    let point = snapshot(published, inserted.xid)
+    let before = published.clone()
+
+    assert match bloodpg.session.visibility.record_published_change(
+        published.clone(),
+        inserted.xid,
+        bloodpg.session.visibility.PublicationOrder { value: 3 },
+    ) {
+        .Err(.InvalidPublicationOrder { previous: 3, found: 3 }) => true,
+        _ => false,
+    }
+    assert published == before
+
+    assert match bloodpg.session.visibility.tuple_visible(
+        published,
+        point.clone(),
+        bloodpg.session.visibility.CommandId { value: 1 },
+        row_version(bloodpg.session.visibility.RuntimeXid { value: 99 }, 0, .None),
+    ) {
+        .Err(.UnknownRuntimeXid { value: 99 }) => true,
+        _ => false,
+    }
+    assert match bloodpg.session.visibility.tuple_visible(
+        published,
+        point.clone(),
+        bloodpg.session.visibility.CommandId { value: 1 },
+        row_version(bloodpg.session.visibility.RuntimeXid { value: 0 }, 0, .None),
+    ) {
+        .Err(.InvalidRuntimeXid { value: 0 }) => true,
+        _ => false,
+    }
+    let invalid_delete = row_version(
+        inserted.xid,
+        4,
+        .Some(bloodpg.session.visibility.CommandRef {
+            xid: inserted.xid,
+            command_id: bloodpg.session.visibility.CommandId { value: 2 },
+        }),
+    )
+    assert match bloodpg.session.visibility.tuple_visible(
+        published,
+        point,
+        bloodpg.session.visibility.CommandId { value: 5 },
+        invalid_delete,
+    ) {
+        .Err(.InvalidTupleVersion) => true,
+        _ => false,
+    }
+}
+
+test "capacity, duplicate completion, invalid order, and command overflow are checked" {
+    let one = start(new_book(19, 1))
+    let before = one.book.clone()
+    assert match bloodpg.session.visibility.begin(one.book.clone()) {
+        .Err(.HistoryFull { capacity: 1 }) => true,
+        _ => false,
+    }
+    assert one.book == before
+
+    let committed = commit(one.book, one.xid, 8)
+    let before_commit = committed.clone()
+    assert match bloodpg.session.visibility.record_published_change(
+        committed.clone(),
+        one.xid,
+        bloodpg.session.visibility.PublicationOrder { value: 7 },
+    ) {
+        .Err(.TransactionAlreadyFinished { value: 1 }) => true,
+        _ => false,
+    }
+    assert committed == before_commit
+
+    let fresh = start(new_book(20, 4))
+    let invalid_order = match bloodpg.session.visibility.record_published_change(
+        fresh.book.clone(),
+        fresh.xid,
+        bloodpg.session.visibility.PublicationOrder { value: 0 },
+    ) {
+        .Err(.InvalidPublicationOrder { previous: 0, found: 0 }) => true,
+        _ => false,
+    }
+    assert invalid_order
+    assert match bloodpg.session.visibility.next_command_id(
+        bloodpg.session.visibility.CommandId { value: std.u64.MAX },
+    ) {
+        .Err(.CommandIdExhausted) => true,
+        _ => false,
+    }
+}
+
+test "invalid constructors and unknown owners are rejected" {
+    assert match bloodpg.session.visibility.Book.new(
+        bloodpg.session.visibility.BookId { value: 0 },
+        1,
+    ) {
+        .Err(.InvalidBookId { value: 0 }) => true,
+        _ => false,
+    }
+    assert match bloodpg.session.visibility.Book.new(
+        bloodpg.session.visibility.BookId { value: 21 },
+        0,
+    ) {
+        .Err(.InvalidCapacity { requested: 0, maximum: bloodpg.session.visibility.MAX_HISTORY_ENTRIES }) => true,
+        _ => false,
+    }
+    let book = new_book(21, 4)
+    assert match bloodpg.session.visibility.capture_snapshot(
+        book,
+        bloodpg.session.visibility.RuntimeXid { value: 1 },
+    ) {
+        .Err(.UnknownRuntimeXid { value: 1 }) => true,
+        _ => false,
+    }
+}
