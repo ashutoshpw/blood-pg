@@ -658,6 +658,32 @@ Verify waits with observable state and deadlines. Elapsed time alone cannot
 establish blocking. Preserve failing traces, reject deliberately altered
 outcomes and clean up clients and temporary clusters on every exit.
 
+### First wave evidence on 2026-12-31
+
+The [PostgreSQL reference](../tests/pg_multisession/README.md) passed five
+schedules with two clients and an observer on PostgreSQL 18.6. The
+[standard checks](testing.md#m4-multi-session-reference) run offline controls
+by default. Live schedules require `PG_BIN`.
+
+On Linux x86-64 with Blood 0.0.26 and Python 3.14.5, the tree of
+[`93d4f9c`](https://github.com/ashutoshpw/blood-pg/commit/93d4f9cbe2d16c2ab9629ac8f6ca4abce88fd231)
+passed `PG_BIN= scripts/check` and `PG_BIN=/tmp/bpg-ref/pg/bin scripts/check`
+with `BLOOD="$HOME/.blood/blood"` and `BLOOD_NO_VERDICT_CACHE=1`.
+Both runs passed 251 Blood tests and 19 offline controls. The live run
+also passed three lifecycle controls and all five PostgreSQL 18.6 schedules
+with zero cleanup errors. The [hosted offline run](https://github.com/ashutoshpw/blood-pg/actions/runs/52916416855)
+passed. The local live log is `/tmp/tmp.lJUbKIQBzr/suite.log`.
+The private `summary.json` and `trace.jsonl` in
+`/tmp/bloodpg-multisession-e13sjuf_/` are temporary local artifacts.
+
+The [equality index](../src/storage/int4_index.md),
+[visibility](../src/session/visibility.md) and
+[row-lock queue](../src/session/row_locks.md) have pure Blood tests.
+Step 1 remains open until the shared owner connects stable row identities,
+snapshots, catalog state and lock transitions. Step 2 still requires
+independent BloodPG connections and recovery evidence. Integrated uniqueness,
+vacuum, resource soak and pgbench correctness remain open.
+
 ### Dependent work and exit criteria
 
 1. **Shared transactions and waits.** After visibility tests, add a bounded
