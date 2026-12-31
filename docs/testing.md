@@ -38,6 +38,19 @@ Check that cleanup completed without errors and `data/postmaster.pid` is absent.
 These results describe PostgreSQL. Replaying the schedules on BloodPG requires
 a shared owner serving independent sessions.
 
+## M4 response comparison
+
+Run `python3 -m unittest discover -s tests/matched_multisession -v` to
+inspect the [comparator tests](../tests/matched_multisession/README.md).
+They also run in `scripts/check` with or without `PG_BIN`. The tests use
+synthetic responses and require no server or saved trace.
+
+For each Read Committed recheck, B must send its update before A sends
+COMMIT or ROLLBACK. Either response may arrive first. The comparator
+ignores file, line and routine fields only in PostgreSQL diagnostics.
+The live driver must separately identify the blocker and correlate the
+wake with the original request.
+
 ## M4 two-client transport
 
 On Linux, `scripts/check` runs the [two-client probe](../tests/int4/multiplex.md)

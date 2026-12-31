@@ -714,6 +714,15 @@ PostgreSQL reference schedules with no failures. The local logs and
 `summary.json` and `trace.jsonl` files are temporary. The live schedules
 ran only on PostgreSQL. The M3 checks still use a single writer.
 
+### Offline comparison of the five schedules
+
+At [`e45dc44`](https://github.com/ashutoshpw/blood-pg/commit/e45dc44ea92c0d43a2f309af97cd77deea336bd8),
+all 22 [comparator tests](testing.md#m4-response-comparison) passed.
+The comparator checks 47 operations across the five schedules, including
+per-session replies and cross-session release order. The standard checks
+run these synthetic cases independently of the PostgreSQL reference.
+Live BloodPG blocker and wake evidence remains open.
+
 Next, connect two independent BloodPG clients to one owner. Correlate each
 blocked request with its session, transaction, row key and wait ticket
 before releasing the holder. Match the wake and recheck to that same

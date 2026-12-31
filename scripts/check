@@ -21,6 +21,7 @@ if [[ $(uname -s) == Linux ]]; then
   BLOOD="$blood" python3 tests/linux_repair/check.py
 fi
 tests/oracle/check
+python3 -m unittest discover -s tests/matched_multisession
 python3 tests/pg_multisession/check.py --offline
 if [[ -n ${PG_BIN:-} ]]; then
   python3 -m unittest discover -s tests/pg_multisession -p 'test_live_startup.py'
