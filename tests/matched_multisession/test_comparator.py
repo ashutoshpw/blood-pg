@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 import struct
 import unittest
 
@@ -91,9 +92,14 @@ def _encode_capture(capture: dict[str, object]) -> list[str]:
     return [frame.hex() for frame in frames]
 
 
-def _workload(relation_oid: int, *, reference_source_fields: bool = False) -> list[WorkloadResponse]:
+def _workload(
+    relation_oid: int,
+    *,
+    side: str,
+    reference_source_fields: bool = False,
+) -> list[WorkloadResponse]:
     responses: list[WorkloadResponse] = []
-    for spec in _OPERATION_SPECS:
+    for index, spec in enumerate(_OPERATION_SPECS):
         capture = deepcopy(spec.expected)
         for field in capture["descriptor"]:
             if field["table_oid"] == 0:
@@ -103,14 +109,28 @@ def _workload(relation_oid: int, *, reference_source_fields: bool = False) -> li
             capture["error"]["line"] = "2602"
             capture["error"]["routine"] = "ExecUpdate"
         capture["raw_backend_frames"] = _encode_capture(capture)
-        responses.append(WorkloadResponse(spec.operation, spec.session, spec.sql, capture))
+        physical_session = spec.session
+        if side == "candidate" and spec.candidate_session is not None:
+            physical_session = spec.candidate_session
+        dispatch_sequence = 1000 + (index * 2)
+        responses.append(
+            WorkloadResponse(
+                spec.operation,
+                spec.session,
+                physical_session,
+                dispatch_sequence,
+                dispatch_sequence + 1,
+                spec.sql,
+                capture,
+            )
+        )
     return responses
 
 
 def _refresh(response: WorkloadResponse) -> WorkloadResponse:
     capture = deepcopy(dict(response.capture))
     capture["raw_backend_frames"] = _encode_capture(capture)
-    return WorkloadResponse(response.operation, response.session, response.sql, capture)
+    return replace(response, capture=capture)
 
 
 def _changed(
@@ -122,16 +142,30 @@ def _changed(
     index = next(i for i, response in enumerate(changed) if response.operation == operation)
     capture = deepcopy(dict(changed[index].capture))
     change(capture)
-    changed[index] = _refresh(
-        WorkloadResponse(operation, changed[index].session, changed[index].sql, capture)
+    changed[index] = _refresh(replace(changed[index], capture=capture))
+    return changed
+
+
+def _with_trace_sequences(
+    workload: list[WorkloadResponse],
+    operation: str,
+    dispatch_sequence: int,
+    completion_sequence: int,
+) -> list[WorkloadResponse]:
+    changed = list(workload)
+    index = next(i for i, response in enumerate(changed) if response.operation == operation)
+    changed[index] = replace(
+        changed[index],
+        dispatch_sequence=dispatch_sequence,
+        completion_sequence=completion_sequence,
     )
     return changed
 
 
 class MatchedMultisessionComparatorTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.reference = _workload(16385, reference_source_fields=True)
-        self.candidate = _workload(49152)
+        self.reference = _workload(16385, side="reference", reference_source_fields=True)
+        self.candidate = _workload(49152, side="candidate")
 
     def assert_rejected(self, reference=None, candidate=None, message: str | None = None) -> None:
         with self.assertRaises(CandidateMismatch) as raised:
@@ -163,13 +197,88 @@ class MatchedMultisessionComparatorTests(unittest.TestCase):
     def test_rejects_wrong_session_or_sql_for_a_named_operation(self) -> None:
         changed = self.candidate.copy()
         item = changed[0]
-        changed[0] = WorkloadResponse(item.operation, "B", item.sql, item.capture)
-        self.assert_rejected(candidate=changed, message="expected session 'A'")
+        changed[0] = replace(item, session="B")
+        self.assert_rejected(candidate=changed, message="physical session 'A'")
 
         changed = self.candidate.copy()
         item = changed[0]
-        changed[0] = WorkloadResponse(item.operation, item.session, "ROLLBACK", item.capture)
-        self.assert_rejected(candidate=changed, message="expected session 'A'")
+        changed[0] = replace(item, sql="ROLLBACK")
+        self.assert_rejected(candidate=changed, message="SQL 'BEGIN ISOLATION LEVEL READ COMMITTED'")
+
+        changed = self.candidate.copy()
+        item = changed[0]
+        changed[0] = replace(item, role="B")
+        self.assert_rejected(candidate=changed, message="logical role 'A'")
+
+    def test_candidate_maps_only_named_verification_role_to_idle_physical_b(self) -> None:
+        verify = next(item for item in self.candidate if item.operation == "disjoint.verify_during_a")
+        self.assertEqual((verify.role, verify.session), ("O", "B"))
+
+        changed = self.candidate.copy()
+        index = next(i for i, item in enumerate(changed) if item.operation == verify.operation)
+        changed[index] = replace(verify, session="A")
+        self.assert_rejected(candidate=changed, message="physical session 'B'")
+
+        changed = self.candidate.copy()
+        item = changed[0]
+        changed[0] = replace(item, role="O", session="B")
+        self.assert_rejected(candidate=changed, message="logical role 'A'")
+
+        changed = self.candidate.copy()
+        index = next(i for i, item in enumerate(changed) if item.operation == verify.operation)
+        changed[index] = replace(changed[index], dispatch_sequence=998, completion_sequence=999)
+        self.assert_rejected(candidate=changed, message="finish its prior response")
+
+    def test_out_of_order_cross_session_completions_keep_declared_operation_order(self) -> None:
+        commit = "rc_commit_recheck.a_commit"
+        commit_recheck = "rc_commit_recheck.b_recheck"
+        rollback = "rc_rollback_recheck.a_rollback"
+        rollback_recheck = "rc_rollback_recheck.b_recheck"
+
+        # The contract list remains A release then B recheck. Trace one records
+        # each release response first; trace two records each B response first.
+        reference_one = self.reference
+        reference_one = _with_trace_sequences(reference_one, commit, 62, 63)
+        reference_one = _with_trace_sequences(reference_one, commit_recheck, 58, 64)
+        reference_one = _with_trace_sequences(reference_one, rollback, 83, 84)
+        reference_one = _with_trace_sequences(reference_one, rollback_recheck, 79, 85)
+
+        candidate_two = self.candidate
+        candidate_two = _with_trace_sequences(candidate_two, commit, 62, 64)
+        candidate_two = _with_trace_sequences(candidate_two, commit_recheck, 58, 63)
+        candidate_two = _with_trace_sequences(candidate_two, rollback, 83, 85)
+        candidate_two = _with_trace_sequences(candidate_two, rollback_recheck, 79, 84)
+        report = compare_paired_workloads(reference_one, candidate_two)
+        self.assertEqual(report.operation_count, 47)
+        for workload, expected in (
+            (reference_one, (63, 64, 84, 85)),
+            (candidate_two, (64, 63, 85, 84)),
+        ):
+            actual = tuple(
+                next(item.completion_sequence for item in workload if item.operation == operation)
+                for operation in (commit, commit_recheck, rollback, rollback_recheck)
+            )
+            self.assertEqual(actual, expected)
+
+        # Sorting by completion would violate the declared contract and must fail.
+        arrival_ordered = candidate_two.copy()
+        release_index = next(i for i, item in enumerate(arrival_ordered) if item.operation == commit)
+        waiter_index = next(i for i, item in enumerate(arrival_ordered) if item.operation == commit_recheck)
+        arrival_ordered[release_index], arrival_ordered[waiter_index] = (
+            arrival_ordered[waiter_index],
+            arrival_ordered[release_index],
+        )
+        self.assert_rejected(candidate=arrival_ordered, message="expected 'rc_commit_recheck.a_commit'")
+
+    def test_rejects_duplicate_or_impossible_trace_sequences(self) -> None:
+        changed = self.candidate.copy()
+        changed[1] = replace(changed[1], dispatch_sequence=changed[0].dispatch_sequence)
+        self.assert_rejected(candidate=changed, message="is reused")
+
+        changed = self.candidate.copy()
+        item = changed[0]
+        changed[0] = replace(item, completion_sequence=item.dispatch_sequence - 1)
+        self.assert_rejected(candidate=changed, message="completion sequence must follow")
 
     def test_requires_both_sides_to_match_the_fixed_outcomes(self) -> None:
         def wrong_both(workload):
@@ -235,7 +344,7 @@ class MatchedMultisessionComparatorTests(unittest.TestCase):
         self.assert_rejected(candidate=wrong_message, message="message")
 
     def test_rejects_invalid_or_inconsistent_relation_oids(self) -> None:
-        self.assert_rejected(candidate=_workload(16383), message="below 16384")
+        self.assert_rejected(candidate=_workload(16383, side="candidate"), message="below 16384")
         inconsistent = _changed(
             self.candidate,
             "disjoint.verify_during_a",
@@ -336,14 +445,14 @@ class MatchedMultisessionComparatorTests(unittest.TestCase):
         capture = deepcopy(dict(item.capture))
         frames = capture["raw_backend_frames"]
         frames[0], frames[1] = frames[1], frames[0]
-        changed[5] = WorkloadResponse(item.operation, item.session, item.sql, capture)
+        changed[5] = replace(item, capture=capture)
         self.assert_rejected(candidate=changed, message="malformed backend response")
 
         mismatched_capture = self.candidate.copy()
         item = mismatched_capture[5]
         capture = deepcopy(dict(item.capture))
         capture["command"] = "UPDATE 0"
-        mismatched_capture[5] = WorkloadResponse(item.operation, item.session, item.sql, capture)
+        mismatched_capture[5] = replace(item, capture=capture)
         self.assert_rejected(candidate=mismatched_capture, message="do not match preserved raw frames")
 
     def test_rejects_capture_shape_drift(self) -> None:
@@ -351,7 +460,7 @@ class MatchedMultisessionComparatorTests(unittest.TestCase):
         item = changed[0]
         capture = deepcopy(dict(item.capture))
         capture["ignored"] = True
-        changed[0] = WorkloadResponse(item.operation, item.session, item.sql, capture)
+        changed[0] = replace(item, capture=capture)
         self.assert_rejected(candidate=changed, message="must contain exactly")
 
 

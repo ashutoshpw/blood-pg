@@ -35,10 +35,13 @@ class CandidateMismatch(ValueError):
 
 @dataclass(frozen=True)
 class WorkloadResponse:
-    """One named operation and its parsed response capture from a trace."""
+    """One dispatched operation, stable physical session, and response evidence."""
 
     operation: str
+    role: str
     session: str
+    dispatch_sequence: int
+    completion_sequence: int
     sql: str
     capture: Mapping[str, object]
 
@@ -61,6 +64,7 @@ class _OperationSpec:
     sql: str
     expected: dict[str, object]
     mapped_relation_fields: tuple[int, ...] = ()
+    candidate_session: str | None = None
 
 
 def _command(
@@ -95,6 +99,7 @@ def _select(
     field_numbers: tuple[int, ...],
     rows: list[list[str | None]],
     status: str,
+    candidate_session: str | None = None,
 ) -> _OperationSpec:
     descriptor = [
         {
@@ -129,6 +134,7 @@ def _select(
             },
         },
         tuple(range(len(field_numbers))),
+        candidate_session,
     )
 
 
@@ -166,6 +172,17 @@ _VERIFY_SQL = f"SELECT id, value FROM {_TABLE} ORDER BY id"
 _VALUE_SQL = f"SELECT value FROM {_TABLE} WHERE id = 1"
 _UPDATE_11_SQL = f"UPDATE {_TABLE} SET value = 11 WHERE id = 1"
 _UPDATE_PREDICATE_SQL = f"UPDATE {_TABLE} SET value = 20 WHERE id = 1 AND value = 10"
+_CANDIDATE_OBSERVER_REUSE = frozenset(
+    {
+        "disjoint.verify_during_a",
+        "disjoint.verify_final",
+        "rc_commit_recheck.verify_final",
+        "rc_rollback_recheck.verify_final",
+        "no_dirty_reads.no_dirty_ru_verify_final",
+        "no_dirty_reads.no_dirty_rc_verify_final",
+        "repeatable_read_conflict.verify_final",
+    }
+)
 
 
 def _schedule_specs() -> tuple[_OperationSpec, ...]:
@@ -183,7 +200,20 @@ def _schedule_specs() -> tuple[_OperationSpec, ...]:
         rows: list[list[str | None]],
         status: str,
     ) -> None:
-        specs.append(_select(f"{schedule}.{suffix}", schedule, session, sql, field_numbers, rows, status))
+        operation = f"{schedule}.{suffix}"
+        candidate_session = "B" if operation in _CANDIDATE_OBSERVER_REUSE else None
+        specs.append(
+            _select(
+                operation,
+                schedule,
+                session,
+                sql,
+                field_numbers,
+                rows,
+                status,
+                candidate_session,
+            )
+        )
 
     # 1. The disjoint update completes and is verified while A remains open.
     schedule = "disjoint"
@@ -265,6 +295,9 @@ def _schedule_specs() -> tuple[_OperationSpec, ...]:
     )
     command(schedule, "a_rollback", "A", "ROLLBACK", "ROLLBACK", "I")
     select(schedule, "verify_final", "O", _VERIFY_SQL, (1, 2), [["1", "11"], ["2", "200"]], "I")
+    mapped_operations = {spec.operation for spec in specs if spec.candidate_session is not None}
+    if mapped_operations != _CANDIDATE_OBSERVER_REUSE:
+        raise RuntimeError("candidate observer reuse map must cover exactly the fixed verification reads")
     return tuple(specs)
 
 
@@ -478,6 +511,9 @@ def _validate_side(
 
     normalized_responses: list[dict[str, object]] = []
     relation_oid: int | None = None
+    used_trace_sequences: set[int] = set()
+    physical_status = {"A": "I", "B": "I", "O": "I"}
+    physical_completion = {"A": 0, "B": 0, "O": 0}
     for spec, entry in zip(_OPERATION_SPECS, responses, strict=True):
         if not isinstance(entry, WorkloadResponse):
             raise CandidateMismatch(f"{side}: operation entries must be WorkloadResponse values")
@@ -485,11 +521,37 @@ def _validate_side(
             raise CandidateMismatch(
                 f"{side}: operation {len(normalized_responses)} is {entry.operation!r}, expected {spec.operation!r}"
             )
-        if entry.session != spec.session or entry.sql != spec.sql:
+        expected_session = spec.session
+        if side == "candidate" and spec.candidate_session is not None:
+            expected_session = spec.candidate_session
+        if entry.role != spec.session or entry.session != expected_session or entry.sql != spec.sql:
             raise CandidateMismatch(
-                f"{side} {spec.operation}: expected session {spec.session!r} and SQL {spec.sql!r}, "
-                f"got session {entry.session!r} and SQL {entry.sql!r}"
+                f"{side} {spec.operation}: expected logical role {spec.session!r}, physical session "
+                f"{expected_session!r}, and SQL {spec.sql!r}; got role {entry.role!r}, physical "
+                f"session {entry.session!r}, and SQL {entry.sql!r}"
             )
+        for label, sequence in (
+            ("dispatch", entry.dispatch_sequence),
+            ("completion", entry.completion_sequence),
+        ):
+            if type(sequence) is not int or sequence <= 0:
+                raise CandidateMismatch(f"{side} {spec.operation}: {label} sequence must be a positive integer")
+            if sequence in used_trace_sequences:
+                raise CandidateMismatch(f"{side} {spec.operation}: trace sequence {sequence} is reused")
+            used_trace_sequences.add(sequence)
+        if entry.dispatch_sequence >= entry.completion_sequence:
+            raise CandidateMismatch(
+                f"{side} {spec.operation}: completion sequence must follow its dispatch sequence"
+            )
+        if spec.candidate_session is not None and side == "candidate":
+            if physical_status[entry.session] != "I":
+                raise CandidateMismatch(
+                    f"{side} {spec.operation}: logical observer role can reuse physical B only while B is idle"
+                )
+            if physical_completion[entry.session] >= entry.dispatch_sequence:
+                raise CandidateMismatch(
+                    f"{side} {spec.operation}: physical B must finish its prior response before verification dispatch"
+                )
         parsed = _parse_capture(entry.capture, f"{side} {spec.operation}")
         if spec.mapped_relation_fields:
             relation_oid = _mapped_relation_oid(
@@ -507,6 +569,8 @@ def _validate_side(
                 f"{side} {spec.operation}: response outcome differs from the required schedule: "
                 + "; ".join(expected_differences)
             )
+        physical_status[entry.session] = normalized["protocol"]["ready_status"]
+        physical_completion[entry.session] = entry.completion_sequence
         normalized_responses.append(normalized)
 
     if relation_oid is None:
@@ -520,9 +584,14 @@ def compare_paired_workloads(
 ) -> ComparisonReport:
     """Validate both ordered workloads against five fixed PostgreSQL schedules.
 
-    Each side must supply all 47 named schedule responses in the fixed order.
-    The operation IDs and exact expected outcomes are checked independently for
-    each side before normalized raw protocol frames are compared pairwise.
+    Each side supplies all 47 operations in contract order, with operation IDs
+    attached at dispatch. Completion sequence values retain trace chronology and
+    may be out of order across sessions. The operation IDs and exact outcomes
+    are checked independently before normalized raw protocol frames are compared.
+
+    On the candidate side only, the logical observer role for the seven fixed
+    verification reads may use physical session B. The B session must be idle
+    according to its prior ReadyForQuery result for each such read.
     """
     reference_normalized, reference_oid = _validate_side("reference", reference)
     candidate_normalized, candidate_oid = _validate_side("candidate", candidate)

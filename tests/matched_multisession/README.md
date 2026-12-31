@@ -7,22 +7,43 @@ or decide when a blocked operation may be released.
 
 ## API
 
-The caller supplies 47 `WorkloadResponse(operation, session, sql, capture)`
-values for each side, in the fixed order below. The comparator checks the
-operation ID, session name, and exact SQL text. `capture` is the response
-object already recorded by `tests/pg_multisession/check.py`: command tag, descriptor, ordered
-rows, error, notices, protocol message kinds and ReadyForQuery status, plus the
-lowercase hex for every raw backend frame. A driver should label each result
-at the point it associates the response with its scheduled operation.
+The caller supplies 47 `WorkloadResponse` values for each side, in the fixed
+order below. Each value carries the operation ID, logical role, physical
+session identity, dispatch and completion sequence numbers, exact SQL, and
+the response `capture`. `capture` is the object recorded by
+`tests/pg_multisession/check.py`: command tag, descriptor, ordered rows, error,
+notices, protocol message kinds and ReadyForQuery status, plus the lowercase
+hex for every raw backend frame.
 
 ```python
 from comparator import WorkloadResponse, compare_paired_workloads
 
-reference = [WorkloadResponse(operation_id, session, sql, response_capture), ...]
-candidate = [WorkloadResponse(operation_id, session, sql, response_capture), ...]
+reference = [
+    WorkloadResponse(
+        operation=operation_id,
+        role=logical_role,
+        session=physical_session,
+        dispatch_sequence=query_sent_sequence,
+        completion_sequence=query_result_sequence,
+        sql=sql,
+        capture=response_capture,
+    ),
+    ...,
+]
+candidate = [WorkloadResponse(...), ...]
 report = compare_paired_workloads(reference, candidate)
 print(report.schedule_count, report.operation_count)
 ```
+
+Assign the operation ID and logical role when dispatching the SQL. Keep the
+append-only trace in actual event-sequence order and retain its dispatch and
+completion sequence numbers in each record. Build the comparator input in the
+declared operation order from those dispatch-time IDs. Do not sort the input
+by response completion time: the release response and the waiting B recheck
+can arrive in either order across physical connections. The comparator accepts
+that chronology while still rejecting any reordered operation IDs. Sequence
+numbers must be positive, unique, and show that each completion followed its
+dispatch; they need not increase across the operation list.
 
 Required operations, in order:
 
@@ -50,6 +71,24 @@ The driver must establish schedule barriers and verify lock blocking before
 passing the workload. Observer polling used only to establish a lock wait is
 not one of the 47 workload responses and is not accepted as a substitute for
 any named operation or verification read.
+
+The logical role and physical session remain separate. PostgreSQL uses
+physical O for the seven `verify_*` reads. The two-client candidate has no O
+connection, so only those fixed verification operations map logical role O to
+physical B. In every such `WorkloadResponse`, keep `role="O"` and
+`session="B"`; do not relabel the physical connection as O. The comparator
+requires the exact operation ID and SQL, permits that mapping only for the
+seven named reads, and checks from B's preceding ReadyForQuery response that
+B is idle (`I`). All ordinary B operations still require `role="B"` and
+`session="B"`. A, B, and O are the fixed physical identity labels in this
+contract; arbitrary per-operation session substitutions fail. The mapped
+operation IDs are `disjoint.verify_during_a`, `disjoint.verify_final`,
+`rc_commit_recheck.verify_final`, `rc_rollback_recheck.verify_final`,
+`no_dirty_reads.no_dirty_ru_verify_final`,
+`no_dirty_reads.no_dirty_rc_verify_final`, and
+`repeatable_read_conflict.verify_final`. The driver must include every
+scheduled SQL result and must not run or hide an extra B query between a
+verified B-idle response and one of these reads.
 
 ## Normalization
 
@@ -117,12 +156,20 @@ uniqueness, deadlocks, cancellation, crash recovery, durability, or performance.
 
 ## Recorded validation
 
-On 2026-12-31, the focused comparator suite passed 13 tests. The existing
-multi-session offline suite passed 19 tests. The supplied private PostgreSQL
-18.6 trace at `/tmp/bloodpg-multisession-1qxnh6ho/trace.jsonl` was adapted to
-the 47 named operation IDs and passed the fixed schedule expectations with
-relation OID 16385. The same trace was supplied as both comparison inputs;
-this validates the reference capture and mapping only, with no candidate
+On 2026-12-31, the focused comparator suite passed 16 tests. The existing
+multi-session offline suite passed 19 tests. Both supplied private PostgreSQL
+18.6 traces were mapped by pairing each `query_sent` with its `query_result`
+within the same physical session, matching exact SQL, and collecting the
+records by the fixed operation-ID order. This avoids inferring operation order
+from cross-session response arrival order. Both reference-only traces passed
+all 47 fixed schedule outcomes with mapped relation OID 16385. In the commit
+recheck, both traces recorded A's COMMIT response at sequence 63 and B's
+`UPDATE 0` at 64. In the rollback recheck, `/tmp/bloodpg-multisession-si_7xx11/trace.jsonl`
+recorded A's ROLLBACK at 84 then B's `UPDATE 1` at 85; the
+`/tmp/bloodpg-multisession-4dl144y_/trace.jsonl` trace recorded B's `UPDATE 1`
+at 84 then A's ROLLBACK at 85. Both are valid because the comparator list
+retains schedule order and each record carries its original completion
+sequence. These are PostgreSQL reference captures only, with no candidate
 output or BloodPG concurrency claim.
 
 The uncached repository check passed with 314/314 Blood checks and the
@@ -137,6 +184,7 @@ PG_BIN= PYTHONDONTWRITEBYTECODE=1 python3 tests/pg_multisession/check.py --offli
 BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 PG_BIN= scripts/check
 ```
 
-The temporary trace is local evidence only. No committed test reads it. A
-future driver remains responsible for creating both labeled response lists and
-proving the interleavings before calling this response comparator.
+The temporary traces are local evidence only. No committed test reads them.
+A future driver remains responsible for creating both labeled response lists
+at dispatch, retaining actual chronological trace records, and proving the
+interleavings before calling this response comparator.
