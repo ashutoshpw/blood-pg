@@ -1,0 +1,385 @@
+namespace bloodpg.session.visibility
+
+/// Identifies one in-memory transaction book lifetime. The owner must not reuse
+/// this value while snapshots from the previous book could still be held.
+@derive(Copy, Eq)
+pub struct BookId {
+    pub value: u64,
+}
+
+/// Runtime transaction identity. This is never a WAL transaction ID.
+@derive(Copy, Eq)
+pub struct RuntimeXid {
+    pub value: u64,
+}
+
+/// Caller-supplied logical order of a successfully published change.
+/// Zero is reserved for the initial horizon and is not a valid commit stamp.
+@derive(Copy, Eq)
+pub struct PublicationOrder {
+    pub value: u64,
+}
+
+/// Command IDs start at zero for the first command in a transaction.
+@derive(Copy, Eq)
+pub struct CommandId {
+    pub value: u64,
+}
+
+/// The first command is zero. Increment only after a command has completed.
+pub fn next_command_id(current: CommandId) -> Result<CommandId, Error> {
+    if current.value == std.u64.MAX { return .Err(.CommandIdExhausted) }
+    .Ok(CommandId { value: current.value + 1 })
+}
+
+@derive(Copy, Eq)
+enum TransactionStatus {
+    Active,
+    CommittedUnchanged,
+    CommittedChanged { publication_order: PublicationOrder },
+    Aborted,
+}
+
+@derive(Copy, Eq)
+struct StatusEntry {
+    xid: RuntimeXid,
+    status: TransactionStatus,
+}
+
+/// A bounded in-memory status history for one explicitly identified lifetime.
+/// Entries are retained because a tuple version may still refer to any earlier ID.
+@derive(Eq)
+pub struct Book {
+    book_id: BookId,
+    capacity: u64,
+    next_xid: RuntimeXid,
+    last_xid: RuntimeXid,
+    latest_publication_order: PublicationOrder,
+    entries: Vec<StatusEntry>,
+}
+
+/// Result of allocating one runtime transaction ID.
+pub struct Started {
+    pub book: Book,
+    pub xid: RuntimeXid,
+}
+
+/// A stable view of the transaction state at one capture point.
+/// Fields are private so callers cannot construct an unchecked snapshot.
+@derive(Eq)
+pub struct Snapshot {
+    book_id: BookId,
+    owner: RuntimeXid,
+    xid_horizon: RuntimeXid,
+    active_ids: Vec<RuntimeXid>,
+    publication_horizon: PublicationOrder,
+}
+
+/// One version's inserting command and optional deleting command.
+@derive(Copy, Eq)
+pub struct CommandRef {
+    pub xid: RuntimeXid,
+    pub command_id: CommandId,
+}
+
+@derive(Copy, Eq)
+pub struct TupleVersion {
+    pub inserted: CommandRef,
+    pub deleted: Option<CommandRef>,
+}
+
+@derive(Eq)
+pub enum SnapshotSelection {
+    Statement,
+    Transaction { retained: Snapshot },
+}
+
+@derive(Eq)
+pub enum Error {
+    InvalidBookId { value: u64 },
+    InvalidCapacity { requested: u64, maximum: u64 },
+    HistoryFull { capacity: u64 },
+    RuntimeXidExhausted,
+    CommandIdExhausted,
+    InvalidRuntimeXid { value: u64 },
+    UnknownRuntimeXid { value: u64 },
+    OwnerNotActive { value: u64 },
+    TransactionAlreadyFinished { value: u64 },
+    InvalidPublicationOrder { previous: u64, found: u64 },
+    WrongBook { expected: u64, found: u64 },
+    WrongSnapshotOwner { expected: u64, found: u64 },
+    InvalidSnapshot,
+    InvalidTupleVersion,
+    TupleReferencesUnchangedTransaction { value: u64 },
+}
+
+/// Maximum retained transaction status entries in this bounded prerequisite.
+pub const MAX_HISTORY_ENTRIES: u64 = 1_024
+
+/// Create an empty book. book_id must be unique for this in-memory lifetime.
+pub fn Book.new(book_id: BookId, capacity: u64) -> Result<Book, Error> {
+    if book_id.value == 0 { return .Err(.InvalidBookId { value: book_id.value }) }
+    if capacity == 0 || capacity > MAX_HISTORY_ENTRIES {
+        return .Err(.InvalidCapacity { requested: capacity, maximum: MAX_HISTORY_ENTRIES })
+    }
+    .Ok(Book {
+        book_id,
+        capacity,
+        next_xid: RuntimeXid { value: 1 },
+        last_xid: RuntimeXid { value: 0 },
+        latest_publication_order: PublicationOrder { value: 0 },
+        entries: Vec.with_capacity<StatusEntry>(capacity),
+    })
+}
+
+/// Allocate an ID in begin order. The maximum u64 value is reserved as the
+/// exhausted next-ID sentinel, so allocation cannot wrap.
+pub fn begin(book: Book) -> Result<Started, Error> {
+    if book.entries.len() >= book.capacity {
+        return .Err(.HistoryFull { capacity: book.capacity })
+    }
+    if book.next_xid.value == std.u64.MAX { return .Err(.RuntimeXidExhausted) }
+
+    let xid = book.next_xid
+    let next = book.clone()
+    next.entries.push(StatusEntry { xid, status: .Active })
+    next.last_xid = xid
+    next.next_xid = RuntimeXid { value: xid.value + 1 }
+    .Ok(Started { book: next, xid })
+}
+
+/// Record a changed transaction only after its changes have been successfully
+/// published. The order is independent of xid; gaps are allowed.
+pub fn record_published_change(
+    book: Book,
+    xid: RuntimeXid,
+    publication_order: PublicationOrder,
+) -> Result<Book, Error> {
+    validate_published_change(book, xid, publication_order)?
+    let index = match entry_index(book, xid) {
+        .Some(value) => value,
+        .None => return .Err(.UnknownRuntimeXid { value: xid.value }),
+    }
+
+    let updated = book.clone()
+    updated.entries[index].status = .CommittedChanged { publication_order }
+    updated.latest_publication_order = publication_order
+    .Ok(updated)
+}
+
+/// Preflight one changed transaction before an external durable publish. This
+/// does not reserve a WAL receipt or advance the book's publication horizon.
+pub fn validate_published_change(
+    book: Book,
+    xid: RuntimeXid,
+    publication_order: PublicationOrder,
+) -> Result<(), Error> {
+    if xid.value == 0 { return .Err(.InvalidRuntimeXid { value: xid.value }) }
+    let index = match entry_index(book, xid) {
+        .Some(value) => value,
+        .None => return .Err(.UnknownRuntimeXid { value: xid.value }),
+    }
+    match book.entries[index].status {
+        .Active => (),
+        _ => return .Err(.TransactionAlreadyFinished { value: xid.value }),
+    }
+    if publication_order.value == 0 || publication_order.value <= book.latest_publication_order.value {
+        return .Err(.InvalidPublicationOrder {
+            previous: book.latest_publication_order.value,
+            found: publication_order.value,
+        })
+    }
+    .Ok(())
+}
+
+/// Finish a transaction that produced no changed state. This deliberately has
+/// no publication-order argument and cannot create a synthetic receipt.
+pub fn finish_unchanged(book: Book, xid: RuntimeXid) -> Result<Book, Error> {
+    if xid.value == 0 { return .Err(.InvalidRuntimeXid { value: xid.value }) }
+    let index = match entry_index(book, xid) {
+        .Some(value) => value,
+        .None => return .Err(.UnknownRuntimeXid { value: xid.value }),
+    }
+    match book.entries[index].status {
+        .Active => (),
+        _ => return .Err(.TransactionAlreadyFinished { value: xid.value }),
+    }
+    let updated = book.clone()
+    updated.entries[index].status = .CommittedUnchanged
+    .Ok(updated)
+}
+
+/// Abort one active runtime transaction without advancing publication order.
+pub fn abort(book: Book, xid: RuntimeXid) -> Result<Book, Error> {
+    if xid.value == 0 { return .Err(.InvalidRuntimeXid { value: xid.value }) }
+    let index = match entry_index(book, xid) {
+        .Some(value) => value,
+        .None => return .Err(.UnknownRuntimeXid { value: xid.value }),
+    }
+    match book.entries[index].status {
+        .Active => (),
+        _ => return .Err(.TransactionAlreadyFinished { value: xid.value }),
+    }
+    let updated = book.clone()
+    updated.entries[index].status = .Aborted
+    .Ok(updated)
+}
+
+/// Capture the active-ID set and publication horizon for one active owner.
+pub fn capture_snapshot(book: Book, owner: RuntimeXid) -> Result<Snapshot, Error> {
+    require_active_owner(book, owner)?
+    if book.last_xid.value < owner.value { return .Err(.InvalidSnapshot) }
+
+    let active_ids: Vec<RuntimeXid> = []
+    for entry in book.entries {
+        if entry.status is .Active && entry.xid.value != owner.value {
+            active_ids.push(entry.xid)
+        }
+    }
+    .Ok(Snapshot {
+        book_id: book.book_id,
+        owner,
+        xid_horizon: book.last_xid,
+        active_ids,
+        publication_horizon: book.latest_publication_order,
+    })
+}
+
+/// Capture a fresh statement snapshot or reuse the immutable transaction snapshot.
+/// A retained snapshot must belong to this book lifetime and active owner.
+pub fn select_snapshot(
+    book: Book,
+    owner: RuntimeXid,
+    move selection: SnapshotSelection,
+) -> Result<Snapshot, Error> {
+    match selection {
+        .Statement => capture_snapshot(book, owner),
+        .Transaction { retained } => {
+            validate_snapshot(book, retained)?
+            if retained.owner.value != owner.value {
+                return .Err(.WrongSnapshotOwner { expected: owner.value, found: retained.owner.value })
+            }
+            .Ok(retained)
+        },
+    }
+}
+
+/// Decide whether one tuple version is visible at current_command_id.
+/// Unknown or structurally invalid version references are errors, never success.
+pub fn tuple_visible(
+    book: Book,
+    snapshot: Snapshot,
+    current_command_id: CommandId,
+    tuple: TupleVersion,
+) -> Result<bool, Error> {
+    validate_snapshot(book, snapshot)?
+    validate_tuple(book, tuple)?
+
+    let created = command_visible(book, snapshot, current_command_id, tuple.inserted)?
+    if !created { return .Ok(false) }
+    match tuple.deleted {
+        .None => .Ok(true),
+        .Some(deletion) => {
+            let deleted = command_visible(book, snapshot, current_command_id, deletion)?
+            .Ok(!deleted)
+        },
+    }
+}
+
+fn validate_snapshot(book: Book, snapshot: Snapshot) -> Result<(), Error> {
+    if snapshot.book_id.value != book.book_id.value {
+        return .Err(.WrongBook { expected: book.book_id.value, found: snapshot.book_id.value })
+    }
+    require_active_owner(book, snapshot.owner)?
+    if snapshot.xid_horizon.value < snapshot.owner.value ||
+        snapshot.xid_horizon.value > book.last_xid.value ||
+        snapshot.publication_horizon.value > book.latest_publication_order.value {
+        return .Err(.InvalidSnapshot)
+    }
+
+    let index = 0u64
+    while index < snapshot.active_ids.len() {
+        let xid = snapshot.active_ids[index]
+        if xid.value == 0 || xid.value > snapshot.xid_horizon.value ||
+            xid.value == snapshot.owner.value || entry_index(book, xid).is_none() {
+            return .Err(.InvalidSnapshot)
+        }
+        let prior = 0u64
+        while prior < index {
+            if snapshot.active_ids[prior].value == xid.value { return .Err(.InvalidSnapshot) }
+            prior += 1
+        }
+        index += 1
+    }
+    .Ok(())
+}
+
+fn validate_tuple(book: Book, tuple: TupleVersion) -> Result<(), Error> {
+    if tuple.inserted.xid.value == 0 { return .Err(.InvalidRuntimeXid { value: 0 }) }
+    if entry_index(book, tuple.inserted.xid).is_none() {
+        return .Err(.UnknownRuntimeXid { value: tuple.inserted.xid.value })
+    }
+    match tuple.deleted {
+        .None => (),
+        .Some(deletion) => {
+            if deletion.xid.value == 0 { return .Err(.InvalidRuntimeXid { value: 0 }) }
+            if entry_index(book, deletion.xid).is_none() {
+                return .Err(.UnknownRuntimeXid { value: deletion.xid.value })
+            }
+            if deletion.xid.value == tuple.inserted.xid.value &&
+                deletion.command_id.value < tuple.inserted.command_id.value {
+                return .Err(.InvalidTupleVersion)
+            }
+        },
+    }
+    .Ok(())
+}
+
+fn command_visible(
+    book: Book,
+    snapshot: Snapshot,
+    current_command_id: CommandId,
+    command: CommandRef,
+) -> Result<bool, Error> {
+    if command.xid.value == snapshot.owner.value {
+        return .Ok(command.command_id.value < current_command_id.value)
+    }
+    if command.xid.value > snapshot.xid_horizon.value || snapshot.active_ids.contains(command.xid) {
+        return .Ok(false)
+    }
+    let status = match lookup_status(book, command.xid) {
+        .Some(value) => value,
+        .None => return .Err(.UnknownRuntimeXid { value: command.xid.value }),
+    }
+    match status {
+        .CommittedChanged { publication_order } =>
+            .Ok(publication_order.value <= snapshot.publication_horizon.value),
+        .CommittedUnchanged => .Err(.TupleReferencesUnchangedTransaction { value: command.xid.value }),
+        .Active | .Aborted => .Ok(false),
+    }
+}
+
+fn require_active_owner(book: Book, owner: RuntimeXid) -> Result<(), Error> {
+    if owner.value == 0 { return .Err(.InvalidRuntimeXid { value: owner.value }) }
+    match lookup_status(book, owner) {
+        .Some(.Active) => .Ok(()),
+        .Some(_) => .Err(.OwnerNotActive { value: owner.value }),
+        .None => .Err(.UnknownRuntimeXid { value: owner.value }),
+    }
+}
+
+fn entry_index(book: Book, xid: RuntimeXid) -> Option<u64> {
+    let index = 0u64
+    while index < book.entries.len() {
+        if book.entries[index].xid.value == xid.value { return .Some(index) }
+        index += 1
+    }
+    .None
+}
+
+fn lookup_status(book: Book, xid: RuntimeXid) -> Option<TransactionStatus> {
+    match entry_index(book, xid) {
+        .Some(index) => .Some(book.entries[index].status),
+        .None => .None,
+    }
+}
