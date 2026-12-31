@@ -95,23 +95,51 @@ fn expect_error(
     }
 }
 
+fn must_begin_isolation(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    isolation: bloodpg.session.row_scheduler.Isolation,
+) -> (
+    bloodpg.session.row_scheduler.Scheduler,
+    bloodpg.session.shared_owner.SessionHandle,
+) {
+    let before = scheduler.clone()
+    let transition = bloodpg.session.row_scheduler.Scheduler.begin(scheduler, isolation)
+    let next = transition.scheduler
+    let session = match transition.result {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            must_begin_isolation(before, isolation).1
+        },
+    }
+    (next, session)
+}
+
 fn must_begin(
     move scheduler: bloodpg.session.row_scheduler.Scheduler,
 ) -> (
     bloodpg.session.row_scheduler.Scheduler,
     bloodpg.session.shared_owner.SessionHandle,
 ) {
-    let before = scheduler.clone()
-    let transition = bloodpg.session.row_scheduler.Scheduler.begin(scheduler, .ReadCommitted)
-    let next = transition.scheduler
-    let session = match transition.result {
-        .Ok(value) => value,
-        .Err(_) => {
-            assert false
-            must_begin(before).1
-        },
+    must_begin_isolation(scheduler, .ReadCommitted)
+}
+
+fn must_commit_published(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+) -> bloodpg.session.row_scheduler.Scheduler {
+    let committed = bloodpg.session.row_scheduler.Scheduler.commit(scheduler, session)
+    let next = committed.scheduler
+    let token = match committed.result {
+        .Ok(.PublicationPending { token }) => token,
+        .Ok(.CommittedNoChange) => { assert false; must_commit_published(next, session) },
+        .Err(_) => { assert false; must_commit_published(next, session) },
     }
-    (next, session)
+    let resolved = bloodpg.session.row_scheduler.Scheduler.resolve(next, token, .Committed)
+    match resolved.result {
+        .Ok(.Committed) => resolved.scheduler,
+        _ => { assert false; resolved.scheduler },
+    }
 }
 
 test "seed key mapping uses scheduler identities and sorts by signed SQL key" {
@@ -391,6 +419,17 @@ test "invalid configured schema names fail before any seed" {
         _ => false,
     }
     assert match bloodpg.session.concurrent_binding.Binding.new(
+        " public ",
+        descriptor(),
+        bloodpg.session.visibility.BookId { value: BOOK_ID + 12 },
+        64,
+        lock_limits(),
+    ) {
+        .Err(.InvalidConfiguration) => true,
+        .Ok(_) => false,
+        _ => false,
+    }
+    assert match bloodpg.session.concurrent_binding.Binding.new(
         "BloodPG_MultiSession",
         descriptor(),
         bloodpg.session.visibility.BookId { value: BOOK_ID + 8 },
@@ -463,6 +502,197 @@ test "missing SQL keys produce explicit no-match plans" {
     ) == bloodpg.session.concurrent_binding.Plan.UpdateNoMatch { key: 900 }
 }
 
+test "missing-key plans admit one scan and retain Repeatable Read snapshots" {
+    let seeded = must_seed(BOOK_ID + 13, [row(1, 10), row(2, 200)])
+    let ids = bloodpg.session.row_scheduler.Scheduler.seeded_row_ids(
+        bloodpg.session.concurrent_binding.SeededBinding.scheduler(seeded),
+    )
+    let (scheduler, first_reader) = must_begin_isolation(
+        bloodpg.session.concurrent_binding.SeededBinding.scheduler(seeded),
+        .RepeatableRead,
+    )
+    let missing_read = must_plan(
+        seeded,
+        "SELECT value FROM bloodpg_multisession.items WHERE id = 900",
+    )
+    let admitted_read = bloodpg.session.concurrent_binding.admit_no_match(
+        scheduler,
+        first_reader,
+        missing_read,
+    )
+    assert match admitted_read.result {
+        .Ok(.ReadEmpty { column: .Second }) => true,
+        _ => false,
+    }
+
+    let (scheduler, first_writer) = must_begin_isolation(
+        admitted_read.scheduler,
+        .ReadCommitted,
+    )
+    let first_update = must_plan(
+        seeded,
+        "UPDATE bloodpg_multisession.items SET value = 11 WHERE id = 1",
+    )
+    let (row_id, predicate, assignment) = match first_update {
+        .UpdateOne { row_id, predicate, assignment } => (row_id, predicate, assignment),
+        _ => { assert false; (ids[0], bloodpg.session.row_scheduler.Predicate {
+            first_equals: .Some(1),
+            second_equals: .None,
+        }, bloodpg.session.row_scheduler.Assignment { column: .Second, value: 11 }) },
+    }
+    let updated = bloodpg.session.row_scheduler.Scheduler.update_where(
+        scheduler,
+        first_writer,
+        row_id,
+        predicate,
+        assignment,
+    )
+    assert match updated.result {
+        .Ok(.Staged { row_id: staged, .. }) => staged == ids[0],
+        _ => false,
+    }
+    let scheduler = must_commit_published(updated.scheduler, first_writer)
+
+    let retained = bloodpg.session.row_scheduler.Scheduler.read(scheduler, first_reader, ids[0])
+    let scheduler = retained.scheduler
+    assert match retained.result {
+        .Ok(.Some(visible)) => visible.row == row(1, 10),
+        _ => false,
+    }
+    let conflict = bloodpg.session.row_scheduler.Scheduler.update_where(
+        scheduler,
+        first_reader,
+        ids[0],
+        bloodpg.session.row_scheduler.Predicate {
+            first_equals: .Some(1),
+            second_equals: .None,
+        },
+        bloodpg.session.row_scheduler.Assignment { column: .Second, value: 12 },
+    )
+    assert match conflict.result {
+        .Err(.TransactionFailed { .. }) => true,
+        _ => false,
+    }
+    let failed_miss = bloodpg.session.concurrent_binding.admit_no_match(
+        conflict.scheduler,
+        first_reader,
+        missing_read,
+    )
+    assert match failed_miss.result {
+        .Err(.Scheduler { error: .TransactionFailed { .. } }) => true,
+        _ => false,
+    }
+    let rolled_back = bloodpg.session.row_scheduler.Scheduler.rollback(
+        failed_miss.scheduler,
+        first_reader,
+    )
+    let scheduler = rolled_back.scheduler
+
+    let (scheduler, second_reader) = must_begin_isolation(scheduler, .RepeatableRead)
+    let missing_update = must_plan(
+        seeded,
+        "UPDATE bloodpg_multisession.items SET value = 13 WHERE id = 900",
+    )
+    let admitted_update = bloodpg.session.concurrent_binding.admit_no_match(
+        scheduler,
+        second_reader,
+        missing_update,
+    )
+    assert match admitted_update.result {
+        .Ok(.UpdateZero { key: 900 }) => true,
+        _ => false,
+    }
+
+    let (scheduler, second_writer) = must_begin_isolation(
+        admitted_update.scheduler,
+        .ReadCommitted,
+    )
+    let second_update = must_plan(
+        seeded,
+        "UPDATE bloodpg_multisession.items SET value = 12 WHERE id = 1",
+    )
+    let (row_id, predicate, assignment) = match second_update {
+        .UpdateOne { row_id, predicate, assignment } => (row_id, predicate, assignment),
+        _ => { assert false; (ids[0], bloodpg.session.row_scheduler.Predicate {
+            first_equals: .Some(1),
+            second_equals: .None,
+        }, bloodpg.session.row_scheduler.Assignment { column: .Second, value: 12 }) },
+    }
+    let updated = bloodpg.session.row_scheduler.Scheduler.update_where(
+        scheduler,
+        second_writer,
+        row_id,
+        predicate,
+        assignment,
+    )
+    assert match updated.result {
+        .Ok(.Staged { row_id: staged, .. }) => staged == ids[0],
+        _ => false,
+    }
+    let scheduler = must_commit_published(updated.scheduler, second_writer)
+    let retained = bloodpg.session.row_scheduler.Scheduler.read(scheduler, second_reader, ids[0])
+    assert match retained.result {
+        .Ok(.Some(visible)) => visible.row == row(1, 11),
+        _ => false,
+    }
+    let ended = bloodpg.session.row_scheduler.Scheduler.commit(retained.scheduler, second_reader)
+    assert match ended.result {
+        .Ok(.CommittedNoChange) => true,
+        _ => false,
+    }
+}
+
+test "missing-key admission propagates a fenced scheduler error" {
+    let seeded = must_seed(BOOK_ID + 14, [row(1, 10)])
+    let (scheduler, session) = must_begin(
+        bloodpg.session.concurrent_binding.SeededBinding.scheduler(seeded),
+    )
+    let update_plan = must_plan(
+        seeded,
+        "UPDATE bloodpg_multisession.items SET value = 11 WHERE id = 1",
+    )
+    let (row_id, predicate, assignment) = match update_plan {
+        .UpdateOne { row_id, predicate, assignment } => (row_id, predicate, assignment),
+        _ => { assert false; (bloodpg.session.shared_owner.RowId {
+            book_id: bloodpg.session.visibility.BookId { value: BOOK_ID + 14 },
+            value: 1,
+        }, bloodpg.session.row_scheduler.Predicate { first_equals: .Some(1), second_equals: .None },
+        bloodpg.session.row_scheduler.Assignment { column: .Second, value: 11 }) },
+    }
+    let update = bloodpg.session.row_scheduler.Scheduler.update_where(
+        scheduler,
+        session,
+        row_id,
+        predicate,
+        assignment,
+    )
+    assert match update.result {
+        .Ok(.Staged { .. }) => true,
+        _ => false,
+    }
+    let pending = bloodpg.session.row_scheduler.Scheduler.commit(update.scheduler, session)
+    let pending_scheduler = pending.scheduler
+    let .Ok(.PublicationPending { token }) = pending.result else { assert false }
+    let fenced = bloodpg.session.row_scheduler.Scheduler.resolve(
+        pending_scheduler,
+        token,
+        .Uncertain,
+    )
+    let missing = must_plan(
+        seeded,
+        "SELECT value FROM bloodpg_multisession.items WHERE id = 900",
+    )
+    let rejected = bloodpg.session.concurrent_binding.admit_no_match(
+        fenced.scheduler,
+        session,
+        missing,
+    )
+    assert match rejected.result {
+        .Err(.Scheduler { error: .OwnerFenced }) => true,
+        _ => false,
+    }
+}
+
 test "scan projection rejects rows outside its immutable key identity" {
     let seeded = must_seed(BOOK_ID + 5, [row(1, 10), row(2, 20)])
     let (scheduler, session) = must_begin(
@@ -497,6 +727,25 @@ test "scan projection rejects rows outside its immutable key identity" {
     assert match bloodpg.session.concurrent_binding.project_sorted_scan(
         seeded,
         projection,
+        [visible[0], visible[0]],
+    ) {
+        .Err(.DuplicateScanIdentity { row_id }) => row_id == visible[0].row_id,
+        .Ok(_) => false,
+        _ => false,
+    }
+    assert match bloodpg.session.concurrent_binding.project_sorted_scan(
+        seeded,
+        projection,
+        [visible[0]],
+    ) {
+        .Err(.MissingScanIdentity { row_id }) => row_id == visible[1].row_id,
+        .Ok(_) => false,
+        _ => false,
+    }
+
+    assert match bloodpg.session.concurrent_binding.project_sorted_scan(
+        seeded,
+        projection,
         [visible[0], visible[1], visible[0]],
     ) {
         .Err(.ScanRowsTooLarge { requested, maximum }) => requested == 3 && maximum == 2,
@@ -522,5 +771,27 @@ test "scan projection rejects rows outside its immutable key identity" {
             key == 1 && expected == ids[0] && found == ids[1],
         .Ok(_) => false,
         _ => false,
+    }
+}
+
+test "empty fixture produces a legitimate empty ordered projection" {
+    let seeded = must_seed(BOOK_ID + 15, [])
+    let projection = match must_plan(
+        seeded,
+        "SELECT id, value FROM bloodpg_multisession.items ORDER BY id",
+    ) {
+        .ScanOrderedTwo { projection } => projection,
+        _ => { assert false; bloodpg.session.concurrent_binding.OrderedProjection {
+            first: .First,
+            second: .Second,
+        } },
+    }
+    assert match bloodpg.session.concurrent_binding.project_sorted_scan(
+        seeded,
+        projection,
+        [],
+    ) {
+        .Ok(rows) => rows.is_empty(),
+        .Err(_) => false,
     }
 }

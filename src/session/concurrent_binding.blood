@@ -24,8 +24,8 @@ pub struct ProjectedValues {
 
 /// A call-ready plan for the bounded shared SQL adapter.
 ///
-/// Each nonempty plan maps to one scheduler method call. The two empty plans
-/// describe SQL's zero-row and zero-update outcomes without a scheduler call.
+/// Each plan maps to exactly one scheduler method call. Missing-key plans use
+/// one admission scan and then return SQL's zero-row or zero-update outcome.
 @derive(Copy, Eq)
 pub enum Plan {
     ReadOne {
@@ -40,28 +40,48 @@ pub enum Plan {
         predicate: bloodpg.session.row_scheduler.Predicate,
         assignment: bloodpg.session.row_scheduler.Assignment,
     },
+    /// Requires exactly one Scheduler.scan admission call. The scan rows are
+    /// discarded after its returned scheduler and any error are handled.
     ReadNoMatch {
         column: BoundColumn,
     },
+    /// Requires exactly one Scheduler.scan admission call. Do not call
+    /// update_where for a key absent from the immutable seed mapping.
     UpdateNoMatch {
         key: i32,
     },
+}
+
+/// The SQL result after a missing-key plan's statement-admission scan succeeds.
+@derive(Copy, Eq)
+pub enum NoMatchOutcome {
+    ReadEmpty { column: BoundColumn },
+    UpdateZero { key: i32 },
+}
+
+/// One statement-admission scan for a missing-key plan, including its returned
+/// scheduler state and errors from the scheduler transition.
+@derive(Eq)
+pub struct NoMatchTransition {
+    pub scheduler: bloodpg.session.row_scheduler.Scheduler,
+    pub result: Result<NoMatchOutcome, Error>,
+    pub events: Vec<bloodpg.session.row_scheduler.Event>,
 }
 
 /// Binding and scheduler configuration before the one-time fixture seed.
 /// The scheduler owns the only catalog copy.
 @derive(Eq)
 pub struct Binding {
-    schema: str,
-    scheduler: bloodpg.session.row_scheduler.Scheduler,
+    priv schema: str,
+    priv scheduler: bloodpg.session.row_scheduler.Scheduler,
 }
 
 /// The fixed scheduler and one private immutable SQL-key-to-RowId mapping.
 /// The mapping is built only from successful Scheduler.seed return values.
 pub struct SeededBinding {
-    schema: str,
-    scheduler: bloodpg.session.row_scheduler.Scheduler,
-    key_to_row: Map<i32, bloodpg.session.shared_owner.RowId>,
+    priv schema: str,
+    priv scheduler: bloodpg.session.row_scheduler.Scheduler,
+    priv key_to_row: Map<i32, bloodpg.session.shared_owner.RowId>,
 }
 
 /// Binding failures are explicit so a later SQL adapter can map them to
@@ -84,7 +104,10 @@ pub enum Error {
     MissingKeyPredicate,
     DuplicatePredicate { column: BoundColumn },
     KeyMutation,
+    ExpectedNoMatchPlan,
     ScanRowsTooLarge { requested: u64, maximum: u64 },
+    DuplicateScanIdentity { row_id: bloodpg.session.shared_owner.RowId },
+    MissingScanIdentity { row_id: bloodpg.session.shared_owner.RowId },
     VisibleRelationMismatch { expected: u32, found: u32 },
     UnknownVisibleKey { key: i32 },
     VisibleRowIdentityMismatch {
@@ -115,7 +138,8 @@ pub fn Binding.new(
     history_capacity: u64,
     lock_limits: bloodpg.session.row_locks.Limits,
 ) -> Result<Binding, Error> {
-    if schema.is_empty() || schema.len() > storage.int4_catalog.MAX_NAME_BYTES {
+    if schema.is_empty() || schema.trim() != schema ||
+        schema.len() > storage.int4_catalog.MAX_NAME_BYTES {
         return .Err(.InvalidConfiguration)
     }
     let scheduler = match bloodpg.session.row_scheduler.Scheduler.new(
@@ -259,6 +283,34 @@ pub fn bind_statement(
         .Update(updated) => bind_update(binding, updated),
         _ => .Err(.UnsupportedStatement),
     }
+}
+
+/// Admit a supported missing-key statement with exactly one scheduler scan.
+/// This preserves snapshot creation and the scheduler's failed/fenced checks.
+/// The returned scan rows are intentionally discarded because the key lookup
+/// already proved that the query cannot match the fixed seeded relation.
+pub fn admit_no_match(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+    plan: Plan,
+) -> NoMatchTransition {
+    let outcome = match plan {
+        .ReadNoMatch { column } => NoMatchOutcome.ReadEmpty { column },
+        .UpdateNoMatch { key } => NoMatchOutcome.UpdateZero { key },
+        _ => return NoMatchTransition {
+            scheduler,
+            result: .Err(.ExpectedNoMatchPlan),
+            events: [],
+        },
+    }
+    let scan = bloodpg.session.row_scheduler.Scheduler.scan(scheduler, session)
+    let next_scheduler = scan.scheduler
+    let events = scan.events
+    let result: Result<NoMatchOutcome, Error> = match scan.result {
+        .Ok(_) => .Ok(outcome),
+        .Err(error) => .Err(.Scheduler { error }),
+    }
+    NoMatchTransition { scheduler: next_scheduler, result, events }
 }
 
 fn bind_select(
@@ -406,6 +458,7 @@ pub fn project_sorted_scan(
     }
     let relation = bloodpg.session.row_scheduler.Scheduler.relation(binding.scheduler.clone())
     let entries: Vec<SortEntry> = []
+    let seen_row_ids: Vec<bloodpg.session.shared_owner.RowId> = []
     for visible in scanned {
         if visible.relation_oid != relation.relation_oid {
             return .Err(.VisibleRelationMismatch {
@@ -424,6 +477,10 @@ pub fn project_sorted_scan(
                 found: visible.row_id,
             })
         }
+        if seen_row_ids.contains(visible.row_id) {
+            return .Err(.DuplicateScanIdentity { row_id: visible.row_id })
+        }
+        seen_row_ids.push(visible.row_id)
         entries.push(SortEntry {
             key: visible.row.first,
             projected: ProjectedValues {
@@ -431,6 +488,16 @@ pub fn project_sorted_scan(
                 second: project_column(visible.row, projection.second),
             },
         })
+    }
+
+    for key in binding.key_to_row.keys_view() {
+        let row_id = match binding.key_to_row.lookup(key) {
+            .Some(value) => value,
+            .None => return .Err(.UnknownVisibleKey { key }),
+        }
+        if !seen_row_ids.contains(row_id) {
+            return .Err(.MissingScanIdentity { row_id })
+        }
     }
 
     let index = 1u64
