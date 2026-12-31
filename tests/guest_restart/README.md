@@ -1,7 +1,8 @@
 # QEMU guest restart check
 
 Status: the default synced dirty-repair, explicit commit-stop,
-`recovery-write-interrupt`, and three `commit-interrupt` event schedules passed
+`recovery-write-interrupt`, `recovery-partial-write`, and three
+`commit-interrupt` event schedules passed
 bounded guest-to-guest SQL restarts with Blood 0.0.26 built for
 `BLOOD_CPU=generic`, QEMU 6.2 TCG, Ubuntu's 5.15.0-198 guest kernel, and private
 64 MiB ext4 images. The interrupt schedules used the hash-pinned staged probe.
@@ -77,6 +78,37 @@ precondition for witnessing that it repaired the data again. If intervening
 writeback changes that image before measurement, the controller reports the
 repeat-repair witness as unavailable; that result alone is not a database
 correctness failure.
+
+`--schedule recovery-partial-write --partial-probe PATH` uses the capped
+staged probe produced by `tests/linux_partial/build.py`. The seed guest first
+returns an actual acknowledged COMMIT response; guest init then zeros the
+derived data file and runs a guest-wide sync. The controller checks both the
+COMMIT reply and the zero measurement before killing only its direct QEMU
+process. There is no handshake ordering the controller's COMMIT validation
+relative to the guest's zero-and-sync work. Separately, the controller runs
+the clean generic probe on a private native root, checks two SQL reopens with
+the process ledger, and retains that exact 65,536-byte image as the reference.
+
+The second guest captures the pre-write bytes, then runs the staged probe with
+`partial_repair_write`. The builder caps each data repair write request at
+1,021 bytes and stops after the first successful repair write. Guest init
+requires the exact `STOP partial_repair_write\n` marker, confirms the target
+PID remains in state `T`, and requires empty SQL stdout. It returns the
+pre-write and intermediate data bytes to the controller as hex. The
+controller compares every intermediate byte to a clean-reference prefix
+followed by the unchanged pre-write suffix. Matching prefix lengths describe
+image equivalence only: zero-valued reference bytes can make multiple
+lengths produce the same image, so they do not reveal the actual syscall byte
+count. The controller kills the direct QEMU process after capturing the image
+without an extra guest-wide sync.
+
+A third guest measures and returns its input image before running recovery.
+That input is recorded separately from the intermediate image. It then runs
+two independent ordinary SQL reopens. Both replies must satisfy the process
+ledger, and the complete 65,536-byte data image after each reopen must equal
+the native reference byte-for-byte. This checks the observed intermediate
+guest bytes, bytes visible on the new boot, and the image applied by recovery
+as separate observations.
 
 `--schedule commit-interrupt --commit-event before_marker_write`,
 `--commit-event after_marker_write`, and `--commit-event after_marker_sync`
@@ -165,6 +197,25 @@ classified the acknowledged COMMIT as published with two recovery passes.
 Both post-reopen images matched the same exact digest. This establishes that
 the new guest repaired the dirty input again and that the observed SQL rows
 alone were not used to infer byte repair.
+
+The `recovery-partial-write` run used the same acknowledged COMMIT and synced
+zero image. The staged probe stopped on the exact `partial_repair_write` event
+with the target in state `T`, zero SQL stdout, and the exact marker bytes. The
+interrupted guest observed SHA-256
+`6b1430253d66f6d7410bd6fff01b6cf9c6985d416e9f79199a6de24635b005f5` for the
+intermediate data image. Its bytes matched the clean native reference through
+an image-equivalent prefix length from 88 through 1,021 followed by the exact
+unchanged zero suffix. This range is not a measurement of the syscall's
+returned byte count.
+
+The direct QEMU child was killed after the intermediate image capture without
+an extra guest-wide sync. On the new boot, before any SQL reopen, the input
+image measured as the all-zero hash
+`de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31` and did
+not match the intermediate image. Two independent recovery processes returned
+ledger-validated published rows. After each process, the complete data bytes
+exactly matched the clean native reference, whose hash was
+`0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`.
 
 Both `commit-interrupt` cases passed on separate fresh private images. At
 `before_marker_write`, the staged PID was confirmed in state `T`; its captured
@@ -528,7 +579,7 @@ Build the clean and staged probes in the same private scratch directory, then
 run the opt-in controller from the repository root. Replace `$scratch` with
 the same private directory used for the package downloads and build. The first
 command preserves the original default schedule; the second selects immediate
-stop; the third runs the recovery-write interruption; the final loop runs all
+stop; the next commands run repair interruptions; the final loop runs all
 three in-flight COMMIT events, with a new private ext4 image for each invocation:
 
 ~~~bash
@@ -550,12 +601,24 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/guest_restart/check.py \
 BLOOD="$HOME/.blood/blood" BLOOD_CPU=generic BLOOD_OBJ_CACHE=0 BLOOD_NO_VERDICT_CACHE=1 \
   python3 tests/linux_interrupt/build.py "$scratch/probe-interrupt"
 
+BLOOD="$HOME/.blood/blood" BLOOD_CPU=generic BLOOD_OBJ_CACHE=0 BLOOD_NO_VERDICT_CACHE=1 \
+  python3 tests/linux_partial/build.py "$scratch/linux-partial-clean" "$scratch/probe-partial"
+
 PYTHONDONTWRITEBYTECODE=1 python3 tests/guest_restart/check.py \
   --schedule recovery-write-interrupt \
   --kernel-image-deb "$scratch/pkgs/linux-image-5.15.0-198-generic_5.15.0-198.208_amd64.deb" \
   --kernel-modules-deb "$scratch/pkgs/linux-modules-5.15.0-198-generic_5.15.0-198.208_amd64.deb" \
   --probe "$scratch/probe-generic" \
   --interrupt-probe "$scratch/probe-interrupt" \
+  --busybox /usr/bin/busybox \
+  --qemu /usr/bin/qemu-system-x86_64
+
+PYTHONDONTWRITEBYTECODE=1 python3 tests/guest_restart/check.py \
+  --schedule recovery-partial-write \
+  --kernel-image-deb "$scratch/pkgs/linux-image-5.15.0-198-generic_5.15.0-198.208_amd64.deb" \
+  --kernel-modules-deb "$scratch/pkgs/linux-modules-5.15.0-198-generic_5.15.0-198.208_amd64.deb" \
+  --probe "$scratch/probe-generic" \
+  --partial-probe "$scratch/probe-partial" \
   --busybox /usr/bin/busybox \
   --qemu /usr/bin/qemu-system-x86_64
 
@@ -644,6 +707,7 @@ downloaded `.deb` files matched those values.
 | Blood Linux probe, default build | Blood 0.0.26 | — | 78f10a07d523805e6ed7660b3a25ed8a3ebceff505f935a6252d438bc0f5b024 |
 | Blood Linux probe, generic build | Blood 0.0.26, `BLOOD_CPU=generic` | — | be181405b0e37adbcfa0d735e8b2468053732d6b209ebcc7a6cefe68bb602401 |
 | Staged Linux interrupt probe | Blood 0.0.26, `BLOOD_CPU=generic`, `tests/linux_interrupt/build.py` | — | 0ee866a3e1e4ec9dbd28eca124b42d1c8a5554fbc4391cb6999e91765291cf9f |
+| Staged capped partial-repair probe | Blood 0.0.26, `BLOOD_CPU=generic`, `tests/linux_partial/build.py` | — | 952badefc399c26098ebfc9de548e99ce62ae24d7dca6fe73a28fa97add6bb44 |
 | Blood stat diagnostic source | Original Blood | — | 2c8eec668eb0f4d26f4f6ddff4d4dd3b1445594b9e14d7ee9240f663a8949256 |
 | Blood stat diagnostic, generic build | Blood 0.0.26, `BLOOD_CPU=generic` | — | f3640fbb1e2a332466fbc89e97c446f87fc7ec6086cc01ed717db3d8267fa337 |
 
@@ -651,12 +715,16 @@ The matching host kernel config reported `PROC_FS=y`, `SYSFS=y`, `DEVTMPFS=y`,
 `VIRTIO=y`, `VIRTIO_PCI=y`, `VIRTIO_BLK=m`, and `EXT4_FS=y`; the config SHA-256
 was `9fc6a5e2fbaa0a9f49bf867c7f2bb0fcd7b222c913c007a63e5bbb185fdf2cff`.
 The seed and final recovery guests used the unmodified generic probe. The
-interruption guest used the staged probe from `tests/linux_interrupt/build.py`
-with only its test stop hooks added in the builder's private copy. All guests
-used static BusyBox, its libc and loader, and the matching `virtio_blk.ko`. The
-controller enforces hashes for the clean and staged probes, kernel packages,
-extracted kernel and module, BusyBox, QEMU, cpio, ext4 formatter, libc, and
-loader.
+recovery-write interruption guest used the staged probe from
+`tests/linux_interrupt/build.py`; the partial-write guest used the staged
+probe from `tests/linux_partial/build.py`. Both builders used private staged
+copies, and the controller verifies the resulting probe hashes before use.
+The partial run reused the supplied clean generic probe and pinned kernel
+packages under `/tmp/bpg-guest-review.Gk38xZoC` without modifying them. All
+guests used static BusyBox, its libc and loader, and the matching
+`virtio_blk.ko`. The controller enforces hashes for the clean and staged
+probes, kernel packages, extracted kernel and module, BusyBox, QEMU, cpio,
+ext4 formatter, libc, and loader.
 
 The controller and focused tests are original BloodPG Python standard-library
 code. The guest init script is original test tooling. SQL streams and response
@@ -703,12 +771,22 @@ license is asserted here because this checkout has no project `LICENSE`,
   responses and each left the exact expected data digest. Its pre-reopen data
   measurement was still all-zero, so the byte repair was independently
   observed in that guest after the interrupted guest's writes.
+- The `recovery-partial-write` run passed with three guest boots. The native
+  clean reference came from two separate local process reopens. The partial
+  guest stopped after the first capped data write with the exact event, `T`
+  state, exact stop marker, and zero SQL output. The intermediate bytes
+  matched an image-equivalent clean-reference prefix plus the unchanged zero
+  suffix; the matching range was 88 through 1,021 bytes, not an actual syscall
+  byte count. The direct QEMU child was stopped without an extra guest-wide
+  sync. The next boot measured a separate all-zero input image, and two clean
+  SQL reopens both returned published rows and produced exact full-image byte
+  matches to the independent native reference.
 - The clean native reference command above passed twice with the hash-pinned
   generic probe; both reopen hashes were
   `0fc0083cc54c04b8b6b7891a19f69e5cbe83658d42c8889c138e4c35cbf52cce`.
 - The controller rejected a controlled stable-but-wrong repair digest and
   retained its private disk, stage, ledger, serial, and stderr evidence.
-- Twenty-seven focused `tests/guest_restart/test_controller.py` tests passed,
+- Thirty-two focused `tests/guest_restart/test_controller.py` tests passed,
   including invalid or incomplete COMMIT, wrong recovery images, dirty and
   intermediate image controls, malformed or output-bearing stop reports,
   exact pre-marker, post-write, and post-sync stop controls, six-response
@@ -720,7 +798,7 @@ license is asserted here because this checkout has no project `LICENSE`,
   the task branch. Blood passed 222/222, the process-ledger suite passed 44/44,
   offline oracle checks passed 12 fixtures, 3 extended exchanges, 20
   transaction queries and 44 protocol regressions, and benchmark contracts
-  passed 31/31. The guest-restart suite passed 27/27. Linux interruption
+  passed 31/31. The guest-restart suite passed 32/32. Linux interruption
   smoke passed all 18 staged stops. `PG_BIN` was unset, so live PostgreSQL
   checks did not run.
 
@@ -736,5 +814,11 @@ as a repair witness. All schedules leave the host
 kernel and its page cache running. They do not test a host reset, loss of host
 page cache, a power cut, storage-cache loss, device ordering, or storage-device
 behavior, and they imply no power-loss durability guarantee.
-`recovery-write-interrupt` interrupts the actual repair path. The default-build
-stat/ISA failure also remains unexplained.
+`recovery-write-interrupt` interrupts the actual repair path.
+`recovery-partial-write` checks a staged first write capped at a 1,021-byte
+request and separates the intermediate guest image, next-boot input image, and
+the exact full image applied by two clean reopens. It does not report the
+syscall's actual returned byte count. No case demonstrates a physical torn
+sector, a spontaneous kernel short write, host power loss, storage-cache loss,
+or a power-loss durability guarantee. The default-build stat/ISA failure also
+remains unexplained.

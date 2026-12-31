@@ -134,8 +134,32 @@ measure_data() {
     printf 'BPG:DATA:%s:%s:%s\n' "$tag" "$data_hash" "$data_size"
 }
 
+emit_data_hex() {
+    tag=$1
+    printf 'BPG:DATA-HEX-BEGIN:%s\n' "$tag"
+    /bin/busybox xxd -p /mnt/db/runtime/database/data || fail "data-hex-$tag"
+    printf 'BPG:DATA-HEX-END:%s\n' "$tag"
+}
+
+run_partial_repair_interrupt() {
+    name=$1
+    printf 'BPG:PARTIAL-REPAIR-BEGIN:%s\n' "$name"
+    /bin/busybox dd if=/dev/console of=/tmp/probe-input bs=1 count="$input_bytes" 2>/dev/null || fail partial-repair-serial-input
+    : > /tmp/probe-output || fail partial-repair-output-file
+    : > /tmp/probe-stderr || fail partial-repair-stderr-file
+    /probe reopen /mnt/db/runtime partial_repair_write \
+        < /tmp/probe-input > /tmp/probe-output 2> /tmp/probe-stderr &
+    probe_pid=$!
+    confirm_stopped_probe "$probe_pid" partial-repair
+    stdout_bytes=$(/bin/busybox wc -c < /tmp/probe-output | /bin/busybox tr -d '[:space:]') || fail partial-repair-stdout-size
+    [ "$stdout_bytes" = 0 ] || fail partial-repair-probe-emitted-sql
+    verify_stop_marker partial-repair 'STOP partial_repair_write' /tmp/probe-stderr
+    printf 'BPG:PARTIAL-REPAIR-STOPPED:partial_repair_write:pid=%s:state=%s:stdout=%s:stderr=%s\n' \
+        "$probe_pid" "$state" "$stdout_bytes" "$stderr_bytes"
+}
+
 case "$stage:$schedule" in
-    seed:synced-dirty-repair|seed:recovery-write-interrupt)
+    seed:synced-dirty-repair|seed:recovery-write-interrupt|seed:recovery-partial-write)
         [ ! -e /mnt/db/runtime ] || fail seed-root-exists
         /bin/busybox mkdir -m 0700 /mnt/db/runtime || fail make-root
         run_probe seed fresh
@@ -163,6 +187,18 @@ case "$stage:$schedule" in
         measure_data after2
         printf 'BPG:PHASE-COMPLETE:verify\n'
         ;;
+    verify:recovery-partial-write)
+        [ -d /mnt/db/runtime/database ] || fail missing-recovery-root
+        measure_data restart_input
+        emit_data_hex restart_input
+        run_probe reopen1 reopen
+        measure_data after1
+        emit_data_hex after1
+        run_probe reopen2 reopen
+        measure_data after2
+        emit_data_hex after2
+        printf 'BPG:PHASE-COMPLETE:verify\n'
+        ;;
     verify:commit-stop)
         [ -d /mnt/db/runtime/database ] || fail missing-recovery-root
         run_probe reopen1 reopen
@@ -176,6 +212,15 @@ case "$stage:$schedule" in
         measure_data before
         run_repair_interrupt reopen1
         measure_data intermediate
+        printf 'BPG:PHASE-COMPLETE:interrupt\n'
+        ;;
+    interrupt:recovery-partial-write)
+        [ -d /mnt/db/runtime/database ] || fail missing-recovery-root
+        measure_data before
+        emit_data_hex before
+        run_partial_repair_interrupt reopen1
+        measure_data intermediate
+        emit_data_hex intermediate
         printf 'BPG:PHASE-COMPLETE:interrupt\n'
         ;;
     *)

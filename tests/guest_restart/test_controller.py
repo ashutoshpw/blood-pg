@@ -45,6 +45,16 @@ def commit_stop_line(event: str, prefix: bytes | None = None) -> bytes:
     ).encode("ascii")
 
 
+def partial_repair_stop_line(
+    *, pid: int = 42, stdout_bytes: int = 0, event: str = "partial_repair_write"
+) -> bytes:
+    marker_size = len(guest_restart.PARTIAL_REPAIR_STOP_STDERR)
+    return (
+        f"BPG:PARTIAL-REPAIR-STOPPED:{event}:pid={pid}:state=T:stdout={stdout_bytes}:"
+        f"stderr={marker_size}\n"
+    ).encode("ascii")
+
+
 def frame(kind: bytes, payload: bytes) -> bytes:
     return kind + struct.pack("!I", len(payload) + 4) + payload
 
@@ -125,6 +135,81 @@ def fake_guest_with_reads(*chunks: bytes) -> guest_restart.QemuGuest:
 
 
 class GuestRestartControllerTests(unittest.TestCase):
+    def test_guest_hex_image_capture_requires_ascii_hex_and_exact_file_length(self) -> None:
+        image = bytes((index % 251 for index in range(guest_restart.DATA_BYTES)))
+        hex_image = image.hex()
+        wrapped = b"\n".join(
+            hex_image[start : start + 120].encode("ascii")
+            for start in range(0, len(hex_image), 120)
+        )
+        self.assertEqual(guest_restart.decode_data_hex(wrapped, "before"), image)
+        for invalid in (wrapped[:-1] + b"z", wrapped[:-2], b"BPG:FAIL:bad\n"):
+            with self.subTest(invalid_tail=invalid[-16:]), self.assertRaises(guest_restart.GuestRestartError):
+                guest_restart.decode_data_hex(invalid, "before")
+
+    def test_partial_repair_stop_requires_exact_event_state_marker_and_no_sql_output(self) -> None:
+        stop_line = partial_repair_stop_line()
+        self.assertEqual(
+            guest_restart.validate_partial_repair_stop(b"", stop_line),
+            {
+                "event": "partial_repair_write",
+                "pid": 42,
+                "state": "T",
+                "stdout_bytes": 0,
+                "stderr_bytes": len(guest_restart.PARTIAL_REPAIR_STOP_STDERR),
+            },
+        )
+        with self.assertRaisesRegex(guest_restart.GuestRestartError, "SQL bytes"):
+            guest_restart.validate_partial_repair_stop(b"C\x00\x00\x00", stop_line)
+        for invalid in (
+            partial_repair_stop_line(event="after_repair_write"),
+            stop_line.replace(b"state=T", b"state=R"),
+            stop_line.replace(b"stdout=0", b"stdout=1"),
+            stop_line.replace(
+                f"stderr={len(guest_restart.PARTIAL_REPAIR_STOP_STDERR)}".encode(), b"stderr=0"
+            ),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(guest_restart.GuestRestartError):
+                guest_restart.validate_partial_repair_stop(b"", invalid)
+
+    def test_partial_repair_prefix_matches_exact_clean_prefix_and_unchanged_suffix(self) -> None:
+        before = bytes(guest_restart.DATA_BYTES)
+        clean = bytes((index % 239) + 1 for index in range(guest_restart.DATA_BYTES))
+        prefix_length = 317
+        intermediate = clean[:prefix_length] + before[prefix_length:]
+        self.assertEqual(
+            guest_restart.validate_partial_repair_prefix(before, intermediate, clean),
+            (prefix_length,),
+        )
+        for invalid in (
+            before,
+            clean,
+            clean[:prefix_length] + b"\x01" + before[prefix_length + 1 :],
+            clean[: guest_restart.PARTIAL_REPAIR_WRITE_REQUEST_CAP + 1]
+            + before[guest_restart.PARTIAL_REPAIR_WRITE_REQUEST_CAP + 1 :],
+        ):
+            with self.subTest(invalid_prefix=invalid[:4]), self.assertRaises(
+                guest_restart.GuestRestartError
+            ):
+                guest_restart.validate_partial_repair_prefix(before, invalid, clean)
+
+    def test_partial_image_equivalence_ranges_do_not_report_syscall_counts(self) -> None:
+        self.assertEqual(
+            guest_restart.integer_ranges((88, 89, 90, 1021)),
+            ((88, 90), (1021, 1021)),
+        )
+        self.assertEqual(guest_restart.integer_ranges(()), ())
+
+    def test_data_image_measurement_rejects_mismatched_captured_bytes(self) -> None:
+        image = bytes(guest_restart.DATA_BYTES)
+        measurement = guest_restart.DataMeasurement(
+            "before", guest_restart.sha256_bytes(image), guest_restart.DATA_BYTES
+        )
+        guest_restart.validate_data_image(measurement, image, "pre-write")
+        altered = image[:-1] + b"\x01"
+        with self.assertRaisesRegex(guest_restart.GuestRestartError, "differs from guest measurement"):
+            guest_restart.validate_data_image(measurement, altered, "pre-write")
+
     def test_busybox_cmp_rejects_nul_instead_of_stop_marker_newline(self) -> None:
         busybox = shutil.which("busybox")
         if busybox is None:
@@ -585,6 +670,20 @@ class GuestRestartControllerTests(unittest.TestCase):
             "guest_stage=interrupt guest_schedule=recovery-write-interrupt",
             interrupted[interrupted.index("-append") + 1],
         )
+        partial_interrupted = guest_restart.qemu_command(
+            Path("/usr/bin/qemu-system-x86_64"),
+            Path("/tmp/kernel"),
+            Path("/tmp/partial-initramfs"),
+            Path("/tmp/private-ext4.img"),
+            Path("/tmp/bpg/partial.sock"),
+            "interrupt",
+            275,
+            guest_restart.PARTIAL_REPAIR_RESTART_SCHEDULE,
+        )
+        self.assertIn(
+            "guest_stage=interrupt guest_schedule=recovery-partial-write",
+            partial_interrupted[partial_interrupted.index("-append") + 1],
+        )
         commit_interrupted = guest_restart.qemu_command(
             Path("/usr/bin/qemu-system-x86_64"),
             Path("/tmp/kernel"),
@@ -671,6 +770,17 @@ class GuestRestartControllerTests(unittest.TestCase):
         )
         self.assertEqual(interrupted.schedule, guest_restart.RECOVERY_WRITE_INTERRUPT_SCHEDULE)
         self.assertEqual(interrupted.interrupt_probe, Path("/tmp/probe-interrupt"))
+        partial_interrupted = guest_restart._arguments(
+            [
+                *required,
+                "--schedule",
+                "recovery-partial-write",
+                "--partial-probe",
+                "/tmp/probe-partial",
+            ]
+        )
+        self.assertEqual(partial_interrupted.schedule, guest_restart.PARTIAL_REPAIR_RESTART_SCHEDULE)
+        self.assertEqual(partial_interrupted.partial_probe, Path("/tmp/probe-partial"))
         commit_interrupted = guest_restart._arguments(
             [
                 *required,
@@ -766,6 +876,35 @@ class GuestRestartControllerTests(unittest.TestCase):
         self.assertIn("/tmp/probe-output", interrupt_function)
         self.assertIn("[ \"$stdout_bytes\" = 0 ]", interrupt_function)
         self.assertIn("/tmp/probe-stderr", interrupt_function)
+
+        partial_interrupt_stage = branch("interrupt:recovery-partial-write")
+        self.assertLess(
+            partial_interrupt_stage.index("measure_data before"),
+            partial_interrupt_stage.index("run_partial_repair_interrupt"),
+        )
+        self.assertLess(
+            partial_interrupt_stage.index("run_partial_repair_interrupt"),
+            partial_interrupt_stage.index("measure_data intermediate"),
+        )
+        self.assertNotIn("sync", partial_interrupt_stage)
+        partial_function = init.split("run_partial_repair_interrupt() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("/probe reopen /mnt/db/runtime partial_repair_write", partial_function)
+        self.assertIn("verify_stop_marker partial-repair 'STOP partial_repair_write'", partial_function)
+        self.assertIn("[ \"$stdout_bytes\" = 0 ]", partial_function)
+        self.assertIn("state=%s:stdout=%s:stderr=%s", partial_function)
+
+        partial_verify = branch("verify:recovery-partial-write")
+        self.assertLess(
+            partial_verify.index("measure_data restart_input"),
+            partial_verify.index("run_probe reopen1"),
+        )
+        self.assertLess(partial_verify.index("run_probe reopen1"), partial_verify.index("measure_data after1"))
+        self.assertLess(partial_verify.index("measure_data after1"), partial_verify.index("run_probe reopen2"))
+        self.assertLess(partial_verify.index("run_probe reopen2"), partial_verify.index("measure_data after2"))
+        self.assertIn("emit_data_hex restart_input", partial_verify)
+        self.assertIn("emit_data_hex after1", partial_verify)
+        self.assertIn("emit_data_hex after2", partial_verify)
+        self.assertNotIn("sync", partial_verify)
 
         immediate_verify = branch("verify:commit-stop")
         self.assertNotIn("measure_data before", immediate_verify)
