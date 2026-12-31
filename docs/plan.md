@@ -562,3 +562,20 @@ separate the files present before SQL from the rows and images after recovery.
 M3 remains open. These bounded requests exercise guest interruption while
 the host page cache survives. They establish neither spontaneous short
 writes nor physical power-loss durability.
+
+### M3 shorter SQL retry on 2026-12-31
+
+[PR #108](https://github.com/ashutoshpw/blood-pg/pull/108) merged
+`ba04307f706e053884754bcafb3893424a3e0f0f` at
+`261b1dca28f9758e8be4d21e972cba8996448139`. On Linux with Blood 0.0.26,
+the [retry check](../tests/linux_retry/README.md#reproduce) passed 23 tests,
+14 negative controls and a 15-process run. After an interrupted COMMIT
+with no reply, two reopens read the old row. A shorter SQL transaction
+received a complete COMMIT reply and advanced the certified WAL end from
+12,472 to 16,640 bytes, preserving 8,272 trailing bytes. After the test
+dirtied the data file, two reopens returned `items=(7,71)`, found no
+`created` table and produced the expected full retry image.
+
+The [file checks](testing.md#shorter-sql-retry) now run in the Linux
+`scripts/check` path. M3 remains open pending assessment of the bounded
+single-writer exit criteria. The host kernel and page cache survived.

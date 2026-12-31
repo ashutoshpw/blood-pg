@@ -574,3 +574,35 @@ git archive fb645b6a4c4e3747183a90d8077529676d65ac37 | tar -x -C "$publication_c
 Both SQL reopens passed, and control and data matched. The changed WAL
 caused exit 1 with `partial_publication_sync_control.verified=false` in
 `ledger.json`. Checking derived data alone missed this difference.
+
+## Shorter SQL retry
+
+Run [the standalone commands](../tests/linux_retry/README.md#reproduce)
+or `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check` on
+Linux. The staged process stops before the longer transaction's marker
+write. An ordinary process commits the shorter retry on the same root.
+Check actual COMMIT bytes, the certified WAL prefix and retained suffix,
+and both repaired images independently.
+
+At `485775a`, restoring the old data on both roots after each final reopen
+passed the comparison even though SQL returned the new row. Reproduce in
+a disposable copy of `tests/linux_retry/check.py` beside the original.
+In `_run_final_reopens`, immediately before the retry snapshot, insert
+
+~~~python
+        old = next(s.data for name, s in trace.snapshots if name.endswith("-old-reopen-2"))
+        check_linux._write_data_exact(trace.root / check_linux.DATABASE_NAME / "data", old)
+~~~
+
+Run the copy with the same two probes. For a separate control, replace
+those two lines with
+
+~~~python
+        data = check_linux.read_layout(trace.root).data
+        wrong = data[:-1] + bytes([data[-1] ^ 1])
+        check_linux._write_data_exact(trace.root / check_linux.DATABASE_NAME / "data", wrong)
+~~~
+
+At `ba04307`, each control exited 1 on the first target retry reopen.
+The [pinned image digests](../tests/linux_retry/README.md#local-results)
+distinguish a correct repair from matching corruption on both roots.
