@@ -1,0 +1,15 @@
+namespace bloodpg.session.shared_owner
+
+test "checked ID, generation, and publication counters stop at the u64 sentinel" {
+    assert allocate_id(0, true) == .Err(.RowIdExhausted)
+    assert allocate_id(0, false) == .Err(.VersionIdExhausted)
+    assert allocate_id(std.u64.MAX, true) == .Err(.RowIdExhausted)
+    assert allocate_id(std.u64.MAX, false) == .Err(.VersionIdExhausted)
+    assert allocate_id(std.u64.MAX - 1, true) == .Ok((std.u64.MAX - 1, std.u64.MAX))
+    assert allocate_id(std.u64.MAX - 1, false) == .Ok((std.u64.MAX - 1, std.u64.MAX))
+
+    assert checked_generation(std.u64.MAX - 1) == .Ok(std.u64.MAX)
+    assert checked_generation(std.u64.MAX) == .Err(.GenerationExhausted)
+    assert next_publication_order(std.u64.MAX - 1) == .Ok(std.u64.MAX)
+    assert next_publication_order(std.u64.MAX) == .Err(.PublicationOrderExhausted)
+}
