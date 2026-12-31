@@ -224,6 +224,104 @@ test "unchanged completion has no publication stamp and does not advance the ord
     }
 }
 
+test "unchanged creator is rejected even when it was active at capture" {
+    let owner = start(new_book(23, 8))
+    let other = start(owner.book)
+    let retained = snapshot(other.book, owner.xid)
+    let finished = match bloodpg.session.visibility.finish_unchanged(other.book, other.xid) {
+        .Ok(updated) => updated,
+        .Err(_) => { assert false; other.book },
+    }
+
+    assert match bloodpg.session.visibility.tuple_visible(
+        finished,
+        retained,
+        bloodpg.session.visibility.CommandId { value: 1 },
+        row_version(other.xid, 0, .None),
+    ) {
+        .Err(.TupleReferencesUnchangedTransaction { value: 2 }) => true,
+        _ => false,
+    }
+}
+
+test "unchanged delete is rejected before an invisible own insert short-circuits" {
+    let other = start(new_book(24, 8))
+    let finished = match bloodpg.session.visibility.finish_unchanged(other.book, other.xid) {
+        .Ok(updated) => updated,
+        .Err(_) => { assert false; other.book },
+    }
+    let owner = start(finished)
+    let point = snapshot(owner.book, owner.xid)
+    let tuple = row_version(
+        owner.xid,
+        0,
+        .Some(bloodpg.session.visibility.CommandRef {
+            xid: other.xid,
+            command_id: bloodpg.session.visibility.CommandId { value: 0 },
+        }),
+    )
+
+    assert match bloodpg.session.visibility.tuple_visible(
+        owner.book,
+        point,
+        bloodpg.session.visibility.CommandId { value: 0 },
+        tuple,
+    ) {
+        .Err(.TupleReferencesUnchangedTransaction { value: 1 }) => true,
+        _ => false,
+    }
+}
+
+test "unchanged future creator is rejected before the snapshot horizon shortcut" {
+    let owner = start(new_book(25, 8))
+    let point = snapshot(owner.book, owner.xid)
+    let other = start(owner.book)
+    let finished = match bloodpg.session.visibility.finish_unchanged(other.book, other.xid) {
+        .Ok(updated) => updated,
+        .Err(_) => { assert false; other.book },
+    }
+
+    assert match bloodpg.session.visibility.tuple_visible(
+        finished,
+        point,
+        bloodpg.session.visibility.CommandId { value: 1 },
+        row_version(other.xid, 0, .None),
+    ) {
+        .Err(.TupleReferencesUnchangedTransaction { value: 2 }) => true,
+        _ => false,
+    }
+}
+
+test "unchanged deleter is rejected for an otherwise visible committed row" {
+    let creator = start(new_book(26, 8))
+    let committed = commit(creator.book, creator.xid, 1)
+    let other = start(committed)
+    let finished = match bloodpg.session.visibility.finish_unchanged(other.book, other.xid) {
+        .Ok(updated) => updated,
+        .Err(_) => { assert false; other.book },
+    }
+    let owner = start(finished)
+    let point = snapshot(owner.book, owner.xid)
+    let tuple = row_version(
+        creator.xid,
+        0,
+        .Some(bloodpg.session.visibility.CommandRef {
+            xid: other.xid,
+            command_id: bloodpg.session.visibility.CommandId { value: 0 },
+        }),
+    )
+
+    assert match bloodpg.session.visibility.tuple_visible(
+        owner.book,
+        point,
+        bloodpg.session.visibility.CommandId { value: 1 },
+        tuple,
+    ) {
+        .Err(.TupleReferencesUnchangedTransaction { value: 2 }) => true,
+        _ => false,
+    }
+}
+
 test "snapshot owner and book lifetime are validated" {
     let owner = start(new_book(16, 8))
     let second_owner = start(owner.book)

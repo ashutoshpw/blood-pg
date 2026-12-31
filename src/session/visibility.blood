@@ -315,17 +315,11 @@ fn validate_snapshot(book: Book, snapshot: Snapshot) -> Result<(), Error> {
 }
 
 fn validate_tuple(book: Book, tuple: TupleVersion) -> Result<(), Error> {
-    if tuple.inserted.xid.value == 0 { return .Err(.InvalidRuntimeXid { value: 0 }) }
-    if entry_index(book, tuple.inserted.xid).is_none() {
-        return .Err(.UnknownRuntimeXid { value: tuple.inserted.xid.value })
-    }
+    validate_command_reference(book, tuple.inserted)?
     match tuple.deleted {
         .None => (),
         .Some(deletion) => {
-            if deletion.xid.value == 0 { return .Err(.InvalidRuntimeXid { value: 0 }) }
-            if entry_index(book, deletion.xid).is_none() {
-                return .Err(.UnknownRuntimeXid { value: deletion.xid.value })
-            }
+            validate_command_reference(book, deletion)?
             if deletion.xid.value == tuple.inserted.xid.value &&
                 deletion.command_id.value < tuple.inserted.command_id.value {
                 return .Err(.InvalidTupleVersion)
@@ -333,6 +327,18 @@ fn validate_tuple(book: Book, tuple: TupleVersion) -> Result<(), Error> {
         },
     }
     .Ok(())
+}
+
+fn validate_command_reference(book: Book, command: CommandRef) -> Result<(), Error> {
+    if command.xid.value == 0 { return .Err(.InvalidRuntimeXid { value: 0 }) }
+    let status = match lookup_status(book, command.xid) {
+        .Some(value) => value,
+        .None => return .Err(.UnknownRuntimeXid { value: command.xid.value }),
+    }
+    match status {
+        .CommittedUnchanged => .Err(.TupleReferencesUnchangedTransaction { value: command.xid.value }),
+        _ => .Ok(()),
+    }
 }
 
 fn command_visible(

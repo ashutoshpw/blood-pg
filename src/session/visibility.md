@@ -86,7 +86,9 @@ inserts/deletes, out-of-order commit versus runtime begin order, transactions
 active at capture that commit later, statement refresh versus retained
 transaction snapshots, read-only completion, wrong book/owner, finished owners,
 unknown and malformed tuple references, counter and capacity bounds, invalid
-publication order, and failure atomicity.
+publication order, and failure atomicity. It also checks unchanged creator and
+deleter references before active-set, ID-horizon, and insert-visibility
+shortcuts can hide them.
 
 ## Verification
 
@@ -106,13 +108,13 @@ git diff --check
 Environment: Linux x86-64, Blood 0.0.26 (#9278c48e, store vintage #33f2e756).
 
 - `blood check` passed.
-- The uncached focused target passed 10/10 tests in normal mode and 10/10 in
+- The uncached focused target passed 14/14 tests in normal mode and 14/14 in
   release mode.
 - `blood map --in src/session --sig --all` passed and showed the visibility
   module's exported API.
 - `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check` passed
-  the workspace and local Linux checks. It ran without `PG_BIN`, so live
-  PostgreSQL comparisons were not part of this result.
+  236 Blood tests plus the workspace and local Linux checks. It ran without
+  `PG_BIN`, so live PostgreSQL comparisons were not part of this result.
 - Standalone `git diff --check` and staged `git diff --cached --check` passed
   for the three-file change.
 
