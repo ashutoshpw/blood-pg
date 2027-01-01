@@ -67,7 +67,9 @@ class FakeCandidateOwner:
         self.event_prefix_operation = event_prefix_operation
         self.fragment_event_operation = fragment_event_operation
         self.premature_release_event_sent = threading.Event()
-        self.blocked_event_observed = threading.Event()
+        self.blocked_event_observed = {
+            waiter: threading.Event() for waiter in candidate._WAITER_OPERATIONS
+        }
         self.fragment_event_observed = threading.Event()
         self.premature_event_prefix_sent = threading.Event()
         self.a_client, self.a_server = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -245,13 +247,13 @@ class FakeCandidateOwner:
                 and operation == self.event_prefix_operation
                 and self.event_prefix_mode == "late_partial"
             ):
-                if not self.blocked_event_observed.wait(3.0):
+                if not self.blocked_event_observed[operation].wait(3.0):
                     raise TimeoutError(f"controller did not observe BLOCKED for {operation}")
                 release = next(
                     release for waiter, release in candidate._WAIT_OPERATION_PAIRS if waiter == operation
                 )
-                self.premature_event_prefix_sent.set()
                 self.events_server.sendall(events.encode_event(self.event_groups[release][0])[:1])
+                self.premature_event_prefix_sent.set()
             if any(record.kind == events.Kind.RUN_END for record in selected):
                 self.event_closed = True
                 self.events_server.close()
@@ -388,7 +390,7 @@ class _OneByteReleaseDriver(candidate.CandidateDriver):
                 self.owner._send_waiter_response(waiter)
                 self.owner.premature_answer_sent.set()
             return sent
-        return sock.send(data)
+        return super()._send_once(sock, data)
 
     def _complete_response(self, completed: candidate._CompletedResponse) -> None:
         super()._complete_response(completed)
@@ -413,7 +415,7 @@ class _FinalReleaseWriteInjectionDriver(candidate.CandidateDriver):
             or context is None
             or context.operation not in candidate._RELEASE_TO_WAITER
         ):
-            return sock.send(data)
+            return super()._send_once(sock, data)
         operation = context.operation
         if operation not in self.release_packet_lengths:
             self.release_packet_lengths[operation] = len(data)
@@ -460,7 +462,7 @@ class _PreSendReleaseResponseInjectionDriver(candidate.CandidateDriver):
                 max_bytes=1 if self.partial_response else None,
             )
             self.injected_operations.append(context.operation)
-        return sock.send(data)
+        return super()._send_once(sock, data)
 
 
 class _EventInputDriver(candidate.CandidateDriver):
@@ -475,16 +477,72 @@ class _EventInputDriver(candidate.CandidateDriver):
         super()._read_events()
         if self._received_bytes["events"] > self._event_frame_bytes_consumed:
             self.owner.fragment_event_observed.set()
-        if any(
-            record.kind == events.Kind.BLOCKED
+        blocked_operations = [
+            _operation_from_identity(record.actor_peer, record.actor_query_ordinal)
             for record in self.event_records[first_new_record:]
-        ):
-            self.owner.blocked_event_observed.set()
+            if record.kind == events.Kind.BLOCKED
+        ]
+        for operation in blocked_operations:
+            if operation in self.owner.blocked_event_observed:
+                self.owner.blocked_event_observed[operation].set()
+            if (
+                operation == self.owner.event_prefix_operation
+                and self.owner.event_prefix_mode == "late_partial"
+                and not self.owner.premature_event_prefix_sent.wait(3.0)
+            ):
+                self._fail(f"fake owner did not send the late partial prefix for {operation}")
 
     def _complete_response(self, completed: candidate._CompletedResponse) -> None:
         super()._complete_response(completed)
         if completed.context.operation in candidate._WAITER_OPERATIONS:
             self.owner.waiter_observed[completed.context.operation].set()
+
+
+class _GrantWriteBoundaryInjectionDriver(candidate.CandidateDriver):
+    """Inject premature input after poll readiness, before the raw R write."""
+
+    def __init__(
+        self,
+        *args: object,
+        owner: FakeCandidateOwner,
+        inject_operation: str,
+        inject_source: str,
+        **kwargs: object,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.owner = owner
+        self.inject_operation = inject_operation
+        self.inject_source = inject_source
+        self.target_grant_attempts = 0
+        self.injected_operations: list[str] = []
+
+    def _inject_premature_input(self, operation: str) -> None:
+        if self.inject_source == "A":
+            self.owner._send_release_response(operation)
+        elif self.inject_source == "B":
+            self.owner._send_waiter_response(candidate._RELEASE_TO_WAITER[operation])
+        elif self.inject_source == "event_prefix":
+            self.owner.events_server.sendall(
+                events.encode_event(self.owner.event_groups[operation][0])[:1]
+            )
+            self.owner.premature_event_prefix_sent.set()
+        else:
+            raise AssertionError(f"unknown grant-boundary injection source {self.inject_source!r}")
+        self.injected_operations.append(operation)
+
+    def _send_once(self, sock: socket.socket, data: bytes) -> int:
+        operation = self._pending_release_grant
+        if (
+            sock is self.event_stream
+            and data == candidate._RELEASE_GRANT
+            and operation == self.inject_operation
+        ):
+            self.target_grant_attempts += 1
+            if self.target_grant_attempts == 1:
+                raise BlockingIOError
+            if self.target_grant_attempts == 2:
+                self._inject_premature_input(operation)
+        return super()._send_once(sock, data)
 
 
 class _FinalReleaseDispatchInjectionDriver(candidate.CandidateDriver):
@@ -504,7 +562,7 @@ class _FinalReleaseDispatchInjectionDriver(candidate.CandidateDriver):
             or context is None
             or context.operation not in candidate._RELEASE_TO_WAITER
         ):
-            return sock.send(data)
+            return super()._send_once(sock, data)
         if self.packet_length is None:
             self.packet_length = len(data)
         sent = sock.send(data)
@@ -738,6 +796,58 @@ class CandidateDriverTests(unittest.TestCase):
                     self.assertNotIn(next_operation, owner.received_operations)
                 finally:
                     owner.close()
+
+    def test_grant_write_boundary_rechecks_all_streams_after_poll_on_both_chains(self) -> None:
+        expected_errors = {
+            "A": "early or invalid release response bytes before grant",
+            "B": "early or invalid waiter bytes",
+            "event_prefix": "unconsumed bytes",
+        }
+        for index, (waiter, release) in enumerate(candidate._WAIT_OPERATION_PAIRS):
+            for source, expected_error in expected_errors.items():
+                with self.subTest(release=release, source=source):
+                    owner = FakeCandidateOwner(self.reference)
+                    driver = _GrantWriteBoundaryInjectionDriver(
+                        owner.a_client,
+                        owner.b_client,
+                        owner.events_client,
+                        owner.reference,
+                        owner=owner,
+                        inject_operation=release,
+                        inject_source=source,
+                        query_timeout=3.0,
+                        run_timeout=20.0,
+                        shutdown_timeout=3.0,
+                    )
+                    try:
+                        with self.assertRaisesRegex(candidate.CandidateError, expected_error):
+                            driver.run()
+                        self.assertEqual(driver.target_grant_attempts, 2)
+                        self.assertEqual(driver.injected_operations, [release])
+                        self.assertEqual(
+                            owner.release_grants,
+                            [item[1] for item in candidate._WAIT_OPERATION_PAIRS[:index]],
+                        )
+                        self.assertEqual(driver._sent_bytes["events"], index)
+                        self.assertNotIn(
+                            "release_grant_sent",
+                            [item.kind for item in driver.timeline if item.operation == release],
+                        )
+                        if source == "A":
+                            self.assertEqual(owner.release_reply_counts[release], 1)
+                        else:
+                            self.assertEqual(owner.release_reply_counts[release], 0)
+                        if source == "B":
+                            self.assertEqual(owner.waiter_reply_counts[waiter], 1)
+                        if source == "event_prefix":
+                            self.assertTrue(owner.premature_event_prefix_sent.is_set())
+                        release_spec = next(
+                            spec for spec in events.EXPECTED_DISPATCHES if spec.operation == release
+                        )
+                        next_operation = events.EXPECTED_DISPATCHES[release_spec.global_ordinal].operation
+                        self.assertNotIn(next_operation, owner.received_operations)
+                    finally:
+                        owner.close()
 
     def test_partial_event_prefix_coalesced_with_blocked_fails_before_grant(self) -> None:
         for index, (waiter, release) in enumerate(candidate._WAIT_OPERATION_PAIRS):

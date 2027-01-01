@@ -66,16 +66,21 @@ one `R` grant per fixed wait chain.
 Every owner `QUERY_DISPATCH` must follow a fully written Query packet in the
 fixed plan. The two A releases require a validated B `BLOCKED` record. The
 controller checks B readiness before every partial or final A release write,
-fully sends the release Query, and immediately drains both SQL peers and the
-forward event stream before calling `mark_release_sent()`. Any A release
-response bytes, waiter bytes, owner event, or incomplete event-frame prefix
-after `BLOCKED` and before the reverse grant fails, including a prefix received
-with the `BLOCKED` frame. The controller then sends one `R` on the event
-descriptor under the same bounded deadline and clears the pending grant only
-after that byte is fully written. This handshake closes the gap between the
-last readiness check and the final A write while letting legitimate response
-and event fragmentation arrive immediately after the grant. After the grant,
-the full response is retained and its raw frame bytes are compared with the
+fully sends the release Query, and drains both SQL peers plus forward event
+input before calling `mark_release_sent()`. At every low-level attempt to send
+`R`, after the test injection seam and immediately before the raw socket write,
+it checks A, B, and event input again, including retries. It rejects any input
+observed at those checks: A release response bytes, waiter bytes, owner events,
+or incomplete event-frame prefixes after `BLOCKED`. This includes a prefix
+coalesced with the `BLOCKED` frame. The controller clears the pending grant
+only after `R` is fully written.
+
+The controller proves that it observed no input through the complete A release
+Query and at each `R` send attempt. Separate sockets cannot establish atomic
+cross-stream ordering. The server must independently hold release processing,
+forward events, and SQL replies until it receives `R`. Once the write returns,
+the controller accepts legitimate fast response and event fragmentation. It
+retains the full responses and compares their raw frame bytes with the
 validated reference UPDATE before `accept_waiter_response()` and before B's
 COMMIT can be sent. Both release and waiter completion orders remain recorded
 as observed. The complete 47-response workload still passes through
@@ -100,12 +105,13 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
 builder, and the existing valid event-stream builder. It checks a complete
 59-query/82-event controller run, both post-release response orders, partial
 release writes, same-poll B readiness, early waiter and A release response
-bytes on both wait chains, coalesced and later partial event prefixes before a
-grant, valid event fragmentation before `BLOCKED` and after a grant, exactly
-two reverse grants with no duplicate SQL replies, raw reset and waiter
-comparisons, exact startup frames, unsolicited bytes, and absolute deadline
-behavior. These controls do not start Blood or establish a real blocker,
-publisher, wake, isolation result, or live BloodPG behavior.
+bytes on both wait chains, all-peer and partial-event injection at each `R`
+send boundary including a retry, coalesced and synchronized later partial event
+prefixes before a grant, valid event fragmentation before `BLOCKED` and after a
+grant, exactly two reverse grants with no duplicate SQL replies, raw reset and
+waiter comparisons, exact startup frames, unsolicited bytes, and absolute
+deadline behavior. These controls do not start Blood or establish a real
+blocker, publisher, wake, isolation result, or live BloodPG behavior.
 
 After the server entry and its inherited-FD contract land, the process wrapper
 can pass its connected sockets to `run_candidate()`. Only that run can provide

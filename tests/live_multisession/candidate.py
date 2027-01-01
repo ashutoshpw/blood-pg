@@ -692,7 +692,7 @@ class CandidateDriver:
             return
 
     def _check_release_pregrant_input_now(self, operation: str) -> None:
-        """Drain both SQL peers and forward events after release, before arming it."""
+        """Drain all forward input observed before the fixed reverse grant."""
 
         if self._pending_release_grant != operation:
             self._fail(f"{operation}: pre-grant input check has no matching BLOCKED event")
@@ -716,8 +716,13 @@ class CandidateDriver:
         self._reject_unconsumed_pregrant_event_bytes()
 
     def _send_once(self, sock: socket.socket, data: bytes) -> int:
-        """One nonblocking write; overridden only by deterministic socket tests."""
+        """Write once, checking all input at the raw reverse-grant boundary."""
 
+        if sock is self.event_stream and data == _RELEASE_GRANT:
+            operation = self._pending_release_grant
+            if operation is None:
+                self._fail("reverse release grant has no pending BLOCKED operation")
+            self._check_release_pregrant_input_now(operation)
         return sock.send(data)
 
     def _send_bytes(
