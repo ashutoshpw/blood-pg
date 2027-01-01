@@ -294,25 +294,35 @@ class DeadlockCandidateDriver:
                 errors.append(f"socket timeout restore failed: {error}")
         return tuple(errors)
 
-    def _send_bytes(self, peer: str, data: bytes, deadline: float, context: str) -> None:
+    def _send_bytes(
+        self,
+        peer: str,
+        data: bytes,
+        deadline: float,
+        label: str,
+        *,
+        pending_context: candidate._QueryContext | None = None,
+    ) -> None:
         sock = self.sockets[peer]
         offset = 0
         while offset < len(data):
-            remaining = self._remaining(deadline, context)
-            guard_b3_write = context == "B3 Query" and not self._b3_sent
-            readers = (
-                [self.event_stream, *self.sockets.values()] if guard_b3_write else []
-            )
+            remaining = self._remaining(deadline, label)
+            # Startup and every SQL Query use an explicit pending context.
+            # Drain all three streams before each write attempt so a response
+            # cannot be accepted while its packet is still being written.
+            guarded_write = pending_context is not None
+            readers = [self.event_stream, *self.sockets.values()] if guarded_write else []
             try:
                 readable, writable, _exceptional = self.select_fn(
                     readers, [sock], [], remaining
                 )
-            except OSError as error:
-                self._fail(f"{context}: write poll failed: {error}")
-            if guard_b3_write:
-                # Check all independent streams before every B3 write attempt.
-                # This catches early A3/B3 bytes and premature B3 sideband
-                # while the final Query byte may still be unwritten.
+            except InterruptedError:
+                continue
+            except (OSError, ValueError, TypeError) as error:
+                self._fail(f"{label}: write poll failed: {error}")
+            if guarded_write:
+                # The event stream is the owner's ordered chronology. Process
+                # it before SQL readiness from the same poll batch.
                 if self.event_stream in readable:
                     self._read_events()
                 for sql_peer, sql_sock in self.sockets.items():
@@ -321,18 +331,20 @@ class DeadlockCandidateDriver:
                 if not writable:
                     if readable:
                         continue
-                    self._fail(f"{context}: write timed out")
+                    self._fail(f"{label}: write timed out")
             elif not writable:
-                self._fail(f"{context}: write timed out")
-            self._remaining(deadline, context)
+                self._fail(f"{label}: write timed out")
+            self._remaining(deadline, label)
             try:
                 count = sock.send(data[offset:])
             except BlockingIOError:
                 continue
+            except InterruptedError:
+                continue
             except OSError as error:
-                self._fail(f"{context}: socket write failed: {error}")
+                self._fail(f"{label}: socket write failed: {error}")
             if count <= 0:
-                self._fail(f"{context}: socket write made no progress")
+                self._fail(f"{label}: socket write made no progress")
             self._sent_bytes[peer] += count
             offset += count
 
@@ -341,7 +353,15 @@ class DeadlockCandidateDriver:
         self._frames[peer].begin(context)
         self._pending_by_peer[peer] = context
         self._record("startup_sent", peer=peer)
-        self._send_bytes(peer, candidate._SOCKET_HELPERS.startup(), deadline, f"{peer} startup")
+        self._send_bytes(
+            peer,
+            candidate._SOCKET_HELPERS.startup(),
+            deadline,
+            f"{peer} startup",
+            pending_context=context,
+        )
+        context.sent = True
+        self._record("startup_fully_sent", peer=peer)
 
     def _query_packet(self, sql: str, operation: str) -> bytes:
         if not isinstance(sql, str) or "\0" in sql:
@@ -378,7 +398,14 @@ class DeadlockCandidateDriver:
         deadline = self._deadline(self.query_timeout, f"{spec.operation} Query")
         self._query_contexts[spec.operation] = context
         self._query_deadlines[spec.operation] = deadline
-        self._send_bytes(peer, self._query_packet(sql, spec.operation), deadline, f"{spec.operation} Query")
+        self._send_bytes(
+            peer,
+            self._query_packet(sql, spec.operation),
+            deadline,
+            f"{spec.operation} Query",
+            pending_context=context,
+        )
+        context.sent = True
         self._sent_operations.add(spec.operation)
         if spec.operation == "B3":
             self._b3_sent = True
@@ -590,6 +617,10 @@ class DeadlockCandidateDriver:
         pending = self._pending_by_peer.get(peer)
         if pending is None:
             self._fail(f"{peer}: unsolicited backend bytes: {data[:32].hex()}")
+        if not pending.sent:
+            self._fail(
+                f"{pending.operation}: backend bytes arrived before its request was fully sent"
+            )
         if pending.operation in {"A3", "B3"} and not self._b3_sent:
             self._fail(f"{pending.operation}: reply bytes arrived before B3 was sent")
         try:

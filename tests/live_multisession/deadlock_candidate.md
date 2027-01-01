@@ -38,15 +38,19 @@ the v2 validator accepts A3's exact `BLOCKED` record. The driver can receive a
 complete SQL reply before its owner events arrive. It keeps at most two such
 captures, preserves each physical completion sequence, and authorizes
 validation only after the matching `QUERY_DISPATCH` and `REPLY_READY` events.
-During each B3 write-readiness poll, it checks both SQL sockets and the
-owner-event socket before attempting the next write, including after short
-writes or `EAGAIN`. It rejects A3/B3 reply bytes and premature B3 dispatch
-events that are readable at a guarded poll while B3 is incomplete. It does not
-dispatch B4 until both deadlock UPDATE replies and their matching
-`REPLY_READY` events have been validated. Readiness on separate descriptors
-and a socket write are not atomic; the timeline establishes poll observation
-order, not an absolute physical arrival timestamp. The actual A3 and B3 socket
-completion order may vary; owner event sequence remains independent chronology.
+During every startup and SQL Query write-readiness poll, it checks both SQL
+sockets and the owner-event socket before attempting the next write, including
+after short writes or `EAGAIN`. It rejects response bytes for a request whose
+full packet has not been sent, including while its response context is already
+installed. An A startup response can still arrive while B's startup packet is
+being sent because A's full packet was already sent. The A3 reply remains
+gated until B3 is fully sent, and premature owner dispatch events for any
+unsent Query are rejected. It does not dispatch B4 until both deadlock UPDATE
+replies and their matching `REPLY_READY` events have been validated. Readiness
+on separate descriptors and a socket write are not atomic; the timeline
+establishes poll observation order, not an absolute physical arrival timestamp.
+The actual A3 and B3 socket completion order may vary; owner event sequence
+remains independent chronology.
 
 The event validator requires B to have the greatest runtime xid and be the
 victim. The driver then requires B3 to return an error with ReadyForQuery `E`,
@@ -74,8 +78,10 @@ outcomes rather than require identical victim selection.
 
 Run the isolated scripted socketpair controls, which include fragmented event
 and backend frames, delayed regular and deadlock-pair sideband events, both
-A3/B3 response orders, a missing dispatch event, an early waiter reply, altered
-error fields, an event-sequence gap, exact descriptors and final rows,
+A3/B3 response orders, a missing dispatch event, early replies during an
+unsent A2 write and after a partial A2 write, premature dispatch sideband for
+unsent A2, a valid A startup response during B startup, an early waiter reply,
+altered error fields, an event-sequence gap, exact descriptors and final rows,
 simultaneous readable/writable B3 polls, a short B3 write with the final NUL
 still pending, deadlines, Terminate, and EOF handling:
 
