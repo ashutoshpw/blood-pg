@@ -5,6 +5,7 @@ Package {
     ffi: Ffi {}
     deps: [
         Dep { name: "bloodpg.session", source: .Path { path: "../../src/session" } }
+        Dep { name: "bloodpg.wire", source: .Path { path: "../../src/wire" } }
         Dep { name: "storage", source: .Path { path: "../../src/storage" }, caps: [.Fs] }
     ]
 }
