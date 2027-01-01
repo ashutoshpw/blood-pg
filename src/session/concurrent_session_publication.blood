@@ -1,0 +1,162 @@
+namespace bloodpg.session.concurrent_session
+
+/// A read-only publication preparation against the session's current pending
+/// commit. The input session remains authoritative on both success and error.
+pub struct PublicationPreparation {
+    pub state: Shared,
+    pub result: Result<bloodpg.session.concurrent_publication.Prepared, PublicationError>,
+}
+
+/// A publication result retains the exact session successor and scheduler
+/// events produced by the publication state machine.
+pub struct PublicationResolution {
+    pub state: Shared,
+    pub result: Result<Step, PublicationError>,
+    pub events: Vec<bloodpg.session.row_scheduler.Event>,
+}
+
+pub enum PostCommitCause {
+    PublicationCleanup { error: bloodpg.session.concurrent_publication.Error },
+    SessionCleanup { error: Error },
+}
+
+pub enum PublicationError {
+    NoPendingPublication,
+    AlreadyFenced,
+    Preflight { error: bloodpg.session.concurrent_publication.Error },
+    Resolution { error: bloodpg.session.concurrent_publication.Error },
+    /// The receipt was accepted, but scheduler or session cleanup failed.
+    /// The caller must quarantine that run and must not retry or reply.
+    PostCommitQuarantine { cause: PostCommitCause },
+}
+
+/// Prepare exact storage bytes for the session's current pending token.
+///
+/// This transition only reads state and byte snapshots. The scheduler and
+/// deferred response remain unchanged whether preparation succeeds or fails.
+pub fn Shared.prepare_publication(
+    move state: Shared,
+    token: bloodpg.session.shared_owner.PublicationToken,
+    expected_end: u64,
+    control: [u8],
+    stable_wal: [u8],
+) -> PublicationPreparation {
+    let prepared = bloodpg.session.concurrent_publication.prepare(
+        state.scheduler.clone(),
+        token,
+        expected_end,
+        control,
+        stable_wal,
+    )
+    let result: Result<
+        bloodpg.session.concurrent_publication.Prepared,
+        PublicationError,
+    > = match prepared.result {
+        .Ok(value) => .Ok(value),
+        .Err(error) => .Err(.Preflight { error }),
+    }
+    PublicationPreparation { state, result }
+}
+
+/// Resolve one attempted publication using the token sealed in `prepared`.
+///
+/// No caller-supplied token can redirect resolution. Invalid evidence is
+/// resolved through the existing concurrent publication contract, which
+/// fences the scheduler's authoritative pending token and leaves the deferred
+/// response and locks in place. A verified commit is handed to the existing
+/// private reply consumer only after the prepared token matches the session's
+/// deferred token.
+pub fn Shared.resolve_publication(
+    move state: Shared,
+    prepared: bloodpg.session.concurrent_publication.Prepared,
+    evidence: bloodpg.session.concurrent_publication.PublicationEvidence,
+) -> PublicationResolution {
+    let pending = match state.pending_publication {
+        .Some(value) => value,
+        .None => return PublicationResolution {
+            state,
+            result: .Err(.NoPendingPublication),
+            events: [],
+        },
+    }
+    if bloodpg.session.row_scheduler.Scheduler.observe(state.scheduler).fenced {
+        return PublicationResolution {
+            state,
+            result: .Err(.AlreadyFenced),
+            events: [],
+        }
+    }
+
+    let token = bloodpg.session.concurrent_publication.Prepared.token(prepared)
+    let token_matches = token == pending.token
+    let resolved = bloodpg.session.concurrent_publication.resolve(
+        state.scheduler.clone(),
+        prepared,
+        evidence,
+    )
+    let scheduler = resolved.scheduler
+    let events = resolved.events
+    match resolved.result {
+        .Err(error) => {
+            state.scheduler = scheduler
+            let result: Result<Step, PublicationError> = match error {
+                .SchedulerResolution { .. } => .Err(.PostCommitQuarantine {
+                    cause: .PublicationCleanup { error: error.clone() },
+                }),
+                _ => .Err(.Resolution { error: error.clone() }),
+            }
+            PublicationResolution {
+                state,
+                result,
+                events,
+            }
+        },
+        .Ok(terminal) if token_matches => {
+            // This branch is reachable only after the publication helper has
+            // matched candidate, bytes, receipt and token and returned the
+            // committed scheduler successor.
+            let result: Result<
+                bloodpg.session.row_scheduler.TerminalOutcome,
+                bloodpg.session.row_scheduler.Error,
+            > = .Ok(terminal)
+            let transition = bloodpg.session.row_scheduler.Transition {
+                scheduler,
+                result,
+                events,
+            }
+            let consumed = consume_publication_resolution(
+                move state,
+                token,
+                transition,
+            )
+            let state = consumed.state
+            let events = consumed.events
+            match consumed.result {
+                .Ok(step) => PublicationResolution {
+                    state,
+                    result: .Ok(step),
+                    events,
+                },
+                .Err(error) => PublicationResolution {
+                    state,
+                    result: .Err(.PostCommitQuarantine {
+                        cause: .SessionCleanup { error: error.clone() },
+                    }),
+                    events,
+                },
+            }
+        },
+        .Ok(_) => {
+            // Defensive invariant failure: never pass a mismatched token to
+            // the consumer or expose a successful response.
+            state.scheduler = scheduler
+            PublicationResolution {
+                state,
+                result: .Err(.PostCommitQuarantine {
+                    cause: .SessionCleanup { error: .PublicationTokenMismatch },
+                }),
+                events,
+            }
+        },
+    }
+}
