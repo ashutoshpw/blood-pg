@@ -1,0 +1,16 @@
+namespace bloodpg.session.concurrent_session
+
+/// Read one owner-issued stable identity from the immutable seed mapping.
+///
+/// The test event probe uses this projection to reconstruct a RowKey and
+/// compare it with the key carried by a real scheduler wait token. The live
+/// binding remains private and cannot be changed through this accessor.
+pub fn Shared.seeded_row_id_for_key(
+    state: Shared,
+    key: i32,
+) -> Option<bloodpg.session.shared_owner.RowId> {
+    bloodpg.session.concurrent_binding.SeededBinding.row_id_for_key(
+        state.binding,
+        key,
+    )
+}

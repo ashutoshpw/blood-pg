@@ -1,0 +1,875 @@
+namespace int4_probe.multisession_events_tests
+
+const BOOK_ID: u64 = 45_325
+const RELATION_OID: u32 = 16_400
+const SCHEMA: str = "bloodpg_multisession"
+
+fn row(first: i32, second: i32) -> storage.int4_heap.Row {
+    storage.int4_heap.Row { first, second }
+}
+
+fn descriptor() -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: "items".clone(),
+        first_column: "id".clone(),
+        second_column: "value".clone(),
+        relation_oid: RELATION_OID,
+        heap_page_id: 1,
+    }
+}
+
+fn limits() -> bloodpg.session.row_locks.Limits {
+    bloodpg.session.row_locks.Limits {
+        active_transactions: 8,
+        live_keys: 8,
+        queued_requests: 8,
+    }
+}
+
+fn new_shared(book_id: u64) -> bloodpg.session.concurrent_session.Shared {
+    match bloodpg.session.concurrent_session.Shared.new(
+        SCHEMA,
+        descriptor(),
+        bloodpg.session.visibility.BookId { value: book_id },
+        64,
+        limits(),
+        [row(2, 20), row(1, 10)],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; new_shared(book_id + 1) },
+    }
+}
+
+fn new_scheduler(book_id: u64) -> bloodpg.session.row_scheduler.Scheduler {
+    match bloodpg.session.row_scheduler.Scheduler.new(
+        bloodpg.session.visibility.BookId { value: book_id },
+        descriptor(),
+        64,
+        limits(),
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; new_scheduler(book_id + 1) },
+    }
+}
+
+struct BlockedFixture {
+    scheduler: bloodpg.session.row_scheduler.Scheduler,
+    ids: Vec<bloodpg.session.shared_owner.RowId>,
+    holder: bloodpg.session.shared_owner.SessionHandle,
+    waiter: bloodpg.session.shared_owner.SessionHandle,
+    token: bloodpg.session.row_locks.WaitToken,
+    events: Vec<bloodpg.session.row_scheduler.Event>,
+    initial_frames: Vec<Vec<u8>>,
+    recorder: int4_probe.multisession_events.Recorder,
+    context: int4_probe.multisession_events.WaitContext,
+}
+
+fn query_context(
+    actor: int4_probe.multisession_events.Actor,
+    ordinal: u32,
+    ticket: u64,
+) -> int4_probe.multisession_events.QueryContext {
+    int4_probe.multisession_events.QueryContext {
+        actor,
+        query_ordinal: ordinal,
+        transport_ticket: ticket,
+    }
+}
+
+fn take_frame(
+    move transition: int4_probe.multisession_events.Transition<Vec<u8>>,
+) -> (int4_probe.multisession_events.Recorder, Vec<u8>) {
+    let recorder = transition.recorder
+    match transition.result {
+        .Ok(bytes) => (recorder, bytes),
+        .Err(_) => { assert false; (recorder, []) },
+    }
+}
+
+fn dispatch(
+    move recorder: int4_probe.multisession_events.Recorder,
+    actor: int4_probe.multisession_events.Actor,
+    ordinal: u32,
+    ticket: u64,
+) -> (int4_probe.multisession_events.Recorder, Vec<u8>) {
+    take_frame(int4_probe.multisession_events.Recorder.record_dispatch(
+        move recorder,
+        query_context(actor, ordinal, ticket),
+    ))
+}
+
+fn begin_record(
+    move recorder: int4_probe.multisession_events.Recorder,
+    context: int4_probe.multisession_events.QueryContext,
+    book_id: u64,
+    xid: u64,
+) -> (int4_probe.multisession_events.Recorder, Vec<u8>) {
+    take_frame(int4_probe.multisession_events.Recorder.record_begin(
+        move recorder,
+        context,
+        book_id,
+        xid,
+    ))
+}
+
+fn scheduler_records(
+    move recorder: int4_probe.multisession_events.Recorder,
+    events: [bloodpg.session.row_scheduler.Event],
+    context: Option<int4_probe.multisession_events.WaitContext>,
+) -> (int4_probe.multisession_events.Recorder, Vec<u8>) {
+    take_frame(int4_probe.multisession_events.Recorder.record_scheduler_events(
+        move recorder,
+        events,
+        context,
+    ))
+}
+
+fn hex_digit(value: u8) -> u8 {
+    if value < 10 { 48 + value } else { 87 + value }
+}
+
+fn hex(bytes: [u8]) -> str fails { std.Malformed } {
+    let output = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for byte in bytes {
+        output.push_byte(hex_digit(byte / 16))
+        output.push_byte(hex_digit(byte % 16))
+    }
+    output.to_str()?
+}
+
+fn assert_hex(bytes: [u8], expected: str) fails { std.Malformed } {
+    assert hex(bytes)? == expected
+}
+
+fn assert_two_frames(bytes: [u8], first: str, second: str) fails { std.Malformed } {
+    assert bytes.len() == 192
+    assert_hex(bytes[0..96], first)?
+    assert_hex(bytes[96..192], second)?
+}
+
+fn blocked_fixture(book_id: u64) -> BlockedFixture {
+    let created = bloodpg.session.row_scheduler.Scheduler.seed(
+        new_scheduler(book_id),
+        [row(2, 20), row(1, 10)],
+    )
+    let ids = match created.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.RowId>() },
+    }
+    let scheduler = created.scheduler
+    assert ids.len() == 2
+    assert ids[0].value == 1
+    assert ids[1].value == 2
+
+    let recorder = int4_probe.multisession_events.Recorder.new()
+    let initial_frames: Vec<Vec<u8>> = []
+    let (recorder, frame) = dispatch(recorder, .A, 1, 1)
+    initial_frames.push(frame)
+    let holder_started = bloodpg.session.row_scheduler.Scheduler.begin(scheduler, .ReadCommitted)
+    let scheduler = holder_started.scheduler
+    let holder = match holder_started.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; holder_started_handle_fallback(scheduler, book_id) },
+    }
+    let (recorder, frame) = begin_record(
+        recorder,
+        query_context(.A, 1, 1),
+        book_id,
+        bloodpg.session.shared_owner.SessionHandle.xid(holder).value,
+    )
+    initial_frames.push(frame)
+
+    let (recorder, frame) = dispatch(recorder, .A, 2, 2)
+    initial_frames.push(frame)
+    let staged = bloodpg.session.row_scheduler.Scheduler.update_where(
+        scheduler,
+        holder,
+        ids[1],
+        bloodpg.session.row_scheduler.Predicate {
+            first_equals: .Some(1),
+            second_equals: .Some(10),
+        },
+        bloodpg.session.row_scheduler.Assignment {
+            column: storage.int4_heap.Column.Second,
+            value: 11,
+        },
+    )
+    let scheduler = staged.scheduler
+    assert staged.result is .Ok(.Staged { row_id, stage: .Staged }) && row_id == ids[1]
+
+    let (recorder, frame) = dispatch(recorder, .B, 1, 3)
+    initial_frames.push(frame)
+    let waiter_started = bloodpg.session.row_scheduler.Scheduler.begin(scheduler, .ReadCommitted)
+    let scheduler = waiter_started.scheduler
+    let waiter = match waiter_started.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; holder_started_handle_fallback(scheduler, book_id + 1) },
+    }
+    let (recorder, frame) = begin_record(
+        recorder,
+        query_context(.B, 1, 3),
+        book_id,
+        bloodpg.session.shared_owner.SessionHandle.xid(waiter).value,
+    )
+    initial_frames.push(frame)
+
+    let (recorder, frame) = dispatch(recorder, .B, 2, 4)
+    initial_frames.push(frame)
+    let blocked = bloodpg.session.row_scheduler.Scheduler.update_where(
+        scheduler,
+        waiter,
+        ids[1],
+        bloodpg.session.row_scheduler.Predicate {
+            first_equals: .Some(1),
+            second_equals: .Some(10),
+        },
+        bloodpg.session.row_scheduler.Assignment {
+            column: storage.int4_heap.Column.Second,
+            value: 20,
+        },
+    )
+    let scheduler = blocked.scheduler
+    let token = match blocked.result {
+        .Ok(.Waiting { token, blocker, key, ticket }) => {
+            assert bloodpg.session.row_locks.runtime_xid(blocker).value ==
+                bloodpg.session.shared_owner.SessionHandle.xid(holder).value
+            assert key == bloodpg.session.row_locks.wait_key(token)
+            assert ticket == bloodpg.session.row_locks.wait_ticket(token)
+            token
+        },
+        _ => { assert false; blocked_token_fallback(book_id + 2) },
+    }
+
+    BlockedFixture {
+        scheduler,
+        ids,
+        holder,
+        waiter,
+        token,
+        events: blocked.events,
+        initial_frames,
+        recorder,
+        context: int4_probe.multisession_events.WaitContext {
+            token,
+            actor: .B,
+            other: .A,
+            actor_query_ordinal: 2,
+            other_query_ordinal: 2,
+            actor_transport_ticket: 4,
+            other_transport_ticket: 2,
+            relation_oid: RELATION_OID,
+            row_id: ids[1],
+        },
+    }
+}
+
+fn holder_started_handle_fallback(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    book_id: u64,
+) -> bloodpg.session.shared_owner.SessionHandle {
+    let started = bloodpg.session.row_scheduler.Scheduler.begin(scheduler, .ReadCommitted)
+    match started.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; holder_started_handle_fallback(new_scheduler(book_id + 1), book_id + 1) },
+    }
+}
+
+fn blocked_token_fallback(book_id: u64) -> bloodpg.session.row_locks.WaitToken {
+    let fixture = blocked_fixture(book_id + 1)
+    fixture.token
+}
+
+fn noop_transaction(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    move recorder: int4_probe.multisession_events.Recorder,
+    actor: int4_probe.multisession_events.Actor,
+    begin_ordinal: u32,
+    begin_ticket: u64,
+    commit_ordinal: u32,
+    commit_ticket: u64,
+) -> (bloodpg.session.row_scheduler.Scheduler, int4_probe.multisession_events.Recorder) {
+    let (recorder, _) = dispatch(recorder, actor, begin_ordinal, begin_ticket)
+    let begun = bloodpg.session.row_scheduler.Scheduler.begin(scheduler, .ReadCommitted)
+    let scheduler = begun.scheduler
+    let handle = match begun.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; holder_started_handle_fallback(scheduler, BOOK_ID + begin_ticket) },
+    }
+    let (recorder, _) = begin_record(
+        recorder,
+        query_context(actor, begin_ordinal, begin_ticket),
+        BOOK_ID,
+        bloodpg.session.shared_owner.SessionHandle.xid(handle).value,
+    )
+    let (recorder, _) = dispatch(recorder, actor, commit_ordinal, commit_ticket)
+    let committed = bloodpg.session.row_scheduler.Scheduler.commit(scheduler, handle)
+    assert committed.result == .Ok(.CommittedNoChange)
+    let (recorder, output) = scheduler_records(recorder, committed.events, .None)
+    assert output.is_empty()
+    (committed.scheduler, recorder)
+}
+
+test "real read committed waits encode exact v1 frames and bounded target counts" {
+    let fixture = blocked_fixture(BOOK_ID)
+    assert fixture.events.len() == 1
+    assert fixture.context.row_id == fixture.ids[1]
+    assert bloodpg.session.row_locks.runtime_xid(
+        bloodpg.session.row_locks.wait_transaction(fixture.token),
+    ).value == bloodpg.session.shared_owner.SessionHandle.xid(fixture.waiter).value
+
+    let shared = new_shared(BOOK_ID)
+    match bloodpg.session.concurrent_session.Shared.seeded_row_id_for_key(shared, 1) {
+        .Some(row_id) => assert row_id == fixture.ids[1],
+        .None => assert false,
+    }
+
+    assert_hex(
+        fixture.initial_frames[0],
+        "000000200001010100000000000000000000000100000001000000000000000000000001",
+    )?
+    assert_hex(
+        fixture.initial_frames[1],
+        "00000030000102010000000000000000000000020000000100000000000000000000b10d00000000000000020000000000000001",
+    )?
+    assert_hex(
+        fixture.initial_frames[2],
+        "000000200001010100000000000000000000000300000002000000000000000000000002",
+    )?
+    assert_hex(
+        fixture.initial_frames[3],
+        "000000200001010200000000000000000000000400000001000000000000000000000003",
+    )?
+    assert_hex(
+        fixture.initial_frames[4],
+        "00000030000102020000000000000000000000050000000100000000000000000000b10d00000000000000030000000000000003",
+    )?
+    assert_hex(
+        fixture.initial_frames[5],
+        "000000200001010200000000000000000000000600000002000000000000000000000004",
+    )?
+
+    let (recorder, blocked_frame) = scheduler_records(
+        fixture.recorder,
+        fixture.events.clone(),
+        .Some(fixture.context),
+    )
+    assert_hex(
+        blocked_frame,
+        "0000005c000103020100000000000000000000070000000200000002000000000000b10d0000000000000003000000000000b10d0000000000000002000040100000000000000002000000000000000100000000000000040000000000000002",
+    )?
+    let premature_reply = int4_probe.multisession_events.Recorder.record_reply_ready(
+        recorder.clone(),
+        fixture.context,
+        .InTransaction,
+    )
+    assert premature_reply.result == .Err(.WrongOrder)
+    assert premature_reply.recorder == recorder
+    let (recorder, frame) = dispatch(recorder, .A, 3, 5)
+    assert_hex(
+        frame,
+        "000000200001010100000000000000000000000800000003000000000000000000000005",
+    )?
+    let committed = bloodpg.session.row_scheduler.Scheduler.commit(fixture.scheduler, fixture.holder)
+    let publication = match committed.result {
+        .Ok(.PublicationPending { token }) => token,
+        _ => { assert false; return },
+    }
+    let resolved = bloodpg.session.row_scheduler.Scheduler.resolve(
+        committed.scheduler,
+        publication,
+        .Committed,
+    )
+    assert resolved.result == .Ok(.Committed)
+    let release_context = int4_probe.multisession_events.WaitContext {
+        token: fixture.token,
+        actor: .A,
+        other: .B,
+        actor_query_ordinal: 3,
+        other_query_ordinal: 2,
+        actor_transport_ticket: 5,
+        other_transport_ticket: 4,
+        relation_oid: RELATION_OID,
+        row_id: fixture.ids[1],
+    }
+    let (recorder, release_frames) = scheduler_records(
+        recorder,
+        resolved.events,
+        .Some(release_context),
+    )
+    assert_two_frames(
+        release_frames,
+        "0000005c000104010201000000000000000000090000000300000002000000000000b10d0000000000000002000000000000b10d0000000000000003000040100000000000000002000000000000000100000000000000050000000000000004",
+        "0000005c0001050102000000000000000000000a0000000300000002000000000000b10d0000000000000002000000000000b10d0000000000000003000040100000000000000002000000000000000100000000000000050000000000000004",
+    )?
+
+    let resumed = bloodpg.session.row_scheduler.Scheduler.resume(
+        resolved.scheduler,
+        fixture.waiter,
+        fixture.token,
+    )
+    assert resumed.result == .Ok(.NoMatch)
+    let (recorder, recheck_frame) = scheduler_records(
+        recorder,
+        resumed.events,
+        .Some(int4_probe.multisession_events.WaitContext {
+            token: fixture.token,
+            actor: .B,
+            other: .A,
+            actor_query_ordinal: 2,
+            other_query_ordinal: 3,
+            actor_transport_ticket: 4,
+            other_transport_ticket: 5,
+            relation_oid: RELATION_OID,
+            row_id: fixture.ids[1],
+        }),
+    )
+    assert_hex(
+        recheck_frame,
+        "0000005c0001060201020000000000000000000b0000000200000003000000000000b10d0000000000000003000000000000b10d0000000000000002000040100000000000000002000000000000000100000000000000040000000000000005",
+    )?
+    let waiter_context = int4_probe.multisession_events.WaitContext {
+        token: fixture.token,
+        actor: .B,
+        other: .A,
+        actor_query_ordinal: 2,
+        other_query_ordinal: 3,
+        actor_transport_ticket: 4,
+        other_transport_ticket: 5,
+        relation_oid: RELATION_OID,
+        row_id: fixture.ids[1],
+    }
+    let wrong_ready_status = int4_probe.multisession_events.Recorder.record_reply_ready(
+        recorder.clone(),
+        waiter_context,
+        .Idle,
+    )
+    assert wrong_ready_status.result == .Err(.WrongReplyStatus)
+    assert wrong_ready_status.recorder == recorder
+    let (recorder, ready_frame) = take_frame(
+        int4_probe.multisession_events.Recorder.record_reply_ready(
+            recorder,
+            waiter_context,
+            .InTransaction,
+        ),
+    )
+    assert_hex(
+        ready_frame,
+        "0000005c0001070201020000000000000000000c0000000200000003000000000000b10d0000000000000003000000000000b10d0000000000000002000040100000000000000002000000000000000100000000000000040000000000000005",
+    )?
+
+    let (recorder, frame) = dispatch(recorder, .B, 3, 6)
+    assert_hex(
+        frame,
+        "000000200001010200000000000000000000000d00000003000000000000000000000006",
+    )?
+    let unchanged = bloodpg.session.row_scheduler.Scheduler.commit(resumed.scheduler, fixture.waiter)
+    assert unchanged.result == .Ok(.CommittedNoChange)
+    let (recorder, ignored_terminal) = scheduler_records(recorder, unchanged.events, .None)
+    assert ignored_terminal.is_empty()
+
+    // A second real wait ends with A's rollback and an accepted B predicate recheck.
+    let (recorder, _) = dispatch(recorder, .A, 4, 7)
+    let a_started = bloodpg.session.row_scheduler.Scheduler.begin(unchanged.scheduler, .ReadCommitted)
+    let a_state = a_started.scheduler
+    let a_handle = match a_started.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; holder_started_handle_fallback(a_state, BOOK_ID + 101) },
+    }
+    let (recorder, _) = begin_record(recorder, query_context(.A, 4, 7), BOOK_ID, 4)
+    assert bloodpg.session.shared_owner.SessionHandle.xid(a_handle).value == 4
+    let (recorder, _) = dispatch(recorder, .A, 5, 8)
+    let a_update = bloodpg.session.row_scheduler.Scheduler.update_where(
+        a_state,
+        a_handle,
+        fixture.ids[0],
+        bloodpg.session.row_scheduler.Predicate {
+            first_equals: .Some(2),
+            second_equals: .Some(20),
+        },
+        bloodpg.session.row_scheduler.Assignment {
+            column: storage.int4_heap.Column.Second,
+            value: 11,
+        },
+    )
+    let a_state = a_update.scheduler
+    assert a_update.result is .Ok(.Staged { row_id, stage: .Staged }) && row_id == fixture.ids[0]
+
+    let (recorder, _) = dispatch(recorder, .B, 4, 9)
+    let b_started = bloodpg.session.row_scheduler.Scheduler.begin(a_state, .ReadCommitted)
+    let b_state = b_started.scheduler
+    let b_handle = match b_started.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; holder_started_handle_fallback(b_state, BOOK_ID + 102) },
+    }
+    let (recorder, _) = begin_record(recorder, query_context(.B, 4, 9), BOOK_ID, 5)
+    assert bloodpg.session.shared_owner.SessionHandle.xid(b_handle).value == 5
+    let (recorder, _) = dispatch(recorder, .B, 5, 10)
+    let blocked_again = bloodpg.session.row_scheduler.Scheduler.update_where(
+        b_state,
+        b_handle,
+        fixture.ids[0],
+        bloodpg.session.row_scheduler.Predicate {
+            first_equals: .Some(2),
+            second_equals: .Some(20),
+        },
+        bloodpg.session.row_scheduler.Assignment {
+            column: storage.int4_heap.Column.Second,
+            value: 21,
+        },
+    )
+    let b_state = blocked_again.scheduler
+    let second_token = match blocked_again.result {
+        .Ok(.Waiting { token, ticket, .. }) => {
+            assert ticket == 2
+            token
+        },
+        _ => { assert false; blocked_token_fallback(BOOK_ID + 103) },
+    }
+    let second_wait_context = int4_probe.multisession_events.WaitContext {
+        token: second_token,
+        actor: .B,
+        other: .A,
+        actor_query_ordinal: 5,
+        other_query_ordinal: 5,
+        actor_transport_ticket: 10,
+        other_transport_ticket: 8,
+        relation_oid: RELATION_OID,
+        row_id: fixture.ids[0],
+    }
+    let (recorder, blocked_again_frame) = scheduler_records(
+        recorder,
+        blocked_again.events,
+        .Some(second_wait_context),
+    )
+    assert_hex(
+        blocked_again_frame,
+        "0000005c000103020100000000000000000000140000000500000005000000000000b10d0000000000000005000000000000b10d00000000000000040000401000000000000000010000000000000002000000000000000a0000000000000008",
+    )?
+
+    let (recorder, _) = dispatch(recorder, .A, 6, 11)
+    let rolled_back = bloodpg.session.row_scheduler.Scheduler.rollback(b_state, a_handle)
+    assert rolled_back.result.is_ok()
+    let (recorder, release_frames) = scheduler_records(
+        recorder,
+        rolled_back.events,
+        .Some(int4_probe.multisession_events.WaitContext {
+            token: second_token,
+            actor: .A,
+            other: .B,
+            actor_query_ordinal: 6,
+            other_query_ordinal: 5,
+            actor_transport_ticket: 11,
+            other_transport_ticket: 10,
+            relation_oid: RELATION_OID,
+            row_id: fixture.ids[0],
+        }),
+    )
+    assert_two_frames(
+        release_frames,
+        "0000005c000104010202000000000000000000160000000600000005000000000000b10d0000000000000004000000000000b10d00000000000000050000401000000000000000010000000000000002000000000000000b000000000000000a",
+        "0000005c000105010200000000000000000000170000000600000005000000000000b10d0000000000000004000000000000b10d00000000000000050000401000000000000000010000000000000002000000000000000b000000000000000a",
+    )?
+
+    let resumed_again = bloodpg.session.row_scheduler.Scheduler.resume(
+        rolled_back.scheduler,
+        b_handle,
+        second_token,
+    )
+    assert resumed_again.result is .Ok(.Staged { row_id, stage: .Staged }) && row_id == fixture.ids[0]
+    let (recorder, recheck_frame) = scheduler_records(
+        recorder,
+        resumed_again.events,
+        .Some(int4_probe.multisession_events.WaitContext {
+            token: second_token,
+            actor: .B,
+            other: .A,
+            actor_query_ordinal: 5,
+            other_query_ordinal: 6,
+            actor_transport_ticket: 10,
+            other_transport_ticket: 11,
+            relation_oid: RELATION_OID,
+            row_id: fixture.ids[0],
+        }),
+    )
+    assert_hex(
+        recheck_frame,
+        "0000005c000106020101000000000000000000180000000500000006000000000000b10d0000000000000005000000000000b10d00000000000000040000401000000000000000010000000000000002000000000000000a000000000000000b",
+    )?
+    let (recorder, ready_frame) = take_frame(
+        int4_probe.multisession_events.Recorder.record_reply_ready(
+            recorder,
+            int4_probe.multisession_events.WaitContext {
+                token: second_token,
+                actor: .B,
+                other: .A,
+                actor_query_ordinal: 5,
+                other_query_ordinal: 6,
+                actor_transport_ticket: 10,
+                other_transport_ticket: 11,
+                relation_oid: RELATION_OID,
+                row_id: fixture.ids[0],
+            },
+            .InTransaction,
+        ),
+    )
+    assert_hex(
+        ready_frame,
+        "0000005c000107020102000000000000000000190000000500000006000000000000b10d0000000000000005000000000000b10d00000000000000040000401000000000000000010000000000000002000000000000000a000000000000000b",
+    )?
+
+    let (recorder, _) = dispatch(recorder, .B, 6, 12)
+    let b_commit = bloodpg.session.row_scheduler.Scheduler.commit(resumed_again.scheduler, b_handle)
+    let b_publication = match b_commit.result {
+        .Ok(.PublicationPending { token }) => token,
+        _ => { assert false; return },
+    }
+    let b_resolved = bloodpg.session.row_scheduler.Scheduler.resolve(
+        b_commit.scheduler,
+        b_publication,
+        .Committed,
+    )
+    let (recorder, ignored_terminal) = scheduler_records(recorder, b_resolved.events, .None)
+    assert ignored_terminal.is_empty()
+
+    let (scheduler, recorder) = noop_transaction(b_resolved.scheduler, recorder, .A, 7, 13, 8, 14)
+    let (scheduler, recorder) = noop_transaction(scheduler, recorder, .B, 7, 15, 8, 16)
+    let (scheduler, recorder) = noop_transaction(scheduler, recorder, .A, 9, 17, 10, 18)
+    let (scheduler, recorder) = noop_transaction(scheduler, recorder, .B, 9, 19, 10, 20)
+    let (scheduler, recorder) = noop_transaction(scheduler, recorder, .A, 11, 21, 12, 22)
+    let (scheduler, recorder) = noop_transaction(scheduler, recorder, .B, 11, 23, 12, 24)
+    let (recorder, _) = dispatch(recorder, .A, 13, 25)
+    let final_a_begin = bloodpg.session.row_scheduler.Scheduler.begin(scheduler, .ReadCommitted)
+    let scheduler = final_a_begin.scheduler
+    let final_a_handle = match final_a_begin.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; holder_started_handle_fallback(scheduler, BOOK_ID + 104) },
+    }
+    assert bloodpg.session.shared_owner.SessionHandle.xid(final_a_handle).value == 12
+    let (recorder, _) = begin_record(recorder, query_context(.A, 13, 25), BOOK_ID, 12)
+    let (scheduler, recorder) = noop_transaction(scheduler, recorder, .B, 13, 26, 14, 27)
+
+    let a_ordinal: u32 = 14
+    let next_ticket: u64 = 28
+    for _ in 0..18 {
+        let (next_recorder, _) = dispatch(recorder, .A, a_ordinal, next_ticket)
+        recorder = next_recorder
+        a_ordinal += 1
+        next_ticket += 1
+    }
+    let b_ordinal: u32 = 15
+    for _ in 0..13 {
+        let (next_recorder, _) = dispatch(recorder, .B, b_ordinal, next_ticket)
+        recorder = next_recorder
+        b_ordinal += 1
+        next_ticket += 1
+    }
+    assert a_ordinal == 32
+    assert b_ordinal == 28
+    assert next_ticket == 59
+
+    // The full physical mapping ends with A ordinal 32 carrying ROLLBACK.
+    let (recorder, rollback_dispatch) = dispatch(recorder, .A, 32, 59)
+    assert_hex(
+        rollback_dispatch,
+        "00000020000101010000000000000000000000510000002000000000000000000000003b",
+    )?
+    let final_a_rollback = bloodpg.session.row_scheduler.Scheduler.rollback(scheduler, final_a_handle)
+    assert final_a_rollback.result.is_ok()
+    let (recorder, final_terminal) = scheduler_records(recorder, final_a_rollback.events, .None)
+    assert final_terminal.is_empty()
+
+    let third_wait = blocked_fixture(BOOK_ID + 200)
+    let chain_limit = int4_probe.multisession_events.Recorder.record_scheduler_events(
+        recorder.clone(),
+        third_wait.events,
+        .Some(third_wait.context),
+    )
+    assert chain_limit.result == .Err(.ChainLimit { capacity: 2 })
+
+    let wrong_end = int4_probe.multisession_events.Recorder.finish(recorder.clone(), 1)
+    assert wrong_end.result == .Err(.WrongCompletedChainCount { expected: 1, found: 2 })
+
+    let (begin_limit_recorder, _) = dispatch(recorder.clone(), .A, 33, 60)
+    let begin_limit = int4_probe.multisession_events.Recorder.record_begin(
+        begin_limit_recorder,
+        query_context(.A, 33, 60),
+        BOOK_ID,
+        14,
+    )
+    assert begin_limit.result == .Err(.BeginLimit { capacity: 12 })
+
+    let (full_dispatch_recorder, _) = dispatch(recorder.clone(), .A, 33, 60)
+    let (full_dispatch_recorder, _) = dispatch(full_dispatch_recorder, .A, 34, 61)
+    let (full_dispatch_recorder, _) = dispatch(full_dispatch_recorder, .A, 35, 62)
+    let (full_dispatch_recorder, _) = dispatch(full_dispatch_recorder, .A, 36, 63)
+    let (full_dispatch_recorder, _) = dispatch(full_dispatch_recorder, .A, 37, 64)
+    let dispatch_limit = int4_probe.multisession_events.Recorder.record_dispatch(
+        full_dispatch_recorder,
+        query_context(.B, 28, 65),
+    )
+    assert dispatch_limit.result == .Err(.DispatchLimit { capacity: 64 })
+
+    assert next_ticket + 1 == 60
+    let ended = int4_probe.multisession_events.Recorder.finish(recorder, 2)
+    let (recorder, end_frame) = take_frame(ended)
+    assert_hex(
+        end_frame,
+        "000000200001080000000000000000000000005200000000000000000000000000000051",
+    )?
+    let ended_again = int4_probe.multisession_events.Recorder.finish(recorder, 2)
+    assert ended_again.result == .Err(.Finished)
+    assert final_a_rollback.scheduler.observe().active_transactions == 0
+}
+
+test "actual blocked event rejects wrong token key xid wait ticket ordinal and order" {
+    let fixture = blocked_fixture(BOOK_ID + 20)
+
+    let other = blocked_fixture(BOOK_ID + 21)
+    let wrong_token_context = fixture.context
+    wrong_token_context.token = other.token
+    let wrong_token = int4_probe.multisession_events.Recorder.record_scheduler_events(
+        fixture.recorder.clone(),
+        fixture.events.clone(),
+        .Some(wrong_token_context),
+    )
+    assert wrong_token.result == .Err(.WrongToken)
+    assert wrong_token.recorder == fixture.recorder
+
+    let wrong_row_context = fixture.context
+    wrong_row_context.row_id = fixture.ids[0]
+    let wrong_key = int4_probe.multisession_events.Recorder.record_scheduler_events(
+        fixture.recorder.clone(),
+        fixture.events.clone(),
+        .Some(wrong_row_context),
+    )
+    assert wrong_key.result == .Err(.ReconstructedKeyMismatch)
+
+    let wrong_txn = match bloodpg.session.row_locks.TxnRef.new(
+        bloodpg.session.visibility.BookId { value: BOOK_ID + 20 },
+        bloodpg.session.visibility.RuntimeXid { value: 99 },
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; bloodpg.session.row_locks.wait_transaction(fixture.token) },
+    }
+    let wrong_xid_events: Vec<bloodpg.session.row_scheduler.Event> = []
+    for event in fixture.events {
+        match event {
+            .Blocked { token, waiter, blocker: _, key, ticket } => wrong_xid_events.push(
+                .Blocked { token, waiter, blocker: wrong_txn, key, ticket },
+            ),
+            _ => wrong_xid_events.push(event),
+        }
+    }
+    let wrong_xid = int4_probe.multisession_events.Recorder.record_scheduler_events(
+        fixture.recorder.clone(),
+        wrong_xid_events.view_of(),
+        .Some(fixture.context),
+    )
+    assert wrong_xid.result == .Err(.WrongTransaction)
+
+    let wrong_ticket_events: Vec<bloodpg.session.row_scheduler.Event> = []
+    for event in fixture.events {
+        match event {
+            .Blocked { token, waiter, blocker, key, ticket } => wrong_ticket_events.push(
+                .Blocked { token, waiter, blocker, key, ticket: ticket + 1 },
+            ),
+            _ => wrong_ticket_events.push(event),
+        }
+    }
+    let wrong_ticket = int4_probe.multisession_events.Recorder.record_scheduler_events(
+        fixture.recorder.clone(),
+        wrong_ticket_events.view_of(),
+        .Some(fixture.context),
+    )
+    assert wrong_ticket.result == .Err(.WrongWaitTicket { expected: 1, found: 2 })
+
+    let wrong_ordinal_context = fixture.context
+    wrong_ordinal_context.actor_query_ordinal = 3
+    let wrong_ordinal = int4_probe.multisession_events.Recorder.record_scheduler_events(
+        fixture.recorder.clone(),
+        fixture.events.clone(),
+        .Some(wrong_ordinal_context),
+    )
+    assert wrong_ordinal.result == .Err(.DispatchMismatch { ticket: 4 })
+
+    let (later_recorder, _) = dispatch(fixture.recorder.clone(), .A, 3, 5)
+    let wrong_order_context = fixture.context
+    wrong_order_context.other_query_ordinal = 3
+    wrong_order_context.other_transport_ticket = 5
+    let wrong_order = int4_probe.multisession_events.Recorder.record_scheduler_events(
+        later_recorder,
+        fixture.events,
+        .Some(wrong_order_context),
+    )
+    assert wrong_order.result == .Err(.WrongOrder)
+
+    let no_context = int4_probe.multisession_events.Recorder.record_scheduler_events(
+        fixture.recorder,
+        fixture.events,
+        .None,
+    )
+    assert no_context.result == .Err(.MissingWaitChain)
+}
+
+test "dispatch sequence and explicit begin bounds fail closed" {
+    let recorder = int4_probe.multisession_events.Recorder.new()
+    let bad_ticket = int4_probe.multisession_events.Recorder.record_dispatch(
+        recorder.clone(),
+        query_context(.A, 1, 2),
+    )
+    assert bad_ticket.result == .Err(.InvalidTicket { value: 2 })
+    assert bad_ticket.recorder == recorder
+
+    let bad_ordinal = int4_probe.multisession_events.Recorder.record_dispatch(
+        recorder.clone(),
+        query_context(.A, 2, 1),
+    )
+    assert bad_ordinal.result == .Err(.InvalidOrdinal {
+        actor: .A,
+        expected: 1,
+        found: 2,
+    })
+
+    let (recorder, _) = dispatch(recorder, .A, 1, 1)
+    let unknown_begin = int4_probe.multisession_events.Recorder.record_begin(
+        recorder.clone(),
+        query_context(.A, 1, 2),
+        BOOK_ID,
+        2,
+    )
+    assert unknown_begin.result == .Err(.UnknownDispatch { ticket: 2 })
+
+    let begun = int4_probe.multisession_events.Recorder.record_begin(
+        recorder,
+        query_context(.A, 1, 1),
+        BOOK_ID,
+        2,
+    )
+    assert begun.result.is_ok()
+    let (recorder, _) = dispatch(begun.recorder.clone(), .B, 1, 2)
+    let foreign_book = int4_probe.multisession_events.Recorder.record_begin(
+        recorder.clone(),
+        query_context(.B, 1, 2),
+        BOOK_ID + 1,
+        3,
+    )
+    assert foreign_book.result == .Err(.WrongRowBook {
+        expected: BOOK_ID,
+        found: BOOK_ID + 1,
+    })
+    let duplicate_xid = int4_probe.multisession_events.Recorder.record_begin(
+        recorder,
+        query_context(.B, 1, 2),
+        BOOK_ID,
+        2,
+    )
+    assert duplicate_xid.result == .Err(.WrongTransaction)
+
+    let wrong_context = int4_probe.multisession_events.Recorder.record_begin(
+        begun.recorder.clone(),
+        query_context(.A, 1, 1),
+        BOOK_ID,
+        3,
+    )
+    assert wrong_context.result == .Err(.TransactionAlreadyActive { actor: .A })
+}
