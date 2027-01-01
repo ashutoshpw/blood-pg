@@ -24,6 +24,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import candidate  # noqa: E402
+import candidate_transport  # noqa: E402
 import deadlock_events  # noqa: E402
 
 
@@ -304,49 +305,38 @@ class DeadlockCandidateDriver:
         pending_context: candidate._QueryContext | None = None,
     ) -> None:
         sock = self.sockets[peer]
-        offset = 0
-        while offset < len(data):
-            remaining = self._remaining(deadline, label)
-            # Startup and every SQL Query use an explicit pending context.
-            # Drain all three streams before each write attempt so a response
-            # cannot be accepted while its packet is still being written.
-            guarded_write = pending_context is not None
-            readers = [self.event_stream, *self.sockets.values()] if guarded_write else []
-            try:
-                readable, writable, _exceptional = self.select_fn(
-                    readers, [sock], [], remaining
-                )
-            except InterruptedError:
-                continue
-            except (OSError, ValueError, TypeError) as error:
-                self._fail(f"{label}: write poll failed: {error}")
-            if guarded_write:
-                # The event stream is the owner's ordered chronology. Process
-                # it before SQL readiness from the same poll batch.
-                if self.event_stream in readable:
-                    self._read_events()
-                for sql_peer, sql_sock in self.sockets.items():
-                    if sql_sock in readable:
-                        self._read_peer(sql_peer)
-                if not writable:
-                    if readable:
-                        continue
-                    self._fail(f"{label}: write timed out")
-            elif not writable:
-                self._fail(f"{label}: write timed out")
-            self._remaining(deadline, label)
-            try:
-                count = sock.send(data[offset:])
-            except BlockingIOError:
-                continue
-            except InterruptedError:
-                continue
-            except OSError as error:
-                self._fail(f"{label}: socket write failed: {error}")
-            if count <= 0:
-                self._fail(f"{label}: socket write made no progress")
+        # Startup and Query writes drain all candidate input before each
+        # partial or final send. Terminate retains the existing no-reader
+        # behavior for the v2 driver.
+        readers = [self.event_stream, *self.sockets.values()] if pending_context is not None else []
+
+        def on_readable(stream: object) -> None:
+            if stream is self.event_stream:
+                self._read_events()
+                return
+            for sql_peer, sql_sock in self.sockets.items():
+                if stream is sql_sock:
+                    self._read_peer(sql_peer)
+                    return
+            self._fail(f"{label}: poll returned an unknown candidate stream")
+
+        def on_sent(count: int) -> None:
             self._sent_bytes[peer] += count
-            offset += count
+
+        try:
+            candidate_transport.send_all(
+                sock,
+                data,
+                deadline,
+                context=label,
+                readers=readers,
+                on_readable=on_readable,
+                clock=self.clock,
+                select_fn=self.select_fn,
+                on_sent=on_sent,
+            )
+        except candidate_transport.TransportError as error:
+            self._fail(str(error))
 
     def _send_startup(self, peer: str, deadline: float) -> None:
         context = candidate._QueryContext("startup", peer, "", "startup")
@@ -672,18 +662,28 @@ class DeadlockCandidateDriver:
         if not readers:
             self._fail(f"{context}: no open streams remain before completion")
         try:
-            readable, _writable, _exceptional = self.select_fn(readers, [], [], remaining)
-        except OSError as error:
-            self._fail(f"{context}: read poll failed: {error}")
-        if not readable:
-            self._fail(f"{context}: timed out")
+            readable, _writable = candidate_transport.wait_ready(
+                readers,
+                (),
+                deadline,
+                context=context,
+                clock=self.clock,
+                select_fn=self.select_fn,
+            )
+        except candidate_transport.TransportError as error:
+            self._fail(str(error))
         # Process the single ordered owner stream first. Cross-socket receive
         # order is intentionally never used as owner event chronology.
-        if self.event_stream in readable:
-            self._read_events()
-        for peer, sock in self.sockets.items():
-            if sock in readable:
-                self._read_peer(peer)
+        for stream in readers:
+            if stream not in readable:
+                continue
+            if stream is self.event_stream:
+                self._read_events()
+                continue
+            for peer, sock in self.sockets.items():
+                if stream is sock:
+                    self._read_peer(peer)
+                    break
 
     def _wait_until(self, predicate: Callable[[], bool], deadline: float, context: str) -> None:
         while not predicate():
