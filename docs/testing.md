@@ -31,6 +31,17 @@ path. With the PostgreSQL 18.6 `PG_BIN` above, the script also tests delayed
 startup, lost readiness confirmation and shutdown before success reporting.
 It then runs the five reference schedules and prints the private evidence
 directory. Each live invocation retains its own stopped cluster and trace.
+The [reference adapter](../tests/live_multisession/reference_trace.md) then
+validates that run's raw frames and maps 47 operations, 12 reset updates
+and two blocker observations. To repeat just that check, run
+`python3 tests/live_multisession/reference_trace.py --trace "$reference_dir/trace.jsonl"`
+with `reference_dir` set to the printed evidence directory.
+
+With or without `PG_BIN`, run
+`python3 -m unittest discover -s tests/live_multisession -v` to repeat
+the offline reference and [event stream](../tests/live_multisession/events.md)
+tests included in `scripts/check`. The synthetic event stream exercises
+the release and reply rules without opening BloodPG connections.
 
 Inspect `trace.jsonl` for the two exact blocker observations, `UPDATE 0` after
 holder commit, `UPDATE 1` after rollback and Repeatable Read error `40001`.

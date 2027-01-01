@@ -723,6 +723,11 @@ per-session replies and cross-session release order. The standard checks
 run these synthetic cases independently of the PostgreSQL reference.
 Live BloodPG blocker and wake evidence remains open.
 
+The [reference and event checks](testing.md#m4-multi-session-reference)
+now run offline in the standard suite. With PostgreSQL 18.6 configured,
+the suite also validates the trace from the same five reference schedules.
+The event checks use synthetic records.
+
 Next, connect two independent BloodPG clients to one owner. Correlate each
 blocked request with its session, transaction, row key and wait ticket
 before releasing the holder. Match the wake and recheck to that same
