@@ -116,6 +116,14 @@ cross-stream result/event interleavings, B2 BLOCKED/action/result chronology,
 physical disconnect evidence, baseline and final-row source mutations, JSON
 serialization, and coincident numeric identifiers in separate namespaces.
 
+Result-order cases are built as deterministic timeline permutations from each
+captured candidate, with completion and authorization metadata updated for the
+new result position. Matching `terminate` and `socket-close` fixtures exercise
+both initial result positions around A1, B3, and B4 events; they include B3
+results before and after `PUBLICATION_COMMITTED` and `REPLY_READY`, B4 results
+before dispatch receipt and before or after `REPLY_READY`, and post-acceptance
+results before capture authorization.
+
 These fixtures test comparison and rejection behavior. They do not establish a
 live PostgreSQL/BloodPG match, a real BloodPG disconnect, committed-storage
 provenance, process cleanup, crash recovery, durability, or performance.
