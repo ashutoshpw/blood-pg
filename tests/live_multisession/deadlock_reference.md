@@ -51,6 +51,16 @@ query response by decoding its preserved raw backend frames again. Missing
 queries, reordered proof, mismatched parsed fields, unsupported events and
 summary-only claims fail closed.
 
+The final fixture reset must complete before A begins. A's `BEGIN`, local
+deadlock timeout, and first-row UPDATE must complete in that order before B
+begins the same sequence; B's first-row UPDATE must complete before A sends
+its waiting UPDATE. Observer retries are allowed: every initial A-to-B blocker
+poll must start after A sends that UPDATE and finish before `blocker_verified`,
+and every reciprocal-cycle poll must start after B sends its cycle-closing
+UPDATE and finish before `deadlock_cycle_verified`. Both deadlock UPDATE
+responses must complete before the victim sends its failed-block query. The
+two response completion orders may differ.
+
 Before either deadlock result is accepted, the trace must prove both stages
 from raw observer responses:
 

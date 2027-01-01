@@ -98,6 +98,76 @@ def _write_trace(path: Path, events: list[dict[str, object]]) -> Path:
     return path
 
 
+def _move_query_pair_before(
+    events: list[dict[str, object]],
+    session: str,
+    sql: str,
+    target_session: str,
+    target_sql: str,
+    occurrence: int = 0,
+) -> None:
+    sent = [
+        event
+        for event in events
+        if event.get("session") == session
+        and event.get("sql") == sql
+        and event.get("event") == "query_sent"
+    ]
+    try:
+        query_sent = sent[occurrence]
+    except IndexError as error:
+        raise AssertionError(f"missing query occurrence {occurrence} for {session} {sql!r}") from error
+    query_sent_index = events.index(query_sent)
+    query_result = next(
+        (
+            event
+            for event in events[query_sent_index + 1 :]
+            if event.get("event") == "query_result"
+            and event.get("session") == session
+            and event.get("sql") == sql
+        ),
+        None,
+    )
+    if query_result is None:
+        raise AssertionError(f"expected a complete query pair for {session} {sql!r}")
+    pair = [query_sent, query_result]
+    for event in pair:
+        events.remove(event)
+    target_index = next(
+        index
+        for index, event in enumerate(events)
+        if event.get("event") == "query_sent"
+        and event.get("session") == target_session
+        and event.get("sql") == target_sql
+    )
+    events[target_index:target_index] = pair
+
+
+def _move_query_result_before(
+    events: list[dict[str, object]],
+    session: str,
+    sql: str,
+    target_session: str,
+    target_sql: str,
+) -> None:
+    result = next(
+        event
+        for event in events
+        if event.get("event") == "query_result"
+        and event.get("session") == session
+        and event.get("sql") == sql
+    )
+    events.remove(result)
+    target_index = next(
+        index
+        for index, event in enumerate(events)
+        if event.get("event") == "query_sent"
+        and event.get("session") == target_session
+        and event.get("sql") == target_sql
+    )
+    events.insert(target_index, result)
+
+
 def _synthetic_trace(victim: str) -> list[dict[str, object]]:
     if victim not in {"A", "B"}:
         raise ValueError("victim must be A or B")
@@ -229,12 +299,16 @@ def _synthetic_trace(victim: str) -> list[dict[str, object]]:
         f"WHERE pid IN ({pid_a}, {pid_b}) ORDER BY pid"
     )
     send("A", sql_a, pid_a)
-    query(
-        "O",
-        activity_a_sql,
-        _select_capture([[str(pid_a), "active", "Lock", "transactionid", sql_a, f"{{{pid_b}}}"]], ["pid", "state", "coalesce", "coalesce", "query", "pg_blocking_pids"]),
-        pid_o,
-    )
+    for _ in range(2):
+        query(
+            "O",
+            activity_a_sql,
+            _select_capture(
+                [[str(pid_a), "active", "Lock", "transactionid", sql_a, f"{{{pid_b}}}"]],
+                ["pid", "state", "coalesce", "coalesce", "query", "pg_blocking_pids"],
+            ),
+            pid_o,
+        )
     record(
         "blocker_verified",
         session="O",
@@ -253,12 +327,16 @@ def _synthetic_trace(victim: str) -> list[dict[str, object]]:
         [str(pid_a), "active", "Lock", "transactionid", sql_a, f"{{{pid_b}}}"],
         [str(pid_b), "active", "Lock", "transactionid", sql_b, f"{{{pid_a}}}"],
     ]
-    query(
-        "O",
-        cycle_sql,
-        _select_capture(cycle_rows, ["pid", "state", "coalesce", "coalesce", "query", "pg_blocking_pids"]),
-        pid_o,
-    )
+    for _ in range(2):
+        query(
+            "O",
+            cycle_sql,
+            _select_capture(
+                cycle_rows,
+                ["pid", "state", "coalesce", "coalesce", "query", "pg_blocking_pids"],
+            ),
+            pid_o,
+        )
     record("deadlock_cycle_verified", session="O", pid=pid_o, sql=cycle_sql, details=cycle)
 
     a_capture = deadlock_error if victim == "A" else _command_capture("UPDATE 1", "T")
@@ -317,7 +395,7 @@ class DeadlockReferenceTests(unittest.TestCase):
     def write(self, name: str, events: list[dict[str, object]]) -> Path:
         return _write_trace(self.root / name, deepcopy(events))
 
-    def test_accepts_each_victim_branch_and_preserves_postgres_diagnostics(self) -> None:
+    def test_accepts_each_victim_branch_with_observer_retries(self) -> None:
         for victim in ("A", "B"):
             with self.subTest(victim=victim):
                 result = deadlock.extract_deadlock_reference(
@@ -336,6 +414,54 @@ class DeadlockReferenceTests(unittest.TestCase):
                     self.assertIn(field, result.deadlock_error_fields)
                 self.assertEqual(result.deadlock_error_fields["sqlstate"], "40P01")
                 self.assertEqual(result.failed_block_error_fields["sqlstate"], "25P02")
+
+    def test_rejects_blocker_poll_before_a_wait_dispatch(self) -> None:
+        events = _synthetic_trace("A")
+        harness = reference_trace._load_reference_harness()
+        blocker_event = next(event for event in events if event.get("event") == "blocker_verified")
+        _move_query_pair_before(
+            events,
+            "O",
+            str(blocker_event["sql"]),
+            "A",
+            harness.DEADLOCK_SQL_A,
+        )
+        with self.assertRaisesRegex(deadlock.DeadlockReferenceError, "poll must start after A's deadlock UPDATE"):
+            deadlock.extract_deadlock_reference(self.write("blocker-before-dispatch.jsonl", events))
+
+    def test_rejects_fixture_reset_after_a_transaction_begins(self) -> None:
+        events = _synthetic_trace("A")
+        harness = reference_trace._load_reference_harness()
+        _move_query_pair_before(
+            events,
+            "O",
+            deadlock.RESET_SQL[1],
+            "B",
+            deadlock.BEGIN_SQL,
+        )
+        with self.assertRaisesRegex(deadlock.DeadlockReferenceError, "fixture resets and A/B transaction setup"):
+            deadlock.extract_deadlock_reference(self.write("reset-after-begin.jsonl", events))
+
+    def test_rejects_b_transaction_setup_before_a_first_row_update(self) -> None:
+        events = _synthetic_trace("A")
+        harness = reference_trace._load_reference_harness()
+        _move_query_pair_before(events, "B", deadlock.BEGIN_SQL, "A", deadlock.BEGIN_SQL)
+        _move_query_pair_before(
+            events,
+            "B",
+            f"SET LOCAL deadlock_timeout = '{harness.DEADLOCK_TIMEOUT_MS}ms'",
+            "A",
+            deadlock.BEGIN_SQL,
+        )
+        with self.assertRaisesRegex(deadlock.DeadlockReferenceError, "fixture resets and A/B transaction setup"):
+            deadlock.extract_deadlock_reference(self.write("b-begins-first.jsonl", events))
+
+    def test_rejects_survivor_update_completion_after_victim_recovery_starts(self) -> None:
+        events = _synthetic_trace("A")
+        harness = reference_trace._load_reference_harness()
+        _move_query_result_before(events, "B", harness.DEADLOCK_SQL_B, "B", "COMMIT")
+        with self.assertRaisesRegex(deadlock.DeadlockReferenceError, "both deadlock UPDATE responses"):
+            deadlock.extract_deadlock_reference(self.write("late-survivor-update.jsonl", events))
 
     def test_rejects_summary_only_proof_without_deadlock_query_frame(self) -> None:
         events = _synthetic_trace("A")

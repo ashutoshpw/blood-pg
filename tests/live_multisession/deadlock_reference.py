@@ -398,6 +398,7 @@ def _validate_trace(trace_path: Path) -> DeadlockReference:
         elif index in {8, 9}:
             harness.require_command(capture, f"reset row {index - 7}", "UPDATE 1", "I")
 
+    transaction_setup: dict[str, list[reference_trace.QueryPair]] = {}
     for name in ("A", "B"):
         setup = [pair for pair in sessions[name] if pair.sql != "SELECT pg_backend_pid()"][:3]
         if len(setup) != 3:
@@ -405,6 +406,7 @@ def _validate_trace(trace_path: Path) -> DeadlockReference:
         harness.require_command(setup[0].capture, f"deadlock {name} begin", "BEGIN", "T")
         harness.require_command(setup[1].capture, f"deadlock {name} timeout setup", "SET", "T")
         harness.require_command(setup[2].capture, f"deadlock {name} first row update", "UPDATE 1", "T")
+        transaction_setup[name] = setup
 
     sql_a = harness.DEADLOCK_SQL_A
     sql_b = harness.DEADLOCK_SQL_B
@@ -431,13 +433,24 @@ def _validate_trace(trace_path: Path) -> DeadlockReference:
 
     a_deadlock_pair = _one([pair for pair in sessions["A"] if pair.sql == sql_a], "A deadlock UPDATE")
     b_deadlock_pair = _one([pair for pair in sessions["B"] if pair.sql == sql_b], "B deadlock UPDATE")
-    a_first_update = [pair for pair in sessions["A"] if pair.sql != "SELECT pg_backend_pid()"][:3][2]
-    b_first_update = [pair for pair in sessions["B"] if pair.sql != "SELECT pg_backend_pid()"][:3][2]
+    a_begin, a_timeout, a_first_update = transaction_setup["A"]
+    b_begin, b_timeout, b_first_update = transaction_setup["B"]
     if not (
-        a_first_update.completion_sequence < b_first_update.dispatch_sequence
-        and b_first_update.completion_sequence < a_deadlock_pair.dispatch_sequence
+        observer_pairs[len(observer_prefix) - 1].completion_sequence < a_begin.dispatch_sequence
+        < a_begin.completion_sequence
+        < a_timeout.dispatch_sequence
+        < a_timeout.completion_sequence
+        < a_first_update.dispatch_sequence
+        < a_first_update.completion_sequence
+        < b_begin.dispatch_sequence
+        < b_begin.completion_sequence
+        < b_timeout.dispatch_sequence
+        < b_timeout.completion_sequence
+        < b_first_update.dispatch_sequence
+        < b_first_update.completion_sequence
+        < a_deadlock_pair.dispatch_sequence
     ):
-        _fail("A and B row-ownership updates are not ordered before the deadlock waits")
+        _fail("fixture resets and A/B transaction setup do not follow the required phase order")
     blocker_event = _one(
         [event for event in events if event.get("event") == "blocker_verified"],
         "blocker_verified",
@@ -458,6 +471,8 @@ def _validate_trace(trace_path: Path) -> DeadlockReference:
         _fail("blocker_verified SQL differs from the preceding observer query")
     blocker_row: list[str | None] = []
     for poll_number, pair in enumerate(block_polls, 1):
+        if pair.dispatch_sequence <= a_deadlock_pair.dispatch_sequence:
+            _fail("every initial A-to-B blocker poll must start after A's deadlock UPDATE dispatch")
         row = _validate_activity_poll(
             pair,
             _require_capture(captures, pair),
@@ -503,6 +518,8 @@ def _validate_trace(trace_path: Path) -> DeadlockReference:
         _fail("deadlock_cycle_verified SQL differs from the preceding observer query")
     if b_deadlock_pair.dispatch_sequence >= cycle_pair.dispatch_sequence:
         _fail("cycle observation must follow B's cycle-closing UPDATE dispatch")
+    if any(pair.dispatch_sequence <= b_deadlock_pair.dispatch_sequence for pair in cycle_polls):
+        _fail("every reciprocal cycle poll must start after B's cycle-closing UPDATE dispatch")
     cycle_rows: list[list[str | None]] = []
     for poll_number, pair in enumerate(cycle_polls, 1):
         rows = _validate_cycle_poll(
@@ -567,6 +584,8 @@ def _validate_trace(trace_path: Path) -> DeadlockReference:
     if [pair.sql for pair in victim_tail] != [failed_block_sql, "ROLLBACK", failed_block_sql]:
         _fail("victim failed-block, rollback, and baseline-read queries are missing or reordered")
     failed_pair, rollback_pair, recovered_read_pair = victim_tail
+    if max(a_deadlock_pair.completion_sequence, b_deadlock_pair.completion_sequence) >= failed_pair.dispatch_sequence:
+        _fail("both deadlock UPDATE responses must complete before victim follow-up")
     failed_capture = _require_capture(captures, failed_pair)
     failed_block_error_fields = harness.require_failed_block_error(
         failed_capture,
