@@ -228,6 +228,91 @@ class MultiSessionSocketControllerTests(unittest.TestCase):
         self.assertEqual(probe.event_client.sent, [])
         self.assertEqual(probe.release_grants_sent, 0)
 
+    def test_sideband_eof_before_release_grant_fails_closed(self) -> None:
+        probe = self.empty_probe()
+        probe.blocked_validated = True
+        probe.event_eof = True
+
+        def event_writable(readable, writable, exceptional, timeout):
+            self.assertEqual(
+                readable,
+                [probe.a_client, probe.b_client, probe.event_client],
+            )
+            return [], [probe.event_client], []
+
+        with patch.object(socket_check.select, "select", side_effect=event_writable):
+            with self.assertRaisesRegex(
+                AssertionError,
+                "sideband reached EOF before release grant was sent",
+            ):
+                probe.send_release_grant()
+
+        self.assertEqual(probe.event_client.sent, [])
+        self.assertEqual(probe.release_grants_sent, 0)
+
+    def test_post_query_hold_rejects_partial_output_over_multiple_poll_turns(self) -> None:
+        sources = (
+            ("A", socket_check.Peer.A, b"C\x00", "A produced bytes"),
+            ("B", socket_check.Peer.B, b"C\x00", "B produced bytes"),
+            ("sideband", None, b"\x00\x00", "partial sideband bytes arrived"),
+        )
+
+        for label, peer, partial_frame, expected_error in sources:
+            with self.subTest(source=label):
+                probe = self.empty_probe()
+                probe.blocked_validated = True
+                if peer is None:
+                    probe.event_client.recv_chunks = [partial_frame]
+                else:
+                    probe.clients[peer].recv_chunks = [partial_frame]
+                probe.poll_once = lambda timeout=None: socket_check.RunningProbe.poll_once(
+                    probe,
+                    timeout,
+                )
+                calls = 0
+
+                def delayed_partial_frame(readable, writable, exceptional, timeout):
+                    nonlocal calls
+                    self.assertEqual(
+                        set(readable),
+                        {probe.a_client, probe.b_client, probe.event_client},
+                    )
+                    calls += 1
+                    if calls == 1:
+                        self.assertEqual(writable, [probe.a_client])
+                        return [], [probe.a_client], []
+                    if calls == 2:
+                        self.assertEqual(timeout, 0.0)
+                        return [], [], []
+                    if calls == 3:
+                        self.assertGreater(timeout, 0.0)
+                        self.assertLessEqual(
+                            timeout,
+                            socket_check.PREGRANT_POLL_SECONDS,
+                        )
+                        return [], [], []
+                    if calls == 4:
+                        ready_socket = (
+                            probe.event_client if peer is None else probe.clients[peer]
+                        )
+                        return [ready_socket], [], []
+                    self.fail("post-query hold made an unexpected extra poll")
+
+                with patch.object(
+                    socket_check.select,
+                    "select",
+                    side_effect=delayed_partial_frame,
+                ):
+                    with self.assertRaisesRegex(
+                        AssertionError,
+                        expected_error,
+                    ):
+                        probe.release_query("ROLLBACK", "A ROLLBACK release")
+
+                self.assertEqual(calls, 4)
+                self.assertEqual(probe.event_client.sent, [])
+                self.assertEqual(probe.release_grants_sent, 0)
+
     def test_release_grant_is_exactly_one_byte_and_only_once(self) -> None:
         probe = self.empty_probe()
         probe.blocked_validated = True

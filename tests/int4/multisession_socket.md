@@ -82,6 +82,12 @@ deadline expiry. The regression suite injects an A reply between partial
 release-query writes and verifies that the final Query write and grant are
 withheld; it also checks A data and EOF at the grant barrier.
 
+After the complete release Query and its immediate zero-time check, the
+controller holds the grant for 200 ms, polling in 50 ms slices within the
+existing absolute deadline. The live smoke therefore exercises several server
+poll turns with no grant. A controller regression introduces partial SQL and
+sideband frames on a later slice and requires failure before `R` is sent.
+
 Separate sockets cannot establish an atomic order between the controller's
 last poll and the syscall that sends `R`. The server enforces the release
 ordering: it retains A's decoded release Query without calling `Shared.step`
@@ -101,7 +107,11 @@ recovery, commit wake behavior, production listener behavior, TLS, broad SQL,
 or the full five-schedule client/validator run. It does not apply the 82-record
 full-suite event schedule from `tests/live_multisession/events.md`; this probe
 uses the seven-query, one-wait smoke above. No benchmark or resource soak is
-part of this check.
+part of this check. The controller's 200 ms observation is finite. It can
+reject bytes or EOF that arrive during its polls, but it does not prove the
+absence of a response after the observation window or establish atomic socket
+ordering. The server-side gate is responsible for preventing pre-grant
+release processing.
 
 The local Python controller consumes the repository's v1 `EventDecoder` and
 uses the repository oracle parser for actual backend wire frames. The Blood
@@ -113,7 +123,7 @@ the standard library.
 
 On 2027-01-01 on Linux x86-64 with Blood 0.0.26 (`#9278c48e`), Python 3.14.5,
 and PostgreSQL 18.6, the normal and release transport suites each passed 5/5
-tests. The controller suite passed 20/20 tests. Both normal and release socket
+tests. The controller suite passed 22/22 tests. Both normal and release socket
 probes completed all seven SQL queries, emitted all 15 validated sideband
 records, observed row 1 as `10` after A's rollback, and shut down all three
 streams cleanly.

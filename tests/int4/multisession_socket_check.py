@@ -53,6 +53,8 @@ FIXTURE_BOOK_ID = 45_325
 FIXTURE_RELATION_OID = 16_400
 FIXTURE_ROW_ID = 1
 MAX_BACKEND_FRAME_LENGTH = 1_000_000
+PREGRANT_OBSERVATION_SECONDS = 0.2
+PREGRANT_POLL_SECONDS = 0.05
 
 
 def load_oracle() -> Any:
@@ -349,12 +351,27 @@ class RunningProbe:
         if holder.has_data:
             raise AssertionError(f"A produced bytes {phase}")
         self._require_waiter_no_data(phase)
+        if self.event_eof:
+            raise AssertionError(f"sideband reached EOF {phase}")
         if self.event_pending_bytes:
             raise AssertionError(
                 f"partial sideband bytes arrived {phase}: {self.event_pending_bytes}"
             )
         if self.events:
             raise AssertionError(f"unexpected sideband records {phase}: {list(self.events)!r}")
+
+    def observe_pregrant_quiet(self, phase: str) -> None:
+        observation_deadline = min(
+            self.deadline,
+            time.monotonic() + PREGRANT_OBSERVATION_SECONDS,
+        )
+        while True:
+            remaining = observation_deadline - time.monotonic()
+            if remaining <= 0:
+                self._require_pregrant_quiet(phase)
+                return
+            self.poll_once(timeout=min(remaining, PREGRANT_POLL_SECONDS))
+            self._require_pregrant_quiet(phase)
 
     def release_query(self, sql: str, label: str) -> None:
         if not self.blocked_validated:
@@ -363,6 +380,7 @@ class RunningProbe:
             raise AssertionError("release grant was already sent for this wait chain")
         self.query(Peer.A, sql, label, monitor_waiter=True)
         self.require_waiter_quiet("before release grant was sent")
+        self.observe_pregrant_quiet("during post-query hold before release grant")
         self.send_release_grant()
 
     def send_release_grant(self) -> None:
