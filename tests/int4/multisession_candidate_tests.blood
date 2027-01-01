@@ -81,6 +81,26 @@ test "deadlock event close waits for both Terminate paths and drained output" {
     )
 }
 
+test "holder disconnect requires flushed BLOCKED and the expected complete cause" {
+    let terminate = int4_probe.holder_disconnect_events.DisconnectCause.Terminate
+    let socket_close = int4_probe.holder_disconnect_events.DisconnectCause.SocketClose
+    assert !int4_probe.multisession_candidate.holder_disconnect_action_ready(
+        false, true, terminate, terminate,
+    )
+    assert int4_probe.multisession_candidate.holder_disconnect_action_ready(
+        true, true, terminate, terminate,
+    )
+    assert int4_probe.multisession_candidate.holder_disconnect_action_ready(
+        true, true, socket_close, socket_close,
+    )
+    assert !int4_probe.multisession_candidate.holder_disconnect_action_ready(
+        true, false, socket_close, socket_close,
+    )
+    assert !int4_probe.multisession_candidate.holder_disconnect_action_ready(
+        true, true, terminate, socket_close,
+    )
+}
+
 test "PendingPublication carries no SQL bytes before a real receipt" {
     let state = new_shared()
     let started = bloodpg.session.concurrent_session.Shared.step(
