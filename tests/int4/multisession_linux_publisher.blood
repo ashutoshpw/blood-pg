@@ -1,0 +1,323 @@
+namespace int4_probe.multisession_linux_publisher
+
+/// Local fixture failures that indicate the recovered files do not describe
+/// the requested fixed multi-session relation.
+@derive(Show)
+pub enum FixtureError {
+    SeedWasUnchanged
+    SeedWasAborted
+    SeedReceiptMismatch
+    RecoveredBoundaryMismatch { expected: u64, found: u64 }
+    MissingRelation
+    RelationMismatch
+    WrongCatalogPageKind
+    WrongHeapPageKind
+    RecoveredRowsMismatch
+}
+
+/// The bytes and outcome returned by the real Linux publisher.
+pub struct Submission {
+    pub prepared: bloodpg.session.concurrent_publication.Prepared,
+    pub submitted_bytes: Vec<u8>,
+    pub outcome: Result<storage.linux_publish.Outcome, storage.linux_publish.PublishError>,
+}
+
+/// The authoritative Shared successor, retained file boundary, and any
+/// publisher error after resolving one attempted publication.
+pub struct PublicationAttempt {
+    pub state: bloodpg.session.concurrent_session.Shared,
+    pub certified_end: u64,
+    pub result: Result<
+        bloodpg.session.concurrent_session.Step,
+        bloodpg.session.concurrent_session.PublicationError,
+    >,
+    pub events: Vec<bloodpg.session.row_scheduler.Event>,
+    pub publisher_error: Option<storage.linux_publish.PublishError>,
+}
+
+fn page_bytes(image: [u8], page_id: u64) -> [u8] {
+    let start = page_id * storage.page_codec.PAGE_BYTES
+    image[start..start + storage.page_codec.PAGE_BYTES]
+}
+
+fn catalog_for(
+    relation: storage.int4_catalog.Relation,
+) -> storage.int4_catalog.Catalog fails {
+    FixtureError,
+    storage.int4_catalog.CreateError,
+} {
+    storage.int4_catalog.create(storage.int4_catalog.empty(), relation)?
+}
+
+fn heap_for(
+    relation: storage.int4_catalog.Relation,
+    rows: [storage.int4_heap.Row],
+) -> storage.int4_heap.Heap fails { storage.int4_heap.Error } {
+    let heap = storage.int4_heap.new(relation.relation_oid)?
+    for row in rows {
+        heap = storage.int4_heap.insert(heap, row)?
+    }
+    heap
+}
+
+/// Publish the one test fixture baseline, recover it from the real files, and
+/// return the certified end from that verified recovery. The caller must hold
+/// the exclusive database lock before creating or initializing these files.
+pub fn seed_and_verify_locked(
+    database: str,
+    lock_fd: std.os.Fd,
+    control_fd: std.os.Fd,
+    wal_fd: std.os.Fd,
+    data_fd: std.os.Fd,
+    relation: storage.int4_catalog.Relation,
+    rows: [storage.int4_heap.Row],
+) -> u64 needs { std.os.Libc, std.sys.Fs } fails {
+    std.sys.IoError,
+    storage.linux_files.Error,
+    storage.int4_catalog.CreateError,
+    storage.int4_heap.Error,
+    storage.int4_delta.Error,
+    storage.linux_publish.PublishError,
+    storage.redo_apply.Error,
+    storage.linux_repair.Error,
+    storage.page_codec.DecodeError,
+    storage.int4_catalog.DecodeError,
+    FixtureError,
+} {
+    let current = storage.linux_files.read_reopen_locked(
+        database,
+        lock_fd,
+        control_fd,
+        wal_fd,
+        data_fd,
+    )?
+    let catalog = catalog_for(relation.clone())?
+    let heap = heap_for(relation.clone(), rows.clone())?
+    let delta = match storage.int4_delta.build(
+        current.control,
+        current.wal,
+        catalog,
+        [heap],
+    )? {
+        .Unchanged => fail .SeedWasUnchanged,
+        .Changed {
+            transaction_id,
+            terminal_lsn,
+            wal_end,
+            transaction_bytes,
+            ..
+        } => {
+            let outcome = storage.linux_publish.publish(
+                control_fd,
+                wal_fd,
+                transaction_bytes.view_of(),
+            )?
+            match outcome {
+                .Committed { receipt } => {
+                    if receipt.transaction_id != transaction_id ||
+                        receipt.terminal_lsn != terminal_lsn ||
+                        receipt.wal_end != wal_end {
+                        fail .SeedReceiptMismatch
+                    }
+                    wal_end
+                },
+                .Aborted { .. } => fail .SeedWasAborted,
+            }
+        },
+    }
+
+    let recovered_end = verify_recovery_locked(
+        database,
+        lock_fd,
+        control_fd,
+        wal_fd,
+        data_fd,
+        relation,
+        rows,
+    )?
+    if recovered_end != delta {
+        fail .RecoveredBoundaryMismatch { expected: delta, found: recovered_end }
+    }
+    recovered_end
+}
+
+/// Reopen the certified WAL prefix, repair and read back the derived data
+/// image, then decode the fixed catalog and heap fixture from those bytes.
+pub fn verify_recovery_locked(
+    database: str,
+    lock_fd: std.os.Fd,
+    control_fd: std.os.Fd,
+    wal_fd: std.os.Fd,
+    data_fd: std.os.Fd,
+    expected_relation: storage.int4_catalog.Relation,
+    expected_rows: [storage.int4_heap.Row],
+) -> u64 needs { std.os.Libc, std.sys.Fs } fails {
+    std.sys.IoError,
+    storage.linux_files.Error,
+    storage.redo_apply.Error,
+    storage.linux_repair.Error,
+    storage.page_codec.DecodeError,
+    storage.int4_catalog.DecodeError,
+    storage.int4_heap.Error,
+    FixtureError,
+} {
+    let snapshot = storage.linux_files.read_reopen_locked(
+        database,
+        lock_fd,
+        control_fd,
+        wal_fd,
+        data_fd,
+    )?
+    let prepared = storage.redo_apply.prepare(snapshot.control, snapshot.wal)?
+    let verified = storage.linux_repair.apply(data_fd.borrow(), prepared)?
+    let image = verified.readback()
+
+    let catalog_page = storage.page_codec.decode(
+        page_bytes(image, storage.int4_catalog.GLOBAL_PAGE_ID),
+        storage.int4_catalog.GLOBAL_PAGE_ID,
+    )?
+    if catalog_page.kind != storage.page_codec.PageKind.Catalog {
+        fail .WrongCatalogPageKind
+    }
+    let catalog = storage.int4_catalog.decode(catalog_page.payload)?
+    let found_relation = match storage.int4_catalog.lookup(catalog, expected_relation.name) {
+        .Some(value) => value,
+        .None => fail .MissingRelation,
+    }
+    if found_relation != expected_relation { fail .RelationMismatch }
+
+    let heap_page = storage.page_codec.decode(
+        page_bytes(image, expected_relation.heap_page_id),
+        expected_relation.heap_page_id,
+    )?
+    if heap_page.kind != storage.page_codec.PageKind.Heap {
+        fail .WrongHeapPageKind
+    }
+    let heap = storage.int4_heap.decode(heap_page.payload, expected_relation.relation_oid)?
+    if storage.int4_heap.read_all(heap) != expected_rows {
+        fail .RecoveredRowsMismatch
+    }
+    verified.recovery.certified_end
+}
+
+/// Prepare from a fresh locked file snapshot while using the retained
+/// expected boundary supplied by the caller.
+pub fn prepare_locked(
+    database: str,
+    lock_fd: std.os.Fd,
+    control_fd: std.os.Fd,
+    wal_fd: std.os.Fd,
+    data_fd: std.os.Fd,
+    move state: bloodpg.session.concurrent_session.Shared,
+    token: bloodpg.session.shared_owner.PublicationToken,
+    retained_certified_end: u64,
+) -> bloodpg.session.concurrent_session.PublicationPreparation needs { std.sys.Fs } fails {
+    std.sys.IoError,
+    storage.linux_files.Error,
+} {
+    let current = storage.linux_files.read_reopen_locked(
+        database,
+        lock_fd,
+        control_fd,
+        wal_fd,
+        data_fd,
+    )?
+    bloodpg.session.concurrent_session.Shared.prepare_publication(
+        move state,
+        token,
+        retained_certified_end,
+        current.control,
+        current.wal,
+    )
+}
+
+/// Submit exactly the bytes sealed in Prepared. The result retains both those
+/// same bytes and the real Linux outcome for the later Shared resolver.
+pub fn submit_locked(
+    control_fd: std.os.Fd,
+    wal_fd: std.os.Fd,
+    move prepared: bloodpg.session.concurrent_publication.Prepared,
+) -> Submission needs { std.sys.Fs } {
+    let submitted_bytes =
+        bloodpg.session.concurrent_publication.Prepared.transaction_bytes(prepared.clone())
+    let outcome = storage.linux_publish.publish(
+        control_fd,
+        wal_fd,
+        submitted_bytes.view_of(),
+    )
+    Submission { prepared, submitted_bytes, outcome }
+}
+
+fn exact_committed_receipt(
+    prepared: bloodpg.session.concurrent_publication.Prepared,
+    submitted_bytes: [u8],
+    outcome: storage.linux_publish.Outcome,
+) -> bool {
+    let expected_bytes =
+        bloodpg.session.concurrent_publication.Prepared.transaction_bytes(prepared.clone())
+    if submitted_bytes != expected_bytes.view_of() { return false }
+    match outcome {
+        .Committed { receipt } => {
+            receipt.transaction_id ==
+                bloodpg.session.concurrent_publication.Prepared.wal_transaction_id(prepared.clone()) &&
+            receipt.terminal_lsn ==
+                bloodpg.session.concurrent_publication.Prepared.terminal_lsn(prepared.clone()) &&
+            receipt.wal_end ==
+                bloodpg.session.concurrent_publication.Prepared.wal_end(prepared)
+        },
+        .Aborted { .. } => false,
+    }
+}
+
+/// Resolve one actual publisher attempt through Shared. The retained boundary
+/// advances only after the exact submitted bytes and all three committed
+/// receipt fields match Prepared. This update happens before resolution so a
+/// disconnected publisher or post-commit cleanup quarantine still retains
+/// the known certified end.
+pub fn resolve_submission(
+    move state: bloodpg.session.concurrent_session.Shared,
+    move submission: Submission,
+    retained_certified_end: u64,
+) -> PublicationAttempt {
+    let Submission { prepared, submitted_bytes, outcome } = submission
+    match outcome {
+        .Err(publisher_error) => {
+            let resolved = bloodpg.session.concurrent_session.Shared.resolve_publication(
+                move state,
+                prepared,
+                .Uncertain,
+            )
+            return PublicationAttempt {
+                state: resolved.state,
+                certified_end: retained_certified_end,
+                result: resolved.result,
+                events: resolved.events,
+                publisher_error: .Some(publisher_error),
+            }
+        },
+        .Ok(actual_outcome) => {
+            let committed_exactly = exact_committed_receipt(
+                prepared.clone(),
+                submitted_bytes.view_of(),
+                actual_outcome.clone(),
+            )
+            let next_end = if committed_exactly {
+                bloodpg.session.concurrent_publication.Prepared.wal_end(prepared.clone())
+            } else {
+                retained_certified_end
+            }
+            let resolved = bloodpg.session.concurrent_session.Shared.resolve_publication(
+                move state,
+                prepared,
+                .Completed { submitted_bytes, outcome: actual_outcome },
+            )
+            PublicationAttempt {
+                state: resolved.state,
+                certified_end: next_end,
+                result: resolved.result,
+                events: resolved.events,
+                publisher_error: .None,
+            }
+        },
+    }
+}
