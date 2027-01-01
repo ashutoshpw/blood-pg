@@ -38,11 +38,15 @@ the v2 validator accepts A3's exact `BLOCKED` record. The driver can receive a
 complete SQL reply before its owner events arrive. It keeps at most two such
 captures, preserves each physical completion sequence, and authorizes
 validation only after the matching `QUERY_DISPATCH` and `REPLY_READY` events.
-It rejects A3 or B3 reply bytes before B3 is fully sent, and it does not
+During each B3 write-readiness poll, it checks both SQL sockets and the
+owner-event socket before attempting the next write, including after short
+writes or `EAGAIN`. It rejects A3/B3 reply bytes and premature B3 dispatch
+events that are readable at a guarded poll while B3 is incomplete. It does not
 dispatch B4 until both deadlock UPDATE replies and their matching
-`REPLY_READY` events have been validated. The actual A3 and B3 socket
-completion order may vary; owner event sequence remains the independent
-chronology.
+`REPLY_READY` events have been validated. Readiness on separate descriptors
+and a socket write are not atomic; the timeline establishes poll observation
+order, not an absolute physical arrival timestamp. The actual A3 and B3 socket
+completion order may vary; owner event sequence remains independent chronology.
 
 The event validator requires B to have the greatest runtime xid and be the
 victim. The driver then requires B3 to return an error with ReadyForQuery `E`,
@@ -72,7 +76,8 @@ Run the isolated scripted socketpair controls, which include fragmented event
 and backend frames, delayed regular and deadlock-pair sideband events, both
 A3/B3 response orders, a missing dispatch event, an early waiter reply, altered
 error fields, an event-sequence gap, exact descriptors and final rows,
-deadlines, Terminate, and EOF handling:
+simultaneous readable/writable B3 polls, a short B3 write with the final NUL
+still pending, deadlines, Terminate, and EOF handling:
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \

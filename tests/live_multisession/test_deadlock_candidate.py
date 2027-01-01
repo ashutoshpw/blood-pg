@@ -382,6 +382,30 @@ class DeadlockCandidateDriverTests(unittest.TestCase):
             shutdown_timeout=1.0,
         )
 
+    def _new_b3_write_driver(
+        self,
+        select_fn: object,
+        *,
+        accept_a3_prefix: bool = False,
+    ) -> tuple[deadlock_candidate.DeadlockCandidateDriver, tuple[socket.socket, ...]]:
+        a_client, a_peer = socket.socketpair()
+        b_client, b_peer = socket.socketpair()
+        events_client, events_peer = socket.socketpair()
+        driver = deadlock_candidate.DeadlockCandidateDriver(
+            a_client, b_client, events_client, select_fn=select_fn
+        )
+        driver._sent_operations.update({"A1", "A2", "B1", "B2", "A3"})
+        a3_context = candidate._QueryContext("A3", "A", _SQL["A3"], "deadlock")
+        b3_context = candidate._QueryContext("B3", "B", _SQL["B3"], "deadlock")
+        driver._frames["A"].begin(a3_context)
+        driver._frames["B"].begin(b3_context)
+        driver._pending_by_peer.update({"A": a3_context, "B": b3_context})
+        if accept_a3_prefix:
+            for event in test_deadlock_events.build_trace()[:12]:
+                for decoded in driver.decoder.feed(deadlock_events.encode_event(event)):
+                    driver._accept_event(decoded)
+        return driver, (a_client, a_peer, b_client, b_peer, events_client, events_peer)
+
     def test_fragmented_v2_run_captures_fixed_branch_and_reaches_all_eofs(self) -> None:
         owner = FakeDeadlockOwner(fragmented=True)
         try:
@@ -573,6 +597,133 @@ class DeadlockCandidateDriverTests(unittest.TestCase):
             self.assertFalse(any(item.kind == "query_sent" and item.operation == "B3" for item in raised.exception.timeline))
         finally:
             owner.close()
+
+    def test_b3_write_poll_rejects_a3_bytes_with_simultaneous_readable_and_writable(self) -> None:
+        sockets: tuple[socket.socket, ...] = ()
+        calls = 0
+
+        def simultaneous_select(readers, writers, _exceptional, _timeout):
+            nonlocal calls
+            calls += 1
+            a_client = sockets[0]
+            b_client = sockets[2]
+            events_client = sockets[4]
+            self.assertEqual(set(readers), {events_client, a_client, b_client})
+            self.assertEqual(writers, [b_client])
+            return [a_client], [b_client], []
+
+        driver, sockets = self._new_b3_write_driver(simultaneous_select)
+        _a_client, a_peer, _b_client, b_peer, _events_client, _events_peer = sockets
+        a_peer.sendall(
+            candidate._ORACLE.encode_backend_frame(b"C", b"UPDATE 1\0")
+            + candidate._ORACLE.encode_backend_frame(b"Z", b"T")
+        )
+        packet = driver._query_packet(_SQL["B3"], "B3")
+        try:
+            with self.assertRaisesRegex(
+                deadlock_candidate.DeadlockCandidateError,
+                "A3: reply bytes arrived before B3 was sent",
+            ):
+                driver._send_bytes("B", packet, time.monotonic() + 1.0, "B3 Query")
+            self.assertEqual(calls, 1)
+            b_peer.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                b_peer.recv(1)
+        finally:
+            for sock in sockets:
+                sock.close()
+
+    def test_b3_short_write_rechecks_readers_before_final_nul(self) -> None:
+        sockets: tuple[socket.socket, ...] = ()
+        poll_count = 0
+
+        class PartialWriter:
+            def __init__(self, sock: socket.socket) -> None:
+                self.sock = sock
+                self.sent: list[bytes] = []
+                self.send_attempts = 0
+
+            def send(self, data: bytes) -> int:
+                self.send_attempts += 1
+                if self.send_attempts == 2:
+                    raise BlockingIOError
+                if self.send_attempts > 2:
+                    raise AssertionError("B3 writer retried without another readiness poll")
+                chunk = data[:-1]
+                count = self.sock.send(chunk)
+                self.sent.append(chunk[:count])
+                return count
+
+        writer_holder: dict[str, PartialWriter] = {}
+        sockets_holder: dict[str, tuple[socket.socket, ...]] = {}
+
+        def partial_select(readers, writers, _exceptional, _timeout):
+            nonlocal poll_count
+            poll_count += 1
+            current_sockets = sockets_holder["sockets"]
+            a_client, _a_peer, _b_client, _b_peer, events_client, _events_peer = current_sockets
+            writer = writer_holder["writer"]
+            self.assertEqual(set(readers), {events_client, a_client, writer})
+            self.assertEqual(writers, [writer])
+            if poll_count in (1, 2):
+                return [], [writer], []
+            if poll_count == 3:
+                return [a_client], [writer], []
+            self.fail("B3 write polled more than three times")
+
+        driver, sockets = self._new_b3_write_driver(partial_select)
+        sockets_holder["sockets"] = sockets
+        a_client, a_peer, b_client, b_peer, _events_client, _events_peer = sockets
+        writer = PartialWriter(b_client)
+        writer_holder["writer"] = writer
+        driver.sockets["B"] = writer  # type: ignore[assignment]
+        a_peer.sendall(
+            candidate._ORACLE.encode_backend_frame(b"C", b"UPDATE 1\0")
+            + candidate._ORACLE.encode_backend_frame(b"Z", b"T")
+        )
+        packet = driver._query_packet(_SQL["B3"], "B3")
+        try:
+            with self.assertRaisesRegex(
+                deadlock_candidate.DeadlockCandidateError,
+                "A3: reply bytes arrived before B3 was sent",
+            ):
+                driver._send_bytes("B", packet, time.monotonic() + 1.0, "B3 Query")
+            self.assertEqual(writer.sent, [packet[:-1]])
+            self.assertEqual(writer.send_attempts, 2)
+            self.assertEqual(poll_count, 3)
+            self.assertEqual(b_peer.recv(len(packet)), packet[:-1])
+        finally:
+            for sock in sockets:
+                sock.close()
+
+    def test_b3_write_poll_rejects_premature_b3_dispatch_sideband(self) -> None:
+        sockets: tuple[socket.socket, ...] = ()
+
+        def sideband_select(readers, writers, _exceptional, _timeout):
+            a_client, _a_peer, b_client, _b_peer, events_client, _events_peer = sockets
+            self.assertEqual(set(readers), {events_client, a_client, b_client})
+            self.assertEqual(writers, [b_client])
+            return [events_client], [b_client], []
+
+        driver, sockets = self._new_b3_write_driver(
+            sideband_select, accept_a3_prefix=True
+        )
+        _a_client, _a_peer, _b_client, b_peer, _events_client, events_peer = sockets
+        b3_dispatch = test_deadlock_events.build_trace()[12]
+        events_peer.sendall(deadlock_events.encode_event(b3_dispatch))
+        packet = driver._query_packet(_SQL["B3"], "B3")
+        try:
+            with self.assertRaisesRegex(
+                deadlock_candidate.DeadlockCandidateError,
+                "QUERY_DISPATCH: owner reported B3 before its Query was sent",
+            ):
+                driver._send_bytes("B", packet, time.monotonic() + 1.0, "B3 Query")
+            b_peer.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                b_peer.recv(1)
+        finally:
+            for sock in sockets:
+                sock.close()
 
     def test_rejects_each_unstable_error_field_and_keeps_raw_capture(self) -> None:
         mutations = (

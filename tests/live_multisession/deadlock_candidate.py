@@ -299,12 +299,32 @@ class DeadlockCandidateDriver:
         offset = 0
         while offset < len(data):
             remaining = self._remaining(deadline, context)
+            guard_b3_write = context == "B3 Query" and not self._b3_sent
+            readers = (
+                [self.event_stream, *self.sockets.values()] if guard_b3_write else []
+            )
             try:
-                _readable, writable, _exceptional = self.select_fn([], [sock], [], remaining)
+                readable, writable, _exceptional = self.select_fn(
+                    readers, [sock], [], remaining
+                )
             except OSError as error:
                 self._fail(f"{context}: write poll failed: {error}")
-            if not writable:
+            if guard_b3_write:
+                # Check all independent streams before every B3 write attempt.
+                # This catches early A3/B3 bytes and premature B3 sideband
+                # while the final Query byte may still be unwritten.
+                if self.event_stream in readable:
+                    self._read_events()
+                for sql_peer, sql_sock in self.sockets.items():
+                    if sql_sock in readable:
+                        self._read_peer(sql_peer)
+                if not writable:
+                    if readable:
+                        continue
+                    self._fail(f"{context}: write timed out")
+            elif not writable:
                 self._fail(f"{context}: write timed out")
+            self._remaining(deadline, context)
             try:
                 count = sock.send(data[offset:])
             except BlockingIOError:
