@@ -55,6 +55,32 @@ test "both independent wait gates require emitted BLOCKED and their own R" {
     assert int4_probe.multisession_candidate.release_gate_ready(true, true, true)
 }
 
+test "deadlock B3 waits for the real A3 BLOCKED frame to finish writing" {
+    assert !int4_probe.multisession_candidate.deadlock_b3_gate_ready(false)
+    assert int4_probe.multisession_candidate.deadlock_b3_gate_ready(true)
+}
+
+test "deadlock event close waits for both Terminate paths and drained output" {
+    assert !int4_probe.multisession_candidate.deadlock_event_close_ready(
+        false, true, true, true, true,
+    )
+    assert !int4_probe.multisession_candidate.deadlock_event_close_ready(
+        true, false, false, true, true,
+    )
+    assert !int4_probe.multisession_candidate.deadlock_event_close_ready(
+        true, true, false, true, true,
+    )
+    assert !int4_probe.multisession_candidate.deadlock_event_close_ready(
+        true, true, true, false, true,
+    )
+    assert !int4_probe.multisession_candidate.deadlock_event_close_ready(
+        true, true, true, true, false,
+    )
+    assert int4_probe.multisession_candidate.deadlock_event_close_ready(
+        true, true, true, true, true,
+    )
+}
+
 test "PendingPublication carries no SQL bytes before a real receipt" {
     let state = new_shared()
     let started = bloodpg.session.concurrent_session.Shared.step(
