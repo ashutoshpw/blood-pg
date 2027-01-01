@@ -24,6 +24,19 @@ print(outcome.evidence_dir)
 `reviewed_compare_holder_disconnect` is defined by the caller; this wrapper
 does not import a comparator from a pending branch.
 
+The comparator receives a reference whose `trace_path` points to the retained
+snapshot and must treat that file as read-only. After the callback returns or
+raises, the wrapper checks the snapshot's byte count and SHA-256 against the
+captured values before it writes `comparison.json`. Missing snapshots and
+content changes, including same-length changes, fail the run. If a callback
+both changes the snapshot and raises, `run.json` retains the integrity error
+and the original callback error.
+
+This integrity check is the post-callback boundary: it verifies the snapshot
+after the callback and before comparison success is recorded. It detects
+callback changes but does not prevent an unrelated writer from changing the
+file after that check.
+
 The comparator must return a dictionary that `json.dumps` accepts with NaN
 disabled, or raise to reject the comparison. The wrapper calls it only after
 the candidate driver succeeds, the process exits with status 0 and no cleanup
@@ -42,10 +55,11 @@ summary whose `trace` path points to the snapshot. Invalid input still leaves
 the captured snapshot and validation error in `run.json`, and the server is
 not launched.
 
-`run.json` summarizes each gate and its error. `candidate.json` contains the
-serialized result or partial timeline; `comparison.json` exists only after a
-valid comparator result. The directory also retains `server.stdout` and
-`server.stderr`.
+`run.json` summarizes each gate and its error, including the post-callback
+snapshot integrity result and any callback error. `candidate.json` contains
+the serialized result or partial timeline; `comparison.json` exists only after
+a valid comparator result and passing snapshot integrity check. The directory
+also retains `server.stdout` and `server.stderr`.
 
 ## Manual checks
 
@@ -86,7 +100,8 @@ data, or real secrets.
 
 The scripted child processes verify argument order, process lifecycle,
 evidence retention, source mutation after capture, gate ordering,
-method-specific A socket cleanup, and comparator validation. They do not
+method-specific A socket cleanup, callback snapshot mutation, and comparator
+validation. They do not
 establish live BloodPG scheduling, disconnect semantics, event provenance, or
 storage durability. Clean reopens alone cannot prove those outcomes. A live
 claim requires a real built server, a fresh PostgreSQL reference trace for the

@@ -220,6 +220,10 @@ raise SystemExit("unknown mode")
                 self.assertEqual(report["marker"]["end"], self.certified_end)
                 self.assertEqual(report["reopens"]["command"], "reopen-holder-disconnect")
                 self.assertEqual(
+                    report["comparison"]["snapshot_integrity"]["status"],
+                    "passed",
+                )
+                self.assertEqual(
                     [attempt["recovered_end"] for attempt in report["reopens"]["attempts"]],
                     [self.certified_end, self.certified_end],
                 )
@@ -475,7 +479,113 @@ raise SystemExit("unknown mode")
         report = self._read_json(outcome.evidence_dir / "run.json")
         self.assertEqual(report["reopens"]["status"], "passed")
         self.assertEqual(report["comparison"]["status"], "failed")
+        self.assertEqual(report["comparison"]["snapshot_integrity"]["status"], "passed")
+        self.assertEqual(report["comparison"]["callback_error"]["type"], "ValueError")
         self.assertIsNone(self._read_json(outcome.evidence_dir / "candidate.json")["error"])
+        self.assertFalse((outcome.evidence_dir / "comparison.json").exists())
+
+    def test_comparator_same_length_snapshot_mutation_fails_closed(self) -> None:
+        def mutate_snapshot(
+            reference: holder_disconnect_reference.HolderDisconnectReference,
+            _candidate: holder_disconnect_candidate.HolderDisconnectCandidateRun,
+        ) -> dict[str, object]:
+            snapshot = reference.trace_path
+            captured = snapshot.read_bytes()
+            changed = bytearray(captured)
+            changed[0] ^= 1
+            snapshot.write_bytes(changed)
+            self.assertEqual(len(snapshot.read_bytes()), len(captured))
+            return {"matched": True}
+
+        outcome = self._run(
+            self._server(),
+            "same-length-snapshot-mutation-evidence",
+            comparator=mutate_snapshot,
+        )
+
+        self.assertFalse(outcome.passed)
+        self.assertEqual(outcome.return_code, 0)
+        report = self._read_json(outcome.evidence_dir / "run.json")
+        integrity = report["comparison"]["snapshot_integrity"]
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["comparison"]["status"], "failed")
+        self.assertEqual(integrity["status"], "failed")
+        self.assertIn("hash changed", integrity["error"]["message"])
+        self.assertNotIn("callback_error", report["comparison"])
+        self.assertFalse((outcome.evidence_dir / "comparison.json").exists())
+
+    def test_comparator_snapshot_length_change_fails_closed(self) -> None:
+        def append_snapshot_byte(
+            reference: holder_disconnect_reference.HolderDisconnectReference,
+            _candidate: holder_disconnect_candidate.HolderDisconnectCandidateRun,
+        ) -> dict[str, object]:
+            with reference.trace_path.open("ab") as snapshot:
+                snapshot.write(b"x")
+            return {"matched": True}
+
+        outcome = self._run(
+            self._server(),
+            "snapshot-length-change-evidence",
+            comparator=append_snapshot_byte,
+        )
+
+        self.assertFalse(outcome.passed)
+        report = self._read_json(outcome.evidence_dir / "run.json")
+        integrity = report["comparison"]["snapshot_integrity"]
+        self.assertEqual(integrity["status"], "failed")
+        self.assertIn("byte count changed", integrity["error"]["message"])
+        self.assertFalse((outcome.evidence_dir / "comparison.json").exists())
+
+    def test_comparator_removed_snapshot_fails_closed(self) -> None:
+        def remove_snapshot(
+            reference: holder_disconnect_reference.HolderDisconnectReference,
+            _candidate: holder_disconnect_candidate.HolderDisconnectCandidateRun,
+        ) -> dict[str, object]:
+            reference.trace_path.unlink()
+            return {"matched": True}
+
+        outcome = self._run(
+            self._server(),
+            "removed-snapshot-evidence",
+            comparator=remove_snapshot,
+        )
+
+        self.assertFalse(outcome.passed)
+        report = self._read_json(outcome.evidence_dir / "run.json")
+        integrity = report["comparison"]["snapshot_integrity"]
+        self.assertEqual(report["comparison"]["status"], "failed")
+        self.assertEqual(integrity["status"], "failed")
+        self.assertIn("missing or unreadable", integrity["error"]["message"])
+        self.assertFalse((outcome.evidence_dir / "comparison.json").exists())
+
+    def test_comparator_mutation_and_exception_preserve_both_failures(self) -> None:
+        def mutate_then_raise(
+            reference: holder_disconnect_reference.HolderDisconnectReference,
+            _candidate: holder_disconnect_candidate.HolderDisconnectCandidateRun,
+        ) -> dict[str, object]:
+            snapshot = reference.trace_path
+            captured = snapshot.read_bytes()
+            changed = bytearray(captured)
+            changed[-1] ^= 1
+            snapshot.write_bytes(changed)
+            self.assertEqual(len(snapshot.read_bytes()), len(captured))
+            raise ValueError("synthetic callback failure")
+
+        outcome = self._run(
+            self._server(),
+            "mutated-snapshot-callback-error-evidence",
+            comparator=mutate_then_raise,
+        )
+
+        self.assertFalse(outcome.passed)
+        report = self._read_json(outcome.evidence_dir / "run.json")
+        comparison = report["comparison"]
+        self.assertEqual(comparison["status"], "failed")
+        self.assertEqual(comparison["snapshot_integrity"]["status"], "failed")
+        self.assertEqual(comparison["callback_error"]["type"], "ValueError")
+        self.assertEqual(comparison["callback_error"]["message"], "synthetic callback failure")
+        self.assertIn("snapshot hash changed", report["error"]["message"])
+        self.assertIn("comparator also raised ValueError", report["error"]["message"])
         self.assertFalse((outcome.evidence_dir / "comparison.json").exists())
 
     def test_invalid_comparator_outputs_are_rejected_after_successful_gates(self) -> None:

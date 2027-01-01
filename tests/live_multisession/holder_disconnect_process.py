@@ -69,6 +69,49 @@ def _capture_trace_snapshot(source_path: Path, snapshot_path: Path) -> tuple[str
     return digest.hexdigest(), byte_count
 
 
+class ReferenceSnapshotIntegrityError(RuntimeError):
+    """The retained reference snapshot changed or disappeared after capture."""
+
+
+def _snapshot_identity(snapshot_path: Path) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    byte_count = 0
+    with snapshot_path.open("rb") as snapshot:
+        while chunk := snapshot.read(1024 * 1024):
+            digest.update(chunk)
+            byte_count += len(chunk)
+    return digest.hexdigest(), byte_count
+
+
+def _verify_reference_snapshot(
+    snapshot_path: Path,
+    expected_sha256: str,
+    expected_byte_count: int,
+) -> dict[str, object]:
+    try:
+        actual_sha256, actual_byte_count = _snapshot_identity(snapshot_path)
+    except OSError as error:
+        raise ReferenceSnapshotIntegrityError(
+            f"reference snapshot is missing or unreadable after comparator: {error}"
+        ) from error
+
+    if actual_byte_count != expected_byte_count:
+        raise ReferenceSnapshotIntegrityError(
+            "reference snapshot byte count changed after comparator: "
+            f"expected {expected_byte_count}, got {actual_byte_count}"
+        )
+    if actual_sha256 != expected_sha256:
+        raise ReferenceSnapshotIntegrityError(
+            "reference snapshot hash changed after comparator: "
+            f"expected {expected_sha256}, got {actual_sha256}"
+        )
+    return {
+        "status": "passed",
+        "trace_sha256": actual_sha256,
+        "snapshot_byte_count": actual_byte_count,
+    }
+
+
 def run_holder_disconnect_process(
     server_path: Path,
     trace_path: Path,
@@ -251,13 +294,55 @@ def run_holder_disconnect_process(
                 }
                 raise
 
-            comparison_info = {"status": "failed"}
+            if reference is None:
+                raise RuntimeError(
+                    "validated holder-disconnect reference disappeared before comparison"
+                )
+
+            comparison: object = None
+            callback_error: BaseException | None = None
             try:
-                if reference is None:
-                    raise RuntimeError(
-                        "validated holder-disconnect reference disappeared before comparison"
-                    )
                 comparison = compare_holder_disconnect(reference, run_result)
+            except BaseException as error:
+                callback_error = error
+
+            snapshot_integrity: dict[str, object] | None = None
+            snapshot_integrity_error: BaseException | None = None
+            try:
+                snapshot_integrity = _verify_reference_snapshot(
+                    snapshot_path,
+                    trace_sha256,
+                    snapshot_byte_count,
+                )
+            except BaseException as error:
+                snapshot_integrity_error = error
+
+            if snapshot_integrity_error is not None:
+                comparison_info = {
+                    "status": "failed",
+                    "snapshot_integrity": {
+                        "status": "failed",
+                        "error": _error_record(snapshot_integrity_error),
+                    },
+                }
+                if callback_error is not None:
+                    comparison_info["callback_error"] = _error_record(callback_error)
+                    raise ReferenceSnapshotIntegrityError(
+                        "reference snapshot integrity failed after comparator: "
+                        f"{snapshot_integrity_error}; comparator also raised "
+                        f"{type(callback_error).__name__}: {callback_error}"
+                    ) from snapshot_integrity_error
+                raise snapshot_integrity_error
+
+            comparison_info = {
+                "status": "failed",
+                "snapshot_integrity": snapshot_integrity,
+            }
+            if callback_error is not None:
+                comparison_info["callback_error"] = _error_record(callback_error)
+                raise callback_error
+
+            try:
                 if not isinstance(comparison, dict):
                     raise TypeError("holder-disconnect comparator must return a dict")
                 json.dumps(comparison, ensure_ascii=False, allow_nan=False)
@@ -266,9 +351,17 @@ def run_holder_disconnect_process(
                     comparison,
                 )
                 comparison_file_written = True
-                comparison_info = {"status": "passed", "path": "comparison.json"}
+                comparison_info = {
+                    "status": "passed",
+                    "path": "comparison.json",
+                    "snapshot_integrity": snapshot_integrity,
+                }
             except BaseException as error:
-                comparison_info = {"status": "failed", "error": str(error)}
+                comparison_info = {
+                    "status": "failed",
+                    "error": str(error),
+                    "snapshot_integrity": snapshot_integrity,
+                }
                 raise
     except BaseException as error:
         if failure is None:
