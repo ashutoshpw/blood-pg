@@ -1,0 +1,15 @@
+namespace bloodpg.session.concurrent_session
+
+/// Test-only fixture for post-commit disconnected-peer cleanup. This reaches
+/// only SessionCleanup quarantine; it does not inject a Scheduler.resolve
+/// terminal-cleanup failure.
+pub fn multisession_linux_test_replace_handle(
+    move state: Shared,
+    id: SessionId,
+    handle: bloodpg.session.shared_owner.SessionHandle,
+) -> Shared {
+    let replacement = peer(state, id)
+    replacement.handle = .Some(handle)
+    set_peer(mut state, id, replacement)
+    state
+}
