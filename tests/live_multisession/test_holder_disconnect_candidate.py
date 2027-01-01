@@ -273,6 +273,46 @@ class FakeHolderOwner:
         self.thread.join(timeout=3.5)
 
 
+class AdvancingClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class InterruptingSocket:
+    """Wrap one socket and inject a finite number of timed recv interrupts."""
+
+    def __init__(
+        self,
+        sock: socket.socket,
+        clock: AdvancingClock,
+        *,
+        interrupts: int,
+        advance_seconds: float,
+    ) -> None:
+        self.sock = sock
+        self.clock = clock
+        self.interrupts_left = interrupts
+        self.advance_seconds = advance_seconds
+        self.interruptions = 0
+
+    def fileno(self) -> int:
+        return self.sock.fileno()
+
+    def recv(self, count: int) -> bytes:
+        if self.interrupts_left:
+            self.interrupts_left -= 1
+            self.interruptions += 1
+            self.clock.advance(self.advance_seconds)
+            raise InterruptedError
+        return self.sock.recv(count)
+
+
 class HolderDisconnectCandidateTests(unittest.TestCase):
     def _run_owner(
         self,
@@ -418,6 +458,212 @@ class HolderDisconnectCandidateTests(unittest.TestCase):
             self.assertIsNone(owner.holder_action)
         finally:
             owner.close()
+
+    def test_event_reader_retries_finite_interrupts_before_deadline(self) -> None:
+        a_client, a_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        b_client, b_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        event_client, event_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        clock = AdvancingClock()
+        driver = holder_candidate.HolderDisconnectCandidateDriver(
+            a_client, b_client, event_client, expected_method="terminate", clock=clock
+        )
+        driver._prepare_sockets()
+        driver._sent_operations.append("A1")
+        trace = test_holder_disconnect_events.build_trace("terminate")
+        event_peer.sendall(holder_events.encode_event(trace[0]))
+        interrupting_events = InterruptingSocket(
+            event_client, clock, interrupts=2, advance_seconds=0.1
+        )
+        driver.event_stream = interrupting_events  # type: ignore[assignment]
+        try:
+            driver._read_events(deadline=1.0, operation_context="finite event read")
+            self.assertEqual(interrupting_events.interruptions, 2)
+            self.assertEqual(driver.events, [trace[0]])
+        finally:
+            driver._restore_sockets()
+            for sock in (a_client, a_peer, b_client, b_peer, event_client, event_peer):
+                sock.close()
+
+    def test_peer_reader_retries_finite_interrupts_before_deadline(self) -> None:
+        a_client, a_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        b_client, b_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        event_client, event_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        clock = AdvancingClock()
+        driver = holder_candidate.HolderDisconnectCandidateDriver(
+            a_client, b_client, event_client, expected_method="terminate", clock=clock
+        )
+        driver._prepare_sockets()
+        startup = candidate._QueryContext("startup", "A", "", "startup")
+        startup.sent = True
+        driver._frames["A"].begin(startup)
+        driver._pending_by_peer["A"] = startup
+        a_peer.sendall(
+            b"".join(
+                candidate._ORACLE.encode_backend_frame(kind, payload)
+                for kind, payload in candidate._SOCKET_HELPERS.startup_response()
+            )
+        )
+        interrupting_a = InterruptingSocket(
+            a_client, clock, interrupts=2, advance_seconds=0.1
+        )
+        driver.sockets["A"] = interrupting_a  # type: ignore[assignment]
+        try:
+            driver._read_peer("A", deadline=1.0, operation_context="finite startup read")
+            self.assertEqual(interrupting_a.interruptions, 2)
+            self.assertNotIn("A", driver._pending_by_peer)
+            self.assertTrue(
+                any(item.kind == "startup_ready" and item.peer == "A" for item in driver.timeline)
+            )
+        finally:
+            driver._restore_sockets()
+            for sock in (a_client, a_peer, b_client, b_peer, event_client, event_peer):
+                sock.close()
+
+    def test_event_reader_interrupts_stop_at_original_operation_deadline(self) -> None:
+        a_client, a_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        b_client, b_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        event_client, event_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        clock = AdvancingClock()
+        driver = holder_candidate.HolderDisconnectCandidateDriver(
+            a_client, b_client, event_client, expected_method="terminate", clock=clock
+        )
+        driver._prepare_sockets()
+        event_peer.sendall(
+            holder_events.encode_event(test_holder_disconnect_events.build_trace("terminate")[0])
+        )
+        interrupting_events = InterruptingSocket(
+            event_client, clock, interrupts=4, advance_seconds=0.5
+        )
+        driver.event_stream = interrupting_events  # type: ignore[assignment]
+        try:
+            with self.assertRaisesRegex(
+                holder_candidate.HolderDisconnectCandidateError,
+                "event timeout: event stream read: timed out",
+            ):
+                driver._read_events(deadline=1.0, operation_context="event timeout")
+            self.assertEqual(interrupting_events.interruptions, 2)
+            self.assertEqual(driver.events, [])
+        finally:
+            driver._restore_sockets()
+            for sock in (a_client, a_peer, b_client, b_peer, event_client, event_peer):
+                sock.close()
+
+    def test_peer_reader_interrupts_stop_at_original_operation_deadline(self) -> None:
+        a_client, a_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        b_client, b_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        event_client, event_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        clock = AdvancingClock()
+        driver = holder_candidate.HolderDisconnectCandidateDriver(
+            a_client, b_client, event_client, expected_method="terminate", clock=clock
+        )
+        driver._prepare_sockets()
+        startup = candidate._QueryContext("startup", "A", "", "startup")
+        startup.sent = True
+        driver._frames["A"].begin(startup)
+        driver._pending_by_peer["A"] = startup
+        a_peer.sendall(
+            b"".join(
+                candidate._ORACLE.encode_backend_frame(kind, payload)
+                for kind, payload in candidate._SOCKET_HELPERS.startup_response()
+            )
+        )
+        interrupting_a = InterruptingSocket(
+            a_client, clock, interrupts=4, advance_seconds=0.5
+        )
+        driver.sockets["A"] = interrupting_a  # type: ignore[assignment]
+        try:
+            with self.assertRaisesRegex(
+                holder_candidate.HolderDisconnectCandidateError,
+                "peer timeout: A backend read: timed out",
+            ):
+                driver._read_peer("A", deadline=1.0, operation_context="peer timeout")
+            self.assertEqual(interrupting_a.interruptions, 2)
+            self.assertIn("A", driver._pending_by_peer)
+        finally:
+            driver._restore_sockets()
+            for sock in (a_client, a_peer, b_client, b_peer, event_client, event_peer):
+                sock.close()
+
+    def test_socket_close_does_not_follow_interrupted_pre_action_event_read(self) -> None:
+        a_client, a_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        b_client, b_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        event_client, event_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        clock = AdvancingClock()
+        event_reader: InterruptingSocket | None = None
+
+        def ready_event_reader(readers, _writers, _exceptional, _timeout):
+            self.assertIn(event_reader, readers)
+            return [event_reader], [], []
+
+        driver = holder_candidate.HolderDisconnectCandidateDriver(
+            a_client,
+            b_client,
+            event_client,
+            expected_method="socket-close",
+            clock=clock,
+            select_fn=ready_event_reader,
+        )
+        driver._prepare_sockets()
+        driver._sent_operations.append("A1")
+        event_peer.sendall(
+            holder_events.encode_event(test_holder_disconnect_events.build_trace("socket-close")[0])
+        )
+        event_reader = InterruptingSocket(
+            event_client, clock, interrupts=4, advance_seconds=0.5
+        )
+        driver.event_stream = event_reader  # type: ignore[assignment]
+        try:
+            with self.assertRaisesRegex(
+                holder_candidate.HolderDisconnectCandidateError,
+                "immediately before A socket close: event stream read: timed out",
+            ):
+                driver._disconnect_holder(deadline=1.0)
+            self.assertEqual(event_reader.interruptions, 2)
+            self.assertGreaterEqual(a_client.fileno(), 0)
+            self.assertFalse(driver._disconnect_action_complete)
+        finally:
+            driver._restore_sockets()
+            for sock in (a_client, a_peer, b_client, b_peer, event_client, event_peer):
+                sock.close()
+
+    def test_socket_close_rechecks_deadline_after_ready_input_drain(self) -> None:
+        a_client, a_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        b_client, b_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        event_client, event_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+
+        class SelectClock:
+            now = 0.0
+
+            def __call__(self) -> float:
+                return self.now
+
+        clock = SelectClock()
+
+        def expire_during_zero_poll(_readers, _writers, _exceptional, _timeout):
+            clock.now = 1.0
+            return [], [], []
+
+        driver = holder_candidate.HolderDisconnectCandidateDriver(
+            a_client,
+            b_client,
+            event_client,
+            expected_method="socket-close",
+            clock=clock,
+            select_fn=expire_during_zero_poll,
+        )
+        driver._prepare_sockets()
+        try:
+            with self.assertRaisesRegex(
+                holder_candidate.HolderDisconnectCandidateError,
+                "immediately before A socket close: timed out",
+            ):
+                driver._disconnect_holder(deadline=1.0)
+            self.assertGreaterEqual(a_client.fileno(), 0)
+            self.assertFalse(driver._disconnect_action_complete)
+        finally:
+            driver._restore_sockets()
+            for sock in (a_client, a_peer, b_client, b_peer, event_client, event_peer):
+                sock.close()
 
     def test_socket_close_reader_check_bounds_repeated_interrupts_by_operation_deadline(self) -> None:
         class TickClock:
@@ -778,7 +1024,7 @@ class HolderDisconnectCandidateTests(unittest.TestCase):
                 holder_candidate.HolderDisconnectCandidateError,
                 "event sequence 99 received, expected 2",
             ):
-                driver._read_events()
+                driver._read_events(time.monotonic() + 1.0, "malformed coalesced event test")
             accepted = [item for item in driver.timeline if item.kind == "event_accepted"]
             self.assertEqual(len(accepted), 1)
             self.assertEqual(accepted[0].details["kind"], "QUERY_DISPATCH")

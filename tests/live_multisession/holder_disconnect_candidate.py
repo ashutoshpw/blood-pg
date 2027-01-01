@@ -226,6 +226,10 @@ class HolderDisconnectCandidateDriver:
             self._fail(f"{context}: deadline expired")
         return deadline
 
+    def _check_deadline(self, deadline: float, context: str) -> None:
+        if deadline - self.clock() <= 0:
+            self._fail(f"{context}: timed out")
+
     def _record(
         self,
         kind: str,
@@ -307,14 +311,14 @@ class HolderDisconnectCandidateDriver:
                 return peer
         return None
 
-    def _handle_readable(self, stream: object) -> None:
+    def _handle_readable(self, stream: object, deadline: float, context: str) -> None:
         if stream is self.event_stream:
-            self._read_events()
+            self._read_events(deadline, context)
             return
         peer = self._peer_for_socket(stream)
         if peer is None:
             self._fail("poll returned an unknown candidate stream")
-        self._read_peer(peer)
+        self._read_peer(peer, deadline, context)
 
     def _check_inputs_now(self, context: str, deadline: float) -> None:
         readers = self._active_readers()
@@ -330,7 +334,7 @@ class HolderDisconnectCandidateDriver:
             self._fail(str(error))
         for reader in readers:
             if reader in readable:
-                self._handle_readable(reader)
+                self._handle_readable(reader, deadline, context)
 
     def _send_bytes(
         self,
@@ -365,7 +369,9 @@ class HolderDisconnectCandidateDriver:
                 deadline,
                 context=context,
                 readers=readers,
-                on_readable=self._handle_readable,
+                on_readable=lambda stream: self._handle_readable(
+                    stream, deadline, context
+                ),
                 clock=self.clock,
                 select_fn=self.select_fn,
                 on_sent=on_sent,
@@ -494,8 +500,10 @@ class HolderDisconnectCandidateDriver:
         if operation is not None:
             self._authorize_pending_capture(operation)
 
-    def _read_events(self) -> None:
+    def _read_events(self, deadline: float, operation_context: str) -> None:
+        read_context = f"{operation_context}: event stream read"
         while not self._event_eof:
+            self._check_deadline(deadline, read_context)
             try:
                 chunk = self.event_stream.recv(MAX_RECV_BYTES)
             except BlockingIOError:
@@ -523,10 +531,12 @@ class HolderDisconnectCandidateDriver:
             except holder_events.EventError as error:
                 self._fail(f"invalid v3 owner event stream: {error}")
 
-    def _read_peer(self, peer: str) -> None:
+    def _read_peer(self, peer: str, deadline: float, operation_context: str) -> None:
         sock = self.sockets[peer]
         reader = self._frames[peer]
+        read_context = f"{operation_context}: {peer} backend read"
         while peer not in self._peer_eof:
+            self._check_deadline(deadline, read_context)
             try:
                 chunk = sock.recv(MAX_RECV_BYTES)
             except BlockingIOError:
@@ -693,7 +703,7 @@ class HolderDisconnectCandidateDriver:
             self._fail(str(error))
         for stream in readers:
             if stream in readable:
-                self._handle_readable(stream)
+                self._handle_readable(stream, deadline, context)
 
     def _wait_until(self, predicate: Callable[[], bool], deadline: float, context: str) -> None:
         while not predicate():
@@ -735,7 +745,9 @@ class HolderDisconnectCandidateDriver:
             )
             return
 
-        self._check_inputs_now("immediately before A socket close", deadline)
+        close_context = "immediately before A socket close"
+        self._check_inputs_now(close_context, deadline)
+        self._check_deadline(deadline, close_context)
         try:
             self.sockets["A"].close()
         except OSError as error:
