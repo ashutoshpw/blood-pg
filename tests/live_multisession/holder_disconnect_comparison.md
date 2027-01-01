@@ -43,7 +43,10 @@ The PostgreSQL reference must retain both named confirmed wait samples, in
 order: `before_disconnect_1` and
 `negative_control_holder_still_connected`. Each sample must include observer
 polls whose final row confirms B waiting on the exact update with A as its
-direct blocker.
+direct blocker. PostgreSQL may expose A in `pg_blocking_pids` while B is active
+before it publishes the `Lock/transactionid` wait event. The comparator accepts
+that queue-visible row only as a preliminary poll; each sample still needs a
+final poll with the confirmed lock wait.
 
 For PostgreSQL ordering, B2 completion must follow A's disconnect intent. B2
 may complete before disconnect completion or before O observes A's backend

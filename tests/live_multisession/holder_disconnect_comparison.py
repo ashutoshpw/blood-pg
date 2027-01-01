@@ -372,6 +372,16 @@ def _validate_reference(
                     or blockers != {pids["A"]}
                 ):
                     _fail(f"PostgreSQL {sample.name}: confirmed lock poll differs from its blocker event")
+            elif (
+                row[1] == "active"
+                and row[2] == ""
+                and row[3] == ""
+                and row[4] == _WAITER_UPDATE_SQL
+                and blockers == {pids["A"]}
+            ):
+                # PostgreSQL may publish the queued blocker before the Lock wait event.
+                # The sample's final poll is still required to prove the wait below.
+                pass
             elif blockers or not (
                 (row[1] == "active" and row[4] == _WAITER_UPDATE_SQL)
                 or (

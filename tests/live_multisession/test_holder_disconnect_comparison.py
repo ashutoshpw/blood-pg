@@ -32,10 +32,12 @@ class HolderDisconnectComparisonTests(unittest.TestCase):
         method: str,
         *,
         waiter_response_placement: str = "after_absent",
+        wait_retries: tuple[tuple[str, ...], tuple[str, ...]] = ((), ()),
     ) -> holder_disconnect_reference.HolderDisconnectReference:
         trace = test_holder_disconnect_reference._synthetic_trace(
             method=method,
             waiter_response_placement=waiter_response_placement,
+            wait_retries=wait_retries,
         )
         path = test_holder_disconnect_reference._write_trace(
             self.root / f"postgresql-{method}-{waiter_response_placement}.jsonl",
@@ -167,6 +169,19 @@ class HolderDisconnectComparisonTests(unittest.TestCase):
                     timing["postgresql_b2_completion_sequence"],
                     timing["postgresql_disconnect_intent_sequence"],
                 )
+
+    def test_accepts_queue_visible_preliminary_poll_before_confirmed_waits(self) -> None:
+        reference = self.make_reference(
+            "terminate", wait_retries=(("queue-visible",), ())
+        )
+        report = holder_disconnect_comparison.compare_holder_disconnect(
+            reference, self.candidate
+        )
+
+        samples = report["waits"]["postgresql_confirmed_samples"]
+        self.assertEqual([len(sample["polls"]) for sample in samples], [2, 1])
+        self.assertEqual(samples[0]["polls"][0]["capture"]["rows"][0][2:4], ["", ""])
+        self.assertEqual(samples[0]["polls"][-1]["capture"]["rows"][0][2:4], ["Lock", "transactionid"])
 
     def test_rejects_wrong_types_and_method_mismatches(self) -> None:
         with self.assertRaises(holder_disconnect_comparison.HolderDisconnectComparisonError):
