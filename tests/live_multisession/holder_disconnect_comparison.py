@@ -634,18 +634,47 @@ def _candidate_operations(
     accepted_events = [item for item in timeline if item.kind == "event_accepted"]
     if len(received_events) != len(run.events) or len(accepted_events) != len(run.events):
         _fail("candidate timeline does not retain one received and accepted record per v3 event")
+    operation_by_identity = {
+        (spec.peer, spec.ordinal): spec.operation
+        for spec in holder_events.EXPECTED_DISPATCHES
+    }
+    expected_event_projection: list[tuple[str, int]] = []
     for event in run.events:
         received = [item for item in received_events if item.event_sequence == event.sequence]
         accepted = [item for item in accepted_events if item.event_sequence == event.sequence]
+        if event.kind == holder_events.Kind.RUN_END:
+            expected_peer = None
+            expected_operation = None
+        else:
+            expected_peer = event.actor_peer.name
+            expected_operation = operation_by_identity.get(
+                (event.actor_peer, event.actor_query_ordinal)
+            )
+            if expected_operation is None:
+                _fail(f"candidate event {event.sequence}: v3 event has no fixed peer/operation role")
         if (
             len(received) != 1
             or len(accepted) != 1
+            or received[0].peer != expected_peer
+            or received[0].operation != expected_operation
+            or accepted[0].peer != expected_peer
+            or accepted[0].operation != expected_operation
             or not isinstance(received[0].details, Mapping)
             or received[0].details.get("event") != event
             or not isinstance(accepted[0].details, Mapping)
             or accepted[0].details.get("kind") != event.kind.name
         ):
-            _fail(f"candidate event {event.sequence}: received/accepted timeline differs")
+            _fail(f"candidate event {event.sequence}: received/accepted timeline identity or role differs")
+        expected_event_projection.extend(
+            (("event_received", event.sequence), ("event_accepted", event.sequence))
+        )
+    actual_event_projection = tuple(
+        (item.kind, item.event_sequence)
+        for item in timeline
+        if item.kind in {"event_received", "event_accepted"}
+    )
+    if actual_event_projection != tuple(expected_event_projection):
+        _fail("candidate v3 timeline does not preserve ordered received/accepted event pairs")
     responses: dict[str, dict[str, object]] = {}
     dispatch_events: dict[str, holder_events.Event] = {}
     reply_events: dict[str, holder_events.Event] = {}
@@ -838,14 +867,35 @@ def _candidate_disconnect(
     if received.event_sequence != event.sequence or accepted.event_sequence != event.sequence:
         _fail("candidate HOLDER_DISCONNECTED timeline does not match the v3 event")
 
+    blocked = event_by_kind["BLOCKED"]
+    blocked_accepted = _one(
+        [
+            item
+            for item in timeline
+            if item.kind == "event_accepted"
+            and item.operation == "B2"
+            and item.event_sequence == blocked.sequence
+        ],
+        "candidate B2 BLOCKED event_accepted",
+    )
+    holder_actions = [
+        item
+        for item in timeline
+        if item.kind in {"holder_terminate_sent", "holder_socket_closed"}
+    ]
+    expected_action_kind = (
+        "holder_terminate_sent" if method == "terminate" else "holder_socket_closed"
+    )
+    if (
+        len(holder_actions) != 1
+        or holder_actions[0].kind != expected_action_kind
+        or holder_actions[0].peer != "A"
+        or holder_actions[0].operation != "A2"
+    ):
+        _fail("candidate physical holder action records are missing, duplicated, or contradictory")
+    action = holder_actions[0]
+
     if method == "terminate":
-        action = _timeline_one(
-            timeline,
-            kind="holder_terminate_sent",
-            operation="A2",
-            peer="A",
-            context="candidate A Terminate action",
-        )
         if (
             action.details != {"frame": _TERMINATE_FRAME_HEX}
             or not run.holder_peer_eof_observed
@@ -858,28 +908,32 @@ def _candidate_disconnect(
             peer="A",
             context="candidate A EOF after Terminate",
         )
-        if eof.sequence <= action.sequence or received.sequence <= action.sequence:
+        if eof.sequence <= action.sequence:
             _fail("candidate A Terminate/EOF timeline ordering is invalid")
         physical_action = "Terminate sent; A EOF observed"
     else:
-        action = _timeline_one(
-            timeline,
-            kind="holder_socket_closed",
-            operation="A2",
-            peer="A",
-            context="candidate A socket-close action",
-        )
         if (
             action.details != {"terminate_sent": False, "fd": -1}
             or not run.holder_descriptor_closed_locally
             or run.holder_peer_eof_observed
-            or any(item.kind == "holder_terminate_sent" and item.peer == "A" for item in timeline)
             or any(item.kind == "peer_eof" and item.peer == "A" for item in timeline)
         ):
             _fail("candidate socket-close mode has inconsistent local-close or Terminate evidence")
-        if received.sequence <= action.sequence:
-            _fail("candidate socket-close event preceded the local A socket close")
         physical_action = "A socket closed locally; no Terminate sent"
+
+    b2_result = _timeline_one(
+        timeline,
+        kind="query_result",
+        operation="B2",
+        peer="B",
+        context="candidate B2 query_result",
+    )
+    if blocked_accepted.sequence >= action.sequence:
+        _fail("candidate accepted B2 BLOCKED must precede the physical A action")
+    if action.sequence >= received.sequence:
+        _fail("candidate physical A action must precede HOLDER_DISCONNECTED receipt")
+    if b2_result.sequence <= action.sequence:
+        _fail("candidate B2 result must follow the physical A action")
     return {
         "method": method,
         "holder_peer": "A",
@@ -1063,9 +1117,10 @@ def compare_holder_disconnect(
     if (
         b_eof.sequence <= b_terminate.sequence
         or expected_timeline_end.sequence <= run_end_received.sequence
-        or b3_query_sent.sequence <= baseline_accepted.sequence
     ):
         _fail("candidate shutdown timeline does not follow B Terminate and v3 RUN_END")
+    if b3_query_sent.sequence <= baseline_accepted.sequence:
+        _fail("candidate B3 Query was sent before accepted COMMITTED_BASELINE")
 
     a_begin = next(
         event

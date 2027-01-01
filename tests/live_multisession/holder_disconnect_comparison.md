@@ -13,6 +13,13 @@ candidate's complete 21-event v3 sequence and correlates all six candidate
 captures with their `QUERY_DISPATCH` and `REPLY_READY` event sequences and
 controller timeline records.
 
+The candidate timeline must retain one `event_received` followed by one
+`event_accepted` for each v3 event, in v3 sequence order. Both records must
+carry the event's expected peer and fixed query operation; the receipt must
+retain the exact event and the acceptance must name its kind. Other controller
+records may appear between these projected pairs. This preserves legal
+cross-stream timing, including a B3 SQL result before its publication receipt.
+
 For each operation, the controller timeline must put Query send before dispatch
 receipt and acceptance, and dispatch acceptance before `REPLY_READY` receipt and
 acceptance. The SQL result may arrive before dispatch visibility or after
@@ -62,6 +69,12 @@ disappearance. The comparison preserves this race and does not require either
 later event to precede B2 completion. The baseline must follow B2 completion
 and complete before B3 dispatch.
 
+For the candidate, accepted B2 `BLOCKED` must precede A's sole physical action.
+That action must precede the `HOLDER_DISCONNECTED` receipt, and B2's SQL result
+must follow the action. The action records must agree with the selected method:
+one A2 Terminate send for `terminate`, or one A2 local socket close for
+`socket-close`, with no contradictory holder action record.
+
 ## Disconnect and identity evidence
 
 PostgreSQL evidence includes A's selected disconnect intent and completion,
@@ -98,9 +111,10 @@ fixture and candidate runs through its scripted socketpair owner. They cover
 both disconnect methods, six-role mapping, the four allowed post-intent B2
 completion placements, duplicate reference capture cross-checks, strict
 candidate capture count/order/identity, SQL response mutations, both wait
-samples, v3 chronology and receipt mutations, physical disconnect evidence,
-baseline and final-row source mutations, JSON serialization, and coincident
-numeric identifiers in separate namespaces.
+samples, ordered v3 receipt/acceptance pairs and role mutations, allowed
+cross-stream result/event interleavings, B2 BLOCKED/action/result chronology,
+physical disconnect evidence, baseline and final-row source mutations, JSON
+serialization, and coincident numeric identifiers in separate namespaces.
 
 These fixtures test comparison and rejection behavior. They do not establish a
 live PostgreSQL/BloodPG match, a real BloodPG disconnect, committed-storage

@@ -128,12 +128,14 @@ class HolderDisconnectComparisonTests(unittest.TestCase):
         kind: str,
         operation: str,
         event_kind: str | None = None,
+        event_sequence: int | None = None,
     ) -> int:
         return next(
             item.sequence
             for item in run.timeline
             if item.kind == kind
             and item.operation == operation
+            and (event_sequence is None or item.event_sequence == event_sequence)
             and (
                 event_kind is None
                 or isinstance(item.details, Mapping)
@@ -312,6 +314,232 @@ class HolderDisconnectComparisonTests(unittest.TestCase):
         self.assertEqual(
             report["comparison"], "matched under the fixed holder-disconnect contract"
         )
+
+    def test_rejects_reordered_v3_event_pairs(self) -> None:
+        publication_acceptance = self.timeline_slot(
+            self.candidate,
+            kind="event_accepted",
+            operation="B3",
+            event_kind="PUBLICATION_COMMITTED",
+        )
+        b3_result = self.timeline_slot(
+            self.candidate, kind="query_result", operation="B3"
+        )
+        self.assertLess(publication_acceptance, b3_result)
+        changed = self.reorder_timeline_slots(
+            self.candidate,
+            {
+                publication_acceptance: b3_result,
+                b3_result: publication_acceptance,
+            },
+        )
+        with self.assertRaisesRegex(
+            holder_disconnect_comparison.HolderDisconnectComparisonError,
+            "ordered received/accepted event pairs",
+        ):
+            holder_disconnect_comparison.compare_holder_disconnect(self.reference, changed)
+
+        blocked = next(
+            event
+            for event in self.candidate.events
+            if event.kind == holder_events.Kind.BLOCKED
+        )
+        blocked_received = self.timeline_slot(
+            self.candidate,
+            kind="event_received",
+            operation="B2",
+            event_sequence=blocked.sequence,
+        )
+        blocked_accepted = self.timeline_slot(
+            self.candidate,
+            kind="event_accepted",
+            operation="B2",
+            event_sequence=blocked.sequence,
+        )
+        changed = self.reorder_timeline_slots(
+            self.candidate,
+            {
+                blocked_received: blocked_accepted,
+                blocked_accepted: blocked_received,
+            },
+        )
+        with self.assertRaisesRegex(
+            holder_disconnect_comparison.HolderDisconnectComparisonError,
+            "ordered received/accepted event pairs",
+        ):
+            holder_disconnect_comparison.compare_holder_disconnect(self.reference, changed)
+
+    def test_rejects_v3_event_peer_and_operation_role_mismatches(self) -> None:
+        blocked = next(
+            event
+            for event in self.candidate.events
+            if event.kind == holder_events.Kind.BLOCKED
+        )
+        accepted_slot = self.timeline_slot(
+            self.candidate,
+            kind="event_accepted",
+            operation="B2",
+            event_sequence=blocked.sequence,
+        )
+        timeline = list(self.candidate.timeline)
+        timeline[accepted_slot - 1] = replace(
+            timeline[accepted_slot - 1], peer="A", operation="A2"
+        )
+        changed = replace(self.candidate, timeline=tuple(timeline))
+        with self.assertRaisesRegex(
+            holder_disconnect_comparison.HolderDisconnectComparisonError,
+            "identity or role differs",
+        ):
+            holder_disconnect_comparison.compare_holder_disconnect(self.reference, changed)
+
+    def test_rejects_query_send_after_dispatch_receipt(self) -> None:
+        query_sent = self.timeline_slot(
+            self.candidate, kind="query_sent", operation="A1"
+        )
+        dispatch_received = self.timeline_slot(
+            self.candidate, kind="event_received", operation="A1"
+        )
+        changed = self.reorder_timeline_slots(
+            self.candidate,
+            {
+                query_sent: dispatch_received,
+                dispatch_received: query_sent,
+            },
+        )
+        with self.assertRaisesRegex(
+            holder_disconnect_comparison.HolderDisconnectComparisonError,
+            "Query and accepted dispatch/reply event order is invalid",
+        ):
+            holder_disconnect_comparison.compare_holder_disconnect(self.reference, changed)
+
+    def test_rejects_baseline_acceptance_after_b3_query_send(self) -> None:
+        baseline = next(
+            event
+            for event in self.candidate.events
+            if event.kind == holder_events.Kind.COMMITTED_BASELINE
+        )
+        baseline_accepted = self.timeline_slot(
+            self.candidate,
+            kind="event_accepted",
+            operation="B2",
+            event_sequence=baseline.sequence,
+        )
+        b3_query_sent = self.timeline_slot(
+            self.candidate, kind="query_sent", operation="B3"
+        )
+        changed = self.reorder_timeline_slots(
+            self.candidate,
+            {
+                baseline_accepted: b3_query_sent,
+                b3_query_sent: baseline_accepted,
+            },
+        )
+        with self.assertRaisesRegex(
+            holder_disconnect_comparison.HolderDisconnectComparisonError,
+            "B3 Query was sent before accepted COMMITTED_BASELINE",
+        ):
+            holder_disconnect_comparison.compare_holder_disconnect(self.reference, changed)
+
+    def test_rejects_disconnect_action_order_violations_for_both_methods(self) -> None:
+        for method in ("terminate", "socket-close"):
+            reference = self.make_reference(method)
+            candidate_run = self.make_candidate(method)
+            action_kind = (
+                "holder_terminate_sent" if method == "terminate" else "holder_socket_closed"
+            )
+            blocked = next(
+                event
+                for event in candidate_run.events
+                if event.kind == holder_events.Kind.BLOCKED
+            )
+            disconnected = next(
+                event
+                for event in candidate_run.events
+                if event.kind == holder_events.Kind.HOLDER_DISCONNECTED
+            )
+            blocked_accepted = self.timeline_slot(
+                candidate_run,
+                kind="event_accepted",
+                operation="B2",
+                event_sequence=blocked.sequence,
+            )
+            action = self.timeline_slot(
+                candidate_run, kind=action_kind, operation="A2"
+            )
+            b2_result = self.timeline_slot(
+                candidate_run, kind="query_result", operation="B2"
+            )
+            disconnect_received = self.timeline_slot(
+                candidate_run,
+                kind="event_received",
+                operation="A2",
+                event_sequence=disconnected.sequence,
+            )
+
+            with self.subTest(method=method, violation="action before accepted BLOCKED"):
+                changed = self.reorder_timeline_slots(
+                    candidate_run,
+                    {blocked_accepted: action, action: blocked_accepted},
+                )
+                with self.assertRaisesRegex(
+                    holder_disconnect_comparison.HolderDisconnectComparisonError,
+                    "accepted B2 BLOCKED must precede the physical A action",
+                ):
+                    holder_disconnect_comparison.compare_holder_disconnect(reference, changed)
+
+            with self.subTest(method=method, violation="B2 result before action"):
+                changed = self.reorder_timeline_slots(
+                    candidate_run, {action: b2_result, b2_result: action}
+                )
+                with self.assertRaisesRegex(
+                    holder_disconnect_comparison.HolderDisconnectComparisonError,
+                    "B2 result must follow the physical A action",
+                ):
+                    holder_disconnect_comparison.compare_holder_disconnect(reference, changed)
+
+            with self.subTest(method=method, violation="disconnect receipt before action"):
+                changed = self.reorder_timeline_slots(
+                    candidate_run,
+                    {
+                        action: b2_result,
+                        b2_result: disconnect_received,
+                        disconnect_received: action,
+                    },
+                )
+                with self.assertRaisesRegex(
+                    holder_disconnect_comparison.HolderDisconnectComparisonError,
+                    "physical A action must precede HOLDER_DISCONNECTED receipt",
+                ):
+                    holder_disconnect_comparison.compare_holder_disconnect(reference, changed)
+
+    def test_rejects_contradictory_holder_action_records_for_both_methods(self) -> None:
+        for method, contradictory_kind in (
+            ("terminate", "holder_socket_closed"),
+            ("socket-close", "holder_terminate_sent"),
+        ):
+            with self.subTest(method=method):
+                candidate_run = self.make_candidate(method)
+                action = next(
+                    item
+                    for item in candidate_run.timeline
+                    if item.kind in {"holder_terminate_sent", "holder_socket_closed"}
+                )
+                contradiction = replace(
+                    action,
+                    sequence=len(candidate_run.timeline) + 1,
+                    kind=contradictory_kind,
+                )
+                changed = replace(
+                    candidate_run,
+                    timeline=(*candidate_run.timeline, contradiction),
+                )
+                with self.assertRaisesRegex(
+                    holder_disconnect_comparison.HolderDisconnectComparisonError,
+                    "physical holder action records are missing, duplicated, or contradictory",
+                ):
+                    holder_disconnect_comparison.compare_holder_disconnect(
+                        self.make_reference(method), changed
+                    )
 
     def test_rejects_authorization_before_accepted_reply_independent_of_result(self) -> None:
         reply_ready = self.timeline_slot(
@@ -696,7 +924,7 @@ class HolderDisconnectComparisonTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(
             holder_disconnect_comparison.HolderDisconnectComparisonError,
-            "inconsistent local-close or Terminate evidence",
+            "physical holder action records are missing, duplicated, or contradictory",
         ):
             holder_disconnect_comparison.compare_holder_disconnect(
                 self.make_reference("socket-close"),
