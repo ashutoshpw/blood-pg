@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 import pwd
+import re
 import signal
 import socket
 import struct
@@ -33,6 +34,9 @@ OBSERVER_QUERY_TIMEOUT_SECONDS = 3.0
 BLOCK_WAIT_TIMEOUT_SECONDS = 6.0
 DISJOINT_QUERY_TIMEOUT_SECONDS = 5.0
 SERVER_STATEMENT_TIMEOUT_MS = 15000
+DEADLOCK_TIMEOUT_MS = 5000
+DEADLOCK_CYCLE_OBSERVE_TIMEOUT_SECONDS = 4.0
+DEADLOCK_RESPONSE_TIMEOUT_SECONDS = QUERY_TIMEOUT_SECONDS
 SESSION_STARTUP_TIMEOUT_SECONDS = 10.0
 SERVER_STARTUP_TIMEOUT_SECONDS = 15.0
 SERVER_STARTUP_RETRY_SECONDS = 0.05
@@ -43,6 +47,8 @@ PG_CTL_STATUS_TIMEOUT_SECONDS = 1.5
 MAX_MESSAGE_SIZE = 64 * 1024 * 1024
 SCHEMA = "bloodpg_multisession"
 TABLE = f"{SCHEMA}.items"
+DEADLOCK_SQL_A = f"UPDATE {TABLE} SET value = 111 WHERE id = 2"
+DEADLOCK_SQL_B = f"UPDATE {TABLE} SET value = 222 WHERE id = 1"
 
 
 class HarnessError(Exception):
@@ -571,6 +577,192 @@ def observe_blocked_update(
         time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
 
 
+def validate_deadlock_cycle_activity(
+    rows: list[list[str | None]],
+    *,
+    a_pid: int,
+    b_pid: int,
+    sql_a: str,
+    sql_b: str,
+) -> dict[str, Any]:
+    if a_pid <= 0 or b_pid <= 0 or a_pid == b_pid:
+        fail(f"invalid or aliased deadlock session PIDs: A={a_pid} B={b_pid}")
+    if len(rows) != 2:
+        fail(f"deadlock cycle observation returned {len(rows)} rows, expected 2: {rows!r}")
+
+    expected = {
+        a_pid: (b_pid, sql_a),
+        b_pid: (a_pid, sql_b),
+    }
+    found: dict[int, dict[str, Any]] = {}
+    for row in rows:
+        if len(row) != 6:
+            fail(f"deadlock cycle observation returned {len(row)} columns, expected 6: {row!r}")
+        pid_text, state, wait_type, wait_event, query, blockers_text = row
+        try:
+            pid = int(pid_text or "")
+        except ValueError as error:
+            raise HarnessError(f"deadlock cycle observation has invalid PID {pid_text!r}") from error
+        if pid not in expected or pid in found:
+            fail(f"deadlock cycle observation has unexpected or duplicate PID {pid}")
+        if state != "active":
+            fail(f"deadlock waiter PID {pid} state {state!r}, expected 'active'")
+        if wait_type != "Lock" or wait_event != "transactionid":
+            fail(
+                f"deadlock waiter PID {pid} wait was ({wait_type!r}, {wait_event!r}), "
+                "expected ('Lock', 'transactionid')"
+            )
+        blocker_pid, expected_sql = expected[pid]
+        if query != expected_sql:
+            fail(f"deadlock waiter PID {pid} SQL {query!r}, expected {expected_sql!r}")
+        blockers = parse_blocker_ids(blockers_text or "")
+        if blockers != {blocker_pid}:
+            fail(
+                f"deadlock waiter PID {pid} direct blocker set {sorted(blockers)!r}, "
+                f"expected exactly {[blocker_pid]!r}"
+            )
+        found[pid] = {
+            "pid": pid,
+            "query": query,
+            "wait_event_type": wait_type,
+            "wait_event": wait_event,
+            "blockers": sorted(blockers),
+        }
+
+    if set(found) != {a_pid, b_pid}:
+        fail(f"deadlock cycle PIDs differ: {sorted(found)!r}, expected {sorted((a_pid, b_pid))!r}")
+    return {"a": found[a_pid], "b": found[b_pid]}
+
+
+def observe_deadlock_cycle(
+    observer: Session,
+    worker_a: QueryWorker,
+    worker_b: QueryWorker,
+    *,
+    a_pid: int,
+    b_pid: int,
+    sql_a: str,
+    sql_b: str,
+    timeout: float = DEADLOCK_CYCLE_OBSERVE_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    if timeout >= DEADLOCK_TIMEOUT_MS / 1000:
+        fail("deadlock cycle observation deadline must be shorter than deadlock_timeout")
+    deadline = _deadline(timeout, "reciprocal deadlock cycle observation")
+    activity_sql = (
+        "SELECT pid::text, state, COALESCE(wait_event_type, ''), COALESCE(wait_event, ''), "
+        "query, pg_blocking_pids(pid)::text FROM pg_stat_activity "
+        f"WHERE pid IN ({a_pid}, {b_pid}) ORDER BY pid"
+    )
+    while True:
+        if worker_a.done.is_set() or worker_b.done.is_set():
+            fail("a deadlock query completed before the reciprocal cycle was observed")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            fail(f"PIDs {a_pid} and {b_pid} never exposed the expected reciprocal Lock wait")
+        result = observer.query(
+            activity_sql,
+            timeout=min(OBSERVER_QUERY_TIMEOUT_SECONDS, remaining),
+        )
+        require_select(result, "observe reciprocal deadlock cycle", result.get("rows", []), "I")
+        rows = result.get("rows", [])
+        if len(rows) != 2:
+            fail(f"observer could not find both deadlock waiter PIDs: {rows!r}")
+        if all(row[1] == "active" and row[2] == "Lock" for row in rows):
+            details = validate_deadlock_cycle_activity(
+                rows,
+                a_pid=a_pid,
+                b_pid=b_pid,
+                sql_a=sql_a,
+                sql_b=sql_b,
+            )
+            if worker_a.done.is_set() or worker_b.done.is_set():
+                fail("a deadlock query completed before cycle evidence was recorded")
+            observer.trace.record(
+                "deadlock_cycle_verified",
+                session=observer.name,
+                pid=observer.backend_pid,
+                sql=activity_sql,
+                details=details,
+            )
+            return details
+        time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
+
+
+def _validate_raw_error_response(result: dict[str, Any], context: str) -> dict[str, str]:
+    frames = result.get("raw_backend_frames")
+    if not isinstance(frames, list) or not frames:
+        fail(f"{context}: raw ErrorResponse backend frames are missing")
+    try:
+        decoded = oracle.decode_backend_frames(frames)
+        parsed = oracle.parse_simple_query_response(decoded)
+    except oracle.OracleError as error:
+        raise HarnessError(f"{context}: raw ErrorResponse frames are invalid: {error}") from error
+    if parsed.get("error") != result.get("error"):
+        fail(f"{context}: parsed ErrorResponse fields differ from the raw backend frame")
+    if parsed.get("protocol") != result.get("protocol"):
+        fail(f"{context}: parsed ReadyForQuery differs from the raw backend frame")
+    error = result.get("error")
+    if not isinstance(error, dict):
+        fail(f"{context}: response does not contain structured ErrorResponse fields")
+    return error
+
+
+def require_deadlock_error(
+    result: dict[str, Any],
+    context: str,
+    *,
+    a_pid: int,
+    b_pid: int,
+) -> dict[str, str]:
+    require_error(result, context, "40P01", "E")
+    error = _validate_raw_error_response(result, context)
+    if error.get("severity_nonlocalized") != "ERROR":
+        fail(f"{context}: nonlocalized severity {error.get('severity_nonlocalized')!r}, expected 'ERROR'")
+    if error.get("message") != "deadlock detected":
+        fail(f"{context}: message {error.get('message')!r}, expected 'deadlock detected'")
+    detail = error.get("detail", "")
+    if not detail:
+        fail(f"{context}: PostgreSQL did not provide deadlock detail")
+    for waiter_pid, blocker_pid in ((a_pid, b_pid), (b_pid, a_pid)):
+        edge = re.compile(
+            rf"Process {waiter_pid} waits for .+; blocked by process {blocker_pid}\.",
+        )
+        if edge.search(detail) is None:
+            fail(
+                f"{context}: deadlock detail lacks reciprocal edge "
+                f"{waiter_pid} -> {blocker_pid}: {detail!r}"
+            )
+    if not error.get("file") or not error.get("line", "").isdigit() or not error.get("routine"):
+        fail(f"{context}: source diagnostic fields are incomplete: {error!r}")
+    return error
+
+
+def require_failed_block_error(result: dict[str, Any], context: str) -> dict[str, str]:
+    require_error(result, context, "25P02", "E")
+    error = _validate_raw_error_response(result, context)
+    if error.get("message") != "current transaction is aborted, commands ignored until end of transaction block":
+        fail(f"{context}: unexpected failed-block message {error.get('message')!r}")
+    return error
+
+
+def classify_deadlock_outcome(
+    result_a: dict[str, Any],
+    result_b: dict[str, Any],
+) -> tuple[str, list[list[str]]]:
+    error_a = result_a.get("error")
+    error_b = result_b.get("error")
+    a_is_victim = isinstance(error_a, dict) and error_a.get("sqlstate") == "40P01"
+    b_is_victim = isinstance(error_b, dict) and error_b.get("sqlstate") == "40P01"
+    if a_is_victim == b_is_victim:
+        fail(
+            "expected exactly one PostgreSQL deadlock victim, "
+            f"A error={error_a!r}, B error={error_b!r}"
+        )
+    if a_is_victim:
+        return "A", [["1", "222"], ["2", "201"]]
+    return "B", [["1", "11"], ["2", "111"]]
+
+
 def verify_rows(observer: Session, expected: list[list[str]], context: str) -> None:
     sql = f"SELECT id, value FROM {TABLE} ORDER BY id"
     result = observer.query(sql)
@@ -734,6 +926,139 @@ def run_repeatable_read_conflict(observer: Session, session_a: Session, session_
     require_error(conflict, "RR concurrent update conflict", "40001", "E")
     require_command(session_a.query("ROLLBACK"), "RR A recover transaction", "ROLLBACK", "I")
     verify_rows(observer, [["1", "11"], ["2", "200"]], "RR final rows after serialization failure")
+
+
+def run_two_row_deadlock(observer: Session, session_a: Session, session_b: Session) -> dict[str, Any]:
+    reset_rows(observer)
+    require_command(session_a.query("BEGIN ISOLATION LEVEL READ COMMITTED"), "deadlock A begin", "BEGIN", "T")
+    require_command(
+        session_a.query(f"SET LOCAL deadlock_timeout = '{DEADLOCK_TIMEOUT_MS}ms'"),
+        "deadlock A detection timeout",
+        "SET",
+        "T",
+    )
+    require_command(
+        session_a.query(f"UPDATE {TABLE} SET value = 11 WHERE id = 1"),
+        "deadlock A locks row 1",
+        "UPDATE 1",
+        "T",
+    )
+    require_command(session_b.query("BEGIN ISOLATION LEVEL READ COMMITTED"), "deadlock B begin", "BEGIN", "T")
+    require_command(
+        session_b.query(f"SET LOCAL deadlock_timeout = '{DEADLOCK_TIMEOUT_MS}ms'"),
+        "deadlock B detection timeout",
+        "SET",
+        "T",
+    )
+    require_command(
+        session_b.query(f"UPDATE {TABLE} SET value = 201 WHERE id = 2"),
+        "deadlock B locks row 2",
+        "UPDATE 1",
+        "T",
+    )
+
+    sql_a = DEADLOCK_SQL_A
+    sql_b = DEADLOCK_SQL_B
+    worker_a = QueryWorker(session_a, sql_a)
+    worker_a.start()
+    observe_blocked_update(
+        observer,
+        worker_a,
+        holder_pid=session_b.backend_pid or 0,
+        waiter_pid=session_a.backend_pid or 0,
+        expected_sql=sql_a,
+    )
+    worker_b = QueryWorker(session_b, sql_b)
+    worker_b.start()
+    cycle = observe_deadlock_cycle(
+        observer,
+        worker_a,
+        worker_b,
+        a_pid=session_a.backend_pid or 0,
+        b_pid=session_b.backend_pid or 0,
+        sql_a=sql_a,
+        sql_b=sql_b,
+    )
+
+    response_deadline = _deadline(DEADLOCK_RESPONSE_TIMEOUT_SECONDS, "deadlock query responses")
+    results: dict[str, dict[str, Any]] = {}
+    for worker in (worker_a, worker_b):
+        remaining = response_deadline - time.monotonic()
+        if remaining <= 0:
+            fail("deadlock query response deadline expired")
+        results[worker.session.name] = worker.wait(remaining)
+
+    result_a = results["A"]
+    result_b = results["B"]
+    victim_name, expected_rows = classify_deadlock_outcome(result_a, result_b)
+    if victim_name == "A":
+        victim, survivor = session_a, session_b
+        victim_result, survivor_result = result_a, result_b
+    else:
+        victim, survivor = session_b, session_a
+        victim_result, survivor_result = result_b, result_a
+
+    deadlock_error = require_deadlock_error(
+        victim_result,
+        f"deadlock victim {victim.name}",
+        a_pid=session_a.backend_pid or 0,
+        b_pid=session_b.backend_pid or 0,
+    )
+    require_command(
+        survivor_result,
+        f"deadlock survivor {survivor.name} blocked UPDATE",
+        "UPDATE 1",
+        "T",
+    )
+
+    failed_block_sql = f"SELECT value FROM {TABLE} WHERE id = 1"
+    failed_block = victim.query(failed_block_sql, timeout=OBSERVER_QUERY_TIMEOUT_SECONDS)
+    failed_block_error = require_failed_block_error(
+        failed_block,
+        f"deadlock victim {victim.name} failed-block query",
+    )
+    require_command(
+        victim.query("ROLLBACK", timeout=OBSERVER_QUERY_TIMEOUT_SECONDS),
+        f"deadlock victim {victim.name} rollback",
+        "ROLLBACK",
+        "I",
+    )
+    recovered_read = victim.query(failed_block_sql, timeout=OBSERVER_QUERY_TIMEOUT_SECONDS)
+    require_select(
+        recovered_read,
+        f"deadlock victim {victim.name} read after rollback before survivor commit",
+        [["10"]],
+        "I",
+        ["value"],
+    )
+
+    require_command(
+        survivor.query("COMMIT", timeout=OBSERVER_QUERY_TIMEOUT_SECONDS),
+        f"deadlock survivor {survivor.name} commit",
+        "COMMIT",
+        "I",
+    )
+    verify_rows(observer, expected_rows, f"two-row deadlock final rows after {victim.name} victim")
+    outcome = {
+        "victim": victim.name,
+        "victim_pid": victim.backend_pid,
+        "survivor": survivor.name,
+        "survivor_pid": survivor.backend_pid,
+        "cycle": cycle,
+        "deadlock_error_fields": deadlock_error,
+        "deadlock_raw_backend_frames": victim_result["raw_backend_frames"],
+        "failed_block_error_fields": failed_block_error,
+        "failed_block_raw_backend_frames": failed_block["raw_backend_frames"],
+        "recovered_rows_before_survivor_commit": recovered_read["rows"],
+        "final_rows": expected_rows,
+    }
+    observer.trace.record(
+        "deadlock_outcome_verified",
+        session=observer.name,
+        pid=observer.backend_pid,
+        details=outcome,
+    )
+    return outcome
 
 
 def write_json(path: Path, value: dict[str, Any]) -> None:
@@ -966,7 +1291,14 @@ def clean_environment() -> dict[str, str]:
     return oracle.clean_environment()
 
 
-def run_live(pg_bin: Path, evidence_dir: Path) -> dict[str, Any]:
+def run_live(
+    pg_bin: Path,
+    evidence_dir: Path,
+    *,
+    schedule_set: str = "five",
+) -> dict[str, Any]:
+    if schedule_set not in {"five", "deadlock"}:
+        fail(f"unknown PostgreSQL reference schedule set {schedule_set!r}")
     environment = clean_environment()
     tools = validate_pg_bin(pg_bin, environment)
     user = pwd.getpwuid(os.getuid()).pw_name
@@ -1050,26 +1382,46 @@ def run_live(pg_bin: Path, evidence_dir: Path) -> dict[str, Any]:
         )
         verify_rows(observer, [["1", "10"], ["2", "200"]], "initial rows")
 
-        run_disjoint_row_control(observer, session_a, session_b)
-        run_read_committed_recheck(observer, session_a, session_b, release="commit")
-        run_read_committed_recheck(observer, session_a, session_b, release="rollback")
-        run_non_dirty_reads(observer, session_a, session_b)
-        run_repeatable_read_conflict(observer, session_a, session_b)
-        report = {
-            "postgres_version": EXPECTED_VERSION,
-            "server_version_num": EXPECTED_SERVER_VERSION_NUM,
-            "sessions": {
-                "observer_pid": observer.backend_pid,
-                "holder_pid": session_a.backend_pid,
-                "waiter_pid": session_b.backend_pid,
-            },
-            "schedule_count": 5,
-            "read_uncommitted_and_read_committed_no_dirty_reads": True,
-            "actual_blocked_update_proof": "pg_blocking_pids exact set, active query text, Lock wait event",
-            "repeatable_read_conflict_sqlstate": "40001",
-            "tcp_listener": False,
-            "trace": str(evidence_dir / "trace.jsonl"),
-        }
+        if schedule_set == "five":
+            run_disjoint_row_control(observer, session_a, session_b)
+            run_read_committed_recheck(observer, session_a, session_b, release="commit")
+            run_read_committed_recheck(observer, session_a, session_b, release="rollback")
+            run_non_dirty_reads(observer, session_a, session_b)
+            run_repeatable_read_conflict(observer, session_a, session_b)
+            report = {
+                "postgres_version": EXPECTED_VERSION,
+                "server_version_num": EXPECTED_SERVER_VERSION_NUM,
+                "sessions": {
+                    "observer_pid": observer.backend_pid,
+                    "holder_pid": session_a.backend_pid,
+                    "waiter_pid": session_b.backend_pid,
+                },
+                "schedule_count": 5,
+                "read_uncommitted_and_read_committed_no_dirty_reads": True,
+                "actual_blocked_update_proof": "pg_blocking_pids exact set, active query text, Lock wait event",
+                "repeatable_read_conflict_sqlstate": "40001",
+                "tcp_listener": False,
+                "trace": str(evidence_dir / "trace.jsonl"),
+            }
+        else:
+            deadlock = run_two_row_deadlock(observer, session_a, session_b)
+            report = {
+                "postgres_version": EXPECTED_VERSION,
+                "server_version_num": EXPECTED_SERVER_VERSION_NUM,
+                "reference_mode": "deadlock-only",
+                "deadlock_case_count": 1,
+                "sessions": {
+                    "observer_pid": observer.backend_pid,
+                    "a_pid": session_a.backend_pid,
+                    "b_pid": session_b.backend_pid,
+                },
+                "deadlock": deadlock,
+                "deadlock_timeout_ms": DEADLOCK_TIMEOUT_MS,
+                "deadlock_cycle_observation_timeout_seconds": DEADLOCK_CYCLE_OBSERVE_TIMEOUT_SECONDS,
+                "server_statement_timeout_ms": SERVER_STATEMENT_TIMEOUT_MS,
+                "tcp_listener": False,
+                "trace": str(evidence_dir / "trace.jsonl"),
+            }
     finally:
         original_error = sys.exc_info()[1]
         cleanup_errors: list[str] = []
@@ -1177,6 +1529,11 @@ def main() -> int:
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--offline", action="store_true", help="run protocol and predicate mutation controls")
     modes.add_argument("--live", action="store_true", help="run the PostgreSQL 18.6 private Unix-socket schedules")
+    modes.add_argument(
+        "--deadlock",
+        action="store_true",
+        help="run the separate PostgreSQL 18.6 two-row deadlock and failed-block reference case",
+    )
     parser.add_argument("--evidence-dir", help="new private directory to retain successful and failed evidence")
     args = parser.parse_args()
     if args.offline:
@@ -1184,7 +1541,7 @@ def main() -> int:
 
     configured_bin = os.environ.get("PG_BIN")
     if not configured_bin:
-        print("multi-session check failed: --live requires PG_BIN", file=sys.stderr)
+        print("multi-session check failed: --live and --deadlock require PG_BIN", file=sys.stderr)
         return 1
     pg_bin = Path(configured_bin).expanduser().resolve()
     if not pg_bin.is_dir():
@@ -1208,18 +1565,32 @@ def main() -> int:
     }
     write_json(evidence_dir / "manifest.json", manifest)
     try:
-        report = run_live(pg_bin, evidence_dir)
+        report = run_live(
+            pg_bin,
+            evidence_dir,
+            schedule_set="deadlock" if args.deadlock else "five",
+        )
     except BaseException as error:
         write_failure(evidence_dir, error)
         print(f"multi-session check failed: {error}", file=sys.stderr)
         print(f"private evidence: {evidence_dir}", file=sys.stderr)
         return 1
-    print(
-        "multi-session PostgreSQL oracle checks passed: "
-        f"version={report['postgres_version']} schedules={report['schedule_count']} "
-        f"holder_pid={report['sessions']['holder_pid']} waiter_pid={report['sessions']['waiter_pid']} "
-        f"RR_SQLSTATE={report['repeatable_read_conflict_sqlstate']}"
-    )
+    if args.deadlock:
+        deadlock = report["deadlock"]
+        print(
+            "multi-session PostgreSQL deadlock reference passed: "
+            f"version={report['postgres_version']} victim={deadlock['victim']} "
+            f"victim_pid={deadlock['victim_pid']} survivor={deadlock['survivor']} "
+            f"deadlock_SQLSTATE={deadlock['deadlock_error_fields']['sqlstate']} "
+            f"failed_block_SQLSTATE={deadlock['failed_block_error_fields']['sqlstate']}"
+        )
+    else:
+        print(
+            "multi-session PostgreSQL oracle checks passed: "
+            f"version={report['postgres_version']} schedules={report['schedule_count']} "
+            f"holder_pid={report['sessions']['holder_pid']} waiter_pid={report['sessions']['waiter_pid']} "
+            f"RR_SQLSTATE={report['repeatable_read_conflict_sqlstate']}"
+        )
     print(f"private evidence: {evidence_dir}")
     return 0
 
