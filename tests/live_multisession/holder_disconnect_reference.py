@@ -354,8 +354,20 @@ def _validate_wait_polls(
                     waiter_pid=backend_pids["B"],
                     expected_sql=waiter.sql,
                 )
+                if row[3] != "transactionid":
+                    _fail(f"{sample_name}: lock wait event must be transactionid")
                 if blockers != {backend_pids["A"]}:
                     _fail(f"{sample_name}: poll has the wrong direct blocker set")
+            elif (
+                row[1] == "active"
+                and row[2] == ""
+                and row[3] == ""
+                and row[4] == waiter.sql
+                and blockers == {backend_pids["A"]}
+            ):
+                # The lock manager can expose waitLock before the wait event is published.
+                # Keep this queue-visible observation preliminary; it is not a lock proof.
+                pass
             elif blockers:
                 _fail(f"{sample_name}: preliminary poll has an unexpected blocker")
             elif row[1] == "active" and row[4] == waiter.sql:

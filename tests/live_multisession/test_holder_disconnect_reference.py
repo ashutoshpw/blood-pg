@@ -95,6 +95,29 @@ def _write_trace(path: Path, events: list[dict[str, object]]) -> Path:
     return path
 
 
+def _activity_results(events: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [
+        event
+        for event in events
+        if event.get("event") == "query_result"
+        and event.get("session") == "O"
+        and isinstance(event.get("sql"), str)
+        and "pg_blocking_pids(pid)::text FROM pg_stat_activity WHERE pid = " in event["sql"]
+    ]
+
+
+def _replace_activity_row(
+    events: list[dict[str, object]],
+    poll_index: int,
+    row: list[str],
+) -> None:
+    result = _activity_results(events)[poll_index]
+    result["response"] = _select_capture(
+        [row],
+        ["pid", "state", "coalesce", "coalesce", "query", "pg_blocking_pids"],
+    )
+
+
 def _synthetic_trace(
     *,
     method: str = "terminate",
@@ -182,6 +205,15 @@ def _synthetic_trace(
                     "active",
                     "Lock",
                     "transactionid",
+                    WAITER_UPDATE_SQL,
+                    f"{{{active_pids['A']}}}",
+                ]
+            elif retry_kind == "queue-visible":
+                row = [
+                    str(active_pids["B"]),
+                    "active",
+                    "",
+                    "",
                     WAITER_UPDATE_SQL,
                     f"{{{active_pids['A']}}}",
                 ]
@@ -417,6 +449,85 @@ class HolderDisconnectReferenceTests(unittest.TestCase):
             [[['99']], [['99']], []],
         )
         self.assertEqual(len(result.query_pairs), 27)
+
+    def test_accepts_queue_visible_preliminary_poll_before_two_lock_proofs(self) -> None:
+        result = self.extract(_synthetic_trace(wait_retries=(("queue-visible",), ())))
+
+        self.assertEqual([len(sample.polls) for sample in result.wait_samples], [2, 1])
+        preliminary = result.wait_samples[0].polls[0].capture["rows"][0]
+        self.assertEqual(
+            preliminary,
+            [str(PIDS["B"]), "active", "", "", WAITER_UPDATE_SQL, f"{{{PIDS['A']}}}"],
+        )
+        self.assertTrue(result.wait_samples[0].polls[0].capture["raw_backend_frames"])
+        for sample in result.wait_samples:
+            confirmed = sample.polls[-1].capture["rows"][0]
+            self.assertEqual(confirmed[2:4], ["Lock", "transactionid"])
+            self.assertEqual(confirmed[5], f"{{{PIDS['A']}}}")
+
+    def test_rejects_misidentified_queue_visible_preliminary_polls(self) -> None:
+        valid_row = [
+            str(PIDS["B"]),
+            "active",
+            "",
+            "",
+            WAITER_UPDATE_SQL,
+            f"{{{PIDS['A']}}}",
+        ]
+        invalid_rows = {
+            "wrong blocker": [*valid_row[:5], f"{{{PIDS['O']}}}"],
+            "extra blocker": [*valid_row[:5], f"{{{PIDS['A']},{PIDS['O']}}}"],
+            "wrong waiter": [str(PIDS["O"]), *valid_row[1:]],
+            "wrong query": [*valid_row[:4], BEGIN_SQL, valid_row[5]],
+        }
+        for label, row in invalid_rows.items():
+            with self.subTest(label=label):
+                events = _synthetic_trace(wait_retries=(("queue-visible",), ()))
+                _replace_activity_row(events, 0, row)
+                with self.assertRaises(holder_reference.HolderDisconnectReferenceError):
+                    self.extract(events)
+
+    def test_rejects_queue_visible_poll_as_the_final_lock_proof(self) -> None:
+        events = _synthetic_trace(wait_retries=(("queue-visible",), ()))
+        _replace_activity_row(
+            events,
+            1,
+            [
+                str(PIDS["B"]),
+                "active",
+                "",
+                "",
+                WAITER_UPDATE_SQL,
+                f"{{{PIDS['A']}}}",
+            ],
+        )
+        with self.assertRaisesRegex(
+            holder_reference.HolderDisconnectReferenceError,
+            "final poll did not prove the PostgreSQL lock wait",
+        ):
+            self.extract(events)
+
+    def test_requires_transactionid_for_each_named_lock_proof(self) -> None:
+        events = _synthetic_trace(wait_retries=(("queue-visible",), ()))
+        capture = _select_capture(
+            [[str(PIDS["B"]), "active", "Lock", "tuple", WAITER_UPDATE_SQL, f"{{{PIDS['A']}}}"]],
+            ["pid", "state", "coalesce", "coalesce", "query", "pg_blocking_pids"],
+        )
+        _activity_results(events)[1]["response"] = capture
+        proof = next(
+            event
+            for event in events
+            if event.get("event") == "blocker_verified"
+            and event.get("details", {}).get("sample_name") == holder_reference.WAIT_SAMPLE_NAMES[0]
+        )
+        proof["response"] = deepcopy(capture)
+        proof["details"]["wait_event"] = "tuple"
+
+        with self.assertRaisesRegex(
+            holder_reference.HolderDisconnectReferenceError,
+            "lock wait event must be transactionid",
+        ):
+            self.extract(events)
 
     def test_rejects_waiter_response_before_disconnect_intent(self) -> None:
         with self.assertRaisesRegex(holder_reference.HolderDisconnectReferenceError, "before holder disconnect intent"):
