@@ -1,0 +1,460 @@
+"""Offline mutation controls for holder-disconnect outcome comparison."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import replace
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from collections.abc import Callable
+
+import holder_disconnect_candidate
+import holder_disconnect_comparison
+import holder_disconnect_events as holder_events
+import holder_disconnect_reference
+import reference_trace
+import test_holder_disconnect_candidate
+import test_holder_disconnect_reference
+
+
+class HolderDisconnectComparisonTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory(prefix="bloodpg-holder-comparison-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.reference = self.make_reference("terminate")
+        self.candidate = self.make_candidate("terminate")
+
+    def make_reference(
+        self,
+        method: str,
+        *,
+        waiter_response_placement: str = "after_absent",
+    ) -> holder_disconnect_reference.HolderDisconnectReference:
+        trace = test_holder_disconnect_reference._synthetic_trace(
+            method=method,
+            waiter_response_placement=waiter_response_placement,
+        )
+        path = test_holder_disconnect_reference._write_trace(
+            self.root / f"postgresql-{method}-{waiter_response_placement}.jsonl",
+            deepcopy(trace),
+        )
+        return holder_disconnect_reference.extract_holder_disconnect_reference(path, method)  # type: ignore[arg-type]
+
+    @staticmethod
+    def make_candidate(method: str) -> holder_disconnect_candidate.HolderDisconnectCandidateRun:
+        owner = test_holder_disconnect_candidate.FakeHolderOwner(method, fragmented=False)
+        try:
+            result = holder_disconnect_candidate.run_holder_disconnect_candidate(
+                owner.a_client,
+                owner.b_client,
+                owner.events_client,
+                expected_method=method,  # type: ignore[arg-type]
+                startup_timeout=1.0,
+                query_timeout=1.5,
+                run_timeout=5.0,
+                shutdown_timeout=1.0,
+            )
+            owner.finish()
+            return result
+        finally:
+            owner.close()
+
+    @staticmethod
+    def replace_candidate_capture(
+        run: holder_disconnect_candidate.HolderDisconnectCandidateRun,
+        operation: str,
+        update: Callable[[dict[str, object]], None],
+    ) -> holder_disconnect_candidate.HolderDisconnectCandidateRun:
+        captures: list[holder_disconnect_candidate.QueryCapture] = []
+        for item in run.captures:
+            if item.operation != operation:
+                captures.append(item)
+                continue
+            changed = deepcopy(dict(item.capture))
+            update(changed)
+            captures.append(replace(item, capture=changed))
+        return replace(run, captures=tuple(captures))
+
+    @staticmethod
+    def replace_reference_pair(
+        reference: holder_disconnect_reference.HolderDisconnectReference,
+        *,
+        session: str,
+        sql: str,
+        update: Callable[[dict[str, object]], None],
+        duplicate_field: str | None = None,
+        occurrence: int = 0,
+    ) -> holder_disconnect_reference.HolderDisconnectReference:
+        pairs: list[object] = []
+        matching_index = 0
+        changed_pair: reference_trace.QueryPair | None = None
+        for pair in reference.query_pairs:
+            if pair.session != session or pair.sql != sql:
+                pairs.append(pair)
+                continue
+            if matching_index != occurrence:
+                matching_index += 1
+                pairs.append(pair)
+                continue
+            changed = deepcopy(dict(pair.capture))
+            update(changed)
+            changed_pair = replace(pair, capture=changed)
+            pairs.append(changed_pair)
+            matching_index += 1
+        if changed_pair is None:
+            raise AssertionError(f"missing synthetic pair {session} {sql}")
+        changes: dict[str, object] = {"query_pairs": tuple(pairs)}
+        if duplicate_field is not None:
+            changes[duplicate_field] = changed_pair
+        return replace(reference, **changes)
+
+    def test_accepts_both_methods_and_reports_sources_and_six_roles(self) -> None:
+        for method in ("terminate", "socket-close"):
+            with self.subTest(method=method):
+                reference = self.make_reference(method)
+                candidate_run = self.make_candidate(method)
+                report = holder_disconnect_comparison.compare_holder_disconnect(
+                    reference, candidate_run
+                )
+
+                self.assertEqual(report["method"], method)
+                self.assertEqual(
+                    report["comparison"],
+                    "matched under the fixed holder-disconnect contract",
+                )
+                responses = report["response_roles"]
+                assert isinstance(responses, dict)
+                self.assertEqual(len(responses["postgresql"]), 6)
+                self.assertEqual(len(responses["candidate"]), 6)
+                self.assertEqual(
+                    [item["operation"] for item in responses["candidate"]],
+                    ["A1", "A2", "B1", "B2", "B3", "B4"],
+                )
+
+                baseline = report["precommit_baseline"]
+                assert isinstance(baseline, dict)
+                self.assertEqual(baseline["postgresql"]["source"], "observer O SQL SELECT")
+                self.assertIn("COMMITTED_BASELINE", baseline["candidate"]["source"])
+                self.assertTrue(baseline["rows_match"])
+                final_rows = report["final_rows"]
+                assert isinstance(final_rows, dict)
+                self.assertEqual(final_rows["postgresql"]["peer"], "O")
+                self.assertEqual(final_rows["candidate"]["peer"], "B")
+                self.assertTrue(final_rows["rows_match"])
+                json.dumps(report, sort_keys=True, allow_nan=False)
+
+    def test_accepts_all_post_intent_b2_completion_placements(self) -> None:
+        for placement in (
+            "before_complete",
+            "after_complete",
+            "between_pid_send_result",
+            "after_absent",
+        ):
+            with self.subTest(waiter_response_placement=placement):
+                reference = self.make_reference(
+                    "terminate", waiter_response_placement=placement
+                )
+                report = holder_disconnect_comparison.compare_holder_disconnect(
+                    reference, self.candidate
+                )
+                timing = report["disconnect"]["b2_timing"]
+                self.assertTrue(timing["postgresql_b2_completion_follows_disconnect_intent"])
+                self.assertTrue(timing["b2_may_precede_disconnect_completion_or_backend_absence"])
+                self.assertGreater(
+                    timing["postgresql_b2_completion_sequence"],
+                    timing["postgresql_disconnect_intent_sequence"],
+                )
+
+    def test_rejects_wrong_types_and_method_mismatches(self) -> None:
+        with self.assertRaises(holder_disconnect_comparison.HolderDisconnectComparisonError):
+            holder_disconnect_comparison.compare_holder_disconnect(None, self.candidate)  # type: ignore[arg-type]
+        with self.assertRaises(holder_disconnect_comparison.HolderDisconnectComparisonError):
+            holder_disconnect_comparison.compare_holder_disconnect(self.reference, None)  # type: ignore[arg-type]
+        with self.assertRaisesRegex(
+            holder_disconnect_comparison.HolderDisconnectComparisonError,
+            "disconnect methods differ",
+        ):
+            holder_disconnect_comparison.compare_holder_disconnect(
+                self.reference, replace(self.candidate, expected_method="socket-close")
+            )
+
+    def test_rejects_missing_or_mutated_confirmed_postgresql_wait_samples(self) -> None:
+        with self.assertRaisesRegex(
+            holder_disconnect_comparison.HolderDisconnectComparisonError,
+            "both named confirmed wait samples",
+        ):
+            holder_disconnect_comparison.compare_holder_disconnect(
+                replace(self.reference, wait_samples=self.reference.wait_samples[:1]),
+                self.candidate,
+            )
+
+        sample = self.reference.wait_samples[0]
+        changed_event = deepcopy(dict(sample.event))
+        changed_event["details"]["blockers"] = [self.reference.backend_pids["B"]]
+        changed = replace(sample, event=changed_event)
+        with self.assertRaisesRegex(
+            holder_disconnect_comparison.HolderDisconnectComparisonError,
+            "confirmed wait identity or blocker",
+        ):
+            holder_disconnect_comparison.compare_holder_disconnect(
+                replace(self.reference, wait_samples=(changed, *self.reference.wait_samples[1:])),
+                self.candidate,
+            )
+
+        changed_poll_capture = deepcopy(dict(sample.polls[-1].capture))
+        changed_poll_capture["rows"][0][2] = "Client"
+        changed_poll = replace(sample.polls[-1], capture=changed_poll_capture)
+        changed_sample = replace(sample, polls=(*sample.polls[:-1], changed_poll))
+        with self.assertRaisesRegex(
+            holder_disconnect_comparison.HolderDisconnectComparisonError,
+            "poll differs from retained query_pairs",
+        ):
+            holder_disconnect_comparison.compare_holder_disconnect(
+                replace(self.reference, wait_samples=(changed_sample, *self.reference.wait_samples[1:])),
+                self.candidate,
+            )
+
+    def test_cross_checks_reference_duplicate_captures_against_query_pairs(self) -> None:
+        changed_capture = deepcopy(dict(self.reference.waiter_update.capture))
+        changed_capture["command"] = "UPDATE 0"
+        changed_waiter = replace(self.reference.waiter_update, capture=changed_capture)
+        with self.assertRaisesRegex(
+            holder_disconnect_comparison.HolderDisconnectComparisonError,
+            "retained waiter update differs from query_pairs",
+        ):
+            holder_disconnect_comparison.compare_holder_disconnect(
+                replace(self.reference, waiter_update=changed_waiter), self.candidate
+            )
+
+        changed_baseline = self.replace_reference_pair(
+            self.reference,
+            session="O",
+            sql="SELECT id, value FROM bloodpg_multisession.items ORDER BY id",
+            update=lambda capture: capture["rows"][1].__setitem__(1, "201"),
+            duplicate_field="precommit_baseline",
+            occurrence=1,
+        )
+        with self.assertRaisesRegex(
+            holder_disconnect_comparison.HolderDisconnectComparisonError,
+            "precommit baseline: rows",
+        ):
+            holder_disconnect_comparison.compare_holder_disconnect(changed_baseline, self.candidate)
+
+    def test_rejects_candidate_capture_cardinality_order_and_identity_mutations(self) -> None:
+        mutations = (
+            ("missing", replace(self.candidate, captures=self.candidate.captures[:-1])),
+            (
+                "duplicate",
+                replace(self.candidate, captures=(*self.candidate.captures, self.candidate.captures[-1])),
+            ),
+            (
+                "reordered",
+                replace(
+                    self.candidate,
+                    captures=(self.candidate.captures[1], self.candidate.captures[0], *self.candidate.captures[2:]),
+                ),
+            ),
+            (
+                "wrong peer",
+                replace(
+                    self.candidate,
+                    captures=(replace(self.candidate.captures[0], peer="B"), *self.candidate.captures[1:]),
+                ),
+            ),
+            (
+                "wrong ordinal",
+                replace(
+                    self.candidate,
+                    captures=(replace(self.candidate.captures[0], ordinal=2), *self.candidate.captures[1:]),
+                ),
+            ),
+            (
+                "wrong SQL",
+                replace(
+                    self.candidate,
+                    captures=(replace(self.candidate.captures[0], sql="SELECT 1"), *self.candidate.captures[1:]),
+                ),
+            ),
+            (
+                "wrong event sequence",
+                replace(
+                    self.candidate,
+                    captures=(replace(self.candidate.captures[0], dispatch_event_sequence=100), *self.candidate.captures[1:]),
+                ),
+            ),
+        )
+        for label, candidate_run in mutations:
+            with self.subTest(mutation=label):
+                with self.assertRaises(holder_disconnect_comparison.HolderDisconnectComparisonError):
+                    holder_disconnect_comparison.compare_holder_disconnect(self.reference, candidate_run)
+
+    def test_rejects_candidate_command_status_rows_and_descriptor_mutations(self) -> None:
+        mutations: tuple[tuple[str, Callable[[dict[str, object]], None]], ...] = (
+            ("command", lambda capture: capture.__setitem__("command", "SELECT 1")),
+            (
+                "status",
+                lambda capture: capture["protocol"].__setitem__("ready_status", "T"),
+            ),
+            ("rows", lambda capture: capture["rows"][0].__setitem__(1, "21")),
+            (
+                "descriptor",
+                lambda capture: capture["descriptor"][0].__setitem__("type_oid", 25),
+            ),
+        )
+        for label, update in mutations:
+            with self.subTest(mutation=label):
+                changed = self.replace_candidate_capture(self.candidate, "B4", update)
+                with self.assertRaises(holder_disconnect_comparison.HolderDisconnectComparisonError):
+                    holder_disconnect_comparison.compare_holder_disconnect(self.reference, changed)
+
+        report = holder_disconnect_comparison.compare_holder_disconnect(
+            self.reference, self.candidate
+        )
+        pg_oid = report["response_roles"]["postgresql"][-1]["capture"]["descriptor"][0]["table_oid"]
+        candidate_oid = report["response_roles"]["candidate"][-1]["capture"]["descriptor"][0]["table_oid"]
+        self.assertNotEqual(pg_oid, candidate_oid)
+        self.assertTrue(report["final_rows"]["rows_match"])
+
+    def test_rejects_wrong_disconnect_action_and_v3_receipt_or_gate(self) -> None:
+        with self.assertRaisesRegex(
+            holder_disconnect_comparison.HolderDisconnectComparisonError,
+            "Terminate mode lacks",
+        ):
+            holder_disconnect_comparison.compare_holder_disconnect(
+                self.reference,
+                replace(self.candidate, holder_peer_eof_observed=False),
+            )
+
+        event_mutations = (
+            (
+                "disconnect cause",
+                lambda event: replace(event, value=int(holder_events.DisconnectMethod.SOCKET_CLOSE)),
+            ),
+            ("receipt end", lambda event: replace(event, certified_end=event.certified_end + 1)),
+            ("baseline row", lambda event: replace(event, baseline_row_1_value=9)),
+        )
+        for label, mutate in event_mutations:
+            with self.subTest(mutation=label):
+                changed_events = tuple(
+                    mutate(event)
+                    if event.kind
+                    in {
+                        holder_events.Kind.HOLDER_DISCONNECTED,
+                        holder_events.Kind.PUBLICATION_COMMITTED,
+                        holder_events.Kind.COMMITTED_BASELINE,
+                    }
+                    else event
+                    for event in self.candidate.events
+                )
+                changed = replace(self.candidate, events=changed_events)
+                with self.assertRaises(holder_disconnect_comparison.HolderDisconnectComparisonError):
+                    holder_disconnect_comparison.compare_holder_disconnect(self.reference, changed)
+
+        missing_baseline = tuple(
+            event
+            for event in self.candidate.events
+            if event.kind != holder_events.Kind.COMMITTED_BASELINE
+        )
+        with self.assertRaises(holder_disconnect_comparison.HolderDisconnectComparisonError):
+            holder_disconnect_comparison.compare_holder_disconnect(
+                self.reference, replace(self.candidate, events=missing_baseline)
+            )
+
+    def test_rejects_socket_close_action_and_eof_mismatches(self) -> None:
+        candidate_run = self.make_candidate("socket-close")
+        report = holder_disconnect_comparison.compare_holder_disconnect(
+            self.make_reference("socket-close"), candidate_run
+        )
+        self.assertEqual(report["method"], "socket-close")
+
+        mutations = (
+            ("descriptor remains open", replace(candidate_run, holder_descriptor_closed_locally=False)),
+            ("A EOF observed", replace(candidate_run, holder_peer_eof_observed=True)),
+        )
+        for label, changed in mutations:
+            with self.subTest(mutation=label):
+                with self.assertRaisesRegex(
+                    holder_disconnect_comparison.HolderDisconnectComparisonError,
+                    "inconsistent local-close or Terminate evidence",
+                ):
+                    holder_disconnect_comparison.compare_holder_disconnect(
+                        self.make_reference("socket-close"), changed
+                    )
+
+        socket_close = next(
+            item for item in candidate_run.timeline if item.kind == "holder_socket_closed"
+        )
+        timeline = (
+            *candidate_run.timeline,
+            replace(
+                socket_close,
+                sequence=len(candidate_run.timeline) + 1,
+                kind="holder_terminate_sent",
+                details={"frame": "5800000004"},
+            ),
+        )
+        with self.assertRaisesRegex(
+            holder_disconnect_comparison.HolderDisconnectComparisonError,
+            "inconsistent local-close or Terminate evidence",
+        ):
+            holder_disconnect_comparison.compare_holder_disconnect(
+                self.make_reference("socket-close"),
+                replace(candidate_run, timeline=tuple(timeline)),
+            )
+
+    def test_rejects_postgresql_baseline_and_final_row_mutations(self) -> None:
+        bad_final = self.replace_reference_pair(
+            self.reference,
+            session="O",
+            sql="SELECT id, value FROM bloodpg_multisession.items ORDER BY id",
+            update=lambda capture: capture["rows"][0].__setitem__(1, "21"),
+            duplicate_field="final_rows",
+            occurrence=2,
+        )
+        with self.assertRaises(holder_disconnect_comparison.HolderDisconnectComparisonError):
+            holder_disconnect_comparison.compare_holder_disconnect(bad_final, self.candidate)
+
+        bad_candidate_rows = replace(self.candidate, final_rows=(("1", "20"), ("2", "201")))
+        with self.assertRaises(holder_disconnect_comparison.HolderDisconnectComparisonError):
+            holder_disconnect_comparison.compare_holder_disconnect(self.reference, bad_candidate_rows)
+
+    def test_preserves_separate_identifier_domains_even_when_numbers_collide(self) -> None:
+        xid_by_peer = {"A": 98, "B": 100}
+        events = []
+        for event in self.candidate.events:
+            actor_xid = xid_by_peer.get(event.actor_peer.name, 0) if event.actor_xid else 0
+            other_xid = xid_by_peer.get(event.other_peer.name, 0) if event.other_xid else 0
+            events.append(
+                replace(
+                    event,
+                    actor_book_id=99 if event.actor_book_id else 0,
+                    actor_xid=actor_xid,
+                    other_book_id=99 if event.other_book_id else 0,
+                    other_xid=other_xid,
+                )
+            )
+        events_by_sequence = {event.sequence: event for event in events}
+        timeline = []
+        for record in self.candidate.timeline:
+            details = record.details
+            if isinstance(details, dict) and isinstance(details.get("event"), holder_events.Event):
+                details = dict(details)
+                details["event"] = events_by_sequence[record.event_sequence]
+            timeline.append(replace(record, details=details))
+        changed = replace(self.candidate, events=tuple(events), timeline=tuple(timeline))
+        report = holder_disconnect_comparison.compare_holder_disconnect(self.reference, changed)
+
+        identities = report["identities"]
+        self.assertEqual(identities["postgresql_backend_pids"], {"O": 98, "A": 99, "B": 100})
+        self.assertEqual(
+            identities["candidate_transactions"],
+            {"A": {"book_id": 99, "xid": 98}, "B": {"book_id": 99, "xid": 100}},
+        )
+        self.assertFalse(identities["cross_engine_identifier_matching"])
+
+
+if __name__ == "__main__":
+    unittest.main()
