@@ -66,16 +66,19 @@ one `R` grant per fixed wait chain.
 Every owner `QUERY_DISPATCH` must follow a fully written Query packet in the
 fixed plan. The two A releases require a validated B `BLOCKED` record. The
 controller checks B readiness before every partial or final A release write,
-fully sends the release Query, and immediately drains B again before calling
-`mark_release_sent()`. A waiter byte or release dispatch before the reverse
-grant fails. The controller then sends one `R` on the event descriptor under
-the same bounded deadline. This handshake closes the gap between the last
-readiness check and the final A write while letting a legitimate fast response
-arrive immediately after the grant. After the grant, the full response is
-retained and its raw frame bytes are compared with the validated reference
-UPDATE before `accept_waiter_response()` and before B's COMMIT can be sent.
-Both release and waiter completion orders remain recorded as observed. The
-complete 47-response workload still passes through
+fully sends the release Query, and immediately drains both SQL peers and the
+forward event stream before calling `mark_release_sent()`. Any A release
+response bytes, waiter bytes, owner event, or incomplete event-frame prefix
+after `BLOCKED` and before the reverse grant fails, including a prefix received
+with the `BLOCKED` frame. The controller then sends one `R` on the event
+descriptor under the same bounded deadline and clears the pending grant only
+after that byte is fully written. This handshake closes the gap between the
+last readiness check and the final A write while letting legitimate response
+and event fragmentation arrive immediately after the grant. After the grant,
+the full response is retained and its raw frame bytes are compared with the
+validated reference UPDATE before `accept_waiter_response()` and before B's
+COMMIT can be sent. Both release and waiter completion orders remain recorded
+as observed. The complete 47-response workload still passes through
 `compare_paired_workloads()` at the end.
 
 After all 59 Query responses complete, the controller sends Terminate on A
@@ -96,12 +99,13 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
 `test_candidate.py` uses socketpairs, the existing synthetic reference-trace
 builder, and the existing valid event-stream builder. It checks a complete
 59-query/82-event controller run, both post-release response orders, partial
-release writes, same-poll B readiness, early waiter bytes including injection
-inside the final release write, exactly two reverse grants with no duplicate
-waiter reply, raw reset and waiter comparisons, exact startup frames,
-unsolicited bytes, and absolute deadline behavior. These controls do not start
-Blood or establish a real blocker, publisher, wake, isolation result, or live
-BloodPG behavior.
+release writes, same-poll B readiness, early waiter and A release response
+bytes on both wait chains, coalesced and later partial event prefixes before a
+grant, valid event fragmentation before `BLOCKED` and after a grant, exactly
+two reverse grants with no duplicate SQL replies, raw reset and waiter
+comparisons, exact startup frames, unsolicited bytes, and absolute deadline
+behavior. These controls do not start Blood or establish a real blocker,
+publisher, wake, isolation result, or live BloodPG behavior.
 
 After the server entry and its inherited-FD contract land, the process wrapper
 can pass its connected sockets to `run_candidate()`. Only that run can provide

@@ -262,6 +262,8 @@ class CandidateDriver:
         self.decoder = events.EventDecoder()
         self.timeline: list[TimelineRecord] = []
         self.event_records: list[object] = []
+        self._event_frame_bytes_consumed = 0
+        self._pending_release_grant: str | None = None
         self._sequence = 0
         self._started_at = clock()
         self._run_deadline = self._deadline(run_timeout, "complete candidate run")
@@ -421,7 +423,23 @@ class CandidateDriver:
             except events.EventError as error:
                 self._fail(f"event stream decode failed: {error}")
             for record in decoded:
+                self._event_frame_bytes_consumed += len(events.encode_event(record))
                 self._accept_event(record)
+                self._reject_unconsumed_pregrant_event_bytes()
+            self._reject_unconsumed_pregrant_event_bytes()
+
+    def _reject_unconsumed_pregrant_event_bytes(self) -> None:
+        operation = self._pending_release_grant
+        if operation is None or _RELEASE_TO_WAITER[operation] in self._granted_waiters:
+            return
+        unconsumed = self._received_bytes["events"] - self._event_frame_bytes_consumed
+        if unconsumed < 0:
+            self._fail("event frame accounting consumed more bytes than the owner sent")
+        if unconsumed:
+            self._fail(
+                f"event stream has {unconsumed} unconsumed bytes after BLOCKED and before "
+                f"the {operation} reverse release grant"
+            )
 
     def _event_operation(self, record: object) -> str | None:
         if record.actor_peer == events.Peer.NONE:
@@ -432,6 +450,13 @@ class CandidateDriver:
         return spec.operation
 
     def _accept_event(self, record: object) -> None:
+        if self._pending_release_grant is not None:
+            waiter = _RELEASE_TO_WAITER[self._pending_release_grant]
+            if waiter not in self._granted_waiters:
+                self._fail(
+                    f"owner event arrived after BLOCKED and before the "
+                    f"{self._pending_release_grant} reverse release grant"
+                )
         if record.kind == events.Kind.QUERY_DISPATCH:
             spec = self._dispatch_by_identity.get((record.actor_peer, record.actor_query_ordinal))
             if spec is None:
@@ -457,6 +482,11 @@ class CandidateDriver:
         except events.EventError as error:
             self._fail(f"event validation failed: {error}")
         self.event_records.append(record)
+        if record.kind == events.Kind.BLOCKED:
+            if progress.authorized_release is not None:
+                if self._pending_release_grant is not None:
+                    self._fail("a second BLOCKED record arrived before the prior reverse grant")
+                self._pending_release_grant = progress.authorized_release
         self._record(
             "owner_event",
             operation=self._event_operation(record),
@@ -511,6 +541,12 @@ class CandidateDriver:
                 except events.EventError as error:
                     self._fail(f"{peer} {context.operation}: early or invalid waiter bytes: {error}")
                 self._record("waiter_bytes", peer=peer, operation=context.operation, details={"count": len(chunk)})
+            if context.operation in _RELEASE_TO_WAITER:
+                waiter = _RELEASE_TO_WAITER[context.operation]
+                if waiter not in self._granted_waiters:
+                    self._fail(
+                        f"{peer} {context.operation}: early or invalid release response bytes before grant"
+                    )
             try:
                 completed = reader.feed(chunk)
             except CandidateError as error:
@@ -655,6 +691,30 @@ class CandidateDriver:
                 self._read_peer("B")
             return
 
+    def _check_release_pregrant_input_now(self, operation: str) -> None:
+        """Drain both SQL peers and forward events after release, before arming it."""
+
+        if self._pending_release_grant != operation:
+            self._fail(f"{operation}: pre-grant input check has no matching BLOCKED event")
+        readable_sockets = [self.sockets["A"], self.sockets["B"]]
+        if not self._event_eof:
+            readable_sockets.append(self.event_stream)
+        while True:
+            try:
+                readable, _, _ = self.select_fn(readable_sockets, [], [], 0)
+                break
+            except InterruptedError:
+                continue
+            except (OSError, ValueError, TypeError) as error:
+                self._fail(f"cannot check pre-grant input for {operation}: {error}")
+        if self.sockets["A"] in readable:
+            self._read_peer("A")
+        if self.sockets["B"] in readable:
+            self._read_peer("B")
+        if self.event_stream in readable:
+            self._read_events()
+        self._reject_unconsumed_pregrant_event_bytes()
+
     def _send_once(self, sock: socket.socket, data: bytes) -> int:
         """One nonblocking write; overridden only by deterministic socket tests."""
 
@@ -729,6 +789,8 @@ class CandidateDriver:
         expected_waiter = _WAIT_OPERATION_PAIRS[len(self._granted_waiters)][0]
         if waiter != expected_waiter:
             self._fail(f"{operation}: reverse release grant is out of fixed schedule order")
+        if self._pending_release_grant != operation:
+            self._fail(f"{operation}: no matching BLOCKED event is pending a reverse grant")
         self._send_bytes(
             "events",
             _RELEASE_GRANT,
@@ -736,6 +798,7 @@ class CandidateDriver:
             f"reverse release grant for {operation}",
         )
         self._granted_waiters.add(waiter)
+        self._pending_release_grant = None
         self._record(
             "release_grant_sent",
             peer="events",
@@ -842,10 +905,10 @@ class CandidateDriver:
         )
         if release:
             # The owner withholds release dispatch and replies until it reads
-            # the reverse grant. Drain B after the final Query byte and before
-            # changing validator state so a queued early reply cannot race the
-            # last per-write readiness check.
-            self._check_waiter_readable_now()
+            # the reverse grant. Drain both SQL peers and forward events after
+            # the final Query byte and before changing validator state so
+            # queued early bytes cannot race the last per-write readiness check.
+            self._check_release_pregrant_input_now(context.operation)
             try:
                 progress = self.validator.mark_release_sent(context.operation)
             except events.EventError as error:

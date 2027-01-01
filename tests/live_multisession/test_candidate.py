@@ -52,6 +52,9 @@ class FakeCandidateOwner:
         unsolicited_after_query: bool = False,
         await_waiter_observation: bool = False,
         premature_release_dispatch: bool = False,
+        event_prefix_mode: str | None = None,
+        event_prefix_operation: str | None = None,
+        fragment_event_operation: str | None = None,
     ) -> None:
         self.reference = reference
         self.response_order = response_order
@@ -60,7 +63,13 @@ class FakeCandidateOwner:
         self.unsolicited_after_query = unsolicited_after_query
         self.await_waiter_observation = await_waiter_observation
         self.premature_release_dispatch = premature_release_dispatch
+        self.event_prefix_mode = event_prefix_mode
+        self.event_prefix_operation = event_prefix_operation
+        self.fragment_event_operation = fragment_event_operation
         self.premature_release_event_sent = threading.Event()
+        self.blocked_event_observed = threading.Event()
+        self.fragment_event_observed = threading.Event()
+        self.premature_event_prefix_sent = threading.Event()
         self.a_client, self.a_server = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self.b_client, self.b_server = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self.events_client, self.events_server = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -84,6 +93,9 @@ class FakeCandidateOwner:
         self.terminate_count = 0
         self.errors: list[BaseException] = []
         self.release_grants: list[str] = []
+        self.release_reply_counts = {
+            release: 0 for _waiter, release in candidate._WAIT_OPERATION_PAIRS
+        }
         self.forward_event_count = 0
         self.waiter_answered = {waiter: threading.Event() for waiter in candidate._WAITER_OPERATIONS}
         self.waiter_observed = {waiter: threading.Event() for waiter in candidate._WAITER_OPERATIONS}
@@ -207,9 +219,39 @@ class FakeCandidateOwner:
         selected = self.event_groups[operation] if records is None else records
         if not selected:
             raise AssertionError(f"no event records for {operation}")
+        payload = b"".join(events.encode_event(record) for record in selected)
+        has_blocked = any(record.kind == events.Kind.BLOCKED for record in selected)
+        if (
+            has_blocked
+            and operation == self.event_prefix_operation
+            and self.event_prefix_mode == "coalesced_blocked"
+        ):
+            release = next(
+                release for waiter, release in candidate._WAIT_OPERATION_PAIRS if waiter == operation
+            )
+            payload += events.encode_event(self.event_groups[release][0])[:1]
         with self.event_lock:
-            self.events_server.sendall(b"".join(events.encode_event(record) for record in selected))
+            if operation == self.fragment_event_operation:
+                self.events_server.sendall(payload[:1])
+                if not self.fragment_event_observed.wait(3.0):
+                    raise TimeoutError(f"controller did not observe fragmented event for {operation}")
+                self.events_server.sendall(payload[1:])
+                self.fragment_event_operation = None
+            else:
+                self.events_server.sendall(payload)
             self.forward_event_count += len(selected)
+            if (
+                has_blocked
+                and operation == self.event_prefix_operation
+                and self.event_prefix_mode == "late_partial"
+            ):
+                if not self.blocked_event_observed.wait(3.0):
+                    raise TimeoutError(f"controller did not observe BLOCKED for {operation}")
+                release = next(
+                    release for waiter, release in candidate._WAIT_OPERATION_PAIRS if waiter == operation
+                )
+                self.premature_event_prefix_sent.set()
+                self.events_server.sendall(events.encode_event(self.event_groups[release][0])[:1])
             if any(record.kind == events.Kind.RUN_END for record in selected):
                 self.event_closed = True
                 self.events_server.close()
@@ -229,6 +271,15 @@ class FakeCandidateOwner:
         self.waiter_reply_counts[operation] += 1
         self.b_server.sendall(self._capture_bytes(operation))
 
+    def _send_release_response(self, operation: str, *, max_bytes: int | None = None) -> None:
+        if operation not in self.release_reply_counts:
+            raise AssertionError(f"{operation}: not a fixed A release response")
+        if self.release_reply_counts[operation]:
+            raise AssertionError(f"{operation}: duplicate A release response")
+        self.release_reply_counts[operation] += 1
+        response = self._capture_bytes(operation)
+        self.a_server.sendall(response if max_bytes is None else response[:max_bytes])
+
     def _serve_release(self, operation: str) -> None:
         waiter = self._waiter_for_release(operation)
         group = self.event_groups[operation]
@@ -247,13 +298,15 @@ class FakeCandidateOwner:
             if self.await_waiter_observation and not self.waiter_observed[waiter].wait(2.0):
                 raise TimeoutError(f"controller did not capture {waiter} before the event chain")
             self._write_events(operation, records=group[1:])
-            self.a_server.sendall(self._capture_bytes(operation))
+            if self.release_reply_counts[operation] == 0:
+                self._send_release_response(operation)
         else:
             self._write_events(
                 operation,
                 records=group[1:] if sent_dispatch_before_grant else None,
             )
-            self.a_server.sendall(self._capture_bytes(operation))
+            if self.release_reply_counts[operation] == 0:
+                self._send_release_response(operation)
             if self.waiter_reply_counts[waiter] == 0:
                 self._send_waiter_response(waiter)
         self.waiter_answered[waiter].set()
@@ -377,6 +430,63 @@ class _FinalReleaseWriteInjectionDriver(candidate.CandidateDriver):
         return sent
 
 
+class _PreSendReleaseResponseInjectionDriver(candidate.CandidateDriver):
+    """Queue an A release response immediately before writing its Query packet."""
+
+    def __init__(
+        self,
+        *args: object,
+        owner: FakeCandidateOwner,
+        inject_operation: str,
+        partial_response: bool = False,
+        **kwargs: object,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.owner = owner
+        self.inject_operation = inject_operation
+        self.partial_response = partial_response
+        self.injected_operations: list[str] = []
+
+    def _send_once(self, sock: socket.socket, data: bytes) -> int:
+        context = self._pending.get("A")
+        if (
+            sock is self.sockets["A"]
+            and context is not None
+            and context.operation == self.inject_operation
+            and not self.injected_operations
+        ):
+            self.owner._send_release_response(
+                context.operation,
+                max_bytes=1 if self.partial_response else None,
+            )
+            self.injected_operations.append(context.operation)
+        return sock.send(data)
+
+
+class _EventInputDriver(candidate.CandidateDriver):
+    """Acknowledge deterministic event fragments from the socketpair owner."""
+
+    def __init__(self, *args: object, owner: FakeCandidateOwner, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self.owner = owner
+
+    def _read_events(self) -> None:
+        first_new_record = len(self.event_records)
+        super()._read_events()
+        if self._received_bytes["events"] > self._event_frame_bytes_consumed:
+            self.owner.fragment_event_observed.set()
+        if any(
+            record.kind == events.Kind.BLOCKED
+            for record in self.event_records[first_new_record:]
+        ):
+            self.owner.blocked_event_observed.set()
+
+    def _complete_response(self, completed: candidate._CompletedResponse) -> None:
+        super()._complete_response(completed)
+        if completed.context.operation in candidate._WAITER_OPERATIONS:
+            self.owner.waiter_observed[completed.context.operation].set()
+
+
 class _FinalReleaseDispatchInjectionDriver(candidate.CandidateDriver):
     """Hold A's final write return until an early release dispatch is queued."""
 
@@ -440,6 +550,27 @@ class CandidateDriverTests(unittest.TestCase):
                 self.assertFalse(thread.is_alive(), "fake candidate owner thread did not finish")
             self.assertEqual(owner.errors, [])
             return result
+        finally:
+            owner.close()
+
+    def _run_event_input_owner(self, owner: FakeCandidateOwner) -> tuple[object, _EventInputDriver]:
+        driver = _EventInputDriver(
+            owner.a_client,
+            owner.b_client,
+            owner.events_client,
+            owner.reference,
+            owner=owner,
+            query_timeout=3.0,
+            run_timeout=20.0,
+            shutdown_timeout=3.0,
+        )
+        try:
+            result = driver.run()
+            for thread in owner.threads:
+                thread.join(timeout=2.0)
+                self.assertFalse(thread.is_alive(), "fake candidate owner thread did not finish")
+            self.assertEqual(owner.errors, [])
+            return result, driver
         finally:
             owner.close()
 
@@ -565,6 +696,136 @@ class CandidateDriverTests(unittest.TestCase):
         finally:
             owner.close()
 
+    def test_a_release_response_before_its_grant_is_rejected_on_each_chain(self) -> None:
+        for index, (_waiter, release) in enumerate(candidate._WAIT_OPERATION_PAIRS):
+            with self.subTest(release=release):
+                owner = FakeCandidateOwner(self.reference)
+                driver = _PreSendReleaseResponseInjectionDriver(
+                    owner.a_client,
+                    owner.b_client,
+                    owner.events_client,
+                    owner.reference,
+                    owner=owner,
+                    inject_operation=release,
+                    partial_response=(index == 1),
+                    query_timeout=3.0,
+                    run_timeout=20.0,
+                    shutdown_timeout=3.0,
+                )
+                try:
+                    with self.assertRaisesRegex(
+                        candidate.CandidateError,
+                        "early or invalid release response bytes before grant",
+                    ):
+                        driver.run()
+                    self.assertEqual(driver.injected_operations, [release])
+                    self.assertEqual(owner.release_reply_counts[release], 1)
+                    self.assertEqual(
+                        owner.release_grants,
+                        [item[1] for item in candidate._WAIT_OPERATION_PAIRS[:index]],
+                    )
+                    self.assertNotIn(
+                        "release_grant_sent",
+                        [item.kind for item in driver.timeline if item.operation == release],
+                    )
+                    self.assertNotIn(
+                        candidate._RELEASE_TO_WAITER[release], driver._granted_waiters
+                    )
+                    release_spec = next(
+                        spec for spec in events.EXPECTED_DISPATCHES if spec.operation == release
+                    )
+                    next_operation = events.EXPECTED_DISPATCHES[release_spec.global_ordinal].operation
+                    self.assertNotIn(next_operation, owner.received_operations)
+                finally:
+                    owner.close()
+
+    def test_partial_event_prefix_coalesced_with_blocked_fails_before_grant(self) -> None:
+        for index, (waiter, release) in enumerate(candidate._WAIT_OPERATION_PAIRS):
+            with self.subTest(waiter=waiter):
+                owner = FakeCandidateOwner(
+                    self.reference,
+                    event_prefix_mode="coalesced_blocked",
+                    event_prefix_operation=waiter,
+                )
+                driver = _EventInputDriver(
+                    owner.a_client,
+                    owner.b_client,
+                    owner.events_client,
+                    owner.reference,
+                    owner=owner,
+                    query_timeout=3.0,
+                    run_timeout=20.0,
+                    shutdown_timeout=3.0,
+                )
+                try:
+                    with self.assertRaisesRegex(candidate.CandidateError, "unconsumed bytes"):
+                        driver.run()
+                    self.assertEqual(driver._sent_bytes["events"], index)
+                    self.assertEqual(
+                        owner.release_grants,
+                        [item[1] for item in candidate._WAIT_OPERATION_PAIRS[:index]],
+                    )
+                    release_spec = next(
+                        spec for spec in events.EXPECTED_DISPATCHES if spec.operation == release
+                    )
+                    next_operation = events.EXPECTED_DISPATCHES[release_spec.global_ordinal].operation
+                    self.assertNotIn(next_operation, owner.received_operations)
+                finally:
+                    owner.close()
+
+    def test_partial_event_prefix_after_blocked_fails_before_grant(self) -> None:
+        for index, (waiter, release) in enumerate(candidate._WAIT_OPERATION_PAIRS):
+            with self.subTest(waiter=waiter):
+                owner = FakeCandidateOwner(
+                    self.reference,
+                    event_prefix_mode="late_partial",
+                    event_prefix_operation=waiter,
+                )
+                driver = _EventInputDriver(
+                    owner.a_client,
+                    owner.b_client,
+                    owner.events_client,
+                    owner.reference,
+                    owner=owner,
+                    query_timeout=3.0,
+                    run_timeout=20.0,
+                    shutdown_timeout=3.0,
+                )
+                try:
+                    with self.assertRaisesRegex(candidate.CandidateError, "unconsumed bytes"):
+                        driver.run()
+                    self.assertTrue(owner.premature_event_prefix_sent.is_set())
+                    self.assertEqual(driver._sent_bytes["events"], index)
+                    self.assertEqual(
+                        owner.release_grants,
+                        [item[1] for item in candidate._WAIT_OPERATION_PAIRS[:index]],
+                    )
+                    release_spec = next(
+                        spec for spec in events.EXPECTED_DISPATCHES if spec.operation == release
+                    )
+                    next_operation = events.EXPECTED_DISPATCHES[release_spec.global_ordinal].operation
+                    self.assertNotIn(next_operation, owner.received_operations)
+                finally:
+                    owner.close()
+
+    def test_valid_event_fragmentation_before_blocked_and_after_grant(self) -> None:
+        cases = (
+            ("disjoint.a_begin", "waiter_before_ready"),
+            (candidate._WAIT_OPERATION_PAIRS[0][1], "release_first"),
+        )
+        for operation, response_order in cases:
+            with self.subTest(operation=operation):
+                owner = FakeCandidateOwner(
+                    self.reference,
+                    response_order=response_order,
+                    fragment_event_operation=operation,
+                )
+                result, _driver = self._run_event_input_owner(owner)
+                self.assertTrue(owner.fragment_event_observed.is_set())
+                self.assertEqual(result.comparison.operation_count, 47)
+                self.assertEqual(len(result.events), 82)
+                self.assertEqual(owner.forward_event_count, 82)
+
     def test_release_dispatch_before_reverse_grant_fails(self) -> None:
         owner = FakeCandidateOwner(self.reference, premature_release_dispatch=True)
         driver = _FinalReleaseDispatchInjectionDriver(
@@ -578,7 +839,7 @@ class CandidateDriverTests(unittest.TestCase):
             shutdown_timeout=2.0,
         )
         try:
-            with self.assertRaisesRegex(candidate.CandidateError, "before its reverse release grant"):
+            with self.assertRaisesRegex(candidate.CandidateError, "before .*reverse release grant"):
                 driver.run()
             self.assertEqual(driver.injected_operations, ["rc_commit_recheck.a_commit"])
             self.assertEqual(driver._granted_waiters, set())
