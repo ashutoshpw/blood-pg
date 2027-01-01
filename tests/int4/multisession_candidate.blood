@@ -1,0 +1,1543 @@
+namespace int4_probe.multisession_candidate
+
+const INPUT_LIMIT: u64 = 8192
+const OUTPUT_LIMIT: u64 = 8192
+const READ_BUDGET: u64 = 4096
+const WRITE_BUDGET: u64 = 4096
+const POLL_SLICE_NS: u64 = 50_000_000
+const RUN_LIMIT_NS: u64 = 180_000_000_000
+const EVENT_STREAM_LIMIT: u64 = 8192
+const FIXTURE_BOOK_ID: u64 = 45_325
+const FIXTURE_RELATION_OID: u32 = 16_400
+const FIXTURE_HEAP_PAGE_ID: u64 = 1
+const SCHEMA: str = "bloodpg_multisession"
+
+const SQL_RESET_ROW1: str = "UPDATE bloodpg_multisession.items SET value = 10 WHERE id = 1"
+const SQL_RESET_ROW2: str = "UPDATE bloodpg_multisession.items SET value = 200 WHERE id = 2"
+const SQL_BEGIN_RC: str = "BEGIN ISOLATION LEVEL READ COMMITTED"
+const SQL_BEGIN_RU: str = "BEGIN ISOLATION LEVEL READ UNCOMMITTED"
+const SQL_BEGIN_RR: str = "BEGIN ISOLATION LEVEL REPEATABLE READ"
+const SQL_UPDATE_11: str = "UPDATE bloodpg_multisession.items SET value = 11 WHERE id = 1"
+const SQL_UPDATE_20_IF_10: str = "UPDATE bloodpg_multisession.items SET value = 20 WHERE id = 1 AND value = 10"
+const SQL_UPDATE_ROW2_201: str = "UPDATE bloodpg_multisession.items SET value = 201 WHERE id = 2"
+const SQL_UPDATE_77: str = "UPDATE bloodpg_multisession.items SET value = 77 WHERE id = 1"
+const SQL_UPDATE_88: str = "UPDATE bloodpg_multisession.items SET value = 88 WHERE id = 1"
+const SQL_UPDATE_12: str = "UPDATE bloodpg_multisession.items SET value = 12 WHERE id = 1"
+const SQL_VERIFY: str = "SELECT id, value FROM bloodpg_multisession.items ORDER BY id"
+const SQL_VALUE: str = "SELECT value FROM bloodpg_multisession.items WHERE id = 1"
+const SQL_COMMIT: str = "COMMIT"
+const SQL_ROLLBACK: str = "ROLLBACK"
+
+@derive(Show)
+enum ProbeError {
+    Arguments { count: u64 }
+    UnknownMode { mode: str }
+    RelativeRoot
+    FreshRootNotEmpty { entries: u64 }
+    RecoveredBoundaryMismatch { expected: u64, found: u64 }
+    InvalidDescriptor { fd: i32 }
+    DuplicateDescriptor
+    Deadline
+    InputLimit { actor: int4_probe.multisession_events.Actor }
+    OutputLimit { actor: int4_probe.multisession_events.Actor }
+    EventOutputLimit
+    InvalidFrontend { actor: int4_probe.multisession_events.Actor }
+    TrailingAfterTerminate { actor: int4_probe.multisession_events.Actor }
+    UnexpectedEof { actor: int4_probe.multisession_events.Actor }
+    UnexpectedEventEof
+    InvalidGrant { bytes: u64 }
+    EarlyGrant
+    DuplicateGrant
+    TicketExhausted
+    QueryOrdinalExhausted { actor: int4_probe.multisession_events.Actor }
+    UnexpectedQuery { actor: int4_probe.multisession_events.Actor, ordinal: u32 }
+    UnexpectedStep { operation: u8 }
+    WrongReply { operation: u8 }
+    MissingXid { actor: int4_probe.multisession_events.Actor }
+    WrongWaitTicket
+    MissingBlocked
+    MissingHolder
+    WrongWaiter
+    PublicationNotCommitted
+    PublicationNotAdvanced
+    IncompleteRun
+    Recorder
+    SharedSetup
+    PrematureTerminate
+    NoSendProgress
+}
+
+enum ReadStep {
+    Count { n: u64 }
+    Blocked
+    Eof
+    Failed { error: std.sys.IoError }
+}
+
+enum WriteStep {
+    Count { n: u64 }
+    Blocked
+    Failed { error: std.sys.IoError }
+}
+
+struct Peer {
+    fd: i32,
+    actor: int4_probe.multisession_events.Actor,
+    input: std.bytes.Bytes,
+    output: std.bytes.Bytes,
+    sent: u64,
+    stage: bloodpg.session.TestStartupStage,
+    ready: bool,
+    query_ordinal: u32,
+    terminated: bool,
+    registered: bool,
+}
+
+struct PendingRelease {
+    context: int4_probe.multisession_events.QueryContext,
+    query: str,
+}
+
+struct Probe {
+    a: Peer,
+    b: Peer,
+    event_fd: i32,
+    event_registered: bool,
+    event_output: std.bytes.Bytes,
+    event_sent: u64,
+    event_total_enqueued: u64,
+    event_total_sent: u64,
+    blocked_end_total: u64,
+    blocked_emitted: bool,
+    grant_received: bool,
+    release_grants: u32,
+    event_closed: bool,
+    next_ticket: u64,
+    shared: bloodpg.session.concurrent_session.Shared,
+    certified_end: u64,
+    query_count: u32,
+    recorder: int4_probe.multisession_events.Recorder,
+    row_id: bloodpg.session.shared_owner.RowId,
+    relation_oid: u32,
+    holder_context: Option<int4_probe.multisession_events.QueryContext>,
+    waiter_context: Option<int4_probe.multisession_events.QueryContext>,
+    wait_token: Option<bloodpg.session.row_locks.WaitToken>,
+    wait_ticket: u64,
+    release: Option<PendingRelease>,
+    finish_queued: bool,
+}
+
+fn relation() -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: "items".clone(),
+        first_column: "id".clone(),
+        second_column: "value".clone(),
+        relation_oid: FIXTURE_RELATION_OID,
+        heap_page_id: 1,
+    }
+}
+
+fn row(first: i32, second: i32) -> storage.int4_heap.Row {
+    storage.int4_heap.Row { first, second }
+}
+
+fn limits() -> bloodpg.session.row_locks.Limits {
+    bloodpg.session.row_locks.Limits {
+        active_transactions: 8,
+        live_keys: 8,
+        queued_requests: 8,
+    }
+}
+
+fn new_shared() -> bloodpg.session.concurrent_session.Shared fails { ProbeError } {
+    match bloodpg.session.concurrent_session.Shared.new(
+        SCHEMA,
+        relation(),
+        bloodpg.session.visibility.BookId { value: FIXTURE_BOOK_ID },
+        64,
+        limits(),
+        [row(1, 10), row(2, 200)],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => fail .SharedSetup,
+    }
+}
+
+fn Peer.new(fd: i32, actor: int4_probe.multisession_events.Actor) -> Peer {
+    Peer {
+        fd,
+        actor,
+        input: std.bytes.Bytes.with_capacity(INPUT_LIMIT),
+        output: std.bytes.Bytes.with_capacity(OUTPUT_LIMIT),
+        sent: 0,
+        stage: .Initial,
+        ready: false,
+        query_ordinal: 0,
+        terminated: false,
+        registered: false,
+    }
+}
+
+fn Probe.new(
+    a_fd: i32,
+    b_fd: i32,
+    event_fd: i32,
+    certified_end: u64,
+) -> Probe fails { ProbeError } {
+    if a_fd < 0 { fail .InvalidDescriptor { fd: a_fd } }
+    if b_fd < 0 { fail .InvalidDescriptor { fd: b_fd } }
+    if event_fd < 0 { fail .InvalidDescriptor { fd: event_fd } }
+    if a_fd == b_fd || a_fd == event_fd || b_fd == event_fd {
+        fail .DuplicateDescriptor
+    }
+    let shared = new_shared()?
+    let row_id = match bloodpg.session.concurrent_session.Shared.seeded_row_id_for_key(shared, 1) {
+        .Some(value) => value,
+        .None => fail .SharedSetup,
+    }
+    let relation_oid = bloodpg.session.concurrent_session.Shared.relation(shared).relation_oid
+    Probe {
+        a: Peer.new(a_fd, .A),
+        b: Peer.new(b_fd, .B),
+        event_fd,
+        event_registered: false,
+        event_output: std.bytes.Bytes.with_capacity(EVENT_STREAM_LIMIT),
+        event_sent: 0,
+        event_total_enqueued: 0,
+        event_total_sent: 0,
+        blocked_end_total: 0,
+        blocked_emitted: false,
+        grant_received: false,
+        release_grants: 0,
+        event_closed: false,
+        next_ticket: 1,
+        shared,
+        certified_end,
+        query_count: 0,
+        recorder: int4_probe.multisession_events.Recorder.new(),
+        row_id,
+        relation_oid,
+        holder_context: .None,
+        waiter_context: .None,
+        wait_token: .None,
+        wait_ticket: 0,
+        release: .None,
+        finish_queued: false,
+    }
+}
+
+fn pending(peer: Peer) -> u64 {
+    peer.output.len() - peer.sent
+}
+
+fn pending_events(probe: Probe) -> u64 {
+    probe.event_output.len() - probe.event_sent
+}
+
+fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+fn session_id(actor: int4_probe.multisession_events.Actor) -> bloodpg.session.concurrent_session.SessionId {
+    match actor {
+        .A => .A,
+        .B => .B,
+    }
+}
+
+fn peer_query_ordinal(probe: Probe, actor: int4_probe.multisession_events.Actor) -> u32 {
+    match actor {
+        .A => probe.a.query_ordinal,
+        .B => probe.b.query_ordinal,
+    }
+}
+
+fn consume_peer_input(
+    mut probe: Probe,
+    actor: int4_probe.multisession_events.Actor,
+    consumed: u64,
+) {
+    match actor {
+        .A => probe.a.input.consume(consumed),
+        .B => probe.b.input.consume(consumed),
+    }
+}
+
+fn append_peer_output(
+    move peer: Peer,
+    bytes: [u8],
+) -> Peer fails { ProbeError } {
+    if bytes.len() > OUTPUT_LIMIT || pending(peer) > OUTPUT_LIMIT - bytes.len() {
+        fail .OutputLimit { actor: peer.actor }
+    }
+    if peer.sent == peer.output.len() {
+        peer.output.clear()
+        peer.sent = 0
+    } else if peer.sent > 0 {
+        let left = peer.output.len() - peer.sent
+        let next = std.bytes.Bytes.with_capacity(left + bytes.len())
+        next.push_bytes(peer.output.view_range(peer.sent, peer.output.len()))
+        peer.output = next
+        peer.sent = 0
+    }
+    peer.output.push_bytes(bytes)
+    peer
+}
+
+fn queue_sql(
+    move probe: Probe,
+    actor: int4_probe.multisession_events.Actor,
+    bytes: [u8],
+) -> Probe fails { ProbeError } {
+    match actor {
+        .A => probe.a = append_peer_output(move probe.a, bytes)?,
+        .B => probe.b = append_peer_output(move probe.b, bytes)?,
+    }
+    probe
+}
+
+fn append_event(move probe: Probe, bytes: [u8]) -> Probe fails { ProbeError } {
+    if bytes.is_empty() { return probe }
+    if bytes.len() > EVENT_STREAM_LIMIT ||
+        probe.event_total_enqueued > EVENT_STREAM_LIMIT - bytes.len() {
+        fail .EventOutputLimit
+    }
+    if probe.event_sent == probe.event_output.len() {
+        probe.event_output.clear()
+        probe.event_sent = 0
+    } else if probe.event_sent > 0 {
+        let left = probe.event_output.len() - probe.event_sent
+        let next = std.bytes.Bytes.with_capacity(left + bytes.len())
+        next.push_bytes(probe.event_output.view_range(probe.event_sent, probe.event_output.len()))
+        probe.event_output = next
+        probe.event_sent = 0
+    }
+    probe.event_output.push_bytes(bytes)
+    probe.event_total_enqueued += bytes.len()
+    probe
+}
+
+fn unwrap_recorder(
+    move transition: int4_probe.multisession_events.Transition<Vec<u8>>,
+) -> (int4_probe.multisession_events.Recorder, Vec<u8>) fails { ProbeError } {
+    let recorder = transition.recorder
+    match transition.result {
+        .Ok(bytes) => (recorder, bytes),
+        .Err(_) => fail .Recorder,
+    }
+}
+
+fn record_dispatch(
+    move probe: Probe,
+    context: int4_probe.multisession_events.QueryContext,
+) -> Probe fails { ProbeError } {
+    let (recorder, bytes) = unwrap_recorder(
+        int4_probe.multisession_events.Recorder.record_dispatch(move probe.recorder, context),
+    )?
+    probe.recorder = recorder
+    append_event(move probe, bytes.view_of())?
+}
+
+fn record_begin(
+    move probe: Probe,
+    context: int4_probe.multisession_events.QueryContext,
+) -> Probe fails { ProbeError } {
+    let xid = match bloodpg.session.concurrent_session.Shared.session_xid(
+        probe.shared,
+        session_id(context.actor),
+    ) {
+        .Some(value) => value,
+        .None => fail .MissingXid { actor: context.actor },
+    }
+    let (recorder, bytes) = unwrap_recorder(
+        int4_probe.multisession_events.Recorder.record_begin(
+            move probe.recorder,
+            context,
+            FIXTURE_BOOK_ID,
+            xid,
+        ),
+    )?
+    probe.recorder = recorder
+    append_event(move probe, bytes.view_of())?
+}
+
+fn record_scheduler(
+    move probe: Probe,
+    scheduler_events: [bloodpg.session.row_scheduler.Event],
+    context: Option<int4_probe.multisession_events.WaitContext>,
+) -> (Probe, Vec<u8>) fails { ProbeError } {
+    let (recorder, bytes) = unwrap_recorder(
+        int4_probe.multisession_events.Recorder.record_scheduler_events(
+            move probe.recorder,
+            scheduler_events,
+            context,
+        ),
+    )?
+    probe.recorder = recorder
+    (probe, bytes)
+}
+
+fn record_reply_ready(
+    move probe: Probe,
+    context: int4_probe.multisession_events.WaitContext,
+) -> Probe fails { ProbeError } {
+    let (recorder, bytes) = unwrap_recorder(
+        int4_probe.multisession_events.Recorder.record_reply_ready(
+            move probe.recorder,
+            context,
+            int4_probe.multisession_events.ReadyStatus.InTransaction,
+        ),
+    )?
+    probe.recorder = recorder
+    append_event(move probe, bytes.view_of())?
+}
+
+fn record_finish(move probe: Probe) -> Probe fails { ProbeError } {
+    let (recorder, bytes) = unwrap_recorder(
+        int4_probe.multisession_events.Recorder.finish(move probe.recorder, 2),
+    )?
+    probe.recorder = recorder
+    probe.finish_queued = true
+    append_event(move probe, bytes.view_of())?
+}
+
+fn reserve_identity(
+    move probe: Probe,
+    actor: int4_probe.multisession_events.Actor,
+) -> (Probe, int4_probe.multisession_events.QueryContext) fails { ProbeError } {
+    if probe.next_ticket == 0 || probe.next_ticket == std.u64.MAX {
+        fail .TicketExhausted
+    }
+    let ordinal = peer_query_ordinal(probe, actor)
+    if ordinal == std.u32.MAX {
+        fail .QueryOrdinalExhausted { actor }
+    }
+    let next_ordinal = ordinal + 1
+    let ticket = probe.next_ticket
+    probe.next_ticket = ticket + 1
+    match actor {
+        .A => probe.a.query_ordinal = next_ordinal,
+        .B => probe.b.query_ordinal = next_ordinal,
+    }
+    (
+        probe,
+        int4_probe.multisession_events.QueryContext {
+            actor,
+            query_ordinal: next_ordinal,
+            transport_ticket: ticket,
+        },
+    )
+}
+
+fn wait_context(
+    token: bloodpg.session.row_locks.WaitToken,
+    actor: int4_probe.multisession_events.Actor,
+    other: int4_probe.multisession_events.Actor,
+    actor_context: int4_probe.multisession_events.QueryContext,
+    other_context: int4_probe.multisession_events.QueryContext,
+    row_id: bloodpg.session.shared_owner.RowId,
+    relation_oid: u32,
+) -> int4_probe.multisession_events.WaitContext {
+    int4_probe.multisession_events.WaitContext {
+        token,
+        actor,
+        other,
+        actor_query_ordinal: actor_context.query_ordinal,
+        other_query_ordinal: other_context.query_ordinal,
+        actor_transport_ticket: actor_context.transport_ticket,
+        other_transport_ticket: other_context.transport_ticket,
+        relation_oid,
+        row_id,
+    }
+}
+
+fn expected_sql(
+    actor: int4_probe.multisession_events.Actor,
+    ordinal: u32,
+) -> str fails { ProbeError } {
+    match actor {
+        .A => match ordinal {
+            1 | 6 | 11 | 16 | 21 | 26 => SQL_RESET_ROW1,
+            2 | 7 | 12 | 17 | 22 | 27 => SQL_RESET_ROW2,
+            3 | 8 | 13 | 18 | 23 => SQL_BEGIN_RC,
+            4 => SQL_UPDATE_11,
+            5 | 15 | 32 => SQL_ROLLBACK,
+            9 | 14 => SQL_UPDATE_11,
+            10 | 20 | 25 => SQL_COMMIT,
+            19 => SQL_UPDATE_77,
+            24 => SQL_UPDATE_88,
+            28 => SQL_BEGIN_RR,
+            29 | 30 => SQL_VALUE,
+            31 => SQL_UPDATE_12,
+            _ => fail .UnexpectedQuery { actor, ordinal },
+        },
+        .B => match ordinal {
+            1 | 6 | 10 | 19 | 24 => SQL_BEGIN_RC,
+            14 => SQL_BEGIN_RU,
+            2 => SQL_UPDATE_ROW2_201,
+            3 | 8 | 12 | 17 | 22 | 26 => SQL_COMMIT,
+            4 | 5 | 9 | 13 | 18 | 23 | 27 => SQL_VERIFY,
+            7 | 11 => SQL_UPDATE_20_IF_10,
+            15 | 16 | 20 | 21 => SQL_VALUE,
+            25 => SQL_UPDATE_11,
+            _ => fail .UnexpectedQuery { actor, ordinal },
+        },
+    }
+}
+
+fn is_explicit_begin(actor: int4_probe.multisession_events.Actor, ordinal: u32) -> bool {
+    match actor {
+        .A => ordinal == 3 || ordinal == 8 || ordinal == 13 ||
+            ordinal == 18 || ordinal == 23 || ordinal == 28,
+        .B => ordinal == 1 || ordinal == 6 || ordinal == 10 ||
+            ordinal == 14 || ordinal == 19 || ordinal == 24,
+    }
+}
+
+fn is_explicit_transaction_query(
+    actor: int4_probe.multisession_events.Actor,
+    ordinal: u32,
+) -> bool {
+    match actor {
+        .A => (ordinal >= 3 && ordinal <= 5) ||
+            (ordinal >= 8 && ordinal <= 10) ||
+            (ordinal >= 13 && ordinal <= 15) ||
+            (ordinal >= 18 && ordinal <= 20) ||
+            (ordinal >= 23 && ordinal <= 25) ||
+            (ordinal >= 28 && ordinal <= 32),
+        .B => (ordinal >= 1 && ordinal <= 3) ||
+            (ordinal >= 6 && ordinal <= 8) ||
+            (ordinal >= 10 && ordinal <= 12) ||
+            (ordinal >= 14 && ordinal <= 17) ||
+            (ordinal >= 19 && ordinal <= 22) ||
+            (ordinal >= 24 && ordinal <= 26),
+    }
+}
+
+fn is_holder_update(actor: int4_probe.multisession_events.Actor, ordinal: u32) -> bool {
+    actor == .A && (ordinal == 4 || ordinal == 9 || ordinal == 14)
+}
+
+fn is_waiter(actor: int4_probe.multisession_events.Actor, ordinal: u32) -> bool {
+    actor == .B && (ordinal == 7 || ordinal == 11)
+}
+
+fn publish_pending(
+    move probe: Probe,
+    token: bloodpg.session.shared_owner.PublicationToken,
+    database: str,
+    lock_fd: std.os.Fd,
+    control_fd: std.os.Fd,
+    wal_fd: std.os.Fd,
+    data_fd: std.os.Fd,
+) -> (Probe, Vec<u8>, Vec<bloodpg.session.row_scheduler.Event>) needs { std.sys.Fs } fails {
+    ProbeError,
+    std.sys.IoError,
+    storage.linux_files.Error,
+} {
+    let preparation = int4_probe.multisession_linux_publisher.prepare_locked(
+        database,
+        lock_fd,
+        control_fd,
+        wal_fd,
+        data_fd,
+        move probe.shared,
+        token,
+        probe.certified_end,
+    )?
+    probe.shared = preparation.state
+    let prepared = match preparation.result {
+        .Ok(value) => value,
+        .Err(_) => fail .PublicationNotCommitted,
+    }
+    let expected_end =
+        bloodpg.session.concurrent_publication.Prepared.wal_end(prepared.clone())
+    let submission = int4_probe.multisession_linux_publisher.submit_locked(
+        control_fd,
+        wal_fd,
+        prepared,
+    )
+    let attempt = int4_probe.multisession_linux_publisher.resolve_submission(
+        probe.shared,
+        submission,
+        probe.certified_end,
+    )
+    probe.shared = attempt.state
+    if attempt.publisher_error.is_some() { fail .PublicationNotCommitted }
+    if attempt.certified_end != expected_end { fail .PublicationNotAdvanced }
+    probe.certified_end = attempt.certified_end
+    let events = attempt.events
+    let bytes = match attempt.result {
+        .Ok(.Reply { bytes }) => bytes,
+        _ => fail .PublicationNotCommitted,
+    }
+    (probe, bytes, events)
+}
+
+fn process_query(
+    move probe: Probe,
+    context: int4_probe.multisession_events.QueryContext,
+    query: str,
+    database: str,
+    lock_fd: std.os.Fd,
+    control_fd: std.os.Fd,
+    wal_fd: std.os.Fd,
+    data_fd: std.os.Fd,
+) -> Probe needs { std.sys.Fs } fails {
+    ProbeError,
+    std.sys.IoError,
+    storage.linux_files.Error,
+} {
+    let actor = context.actor
+    let ordinal = context.query_ordinal
+    if query != expected_sql(actor, ordinal)? {
+        fail .UnexpectedQuery { actor, ordinal }
+    }
+
+    probe = record_dispatch(move probe, context)?
+    let transition = bloodpg.session.concurrent_session.Shared.step(
+        move probe.shared,
+        session_id(actor),
+        query,
+    )
+    probe.shared = transition.state
+    let scheduler_events = transition.events
+    match transition.result {
+        .Ok(.Reply { bytes }) => {
+            if is_explicit_transaction_query(actor, ordinal) {
+                let (next, frames) =
+                    record_scheduler(move probe, scheduler_events.view_of(), .None)?
+                probe = append_event(move next, frames.view_of())?
+            }
+            if is_explicit_begin(actor, ordinal) {
+                probe = record_begin(move probe, context)?
+            }
+            if is_holder_update(actor, ordinal) {
+                probe.holder_context = .Some(context)
+            }
+            if actor == .A && ordinal == 5 {
+                probe.holder_context = .None
+            }
+            queue_sql(move probe, actor, bytes.view_of())?
+        },
+        .Ok(.PendingPublication { token }) => {
+            let (next, bytes, events) = publish_pending(
+                move probe,
+                token,
+                database,
+                lock_fd,
+                control_fd,
+                wal_fd,
+                data_fd,
+            )?
+            probe = next
+            if is_explicit_transaction_query(actor, ordinal) {
+                let (next, frames) = record_scheduler(move probe, events.view_of(), .None)?
+                probe = append_event(move next, frames.view_of())?
+            }
+            queue_sql(move probe, actor, bytes.view_of())?
+        },
+        .Ok(.Waiting { token, ticket }) if is_waiter(actor, ordinal) => {
+            if probe.wait_token.is_some() || probe.waiter_context.is_some() {
+                fail .WrongWaiter
+            }
+            let waiter_context = context
+            let holder_context = match probe.holder_context {
+                .Some(value) => value,
+                .None => fail .MissingHolder,
+            }
+            if ticket != bloodpg.session.row_locks.wait_ticket(token) {
+                fail .WrongWaitTicket
+            }
+            let chain_context = wait_context(
+                token,
+                .B,
+                .A,
+                waiter_context,
+                holder_context,
+                probe.row_id,
+                probe.relation_oid,
+            )
+            let (next, frames) = record_scheduler(
+                move probe,
+                scheduler_events.view_of(),
+                .Some(chain_context),
+            )?
+            if frames.is_empty() { fail .MissingBlocked }
+            probe = append_event(move next, frames.view_of())?
+            probe.wait_token = .Some(token)
+            probe.wait_ticket = ticket
+            probe.waiter_context = .Some(waiter_context)
+            probe.blocked_end_total = probe.event_total_enqueued
+            probe.blocked_emitted = false
+            probe.grant_received = false
+            probe
+        },
+        _ => {
+            fail .UnexpectedStep { operation: 0 }
+        },
+    }
+}
+
+/// Keep release dispatch behind the complete BLOCKED frame, reverse grant,
+/// and fully decoded release Query. The event read and SQL read use separate
+/// descriptors, so the grant can become readable before the Query is consumed.
+pub fn release_gate_ready(
+    blocked_frame_sent: bool,
+    reverse_grant_buffered: bool,
+    release_query_buffered: bool,
+) -> bool {
+    blocked_frame_sent && reverse_grant_buffered && release_query_buffered
+}
+
+fn process_release(
+    move probe: Probe,
+    database: str,
+    lock_fd: std.os.Fd,
+    control_fd: std.os.Fd,
+    wal_fd: std.os.Fd,
+    data_fd: std.os.Fd,
+) -> Probe needs { std.sys.Fs } fails {
+    ProbeError,
+    std.sys.IoError,
+    storage.linux_files.Error,
+} {
+    let release = match probe.release.clone() {
+        .Some(value) => value,
+        .None => return probe,
+    }
+    if !release_gate_ready(probe.blocked_emitted, probe.grant_received, true) { return probe }
+    let holder_context = release.context
+    let waiter_context = match probe.waiter_context {
+        .Some(value) => value,
+        .None => fail .MissingBlocked,
+    }
+    let token = match probe.wait_token {
+        .Some(value) => value,
+        .None => fail .MissingBlocked,
+    }
+
+    probe = record_dispatch(move probe, holder_context)?
+    let transition = bloodpg.session.concurrent_session.Shared.step(
+        move probe.shared,
+        .A,
+        release.query,
+    )
+    probe.shared = transition.state
+    let direct_events = transition.events
+    let (next, release_bytes, release_events) = match transition.result {
+        .Ok(.Reply { bytes }) => (probe, bytes, direct_events),
+        .Ok(.PendingPublication { token: publication_token }) =>
+            publish_pending(
+                move probe,
+                publication_token,
+                database,
+                lock_fd,
+                control_fd,
+                wal_fd,
+                data_fd,
+            )?,
+        _ => fail .UnexpectedStep { operation: holder_context.query_ordinal.to_u8() },
+    }
+    probe = next
+    let terminal_context = wait_context(
+        token,
+        .A,
+        .B,
+        holder_context,
+        waiter_context,
+        probe.row_id,
+        probe.relation_oid,
+    )
+    let (next, terminal_frames) = record_scheduler(
+        move probe,
+        release_events.view_of(),
+        .Some(terminal_context),
+    )?
+    probe = append_event(move next, terminal_frames.view_of())?
+    probe = queue_sql(move probe, .A, release_bytes.view_of())?
+
+    let resumed = bloodpg.session.concurrent_session.Shared.resume(
+        move probe.shared,
+        .B,
+        token,
+    )
+    probe.shared = resumed.state
+    let resume_events = resumed.events
+    let update = match resumed.result {
+        .Ok(.Reply { bytes }) => bytes,
+        _ => fail .UnexpectedStep { operation: waiter_context.query_ordinal.to_u8() },
+    }
+    if update.is_empty() || update[update.len() - 1] != 'T' {
+        fail .WrongReply { operation: waiter_context.query_ordinal.to_u8() }
+    }
+    let waiter_chain_context = wait_context(
+        token,
+        .B,
+        .A,
+        waiter_context,
+        holder_context,
+        probe.row_id,
+        probe.relation_oid,
+    )
+    let (next, recheck_frames) = record_scheduler(
+        move probe,
+        resume_events.view_of(),
+        .Some(waiter_chain_context),
+    )?
+    probe = append_event(move next, recheck_frames.view_of())?
+    probe = record_reply_ready(move probe, waiter_chain_context)?
+    probe = queue_sql(move probe, .B, update.view_of())?
+    probe.wait_token = .None
+    probe.waiter_context = .None
+    probe.holder_context = .None
+    probe.release = .None
+    probe.grant_received = false
+    probe.blocked_emitted = false
+    probe.blocked_end_total = 0
+    probe
+}
+
+fn process_peer_input(
+    move probe: Probe,
+    actor: int4_probe.multisession_events.Actor,
+    database: str,
+    lock_fd: std.os.Fd,
+    control_fd: std.os.Fd,
+    wal_fd: std.os.Fd,
+    data_fd: std.os.Fd,
+) -> (Probe, bool) needs { std.sys.Fs } fails {
+    ProbeError,
+    std.Malformed,
+    std.sys.IoError,
+    storage.linux_files.Error,
+    bloodpg.session.TestStartupError,
+} {
+    let ready = match actor {
+        .A => probe.a.ready,
+        .B => probe.b.ready,
+    }
+    let terminated = match actor {
+        .A => probe.a.terminated,
+        .B => probe.b.terminated,
+    }
+    if terminated { return (probe, false) }
+    if actor == .A && probe.release.is_some() { return (probe, false) }
+    let input = match actor {
+        .A => probe.a.input.view_of(),
+        .B => probe.b.input.view_of(),
+    }
+    if input.is_empty() { return (probe, false) }
+
+    if !ready {
+        let stage = match actor {
+            .A => probe.a.stage,
+            .B => probe.b.stage,
+        }
+        match bloodpg.session.test_startup_step(input, b"synthetic-user", true, stage)? {
+            .NeedMore { .. } => return (probe, false),
+            .SslRefused { consumed, bytes } => {
+                consume_peer_input(mut probe, actor, consumed)
+                match actor {
+                    .A => {
+                        probe.a = append_peer_output(move probe.a, bytes.view_of())?
+                        probe.a.stage = .AfterSslRefusal
+                    },
+                    .B => {
+                        probe.b = append_peer_output(move probe.b, bytes.view_of())?
+                        probe.b.stage = .AfterSslRefusal
+                    },
+                }
+                return (probe, true)
+            },
+            .StartupComplete { consumed, bytes } => {
+                consume_peer_input(mut probe, actor, consumed)
+                match actor {
+                    .A => {
+                        probe.a = append_peer_output(move probe.a, bytes.view_of())?
+                        probe.a.ready = true
+                    },
+                    .B => {
+                        probe.b = append_peer_output(move probe.b, bytes.view_of())?
+                        probe.b.ready = true
+                    },
+                }
+                return (probe, true)
+            },
+        }
+    }
+
+    match int4_probe.multiplex.decode_frontend(input) {
+        .NeedMore { .. } => (probe, false),
+        .Error { .. } => fail .InvalidFrontend { actor },
+        .Terminate { consumed } => {
+            let total = input.len()
+            if consumed != total {
+                fail .TrailingAfterTerminate { actor }
+            }
+            if probe.query_count != 59 || probe.next_ticket != 60 ||
+                probe.wait_token.is_some() || probe.release.is_some() ||
+                probe.release_grants != 2 || !probe.finish_queued {
+                fail .PrematureTerminate
+            }
+            consume_peer_input(mut probe, actor, consumed)
+            match actor {
+                .A => probe.a.terminated = true,
+                .B => probe.b.terminated = true,
+            }
+            (probe, true)
+        },
+        .Query { consumed, query } => {
+            if (match actor {
+                .A => probe.a.terminated,
+                .B => probe.b.terminated,
+            }) {
+                fail .InvalidFrontend { actor }
+            }
+            let ordinal = peer_query_ordinal(probe, actor) + 1
+            let sql = query.to_str()?
+            if sql != expected_sql(actor, ordinal)? {
+                fail .UnexpectedQuery { actor, ordinal }
+            }
+            if probe.query_count >= 59 { fail .IncompleteRun }
+            let (next, context) = reserve_identity(move probe, actor)?
+            probe = next
+            probe.query_count += 1
+            consume_peer_input(mut probe, actor, consumed)
+            if actor == .A && (ordinal == 10 || ordinal == 15) {
+                let expected_waiter = if ordinal == 10 { 7 } else { 11 }
+                let waiter = match probe.waiter_context {
+                    .Some(value) => value,
+                    .None => fail .MissingBlocked,
+                }
+                if waiter.actor != .B || waiter.query_ordinal != expected_waiter {
+                    fail .WrongWaiter
+                }
+                if probe.release.is_some() { fail .UnexpectedStep { operation: 0 } }
+                probe.release = .Some(PendingRelease { context, query: sql.clone() })
+                (probe, true)
+            } else {
+                (
+                    process_query(
+                        move probe,
+                        context,
+                        sql,
+                        database,
+                        lock_fd,
+                        control_fd,
+                        wal_fd,
+                        data_fd,
+                    )?,
+                    true,
+                )
+            }
+        },
+    }
+}
+
+fn receive_once(fd: i32, mut into: std.bytes.Bytes, maximum: u64) -> ReadStep needs { std.sys.Net } {
+    let socket = std.os.from_raw(fd)
+    let result: ReadStep = try {
+        let n = std.sys.Net.recv_upto(socket, mut into, maximum)?
+        if n == 0 { .Eof } else { .Count { n } }
+    } catch {
+        error => match error.kind {
+            .WouldBlock => .Blocked,
+            _ => .Failed { error },
+        },
+    }
+    let _ = std.os.into_raw(move socket)
+    result
+}
+
+fn send_once(fd: i32, bytes: std.bytes.Bytes, from: u64, maximum: u64) -> WriteStep needs { std.sys.Net } {
+    let offered = min_u64(bytes.len() - from, maximum)
+    let tx = std.bytes.Bytes.with_capacity(offered)
+    tx.push_bytes(bytes.view_range(from, from + offered))
+    let socket = std.os.from_raw(fd)
+    let result: WriteStep = try {
+        .Count { n: std.sys.Net.send_from(socket, tx, 0)? }
+    } catch {
+        error => match error.kind {
+            .WouldBlock => .Blocked,
+            _ => .Failed { error },
+        },
+    }
+    let _ = std.os.into_raw(move socket)
+    result
+}
+
+fn flush_peer(move peer: Peer) -> (Peer, bool) needs { std.sys.Net } fails { ProbeError, std.sys.IoError } {
+    let available = pending(peer)
+    if available == 0 { return (peer, false) }
+    let offered = min_u64(available, WRITE_BUDGET)
+    match send_once(peer.fd, peer.output, peer.sent, offered) {
+        .Count { n } => {
+            if n == 0 { fail .NoSendProgress }
+            peer.sent += n
+            if peer.sent == peer.output.len() {
+                peer.output.clear()
+                peer.sent = 0
+            }
+            (peer, true)
+        },
+        .Blocked => (peer, false),
+        .Failed { error } => fail error,
+    }
+}
+
+fn flush_events(move probe: Probe) -> (Probe, bool) needs { std.sys.Net } fails { ProbeError, std.sys.IoError } {
+    let available = pending_events(probe)
+    if available == 0 { return (probe, false) }
+    let offered = min_u64(available, WRITE_BUDGET)
+    match send_once(probe.event_fd, probe.event_output, probe.event_sent, offered) {
+        .Count { n } => {
+            if n == 0 { fail .NoSendProgress }
+            probe.event_sent += n
+            probe.event_total_sent += n
+            if probe.blocked_end_total > 0 && probe.event_total_sent >= probe.blocked_end_total {
+                probe.blocked_emitted = true
+            }
+            if probe.event_sent == probe.event_output.len() {
+                probe.event_output.clear()
+                probe.event_sent = 0
+            }
+            (probe, true)
+        },
+        .Blocked => (probe, false),
+        .Failed { error } => fail error,
+    }
+}
+
+fn read_peer(move peer: Peer) -> Peer needs { std.sys.Net } fails { ProbeError, std.sys.IoError } {
+    let room = INPUT_LIMIT - peer.input.len()
+    if room == 0 { fail .InputLimit { actor: peer.actor } }
+    let maximum = min_u64(room, READ_BUDGET)
+    match receive_once(peer.fd, mut peer.input, maximum) {
+        .Count { n: _ } => peer,
+        .Blocked => peer,
+        .Eof => fail .UnexpectedEof { actor: peer.actor },
+        .Failed { error } => fail error,
+    }
+}
+
+fn read_grant(move probe: Probe) -> Probe needs { std.sys.Net } fails { ProbeError, std.sys.IoError } {
+    if probe.event_closed { return probe }
+    let incoming = std.bytes.Bytes.with_capacity(2)
+    match receive_once(probe.event_fd, mut incoming, 2) {
+        .Count { n } => {
+            if n != 1 || incoming.view_of() != b"R" { fail .InvalidGrant { bytes: n } }
+            if probe.grant_received { fail .DuplicateGrant }
+            if !probe.blocked_emitted { fail .EarlyGrant }
+            if probe.release_grants >= 2 { fail .DuplicateGrant }
+            probe.grant_received = true
+            probe.release_grants += 1
+            probe
+        },
+        .Blocked => probe,
+        .Eof => fail .UnexpectedEventEof,
+        .Failed { error } => fail error,
+    }
+}
+
+fn sync_interest(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    token: u64,
+    registered: bool,
+    readable: bool,
+    writable: bool,
+) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    if !readable && !writable {
+        if registered {
+            std.sys.Poll.deregister(mut poll, fd)?
+        }
+        return false
+    }
+    let interest = if readable {
+        if writable {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+    } else {
+        std.sys.Interest.of(.Writable)
+    }
+    if registered {
+        std.sys.Poll.modify(mut poll, fd, std.sys.Token { raw: token }, interest)?
+    } else {
+        std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: token }, interest)?
+    }
+    true
+}
+
+fn enqueue_release_if_ready(
+    move probe: Probe,
+    database: str,
+    lock_fd: std.os.Fd,
+    control_fd: std.os.Fd,
+    wal_fd: std.os.Fd,
+    data_fd: std.os.Fd,
+) -> (Probe, bool) needs { std.sys.Fs } fails {
+    ProbeError,
+    std.sys.IoError,
+    storage.linux_files.Error,
+} {
+    if !release_gate_ready(
+        probe.blocked_emitted,
+        probe.grant_received,
+        probe.release.is_some(),
+    ) { return (probe, false) }
+    (
+        process_release(move probe, database, lock_fd, control_fd, wal_fd, data_fd)?,
+        true,
+    )
+}
+
+fn serve(
+    a_fd: i32,
+    b_fd: i32,
+    event_fd: i32,
+    database: str,
+    lock_fd: std.os.Fd,
+    control_fd: std.os.Fd,
+    wal_fd: std.os.Fd,
+    data_fd: std.os.Fd,
+    certified_end: u64,
+) -> u64 needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+} fails {
+    ProbeError,
+    std.sys.IoError,
+    std.Malformed,
+    std.Overflow,
+    storage.linux_files.Error,
+    storage.int4_delta.Error,
+    storage.linux_publish.PublishError,
+    bloodpg.session.concurrent_publication.Error,
+    bloodpg.session.TestStartupError,
+    bloodpg.session.SessionError,
+} {
+    for fd in [a_fd, b_fd, event_fd] {
+        let socket = std.os.from_raw(fd)
+        let configured: Result<(), std.sys.IoError> = try {
+            std.sys.Net.set_nonblocking(socket, true)?
+            .Ok(())
+        } catch {
+            error => .Err(error),
+        }
+        let _ = std.os.into_raw(move socket)
+        match configured {
+            .Ok(()) => (),
+            .Err(error) => fail error,
+        }
+    }
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll)?
+    let probe = Probe.new(a_fd, b_fd, event_fd, certified_end)?
+    let poll_events = std.Vec.with_capacity<std.sys.PollEvent>(8)
+    let deadline = std.sys.Clock.now() + RUN_LIMIT_NS
+    let start_with_a = true
+
+    loop {
+        if std.sys.Clock.now() >= deadline { fail .Deadline }
+        let progressed = false
+        if start_with_a {
+            let (next, did_a) = process_peer_input(
+                move probe,
+                .A,
+                database,
+                lock_fd,
+                control_fd,
+                wal_fd,
+                data_fd,
+            )?
+            probe = next
+            progressed = progressed || did_a
+            let (next, did_b) = process_peer_input(
+                move probe,
+                .B,
+                database,
+                lock_fd,
+                control_fd,
+                wal_fd,
+                data_fd,
+            )?
+            probe = next
+            progressed = progressed || did_b
+        } else {
+            let (next, did_b) = process_peer_input(
+                move probe,
+                .B,
+                database,
+                lock_fd,
+                control_fd,
+                wal_fd,
+                data_fd,
+            )?
+            probe = next
+            progressed = progressed || did_b
+            let (next, did_a) = process_peer_input(
+                move probe,
+                .A,
+                database,
+                lock_fd,
+                control_fd,
+                wal_fd,
+                data_fd,
+            )?
+            probe = next
+            progressed = progressed || did_a
+        }
+        start_with_a = !start_with_a
+
+        let (next, released) = enqueue_release_if_ready(
+            move probe,
+            database,
+            lock_fd,
+            control_fd,
+            wal_fd,
+            data_fd,
+        )?
+        probe = next
+        progressed = progressed || released
+        if probe.query_count == 59 && !probe.finish_queued {
+            if probe.a.query_ordinal != 32 || probe.b.query_ordinal != 27 ||
+                probe.release_grants != 2 || probe.wait_token.is_some() || probe.release.is_some() {
+                fail .IncompleteRun
+            }
+            probe = record_finish(move probe)?
+            progressed = true
+        }
+
+        let (next_a, wrote_a) = flush_peer(move probe.a)?
+        probe.a = next_a
+        let (next_b, wrote_b) = flush_peer(move probe.b)?
+        probe.b = next_b
+        let wrote_events = if probe.event_closed {
+            false
+        } else {
+            let (next, wrote) = flush_events(move probe)?
+            probe = next
+            wrote
+        }
+        progressed = progressed || wrote_a || wrote_b || wrote_events
+
+        if probe.finish_queued && !probe.event_closed && pending_events(probe) == 0 {
+            let extra = std.bytes.Bytes.with_capacity(2)
+            match receive_once(probe.event_fd, mut extra, 2) {
+                .Blocked => (),
+                .Count { n } => fail .InvalidGrant { bytes: n },
+                .Eof => fail .UnexpectedEventEof,
+                .Failed { error } => fail error,
+            }
+            if probe.event_registered {
+                std.sys.Poll.deregister(mut poll, probe.event_fd)?
+                probe.event_registered = false
+            }
+            std.sys.Net.close(std.os.from_raw(probe.event_fd))?
+            probe.event_closed = true
+            progressed = true
+        }
+
+        if probe.finish_queued && probe.event_closed && probe.a.terminated && probe.b.terminated &&
+            pending(probe.a) == 0 && pending(probe.b) == 0 && pending_events(probe) == 0 {
+            if probe.query_count != 59 || probe.release_grants != 2 { fail .IncompleteRun }
+            if probe.a.registered { std.sys.Poll.deregister(mut poll, probe.a.fd)? }
+            if probe.b.registered { std.sys.Poll.deregister(mut poll, probe.b.fd)? }
+            std.sys.Net.close(std.os.from_raw(probe.a.fd))?
+            std.sys.Net.close(std.os.from_raw(probe.b.fd))?
+            return probe.certified_end
+        }
+
+        probe.a.registered = sync_interest(
+            mut poll,
+            probe.a.fd,
+            1,
+            probe.a.registered,
+            !probe.a.terminated,
+            pending(probe.a) > 0,
+        )?
+        probe.b.registered = sync_interest(
+            mut poll,
+            probe.b.fd,
+            2,
+            probe.b.registered,
+            !probe.b.terminated,
+            pending(probe.b) > 0,
+        )?
+        if !probe.event_closed {
+            probe.event_registered = sync_interest(
+                mut poll,
+                probe.event_fd,
+                3,
+                probe.event_registered,
+                true,
+                pending_events(probe) > 0,
+            )?
+        }
+
+        if progressed { continue }
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail .Deadline }
+        let timeout = min_u64(deadline - now, POLL_SLICE_NS)
+        poll_events.clear()
+        let count = std.sys.Poll.wait(mut poll, mut poll_events, .Some(timeout))?
+        for i in 0..count {
+            let event = poll_events[i]
+            if event.token.raw == 1 {
+                if event.readable || event.hangup || event.error {
+                    probe.a = read_peer(move probe.a)?
+                }
+            } else if event.token.raw == 2 {
+                if event.readable || event.hangup || event.error {
+                    probe.b = read_peer(move probe.b)?
+                }
+            } else if event.token.raw == 3 {
+                if event.readable || event.hangup || event.error {
+                    probe = read_grant(move probe)?
+                }
+            } else {
+                fail .InvalidFrontend { actor: .A }
+            }
+        }
+    }
+}
+
+fn baseline_rows() -> Vec<storage.int4_heap.Row> {
+    let rows: Vec<storage.int4_heap.Row> = []
+    rows.push(row(1, 10))
+    rows.push(row(2, 200))
+    rows
+}
+
+fn final_rows() -> Vec<storage.int4_heap.Row> {
+    let rows: Vec<storage.int4_heap.Row> = []
+    rows.push(row(1, 11))
+    rows.push(row(2, 200))
+    rows
+}
+
+fn validate_root(root: str) -> () needs { std.sys.Fs } fails {
+    ProbeError,
+    std.sys.IoError,
+    storage.linux_files.Error,
+} {
+    if !root.starts_with("/") { fail .RelativeRoot }
+    storage.linux_files.validate_directory(root)?
+}
+
+fn fresh(
+    a_fd: i32,
+    b_fd: i32,
+    event_fd: i32,
+    root: str,
+) -> u64 needs {
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+} fails {
+    ProbeError,
+    std.sys.IoError,
+    std.Malformed,
+    std.Overflow,
+    storage.linux_files.Error,
+    storage.int4_catalog.CreateError,
+    storage.int4_heap.Error,
+    storage.int4_delta.Error,
+    storage.linux_publish.PublishError,
+    storage.redo_apply.Error,
+    storage.linux_repair.Error,
+    storage.page_codec.DecodeError,
+    storage.int4_catalog.DecodeError,
+    int4_probe.multisession_linux_publisher.FixtureError,
+    bloodpg.session.concurrent_publication.Error,
+    bloodpg.session.TestStartupError,
+    bloodpg.session.SessionError,
+} {
+    validate_root(root)?
+    let entries = std.sys.Fs.list(root)?
+    if !entries.is_empty() { fail .FreshRootNotEmpty { entries: entries.len() } }
+
+    let database = std.path.join(root, storage.linux_files.DATABASE_DIR_NAME)
+    std.sys.Fs.create_dir_mode_os(
+        std.path.OsPath.from_str(database),
+        storage.linux_files.DIRECTORY_MODE.to_u32(),
+    )?
+    storage.linux_files.sync_directory(root)?
+
+    let lock_fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(std.path.join(database, storage.linux_files.LOCK_FILE_NAME)),
+        .ReadWriteCreateNew,
+        storage.linux_files.FILE_MODE.to_u32(),
+    )?
+    defer std.sys.Fs.close(move lock_fd)?
+    storage.linux_files.validate_lock_fd(lock_fd)?
+    std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)?
+
+    let control_fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(std.path.join(database, storage.linux_files.CONTROL_FILE_NAME)),
+        .ReadWriteCreateNew,
+        storage.linux_files.FILE_MODE.to_u32(),
+    )?
+    defer std.sys.Fs.close(move control_fd)?
+    let wal_fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(std.path.join(database, storage.linux_files.WAL_FILE_NAME)),
+        .ReadWriteCreateNew,
+        storage.linux_files.FILE_MODE.to_u32(),
+    )?
+    defer std.sys.Fs.close(move wal_fd)?
+    let data_fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(std.path.join(database, storage.linux_files.DATA_FILE_NAME)),
+        .ReadWriteCreateNew,
+        storage.linux_files.FILE_MODE.to_u32(),
+    )?
+    defer std.sys.Fs.close(move data_fd)?
+
+    storage.linux_files.initialize_fresh_locked(database, lock_fd, control_fd, wal_fd, data_fd)?
+    let certified_end =
+        int4_probe.multisession_linux_publisher.seed_and_verify_locked(
+            database,
+            lock_fd,
+            control_fd,
+            wal_fd,
+            data_fd,
+            relation(),
+            baseline_rows(),
+        )?
+    let published_end = serve(
+        a_fd,
+        b_fd,
+        event_fd,
+        database,
+        lock_fd,
+        control_fd,
+        wal_fd,
+        data_fd,
+        certified_end,
+    )?
+    let recovered_end = int4_probe.multisession_linux_publisher.verify_recovery_locked(
+        database,
+        lock_fd,
+        control_fd,
+        wal_fd,
+        data_fd,
+        relation(),
+        final_rows(),
+    )?
+    if recovered_end != published_end {
+        fail ProbeError.RecoveredBoundaryMismatch { expected: published_end, found: recovered_end }
+    }
+    recovered_end
+}
+
+fn reopen(root: str, expected_end: u64) -> u64 needs { std.os.Libc, std.sys.Fs } fails {
+    ProbeError,
+    std.sys.IoError,
+    storage.linux_files.Error,
+    storage.redo_apply.Error,
+    storage.linux_repair.Error,
+    storage.page_codec.DecodeError,
+    storage.int4_catalog.DecodeError,
+    storage.int4_heap.Error,
+    int4_probe.multisession_linux_publisher.FixtureError,
+} {
+    validate_root(root)?
+    let database = std.path.join(root, storage.linux_files.DATABASE_DIR_NAME)
+    storage.linux_files.validate_directory(database)?
+
+    let lock_fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(std.path.join(database, storage.linux_files.LOCK_FILE_NAME)),
+        .ReadWriteNoFollow,
+        0,
+    )?
+    defer std.sys.Fs.close(move lock_fd)?
+    storage.linux_files.validate_lock_fd(lock_fd)?
+    std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)?
+    let control_fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(std.path.join(database, storage.linux_files.CONTROL_FILE_NAME)),
+        .ReadWriteNoFollow,
+        0,
+    )?
+    defer std.sys.Fs.close(move control_fd)?
+    let wal_fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(std.path.join(database, storage.linux_files.WAL_FILE_NAME)),
+        .ReadWriteNoFollow,
+        0,
+    )?
+    defer std.sys.Fs.close(move wal_fd)?
+    let data_fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(std.path.join(database, storage.linux_files.DATA_FILE_NAME)),
+        .ReadWriteNoFollow,
+        0,
+    )?
+    defer std.sys.Fs.close(move data_fd)?
+
+    let recovered_end = int4_probe.multisession_linux_publisher.verify_recovery_locked(
+        database,
+        lock_fd,
+        control_fd,
+        wal_fd,
+        data_fd,
+        relation(),
+        final_rows(),
+    )?
+    if recovered_end != expected_end {
+        fail ProbeError.RecoveredBoundaryMismatch { expected: expected_end, found: recovered_end }
+    }
+    recovered_end
+}
+
+pub fn main() needs { std.os.Libc } fails {
+    ProbeError,
+    int4_probe.multisession_linux_publisher.FixtureError,
+    std.Malformed,
+    std.Overflow,
+    std.sys.IoError,
+    storage.linux_files.Error,
+    storage.int4_catalog.CreateError,
+    storage.int4_heap.Error,
+    storage.int4_delta.Error,
+    storage.linux_publish.PublishError,
+    storage.redo_apply.Error,
+    storage.linux_repair.Error,
+    storage.page_codec.DecodeError,
+    storage.int4_catalog.DecodeError,
+    bloodpg.session.concurrent_publication.Error,
+    bloodpg.session.TestStartupError,
+    bloodpg.session.SessionError,
+} {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 4 {
+            let a_fd = std.num.parse_i32(args[0])?
+            let b_fd = std.num.parse_i32(args[1])?
+            let event_fd = std.num.parse_i32(args[2])?
+            let root = args[3].clone()
+            let certified_end = fresh(a_fd, b_fd, event_fd, root)?
+            let line = "MSL_CERTIFIED_END="
+            std.text.push_u64(mut line, certified_end)
+            line.push("\n")
+            std.sys.Stdio.write_out(std.bytes.of_str(line))?
+            return
+        }
+        if args.len() == 3 {
+            let mode = args[0].clone()
+            if mode != "reopen" { fail .UnknownMode { mode } }
+            let root = args[1].clone()
+            let expected_end = std.num.parse_u64(args[2])?
+            let recovered_end = reopen(root, expected_end)?
+            let line = "MSL_RECOVERED_END="
+            std.text.push_u64(mut line, recovered_end)
+            line.push("\n")
+            std.sys.Stdio.write_out(std.bytes.of_str(line))?
+            return
+        }
+        fail .Arguments { count: args.len() }
+    }
+}
