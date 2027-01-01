@@ -204,10 +204,16 @@ def _validate_activity_poll(
     harness: Any,
     context: str,
 ) -> list[str | None]:
-    harness.require_select(capture, context, capture.get("rows", []), "I")
     rows = capture.get("rows")
     if not isinstance(rows, list) or len(rows) != 1 or len(rows[0]) != 6:
         _fail(f"{context}: expected one six-column waiter observation")
+    harness.require_select(
+        capture,
+        context,
+        rows,
+        "I",
+        ["pid", "state", "coalesce", "coalesce", "query", "pg_blocking_pids"],
+    )
     row = rows[0]
     if row[0] != str(waiter_pid) or row[4] != waiter_sql or row[1] != "active":
         _fail(f"{context}: observation does not name the active waiter query")
@@ -238,6 +244,13 @@ def _validate_cycle_poll(
     rows = capture.get("rows")
     if not isinstance(rows, list) or len(rows) != 2:
         _fail(f"{context}: expected both deadlock backends in one observer sample")
+    harness.require_select(
+        capture,
+        context,
+        rows,
+        "I",
+        ["pid", "state", "coalesce", "coalesce", "query", "pg_blocking_pids"],
+    )
     by_pid = {str(a_pid): (b_pid, sql_a), str(b_pid): (a_pid, sql_b)}
     found: set[str] = set()
     for row in rows:

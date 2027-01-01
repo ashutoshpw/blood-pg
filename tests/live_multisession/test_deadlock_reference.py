@@ -249,6 +249,8 @@ def _rewrite_select_result(
     rows: list[list[str]],
     names: list[str],
     occurrence: int = 0,
+    status: str = "I",
+    command_tag: str | None = None,
 ) -> None:
     results = [
         event
@@ -257,7 +259,12 @@ def _rewrite_select_result(
         and event.get("session") == session
         and event.get("sql") == sql
     ]
-    results[occurrence]["response"] = _select_capture(rows, names)
+    results[occurrence]["response"] = _select_capture(
+        rows,
+        names,
+        status=status,
+        command_tag=command_tag,
+    )
 
 
 def _synthetic_trace(victim: str, pids: dict[str, int] | None = None) -> list[dict[str, object]]:
@@ -518,6 +525,113 @@ class DeadlockReferenceTests(unittest.TestCase):
             self.write("mixed-width-pids.jsonl", _synthetic_trace("A", pids))
         )
         self.assertEqual(result.backend_pids, pids)
+
+    def test_rejects_invalid_initial_waiter_poll_envelopes(self) -> None:
+        harness = reference_trace._load_reference_harness()
+        activity_sql = next(
+            str(event["sql"])
+            for event in _synthetic_trace("A")
+            if event.get("event") == "query_sent"
+            and event.get("session") == "O"
+            and "pg_stat_activity" in str(event.get("sql"))
+            and f"WHERE pid = {_PIDS['A']}" in str(event.get("sql"))
+        )
+        rows = [
+            [
+                str(_PIDS["A"]),
+                "active",
+                "Lock",
+                "transactionid",
+                harness.DEADLOCK_SQL_A,
+                f"{{{_PIDS['B']}}}",
+            ]
+        ]
+        names = ["pid", "state", "coalesce", "coalesce", "query", "pg_blocking_pids"]
+        cases = (
+            ("command-tag", names, "I", "SELECT 0", "command tag"),
+            ("ready-status", names, "T", None, "ReadyForQuery status"),
+            (
+                "descriptor",
+                ["pid", "state", "coalesce", "coalesce", "query", "blockers"],
+                "I",
+                None,
+                "descriptor names",
+            ),
+        )
+        for label, poll_names, status, command_tag, expected_error in cases:
+            with self.subTest(envelope=label):
+                events = _synthetic_trace("A")
+                _rewrite_select_result(
+                    events,
+                    "O",
+                    activity_sql,
+                    rows,
+                    poll_names,
+                    occurrence=0,
+                    status=status,
+                    command_tag=command_tag,
+                )
+                with self.assertRaisesRegex(deadlock.DeadlockReferenceError, expected_error):
+                    deadlock.extract_deadlock_reference(
+                        self.write(f"invalid-waiter-envelope-{label}.jsonl", events)
+                    )
+
+    def test_rejects_invalid_early_cycle_poll_envelopes(self) -> None:
+        harness = reference_trace._load_reference_harness()
+        trace = _synthetic_trace("A")
+        cycle_sql = next(
+            str(event["sql"])
+            for event in trace
+            if event.get("event") == "deadlock_cycle_verified"
+        )
+        rows = [
+            [
+                str(_PIDS["A"]),
+                "active",
+                "Lock",
+                "transactionid",
+                harness.DEADLOCK_SQL_A,
+                f"{{{_PIDS['B']}}}",
+            ],
+            [
+                str(_PIDS["B"]),
+                "active",
+                "Lock",
+                "transactionid",
+                harness.DEADLOCK_SQL_B,
+                f"{{{_PIDS['A']}}}",
+            ],
+        ]
+        rows.sort(key=lambda row: row[0])
+        names = ["pid", "state", "coalesce", "coalesce", "query", "pg_blocking_pids"]
+        cases = (
+            ("command-tag", names, "I", "SELECT 0", "command tag"),
+            ("ready-status", names, "T", None, "ReadyForQuery status"),
+            (
+                "descriptor",
+                ["pid", "state", "coalesce", "coalesce", "query", "blockers"],
+                "I",
+                None,
+                "descriptor names",
+            ),
+        )
+        for label, poll_names, status, command_tag, expected_error in cases:
+            with self.subTest(envelope=label):
+                events = deepcopy(trace)
+                _rewrite_select_result(
+                    events,
+                    "O",
+                    cycle_sql,
+                    rows,
+                    poll_names,
+                    occurrence=0,
+                    status=status,
+                    command_tag=command_tag,
+                )
+                with self.assertRaisesRegex(deadlock.DeadlockReferenceError, expected_error):
+                    deadlock.extract_deadlock_reference(
+                        self.write(f"invalid-early-cycle-envelope-{label}.jsonl", events)
+                    )
 
     def test_rejects_numeric_order_for_mixed_width_identity_crosscheck(self) -> None:
         pids = {"O": 98, "A": 99, "B": 100}
