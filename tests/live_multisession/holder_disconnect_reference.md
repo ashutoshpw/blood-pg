@@ -70,10 +70,39 @@ baseline, and final-row event envelopes must also exactly match their paired
 query responses.
 
 The two named lock samples must occur in order before A's disconnect intent.
-Every observer activity poll, including retries, must either show B in the
-allowed preliminary state or prove that B is active on the exact waiter SQL
-with `wait_event_type = Lock` and direct blockers exactly `{A_pid}`. The
-negative-control sample must still show A connected and B blocked.
+Every observer activity poll is retained. A preliminary poll can show B idle
+on the preceding query, B active on the exact waiter SQL with no reported
+blocker, or B active on that SQL with both wait fields empty and direct
+blockers exactly `{A_pid}`. The last state is queue-visible only and cannot
+count as a lock proof. Each named sample must end with B active on the exact
+waiter SQL, `wait_event_type = Lock`, `wait_event = transactionid`, and direct
+blockers exactly `{A_pid}`. The negative-control sample must still show A
+connected and B blocked.
+
+## Preliminary PostgreSQL observation
+
+PostgreSQL 18.6 can expose this transitional observation because the lock
+manager and activity wait-event state become visible through separate paths.
+In the provisioned 18.6 source, `JoinWaitQueue` in
+`src/backend/storage/lmgr/proc.c` sets `PGPROC.waitLock` before `ProcSleep`
+calls `WaitLatch` with `PG_WAIT_LOCK`. `GetSingleProcBlockerStatusData` in
+`src/backend/storage/lmgr/lock.c` reads `waitLock`, and
+`pg_blocking_pids` in `src/backend/utils/adt/lockfuncs.c` reports blockers from
+that lock-manager snapshot. An observer can therefore see A as B's direct
+blocker while `pg_stat_activity` still has empty wait fields.
+
+The retained terminate trace has this shape at observer completion sequences
+38, 40, and 43: the first row is active on B's exact UPDATE with empty wait
+fields and blocker `{A_pid}`; the next two rows report `Lock/transactionid`
+with the same exact direct blocker. The adapter accepts only the first row as
+a preliminary retry and requires both later rows to complete the two named
+proofs. PostgreSQL source remains the behavior authority under the license
+recorded in [ADR 0001](../../docs/adr/0001-foundations.md); no source code is
+copied into this adapter.
+
+The repair is limited to this reference adapter. It retains the queue-visible
+row in its existing poll sequence, but only the two later strict samples can
+produce the named blocker proofs.
 
 The intent must name holder A, its last observed `ReadyForQuery` status `T`,
 the selected method, the matching Terminate expectation, and the harness
@@ -133,3 +162,24 @@ PG_BIN=/tmp/bpg-ref/pg/bin BLOOD="$HOME/.blood/blood" scripts/check
 That repository-wide run includes other BloodPG and PostgreSQL checks. It is
 not a candidate comparison for these holder-disconnect traces. No performance
 trial was run.
+
+For the preliminary-poll repair on 2027-01-01, the offline focused suite
+passed 15 tests, including wrong and extra blocker, waiter, query, missing
+final Lock, and non-`transactionid` controls. With
+`PG_BIN=/tmp/bpg-ref/pg/bin`, the focused suite passed all 16 tests and ran
+both fresh methods. Terminate produced 22 query pairs at
+`/tmp/bloodpg-ms-disconnect-extract-terminate-wxjsucv4/trace.jsonl`; socket
+close produced 23 at
+`/tmp/bloodpg-ms-disconnect-extract-socket-close-kb5qc53r/trace.jsonl`.
+
+The uncached command below also exited zero. Its `tests/live_multisession`
+suite passed 194 tests and produced fresh holder traces with 22 terminate
+query pairs and 24 socket-close pairs. The full log is
+`/tmp/bloodpg-check-holder-preliminary.TkPU1D.log`; the traces are
+`/tmp/bloodpg-ms-disconnect-extract-terminate-mzk16bpk/trace.jsonl` and
+`/tmp/bloodpg-ms-disconnect-extract-socket-close-g5vu7h90/trace.jsonl`.
+
+```sh
+PG_BIN=/tmp/bpg-ref/pg/bin BLOOD="$HOME/.blood/blood" \
+  BLOOD_NO_VERDICT_CACHE=1 scripts/check
+```
