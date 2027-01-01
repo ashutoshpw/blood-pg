@@ -26,6 +26,7 @@ enum TransportError {
     PendingAlreadyActive { token: u64 }
     QueryOrdinalExhausted { token: u64 }
     TransportTicketExhausted
+    AdapterMismatch { token: u64 }
     Deadline
 }
 
@@ -48,6 +49,13 @@ enum QueryStep {
     Reply { consumed: u64, bytes: Vec<u8>, identity: TransportIdentity }
     Pending { consumed: u64, identity: TransportIdentity }
     Terminate { consumed: u64 }
+}
+
+pub enum FrontendStep {
+    NeedMore { minimum: u64 }
+    Query { consumed: u64, query: Vec<u8> }
+    Terminate { consumed: u64 }
+    Error { error: bloodpg.wire.FrontendDecodeError }
 }
 
 struct TicketAllocator {
@@ -178,6 +186,37 @@ fn allocate_identity(
     let identity = TransportIdentity { peer: peer.token, ordinal, ticket }
     peer.last_query = .Some(identity)
     identity
+}
+
+pub fn decode_frontend(input: [u8]) -> FrontendStep {
+    match bloodpg.wire.decode_frontend(input) {
+        .NeedMore { minimum } => .NeedMore { minimum },
+        .Error { error } => .Error { error },
+        .Message { consumed, message: .Query { query } } => .Query { consumed, query },
+        .Message { consumed, message: .Terminate } => .Terminate { consumed },
+    }
+}
+
+fn identify_preallocated_query_result(
+    token: u64,
+    move step: DispatchStep,
+    available: u64,
+    decoded_consumed: u64,
+    identity: TransportIdentity,
+) -> QueryStep fails { TransportError } {
+    match step {
+        .Reply { consumed, bytes } => {
+            validate_consumed(token, consumed, available)?
+            if consumed != decoded_consumed { fail .AdapterMismatch { token } }
+            .Reply { consumed, bytes, identity }
+        },
+        .Pending { consumed } => {
+            validate_consumed(token, consumed, available)?
+            if consumed != decoded_consumed { fail .AdapterMismatch { token } }
+            .Pending { consumed, identity }
+        },
+        .NeedMore { .. } | .Terminate { .. } => fail .AdapterMismatch { token },
+    }
 }
 
 fn identify_query_result(
@@ -360,8 +399,23 @@ fn advance_protocol(
             }
         } else {
             let available = peer.input.len()
+            let preallocated: Option<(TransportIdentity, u64)> = match decode_frontend(peer.input.view_of()) {
+                .Query { consumed, .. } =>
+                    .Some((allocate_identity(mut peer, mut tickets)?, consumed)),
+                .NeedMore { .. } | .Terminate { .. } | .Error { .. } => .None,
+            }
             let dispatched = dispatch_query(peer.input.view_of())?
-            match identify_query_result(mut peer, mut tickets, dispatched, available)? {
+            let identified = match preallocated {
+                .Some((identity, decoded_consumed)) => identify_preallocated_query_result(
+                    peer.token,
+                    dispatched,
+                    available,
+                    decoded_consumed,
+                    identity,
+                )?,
+                .None => identify_query_result(mut peer, mut tickets, dispatched, available)?,
+            }
+            match identified {
                 .NeedMore { minimum } => {
                     stats.query_partial += 1
                     if !peer.query_partial_reported {

@@ -144,6 +144,74 @@ test "only complete Query results receive per-peer and process tickets" {
     assert tickets.next_ticket == 4
 }
 
+test "the live transport reserves a complete Query identity before dispatch" {
+    let peer = Peer.new(-1, 21)
+    let tickets = TicketAllocator.new()
+    let partial = b"Q\x00\x00\x00\x0eSELECT 42"
+    let terminate = b"X\x00\x00\x00\x04"
+    let complete = b"Q\x00\x00\x00\x0eSELECT 42\x00"
+
+    assert match decode_frontend(partial) {
+        .NeedMore { minimum } => minimum == 15,
+        _ => false,
+    }
+    assert match decode_frontend(terminate) {
+        .Terminate { consumed } => consumed == 5,
+        _ => false,
+    }
+    assert peer.query_ordinal == 0
+    assert tickets.next_ticket == 1
+
+    let decoded_consumed: u64 = match decode_frontend(complete) {
+        .Query { consumed, query } => {
+            assert consumed == 15
+            assert query.to_str()? == "SELECT 42"
+            consumed
+        },
+        _ => { assert false; 0 },
+    }
+    let identity = allocate_identity(mut peer, mut tickets)?
+    assert identity == TransportIdentity { peer: 21, ordinal: 1, ticket: 1 }
+    assert peer.query_ordinal == 1
+    assert tickets.next_ticket == 2
+
+    // The adapter runs only after the transport has reserved its identity.
+    let dispatched = dispatch_query(complete)?
+    let identified = identify_preallocated_query_result(
+        peer.token,
+        dispatched,
+        15,
+        decoded_consumed,
+        identity,
+    )?
+    assert match identified {
+        .Reply { consumed, bytes, identity: observed } => {
+            consumed == 15 && bytes.len() > 0 && same_identity(observed, identity)
+        },
+        _ => false,
+    }
+    assert peer.query_ordinal == 1
+    assert tickets.next_ticket == 2
+
+    let mismatched = dispatch_query(complete)?
+    let mismatch_result: Result<QueryStep, TransportError> = try {
+        let accepted = identify_preallocated_query_result(
+            peer.token,
+            mismatched,
+            15,
+            decoded_consumed - 1,
+            identity,
+        )?
+        .Ok(accepted)
+    } catch {
+        error => .Err(error),
+    }
+    assert match mismatch_result {
+        .Err(.AdapterMismatch { token }) => token == peer.token,
+        _ => false,
+    }
+}
+
 test "pending resume checks exact identity, retains capacity failures, and happens once" {
     let tickets = TicketAllocator.new()
     let peer = Peer.new(-1, 7)
