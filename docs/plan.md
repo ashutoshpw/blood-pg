@@ -728,10 +728,16 @@ now run offline in the standard suite. With PostgreSQL 18.6 configured,
 the suite also validates the trace from the same five reference schedules.
 The event checks use synthetic records.
 
-Next, connect two independent BloodPG clients to one owner. Correlate each
-blocked request with its session, transaction, row key and wait ticket
-before releasing the holder. Match the wake and recheck to that same
-request. Record live SQL results separately from receipt validation,
+The [Linux checks](testing.md#m4-two-client-transport) now exercise one
+live rollback wait and predicate recheck on two BloodPG connections to an
+in-memory owner. A separate file probe checks four publication cases with
+two reopens each. The [candidate driver](../tests/live_multisession/candidate.md)
+has offline coverage with scripted replies.
+
+Next, connect the two-client owner to the locked Linux publisher and run
+the candidate driver against all five reference schedules. Correlate each
+blocker, release grant, wake and predicate recheck with the original wait.
+Record live SQL results separately from receipt validation,
 interruption and reopen evidence. Steps 3 through 6 remain open.
 
 ### Dependent work and exit criteria
