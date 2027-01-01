@@ -557,7 +557,10 @@ def _validate_setup(
         if tuple(pair.sql for pair in by_session[session]) != ("SELECT pg_backend_pid()",):
             raise ReferenceTraceError(f"session {session}: unexpected setup query sequence")
 
-    identity_rows = [[str(backend_pids[session]), f"bloodpg-m4-{session}"] for session in sorted(backend_pids, key=backend_pids.get)]
+    identity_rows = [
+        [str(backend_pids[session]), f"bloodpg-m4-{session}"]
+        for session in sorted(backend_pids, key=lambda session: str(backend_pids[session]))
+    ]
     identity = by_session["O"][1]
     observed_identity_rows = _require_support_select(
         identity.capture,

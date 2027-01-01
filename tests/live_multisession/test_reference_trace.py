@@ -157,10 +157,12 @@ def _append_workload_query(
     session: str,
     sql: str,
     capture: dict[str, object],
+    pids: dict[str, int] | None = None,
 ) -> tuple[int, int]:
+    active_pids = _PIDS if pids is None else pids
     dispatch = len(events) + 1
     events.append(
-        {"sequence": dispatch, "event": "query_sent", "session": session, "pid": _PIDS[session], "sql": sql}
+        {"sequence": dispatch, "event": "query_sent", "session": session, "pid": active_pids[session], "sql": sql}
     )
     completion = len(events) + 1
     events.append(
@@ -168,7 +170,7 @@ def _append_workload_query(
             "sequence": completion,
             "event": "query_result",
             "session": session,
-            "pid": _PIDS[session],
+            "pid": active_pids[session],
             "sql": sql,
             "response": capture,
         }
@@ -181,9 +183,11 @@ def _synthetic_trace(
     release_response_first: bool = True,
     observer_polls: int = 1,
     blocker_after_release_dispatch: bool = False,
+    pids: dict[str, int] | None = None,
 ) -> list[dict[str, object]]:
     if observer_polls < 1:
         raise ValueError("a blocker requires at least one observer poll")
+    active_pids = _PIDS if pids is None else pids
     events: list[dict[str, object]] = []
 
     def record(event: str, **fields: object) -> int:
@@ -211,16 +215,20 @@ def _synthetic_trace(
         query_result(
             session,
             sql,
-            _select_capture([[str(_PIDS[session])]], ["pg_backend_pid"]),
+            _select_capture([[str(active_pids[session])]], ["pg_backend_pid"]),
         )
-        record("backend_identity", session=session, pid=_PIDS[session])
+        record("backend_identity", session=session, pid=active_pids[session])
 
     identity_sql = (
         "SELECT pid::text, application_name FROM pg_stat_activity WHERE pid IN "
-        f"({_PIDS['O']}, {_PIDS['A']}, {_PIDS['B']}) ORDER BY pid"
+        f"({active_pids['O']}, {active_pids['A']}, {active_pids['B']}) ORDER BY pid"
     )
+    identity_rows = [
+        [str(pid), f"bloodpg-m4-{session}"]
+        for session, pid in sorted(active_pids.items(), key=lambda item: str(item[1]))
+    ]
     setup_queries = (
-        (identity_sql, _select_capture([["4100", "bloodpg-m4-O"], ["4101", "bloodpg-m4-A"], ["4102", "bloodpg-m4-B"]], ["pid", "application_name"])),
+        (identity_sql, _select_capture(identity_rows, ["pid", "application_name"])),
         ("SHOW server_version", _show_capture("18.6", "server_version")),
         ("SHOW server_version_num", _show_capture("180006", "server_version_num")),
         ("CREATE SCHEMA bloodpg_multisession", _command_capture("CREATE SCHEMA")),
@@ -229,8 +237,8 @@ def _synthetic_trace(
         (_VERIFY, _select_capture([["1", "10"], ["2", "200"]], ["id", "value"])),
     )
     for sql, capture in setup_queries:
-        query_send("O", sql, _PIDS["O"])
-        query_result("O", sql, capture, _PIDS["O"])
+        query_send("O", sql, active_pids["O"])
+        query_result("O", sql, capture, active_pids["O"])
 
     contract = reference._load_comparator_contract()
     specs = contract.operation_specs
@@ -240,23 +248,23 @@ def _synthetic_trace(
         spec = specs[index]
         if spec.operation in _RESET_BEFORE:
             for sql in _RESET:
-                query_send("O", sql, _PIDS["O"])
-                query_result("O", sql, _command_capture("UPDATE 1"), _PIDS["O"])
+                query_send("O", sql, active_pids["O"])
+                query_result("O", sql, _command_capture("UPDATE 1"), active_pids["O"])
             reset_number += 1
 
         if spec.operation == "disjoint.verify_during_a":
             holder_sql = (
                 "SELECT pid::text, state, (xact_start IS NOT NULL)::text "
-                f"FROM pg_stat_activity WHERE pid = {_PIDS['A']}"
+                f"FROM pg_stat_activity WHERE pid = {active_pids['A']}"
             )
-            query_send("O", holder_sql, _PIDS["O"])
+            query_send("O", holder_sql, active_pids["O"])
             query_result(
                 "O",
                 holder_sql,
                 _select_capture([[
-                    str(_PIDS["A"]), "idle in transaction", "true"
+                    str(active_pids["A"]), "idle in transaction", "true"
                 ]], ["pid", "state", "text"]),
-                _PIDS["O"],
+                active_pids["O"],
             )
 
         waiter_name = _RELEASE_TO_WAITER.get(spec.operation)
@@ -266,6 +274,7 @@ def _synthetic_trace(
                 session=spec.session,
                 sql=spec.sql,
                 capture=_workload_capture(spec),
+                pids=active_pids,
             )
             index += 1
             continue
@@ -274,50 +283,50 @@ def _synthetic_trace(
         if waiter.operation != waiter_name:
             raise AssertionError("the fixed comparator release and waiter operations are not adjacent")
         previous_b_sql = next(prior.sql for prior in reversed(specs[:index]) if prior.session == "B")
-        waiter_dispatch = query_send("B", waiter.sql, _PIDS["B"])
+        waiter_dispatch = query_send("B", waiter.sql, active_pids["B"])
         activity_sql = (
             "SELECT pid::text, state, COALESCE(wait_event_type, ''), COALESCE(wait_event, ''), "
-            f"query, pg_blocking_pids(pid)::text FROM pg_stat_activity WHERE pid = {_PIDS['B']}"
+            f"query, pg_blocking_pids(pid)::text FROM pg_stat_activity WHERE pid = {active_pids['B']}"
         )
         for poll_index in range(observer_polls):
-            query_send("O", activity_sql, _PIDS["O"])
+            query_send("O", activity_sql, active_pids["O"])
             if poll_index + 1 == observer_polls:
-                row = [str(_PIDS["B"]), "active", "Lock", "transactionid", waiter.sql, f"{{{_PIDS['A']}}}"]
+                row = [str(active_pids["B"]), "active", "Lock", "transactionid", waiter.sql, f"{{{active_pids['A']}}}"]
             else:
                 row = [
-                    str(_PIDS["B"]),
+                    str(active_pids["B"]),
                     "idle in transaction",
                     "Client",
                     "ClientRead",
                     previous_b_sql,
                     "{}",
                 ]
-            query_result("O", activity_sql, _select_capture([row], ["pid", "state", "coalesce", "coalesce", "query", "pg_blocking_pids"]), _PIDS["O"])
+            query_result("O", activity_sql, _select_capture([row], ["pid", "state", "coalesce", "coalesce", "query", "pg_blocking_pids"]), active_pids["O"])
         blocker_fields = {
             "session": "O",
-            "pid": _PIDS["O"],
+            "pid": active_pids["O"],
             "sql": activity_sql,
             "details": {
-                "holder_pid": _PIDS["A"],
-                "waiter_pid": _PIDS["B"],
-                "blockers": [_PIDS["A"]],
+                "holder_pid": active_pids["A"],
+                "waiter_pid": active_pids["B"],
+                "blockers": [active_pids["A"]],
                 "wait_event": "transactionid",
                 "query": waiter.sql,
             },
         }
         if blocker_after_release_dispatch:
-            query_send("A", spec.sql, _PIDS["A"])
+            query_send("A", spec.sql, active_pids["A"])
             record("blocker_verified", **blocker_fields)
         else:
             record("blocker_verified", **blocker_fields)
-            query_send("A", spec.sql, _PIDS["A"])
+            query_send("A", spec.sql, active_pids["A"])
 
         if release_response_first:
-            query_result("A", spec.sql, _workload_capture(spec), _PIDS["A"])
-            query_result("B", waiter.sql, _workload_capture(waiter), _PIDS["B"])
+            query_result("A", spec.sql, _workload_capture(spec), active_pids["A"])
+            query_result("B", waiter.sql, _workload_capture(waiter), active_pids["B"])
         else:
-            query_result("B", waiter.sql, _workload_capture(waiter), _PIDS["B"])
-            query_result("A", spec.sql, _workload_capture(spec), _PIDS["A"])
+            query_result("B", waiter.sql, _workload_capture(waiter), active_pids["B"])
+            query_result("A", spec.sql, _workload_capture(spec), active_pids["A"])
         index += 2
 
     if reset_number != 6:
@@ -396,6 +405,35 @@ class ReferenceTraceTests(unittest.TestCase):
         self.assertEqual(len(trace.observer_queries), 7)
         self.assertEqual(trace.backend_pids, _PIDS)
         self.assertEqual(len(trace.workload_responses), 47)
+
+    def test_accepts_mixed_width_identity_rows_in_text_order(self) -> None:
+        pids = {"O": 98, "A": 99, "B": 100}
+        trace = self.extract(_synthetic_trace(pids=pids))
+        identity = next(pair for pair in trace.setup_queries if "application_name" in pair.sql)
+        self.assertEqual(trace.backend_pids, pids)
+        self.assertEqual(
+            identity.capture["rows"],
+            [["100", "bloodpg-m4-B"], ["98", "bloodpg-m4-O"], ["99", "bloodpg-m4-A"]],
+        )
+
+    def test_rejects_numeric_identity_rows_for_mixed_width_pids(self) -> None:
+        pids = {"O": 98, "A": 99, "B": 100}
+        events = _synthetic_trace(pids=pids)
+        identity_result = next(
+            event
+            for event in events
+            if event.get("event") == "query_result"
+            and isinstance(event.get("sql"), str)
+            and "application_name" in event["sql"]
+        )
+        capture = identity_result["response"]
+        capture["rows"] = [
+            [str(pid), f"bloodpg-m4-{session}"]
+            for session, pid in sorted(pids.items(), key=lambda item: item[1])
+        ]
+        capture["raw_backend_frames"] = _encode_capture(capture)
+        with self.assertRaisesRegex(reference.ReferenceTraceError, "observer identity query"):
+            self.extract(events)
 
     def test_preserves_both_read_committed_response_completion_orders(self) -> None:
         for release_first in (True, False):
