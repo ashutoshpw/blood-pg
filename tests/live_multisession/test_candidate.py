@@ -1,0 +1,608 @@
+"""Offline controls for the five-schedule candidate controller core.
+
+The socketpair peer below emits deterministic synthetic frames from the
+validated PostgreSQL reference fixture and the existing event test builder.
+It checks controller mechanics only; it is not BloodPG live evidence.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+import select
+import socket
+import struct
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from typing import Callable
+
+import candidate
+import events
+import reference_trace
+import test_events
+import test_reference_trace
+
+
+def _reference_trace() -> object:
+    with tempfile.TemporaryDirectory(prefix="bloodpg-candidate-reference-") as temporary:
+        path = Path(temporary) / "trace.jsonl"
+        test_reference_trace._write_trace(path, test_reference_trace._synthetic_trace())
+        return reference_trace.extract_reference_trace(path)
+
+
+def _operation_from_identity(peer: events.Peer, ordinal: int) -> str:
+    for spec in events.EXPECTED_DISPATCHES:
+        if spec.peer == peer and spec.ordinal == ordinal:
+            return spec.operation
+    raise AssertionError(f"unknown dispatch identity {peer.name}/{ordinal}")
+
+
+class FakeCandidateOwner:
+    """Two SQL peers and one sideband writer for offline controller tests."""
+
+    def __init__(
+        self,
+        reference: object,
+        *,
+        response_order: str = "waiter_before_ready",
+        premature_waiter: str | None = None,
+        bad_startup: bool = False,
+        unsolicited_after_query: bool = False,
+        await_waiter_observation: bool = False,
+    ) -> None:
+        self.reference = reference
+        self.response_order = response_order
+        self.premature_waiter = premature_waiter
+        self.bad_startup = bad_startup
+        self.unsolicited_after_query = unsolicited_after_query
+        self.await_waiter_observation = await_waiter_observation
+        self.a_client, self.a_server = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.b_client, self.b_server = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.events_client, self.events_server = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        for sock in (self.a_server, self.b_server, self.events_server):
+            sock.settimeout(4.0)
+        self.sessions = {"A": self.a_server, "B": self.b_server}
+        self.client_sockets = (self.a_client, self.b_client, self.events_client)
+        self.server_sockets = (self.a_server, self.b_server, self.events_server)
+        self.reference_operations = {item.operation: item for item in reference.operations}
+        self.reference_resets = {
+            (item.reset_index, item.row_id): item for item in reference.resets
+        }
+        self.by_identity = {(item.peer, item.ordinal): item for item in events.EXPECTED_DISPATCHES}
+        self.by_operation = {item.operation: item for item in events.EXPECTED_DISPATCHES}
+        self.event_groups = self._event_groups()
+        self.condition = threading.Condition()
+        self.event_lock = threading.Lock()
+        self.next_global_dispatch = 1
+        self.query_counts = {"A": 0, "B": 0}
+        self.received_operations: list[str] = []
+        self.terminate_count = 0
+        self.errors: list[BaseException] = []
+        self.waiter_answered = {waiter: threading.Event() for waiter in candidate._WAITER_OPERATIONS}
+        self.waiter_observed = {waiter: threading.Event() for waiter in candidate._WAITER_OPERATIONS}
+        self.prefix_seen = threading.Event()
+        self.premature_answer_sent = threading.Event()
+        self.event_closed = False
+        self.threads = [
+            threading.Thread(target=self._serve, args=("A",), daemon=True),
+            threading.Thread(target=self._serve, args=("B",), daemon=True),
+        ]
+        for thread in self.threads:
+            thread.start()
+
+    def _event_groups(self) -> dict[str, list[object]]:
+        records = test_events.build_trace()
+        groups: dict[str, list[object]] = {item.operation: [] for item in events.EXPECTED_DISPATCHES}
+        release_for_waiter = {
+            waiter: release for waiter, release in candidate._WAIT_OPERATION_PAIRS
+        }
+        active_release: str | None = None
+        for record in records:
+            if record.kind in (events.Kind.QUERY_DISPATCH, events.Kind.TXN_BEGIN):
+                trigger = _operation_from_identity(record.actor_peer, record.actor_query_ordinal)
+            elif record.kind == events.Kind.BLOCKED:
+                trigger = _operation_from_identity(record.actor_peer, record.actor_query_ordinal)
+            elif record.kind in (events.Kind.TXN_TERMINAL, events.Kind.WAKE_PENDING_RECHECK):
+                trigger = _operation_from_identity(record.actor_peer, record.actor_query_ordinal)
+                active_release = trigger
+            elif record.kind in (events.Kind.RECHECK_RESULT, events.Kind.REPLY_READY):
+                waiter = _operation_from_identity(record.actor_peer, record.actor_query_ordinal)
+                trigger = release_for_waiter[waiter]
+            elif record.kind == events.Kind.RUN_END:
+                trigger = events.EXPECTED_DISPATCHES[-1].operation
+            else:
+                raise AssertionError(f"unexpected synthetic event kind {record.kind}")
+            if trigger not in groups:
+                raise AssertionError(f"event trigger {trigger!r} is not a Query operation")
+            groups[trigger].append(record)
+        return groups
+
+    @staticmethod
+    def _read_exact(sock: socket.socket, count: int) -> bytes:
+        output = bytearray()
+        while len(output) < count:
+            part = sock.recv(count - len(output))
+            if not part:
+                raise EOFError(f"fake client closed after {len(output)} of {count} bytes")
+            output.extend(part)
+        return bytes(output)
+
+    def _read_startup(self, peer: str) -> None:
+        sock = self.sessions[peer]
+        prefix = self._read_exact(sock, 4)
+        (length,) = struct.unpack("!I", prefix)
+        if length < 8 or length > candidate.MAX_QUERY_RESPONSE_BYTES:
+            raise AssertionError(f"invalid fake startup length {length}")
+        packet = prefix + self._read_exact(sock, length - 4)
+        if packet != candidate._SOCKET_HELPERS.startup():
+            raise AssertionError(f"candidate {peer} startup packet drifted: {packet.hex()}")
+        raw = b"".join(
+            kind + struct.pack("!I", len(body) + 4) + body
+            for kind, body in candidate._SOCKET_HELPERS.startup_response()
+        )
+        if self.bad_startup:
+            raw = raw.replace(b"18.6", b"18.5")
+            self.bad_startup = False
+        sock.sendall(raw)
+
+    def _read_query(self, peer: str) -> tuple[str, bytes] | None:
+        sock = self.sessions[peer]
+        kind = self._read_exact(sock, 1)
+        length_bytes = self._read_exact(sock, 4)
+        (length,) = struct.unpack("!I", length_bytes)
+        if length < 4 or length > candidate.MAX_BACKEND_FRAME_BYTES:
+            raise AssertionError(f"invalid frontend length {length}")
+        payload = self._read_exact(sock, length - 4)
+        if kind == b"X":
+            if length != 4 or payload:
+                raise AssertionError("malformed Terminate packet")
+            return None
+        if kind != b"Q" or not payload.endswith(b"\0") or b"\0" in payload[:-1]:
+            raise AssertionError(f"unexpected frontend packet {kind!r}:{payload!r}")
+        sql = payload[:-1].decode("utf-8")
+        self.query_counts[peer] += 1
+        dispatch = self.by_identity[(events.Peer[peer], self.query_counts[peer])]
+        if dispatch.peer.name != peer:
+            raise AssertionError(f"physical peer drift for {dispatch.operation}")
+        expected_sql = self._expected_sql(dispatch.operation)
+        if sql != expected_sql:
+            raise AssertionError(f"{dispatch.operation}: SQL differs: {sql!r} != {expected_sql!r}")
+        with self.condition:
+            deadline = time.monotonic() + 3.0
+            while dispatch.global_ordinal != self.next_global_dispatch:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"fake owner received out-of-order {dispatch.operation}")
+                self.condition.wait(remaining)
+            self.next_global_dispatch += 1
+            self.received_operations.append(dispatch.operation)
+            self.condition.notify_all()
+        return dispatch.operation, sql
+
+    def _capture_bytes(self, operation: str) -> bytes:
+        if operation.startswith("reset_"):
+            number = int(operation.split("_", 1)[1].split(".", 1)[0])
+            row_id = 1 if operation.endswith("row1") else 2
+            capture = self.reference_resets[(number, row_id)].capture
+        else:
+            capture = self.reference_operations[operation].capture
+        return b"".join(bytes.fromhex(frame) for frame in capture["raw_backend_frames"])
+
+    def _expected_sql(self, operation: str) -> str:
+        if operation.startswith("reset_"):
+            number = int(operation.split("_", 1)[1].split(".", 1)[0])
+            row_id = 1 if operation.endswith("row1") else 2
+            return self.reference_resets[(number, row_id)].sql
+        return self.reference_operations[operation].sql
+
+    def _write_events(self, operation: str, *, records: list[object] | None = None) -> None:
+        selected = self.event_groups[operation] if records is None else records
+        if not selected:
+            raise AssertionError(f"no event records for {operation}")
+        with self.event_lock:
+            self.events_server.sendall(b"".join(events.encode_event(record) for record in selected))
+            if any(record.kind == events.Kind.RUN_END for record in selected):
+                self.event_closed = True
+                self.events_server.close()
+
+    def _waiter_for_release(self, operation: str) -> str:
+        return candidate._RELEASE_TO_WAITER[operation]
+
+    def _serve_release(self, operation: str) -> None:
+        waiter = self._waiter_for_release(operation)
+        group = self.event_groups[operation]
+        if self.response_order == "waiter_before_ready":
+            self._write_events(operation, records=group[:1])
+            self.b_server.sendall(self._capture_bytes(waiter))
+            if self.await_waiter_observation and not self.waiter_observed[waiter].wait(2.0):
+                raise TimeoutError(f"controller did not capture {waiter} before the event chain")
+            self._write_events(operation, records=group[1:])
+            self.a_server.sendall(self._capture_bytes(operation))
+        else:
+            self._write_events(operation)
+            self.a_server.sendall(self._capture_bytes(operation))
+            self.b_server.sendall(self._capture_bytes(waiter))
+        self.waiter_answered[waiter].set()
+
+    def _serve(self, peer: str) -> None:
+        try:
+            self._read_startup(peer)
+            while True:
+                if peer == "A" and self.premature_waiter == "release_prefix":
+                    first = self._read_exact(self.a_server, 1)
+                    if first == b"Q":
+                        next_ordinal = self.query_counts["A"] + 1
+                        dispatch = self.by_identity[(events.Peer.A, next_ordinal)]
+                        if dispatch.operation in candidate._RELEASE_TO_WAITER:
+                            waiter = self._waiter_for_release(dispatch.operation)
+                            self.prefix_seen.set()
+                            self.b_server.sendall(self._capture_bytes(waiter))
+                            self.premature_answer_sent.set()
+                        length_bytes = self._read_exact(self.a_server, 4)
+                        (length,) = struct.unpack("!I", length_bytes)
+                        payload = self._read_exact(self.a_server, length - 4)
+                        if not payload.endswith(b"\0"):
+                            raise AssertionError("partial-release test saw malformed Query")
+                        sql = payload[:-1].decode("utf-8")
+                        self.query_counts[peer] += 1
+                        dispatch = self.by_identity[(events.Peer.A, self.query_counts[peer])]
+                        expected_sql = self._expected_sql(dispatch.operation)
+                        if sql != expected_sql:
+                            raise AssertionError(f"{dispatch.operation}: SQL differs")
+                        with self.condition:
+                            while dispatch.global_ordinal != self.next_global_dispatch:
+                                self.condition.wait(1.0)
+                            self.next_global_dispatch += 1
+                            self.received_operations.append(dispatch.operation)
+                            self.condition.notify_all()
+                        self._serve_query(peer, dispatch.operation)
+                        continue
+                    if first == b"X":
+                        length_bytes = self._read_exact(self.a_server, 4)
+                        if length_bytes != b"\0\0\0\4":
+                            raise AssertionError("malformed A Terminate")
+                        self.terminate_count += 1
+                        break
+                    raise AssertionError(f"unexpected A frontend tag {first!r}")
+                result = self._read_query(peer)
+                if result is None:
+                    self.terminate_count += 1
+                    break
+                operation, _sql = result
+                self._serve_query(peer, operation)
+            if self.terminate_count == 2:
+                for sock in (self.a_server, self.b_server):
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    sock.close()
+        except (OSError, EOFError, TimeoutError, AssertionError, KeyError) as error:
+            with self.condition:
+                self.errors.append(error)
+                self.condition.notify_all()
+
+    def _serve_query(self, peer: str, operation: str) -> None:
+        if operation in candidate._WAITER_OPERATIONS:
+            self._write_events(operation)
+            if self.premature_waiter == "blocked":
+                self.b_server.sendall(self._capture_bytes(operation))
+                self.premature_answer_sent.set()
+            if not self.waiter_answered[operation].wait(3.0):
+                raise TimeoutError(f"waiter {operation} was never released")
+            return
+        if operation in candidate._RELEASE_TO_WAITER:
+            self._serve_release(operation)
+            return
+        self._write_events(operation)
+        response = self._capture_bytes(operation)
+        if self.unsolicited_after_query and operation == "disjoint.a_begin":
+            response += b"Z\0\0\0\5I"
+            self.unsolicited_after_query = False
+        self.sessions[peer].sendall(response)
+        if operation == events.EXPECTED_DISPATCHES[-1].operation:
+            # RUN_END has already been sent with the final Query dispatch.
+            pass
+
+    def close(self) -> None:
+        for sock in self.client_sockets + self.server_sockets:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        for thread in self.threads:
+            thread.join(timeout=1.0)
+
+
+class _OneByteReleaseDriver(candidate.CandidateDriver):
+    def __init__(self, *args: object, owner: FakeCandidateOwner, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self.owner = owner
+        self.release_write_calls = 0
+
+    def _send_once(self, sock: socket.socket, data: bytes) -> int:
+        context = self._pending.get("A")
+        if context is not None and context.operation in candidate._RELEASE_TO_WAITER:
+            self.release_write_calls += 1
+            sent = sock.send(data[:1])
+            if self.owner.premature_waiter == "release_prefix" and self.release_write_calls == 1:
+                if not self.owner.prefix_seen.wait(2.0) or not self.owner.premature_answer_sent.wait(2.0):
+                    raise TimeoutError("fake owner did not publish its early waiter byte")
+            return sent
+        return sock.send(data)
+
+    def _complete_response(self, completed: candidate._CompletedResponse) -> None:
+        super()._complete_response(completed)
+        if completed.context.operation in candidate._WAITER_OPERATIONS:
+            self.owner.waiter_observed[completed.context.operation].set()
+
+
+class CandidateDriverTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.reference = _reference_trace()
+
+    def _run_owner(self, owner: FakeCandidateOwner, *, partial_release: bool = False) -> object:
+        try:
+            if partial_release:
+                driver = _OneByteReleaseDriver(
+                    owner.a_client,
+                    owner.b_client,
+                    owner.events_client,
+                    owner.reference,
+                    owner=owner,
+                    query_timeout=3.0,
+                    run_timeout=20.0,
+                    shutdown_timeout=3.0,
+                )
+                result = driver.run()
+                self.assertGreater(driver.release_write_calls, 1)
+            else:
+                result = candidate.run_candidate(
+                    owner.a_client,
+                    owner.b_client,
+                    owner.events_client,
+                    owner.reference,
+                    query_timeout=3.0,
+                    run_timeout=20.0,
+                    shutdown_timeout=3.0,
+                )
+            for thread in owner.threads:
+                thread.join(timeout=2.0)
+                self.assertFalse(thread.is_alive(), "fake candidate owner thread did not finish")
+            self.assertEqual(owner.errors, [])
+            return result
+        finally:
+            owner.close()
+
+    def test_complete_59_query_run_validates_82_events_and_compares_47_operations(self) -> None:
+        for order in ("waiter_before_ready", "release_first"):
+            with self.subTest(order=order):
+                owner = FakeCandidateOwner(
+                    self.reference,
+                    response_order=order,
+                    await_waiter_observation=(order == "waiter_before_ready"),
+                )
+                result = self._run_owner(owner, partial_release=(order == "waiter_before_ready"))
+                self.assertEqual(result.comparison.operation_count, 47)
+                self.assertEqual(result.comparison.schedule_count, 5)
+                self.assertEqual(len(result.workload), 47)
+                self.assertEqual(len(result.resets), 12)
+                self.assertEqual(len(result.events), 82)
+                self.assertEqual(len(owner.received_operations), 59)
+                self.assertEqual(owner.terminate_count, 2)
+                by_name = {item.operation: item for item in result.workload}
+                waiter = by_name["rc_commit_recheck.b_recheck"]
+                release = by_name["rc_commit_recheck.a_commit"]
+                if order == "waiter_before_ready":
+                    self.assertLess(waiter.completion_sequence, release.completion_sequence)
+                else:
+                    self.assertLess(release.completion_sequence, waiter.completion_sequence)
+
+    def test_b_bytes_preloaded_before_release_fail_even_when_a_is_writable(self) -> None:
+        owner = FakeCandidateOwner(self.reference)
+        driver = candidate.CandidateDriver(
+            owner.a_client,
+            owner.b_client,
+            owner.events_client,
+            self.reference,
+            query_timeout=1.0,
+            run_timeout=5.0,
+        )
+        context = candidate._QueryContext(
+            "rc_commit_recheck.b_recheck", "B", "UPDATE items SET value = 20", "workload", role="B", sent=True
+        )
+        driver._frames["B"].begin(context)
+        driver._pending["B"] = context
+        owner.b_server.sendall(b"C\0\0\0\x0dUPDATE 0\0Z\0\0\0\x05T")
+        write_was_used = False
+
+        def same_batch(readers: list[socket.socket], writers: list[socket.socket], _errors: list[socket.socket], _timeout: float):
+            nonlocal write_was_used
+            if owner.b_client in readers and owner.a_client in writers:
+                return [owner.b_client], [owner.a_client], []
+            if writers and owner.a_client in writers:
+                write_was_used = True
+            return [], writers, []
+
+        driver.select_fn = same_batch
+        try:
+            with self.assertRaisesRegex(candidate.CandidateError, "early or invalid waiter bytes"):
+                driver._poll(time.monotonic() + 1.0, "same readiness batch", writable=owner.a_client)
+            self.assertFalse(write_was_used)
+        finally:
+            driver._restore_sockets()
+            owner.close()
+
+    def test_waiter_bytes_after_partial_release_write_are_rejected_before_suffix(self) -> None:
+        owner = FakeCandidateOwner(self.reference, premature_waiter="release_prefix")
+        driver = _OneByteReleaseDriver(
+            owner.a_client,
+            owner.b_client,
+            owner.events_client,
+            owner.reference,
+            owner=owner,
+            query_timeout=2.0,
+            run_timeout=10.0,
+            shutdown_timeout=2.0,
+        )
+        try:
+            with self.assertRaisesRegex(candidate.CandidateError, "early or invalid waiter bytes"):
+                driver.run()
+            self.assertEqual(driver._accepted_waiters, set())
+            self.assertNotIn("rc_commit_recheck.b_commit", owner.received_operations)
+        finally:
+            owner.close()
+
+    def test_waiter_capture_raw_bytes_are_checked_before_b_commit(self) -> None:
+        owner = FakeCandidateOwner(self.reference, response_order="waiter_before_ready")
+        original_capture_bytes = owner._capture_bytes
+
+        def wrong_waiter(operation: str) -> bytes:
+            raw = original_capture_bytes(operation)
+            if operation == "rc_commit_recheck.b_recheck":
+                return raw.replace(b"UPDATE 0", b"UPDATE 1")
+            return raw
+
+        owner._capture_bytes = wrong_waiter  # type: ignore[method-assign]
+        try:
+            with self.assertRaisesRegex(candidate.CandidateError, "raw backend frames differ"):
+                candidate.run_candidate(
+                    owner.a_client,
+                    owner.b_client,
+                    owner.events_client,
+                    owner.reference,
+                    query_timeout=2.0,
+                    run_timeout=10.0,
+                )
+            self.assertNotIn("rc_commit_recheck.b_commit", owner.received_operations)
+        finally:
+            owner.close()
+
+    def test_reset_response_is_checked_against_reference_raw_frames(self) -> None:
+        owner = FakeCandidateOwner(self.reference)
+        original_capture_bytes = owner._capture_bytes
+
+        def wrong_reset(operation: str) -> bytes:
+            raw = original_capture_bytes(operation)
+            if operation == "reset_1.row1":
+                return raw.replace(b"UPDATE 1", b"UPDATE 0")
+            return raw
+
+        owner._capture_bytes = wrong_reset  # type: ignore[method-assign]
+        try:
+            with self.assertRaisesRegex(candidate.CandidateError, "raw backend frames differ"):
+                candidate.run_candidate(
+                    owner.a_client,
+                    owner.b_client,
+                    owner.events_client,
+                    owner.reference,
+                    query_timeout=2.0,
+                    run_timeout=10.0,
+                )
+            self.assertNotIn("disjoint.a_begin", owner.received_operations)
+        finally:
+            owner.close()
+
+    def test_exact_synthetic_startup_rejects_mismatched_parameter_status(self) -> None:
+        owner = FakeCandidateOwner(self.reference, bad_startup=True)
+        try:
+            with self.assertRaisesRegex(candidate.CandidateError, "startup frames differ"):
+                candidate.run_candidate(
+                    owner.a_client,
+                    owner.b_client,
+                    owner.events_client,
+                    owner.reference,
+                    startup_timeout=1.0,
+                    run_timeout=5.0,
+                )
+        finally:
+            owner.close()
+
+    def test_invalid_later_socket_does_not_change_earlier_socket_modes(self) -> None:
+        owner = FakeCandidateOwner(self.reference)
+        invalid_event_stream = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sockets = (owner.a_client, owner.b_client, invalid_event_stream)
+        original_timeouts = tuple(sock.gettimeout() for sock in sockets)
+        try:
+            with self.assertRaisesRegex(candidate.CandidateError, "AF_UNIX SOCK_STREAM"):
+                candidate.CandidateDriver(
+                    owner.a_client,
+                    owner.b_client,
+                    invalid_event_stream,
+                    self.reference,
+                )
+            self.assertEqual(tuple(sock.gettimeout() for sock in sockets), original_timeouts)
+        finally:
+            invalid_event_stream.close()
+            owner.close()
+
+    def test_unsolicited_backend_bytes_fail_closed(self) -> None:
+        owner = FakeCandidateOwner(self.reference, unsolicited_after_query=True)
+        try:
+            with self.assertRaisesRegex(
+                candidate.CandidateError,
+                "bytes followed ReadyForQuery|malformed backend response",
+            ):
+                candidate.run_candidate(
+                    owner.a_client,
+                    owner.b_client,
+                    owner.events_client,
+                    owner.reference,
+                    query_timeout=1.0,
+                    run_timeout=5.0,
+                )
+        finally:
+            owner.close()
+
+    def test_absolute_startup_deadline_is_not_extended_by_partial_event_activity(self) -> None:
+        owner = FakeCandidateOwner(self.reference)
+        # Stop the ordinary owner before it can answer Startup, then provide a
+        # single incomplete event prefix. Repeated poll activity cannot renew
+        # the absolute startup deadline.
+        owner.a_server.close()
+        owner.b_server.close()
+        owner.events_server.sendall(b"\0")
+
+        class Clock:
+            now = 100.0
+
+            def monotonic(self) -> float:
+                return self.now
+
+        clock = Clock()
+
+        def advancing_select(
+            readers: list[socket.socket],
+            writers: list[socket.socket],
+            _errors: list[socket.socket],
+            timeout: float,
+        ):
+            if owner.events_client in readers:
+                ready, _, _ = select.select([owner.events_client], [], [], 0)
+                if ready:
+                    return ready, [], []
+            clock.now += timeout
+            return [], [], []
+
+        driver = candidate.CandidateDriver(
+            owner.a_client,
+            owner.b_client,
+            owner.events_client,
+            self.reference,
+            startup_timeout=0.25,
+            run_timeout=2.0,
+            clock=clock.monotonic,
+            select_fn=advancing_select,
+        )
+        try:
+            with self.assertRaisesRegex(candidate.CandidateError, "deadline expired"):
+                driver.run()
+        finally:
+            driver._restore_sockets()
+            owner.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
