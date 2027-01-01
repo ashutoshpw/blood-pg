@@ -657,6 +657,7 @@ def _candidate_operations(
                 elif event.kind == holder_events.Kind.REPLY_READY:
                     reply_events[spec.operation] = event
 
+    previous_authorization: candidate.TimelineRecord | None = None
     for spec in holder_events.EXPECTED_DISPATCHES:
         operation = spec.operation
         capture = captures[operation]
@@ -688,6 +689,48 @@ def _candidate_operations(
             operation=operation,
             context=f"candidate {operation} capture_authorized",
         )
+        dispatch_received = _one(
+            [
+                item
+                for item in received_events
+                if item.event_sequence == dispatch.sequence
+                and item.operation == operation
+            ],
+            f"candidate {operation} QUERY_DISPATCH event_received",
+        )
+        dispatch_accepted = _one(
+            [
+                item
+                for item in accepted_events
+                if item.event_sequence == dispatch.sequence
+                and item.operation == operation
+            ],
+            f"candidate {operation} QUERY_DISPATCH event_accepted",
+        )
+        reply_received = _one(
+            [
+                item
+                for item in received_events
+                if item.event_sequence == reply.sequence and item.operation == operation
+            ],
+            f"candidate {operation} REPLY_READY event_received",
+        )
+        reply_accepted = _one(
+            [
+                item
+                for item in accepted_events
+                if item.event_sequence == reply.sequence and item.operation == operation
+            ],
+            f"candidate {operation} REPLY_READY event_accepted",
+        )
+        if not (
+            query_sent.sequence
+            < dispatch_received.sequence
+            < dispatch_accepted.sequence
+            < reply_received.sequence
+            < reply_accepted.sequence
+        ):
+            _fail(f"candidate {operation}: Query and accepted dispatch/reply event order is invalid")
         if (
             query_sent.peer != peer
             or query_sent.details != {"ordinal": spec.ordinal, "sql": capture.sql}
@@ -704,6 +747,18 @@ def _candidate_operations(
             or authorized.details.get("completion_sequence") != capture.completion_sequence
         ):
             _fail(f"candidate {operation}: controller timeline differs from retained Query capture")
+        if query_result.sequence <= query_sent.sequence:
+            _fail(f"candidate {operation}: SQL result does not follow its Query send")
+        if authorized.sequence <= reply_accepted.sequence:
+            _fail(f"candidate {operation}: capture authorization precedes accepted REPLY_READY")
+        if authorized.sequence <= query_result.sequence:
+            _fail(f"candidate {operation}: capture authorization precedes query_result")
+        if previous_authorization is not None and query_sent.sequence <= previous_authorization.sequence:
+            _fail(
+                f"candidate {operation}: Query was sent before "
+                f"{previous_authorization.operation} capture authorization"
+            )
+        previous_authorization = authorized
         responses[operation] = _capture_projection(
             capture.capture,
             context=f"candidate {operation}",

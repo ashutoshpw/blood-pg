@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 import holder_disconnect_candidate
 import holder_disconnect_comparison
@@ -46,8 +46,16 @@ class HolderDisconnectComparisonTests(unittest.TestCase):
         return holder_disconnect_reference.extract_holder_disconnect_reference(path, method)  # type: ignore[arg-type]
 
     @staticmethod
-    def make_candidate(method: str) -> holder_disconnect_candidate.HolderDisconnectCandidateRun:
-        owner = test_holder_disconnect_candidate.FakeHolderOwner(method, fragmented=False)
+    def make_candidate(
+        method: str,
+        *,
+        delayed_event_operations: tuple[str, ...] = (),
+    ) -> holder_disconnect_candidate.HolderDisconnectCandidateRun:
+        owner = test_holder_disconnect_candidate.FakeHolderOwner(
+            method,
+            fragmented=False,
+            delayed_event_operations=delayed_event_operations,
+        )
         try:
             result = holder_disconnect_candidate.run_holder_disconnect_candidate(
                 owner.a_client,
@@ -112,6 +120,57 @@ class HolderDisconnectComparisonTests(unittest.TestCase):
         if duplicate_field is not None:
             changes[duplicate_field] = changed_pair
         return replace(reference, **changes)
+
+    @staticmethod
+    def timeline_slot(
+        run: holder_disconnect_candidate.HolderDisconnectCandidateRun,
+        *,
+        kind: str,
+        operation: str,
+        event_kind: str | None = None,
+    ) -> int:
+        return next(
+            item.sequence
+            for item in run.timeline
+            if item.kind == kind
+            and item.operation == operation
+            and (
+                event_kind is None
+                or isinstance(item.details, Mapping)
+                and item.details.get("kind") == event_kind
+            )
+        )
+
+    @staticmethod
+    def reorder_timeline_slots(
+        run: holder_disconnect_candidate.HolderDisconnectCandidateRun,
+        destination_to_source: dict[int, int],
+    ) -> holder_disconnect_candidate.HolderDisconnectCandidateRun:
+        if set(destination_to_source) != set(destination_to_source.values()):
+            raise AssertionError("timeline slot mapping must permute a closed set of slots")
+        original = run.timeline
+        timeline = list(original)
+        for destination, source in destination_to_source.items():
+            timeline[destination - 1] = replace(original[source - 1], sequence=destination)
+
+        completion_by_operation = {
+            item.operation: item.sequence
+            for item in timeline
+            if item.kind == "query_result" and item.operation is not None
+        }
+        captures = tuple(
+            replace(item, completion_sequence=completion_by_operation[item.operation])
+            for item in run.captures
+        )
+        for index, item in enumerate(timeline):
+            if item.kind != "capture_authorized" or item.operation is None:
+                continue
+            if not isinstance(item.details, Mapping):
+                raise AssertionError("capture authorization details are missing")
+            details = dict(item.details)
+            details["completion_sequence"] = completion_by_operation[item.operation]
+            timeline[index] = replace(item, details=details)
+        return replace(run, timeline=tuple(timeline), captures=captures)
 
     def test_accepts_both_methods_and_reports_sources_and_six_roles(self) -> None:
         for method in ("terminate", "socket-close"):
@@ -182,6 +241,230 @@ class HolderDisconnectComparisonTests(unittest.TestCase):
         self.assertEqual([len(sample["polls"]) for sample in samples], [2, 1])
         self.assertEqual(samples[0]["polls"][0]["capture"]["rows"][0][2:4], ["", ""])
         self.assertEqual(samples[0]["polls"][-1]["capture"]["rows"][0][2:4], ["Lock", "transactionid"])
+
+    def test_accepts_sql_result_before_or_after_reply_ready_visibility(self) -> None:
+        report = holder_disconnect_comparison.compare_holder_disconnect(
+            self.reference, self.candidate
+        )
+        a1_reply_ready = self.timeline_slot(
+            self.candidate,
+            kind="event_accepted",
+            operation="A1",
+            event_kind="REPLY_READY",
+        )
+        a1_result = self.timeline_slot(
+            self.candidate, kind="query_result", operation="A1"
+        )
+        b4_reply_ready = self.timeline_slot(
+            self.candidate,
+            kind="event_accepted",
+            operation="B4",
+            event_kind="REPLY_READY",
+        )
+        b4_dispatch = self.timeline_slot(
+            self.candidate,
+            kind="event_accepted",
+            operation="B4",
+            event_kind="QUERY_DISPATCH",
+        )
+        b4_result = self.timeline_slot(
+            self.candidate, kind="query_result", operation="B4"
+        )
+
+        self.assertLess(a1_reply_ready, a1_result)
+        self.assertLess(b4_result, b4_dispatch)
+        self.assertLess(b4_result, b4_reply_ready)
+        self.assertEqual(
+            report["comparison"], "matched under the fixed holder-disconnect contract"
+        )
+
+    def test_accepts_b3_result_before_publication_receipt_visibility(self) -> None:
+        candidate_run = self.make_candidate(
+            "terminate", delayed_event_operations=("B3",)
+        )
+        report = holder_disconnect_comparison.compare_holder_disconnect(
+            self.reference, candidate_run
+        )
+        b3_result = self.timeline_slot(
+            candidate_run, kind="query_result", operation="B3"
+        )
+        publication_receipt = self.timeline_slot(
+            candidate_run,
+            kind="event_accepted",
+            operation="B3",
+            event_kind="PUBLICATION_COMMITTED",
+        )
+        publication_event_sequence = next(
+            item.event_sequence
+            for item in candidate_run.timeline
+            if item.sequence == publication_receipt
+        )
+        publication_received = next(
+            item.sequence
+            for item in candidate_run.timeline
+            if item.kind == "event_received"
+            and item.operation == "B3"
+            and item.event_sequence == publication_event_sequence
+        )
+
+        self.assertLess(b3_result, publication_received)
+        self.assertLess(b3_result, publication_receipt)
+        self.assertEqual(
+            report["comparison"], "matched under the fixed holder-disconnect contract"
+        )
+
+    def test_rejects_authorization_before_accepted_reply_independent_of_result(self) -> None:
+        reply_ready = self.timeline_slot(
+            self.candidate,
+            kind="event_accepted",
+            operation="A1",
+            event_kind="REPLY_READY",
+        )
+        result = self.timeline_slot(
+            self.candidate, kind="query_result", operation="A1"
+        )
+        authorization = self.timeline_slot(
+            self.candidate, kind="capture_authorized", operation="A1"
+        )
+        self.assertLess(reply_ready, result)
+        changed = self.reorder_timeline_slots(
+            self.candidate,
+            {
+                reply_ready: result,
+                result: authorization,
+                authorization: reply_ready,
+            },
+        )
+        self.assertGreater(
+            self.timeline_slot(changed, kind="capture_authorized", operation="A1"),
+            self.timeline_slot(changed, kind="query_result", operation="A1"),
+        )
+        with self.assertRaisesRegex(
+            holder_disconnect_comparison.HolderDisconnectComparisonError,
+            "capture authorization precedes accepted REPLY_READY",
+        ):
+            holder_disconnect_comparison.compare_holder_disconnect(self.reference, changed)
+
+    def test_rejects_authorization_before_result_independent_of_reply_acceptance(self) -> None:
+        reply_ready = self.timeline_slot(
+            self.candidate,
+            kind="event_accepted",
+            operation="A1",
+            event_kind="REPLY_READY",
+        )
+        result = self.timeline_slot(
+            self.candidate, kind="query_result", operation="A1"
+        )
+        authorization = self.timeline_slot(
+            self.candidate, kind="capture_authorized", operation="A1"
+        )
+        self.assertLess(reply_ready, result)
+        changed = self.reorder_timeline_slots(
+            self.candidate, {result: authorization, authorization: result}
+        )
+        self.assertLess(
+            self.timeline_slot(changed, kind="event_accepted", operation="A1", event_kind="REPLY_READY"),
+            self.timeline_slot(changed, kind="capture_authorized", operation="A1"),
+        )
+        with self.assertRaisesRegex(
+            holder_disconnect_comparison.HolderDisconnectComparisonError,
+            "capture authorization precedes query_result",
+        ):
+            holder_disconnect_comparison.compare_holder_disconnect(self.reference, changed)
+
+    def test_rejects_reviewed_b3_reply_acceptance_authorization_swap(self) -> None:
+        reply_ready = self.timeline_slot(
+            self.candidate,
+            kind="event_accepted",
+            operation="B3",
+            event_kind="REPLY_READY",
+        )
+        authorization = self.timeline_slot(
+            self.candidate, kind="capture_authorized", operation="B3"
+        )
+        changed = self.reorder_timeline_slots(
+            self.candidate, {reply_ready: authorization, authorization: reply_ready}
+        )
+        with self.assertRaisesRegex(
+            holder_disconnect_comparison.HolderDisconnectComparisonError,
+            "capture authorization precedes accepted REPLY_READY",
+        ):
+            holder_disconnect_comparison.compare_holder_disconnect(self.reference, changed)
+
+    def test_rejects_query_result_before_query_send(self) -> None:
+        query_sent = self.timeline_slot(
+            self.candidate, kind="query_sent", operation="B4"
+        )
+        query_result = self.timeline_slot(
+            self.candidate, kind="query_result", operation="B4"
+        )
+        changed = self.reorder_timeline_slots(
+            self.candidate, {query_sent: query_result, query_result: query_sent}
+        )
+        self.assertGreater(
+            self.timeline_slot(changed, kind="query_sent", operation="B4"),
+            self.timeline_slot(changed, kind="query_result", operation="B4"),
+        )
+        with self.assertRaisesRegex(
+            holder_disconnect_comparison.HolderDisconnectComparisonError,
+            "SQL result does not follow its Query send",
+        ):
+            holder_disconnect_comparison.compare_holder_disconnect(self.reference, changed)
+
+    def test_rejects_query_send_after_accepted_dispatch(self) -> None:
+        query_sent = self.timeline_slot(
+            self.candidate, kind="query_sent", operation="A1"
+        )
+        dispatch = self.timeline_slot(
+            self.candidate,
+            kind="event_accepted",
+            operation="A1",
+            event_kind="QUERY_DISPATCH",
+        )
+        slots = tuple(range(query_sent, dispatch + 1))
+        assignments = {
+            destination: source
+            for destination, source in zip(slots, (*slots[1:], slots[0]), strict=True)
+        }
+        changed = self.reorder_timeline_slots(self.candidate, assignments)
+        self.assertGreater(
+            self.timeline_slot(changed, kind="query_sent", operation="A1"),
+            self.timeline_slot(
+                changed,
+                kind="event_accepted",
+                operation="A1",
+                event_kind="QUERY_DISPATCH",
+            ),
+        )
+        with self.assertRaisesRegex(
+            holder_disconnect_comparison.HolderDisconnectComparisonError,
+            "Query and accepted dispatch/reply event order is invalid",
+        ):
+            holder_disconnect_comparison.compare_holder_disconnect(self.reference, changed)
+
+    def test_rejects_next_query_before_prior_capture_authorization(self) -> None:
+        a2_authorization = self.timeline_slot(
+            self.candidate, kind="capture_authorized", operation="A2"
+        )
+        b1_query_sent = self.timeline_slot(
+            self.candidate, kind="query_sent", operation="B1"
+        )
+        changed = self.reorder_timeline_slots(
+            self.candidate,
+            {
+                a2_authorization: b1_query_sent,
+                b1_query_sent: a2_authorization,
+            },
+        )
+        self.assertLess(
+            self.timeline_slot(changed, kind="query_sent", operation="B1"),
+            self.timeline_slot(changed, kind="capture_authorized", operation="A2"),
+        )
+        with self.assertRaisesRegex(
+            holder_disconnect_comparison.HolderDisconnectComparisonError,
+            "Query was sent before A2 capture authorization",
+        ):
+            holder_disconnect_comparison.compare_holder_disconnect(self.reference, changed)
 
     def test_rejects_wrong_types_and_method_mismatches(self) -> None:
         with self.assertRaises(holder_disconnect_comparison.HolderDisconnectComparisonError):

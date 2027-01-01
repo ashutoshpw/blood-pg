@@ -13,6 +13,14 @@ candidate's complete 21-event v3 sequence and correlates all six candidate
 captures with their `QUERY_DISPATCH` and `REPLY_READY` event sequences and
 controller timeline records.
 
+For each operation, the controller timeline must put Query send before dispatch
+receipt and acceptance, and dispatch acceptance before `REPLY_READY` receipt and
+acceptance. The SQL result may arrive before dispatch visibility or after
+`REPLY_READY`. Capture authorization must follow both the SQL result and accepted
+`REPLY_READY`, and each next Query must wait for the preceding capture
+authorization. This retains valid cross-stream timing, including B3's result
+arriving before its publication receipt is visible.
+
 ## Compared roles and evidence sources
 
 | Role | PostgreSQL source | Candidate source | Required result |
