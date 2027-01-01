@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import os
 import platform
-import re
 import subprocess
 import sys
 import tempfile
@@ -19,8 +18,9 @@ SCENARIOS: dict[str, tuple[tuple[int, int], tuple[int, int]]] = {
     "cleanup-quarantine": ((1, 14), (2, 200)),
     "readonly-wal": ((1, 10), (2, 200)),
 }
-END_PATTERN = re.compile(rb"^MSL_(?:CERTIFIED|RECOVERED)_END=([0-9]+)$", re.MULTILINE)
 FILE_NAMES = ("lock", "control", "wal", "data")
+# Matches storage.linux_files.MAX_WAL_BYTES for the certified end boundary.
+MAX_CERTIFIED_END = 1_048_576
 TIMEOUT_SECONDS = 15
 
 
@@ -43,10 +43,70 @@ def run_probe(executable: Path, arguments: list[str]) -> bytes:
 
 
 def certified_end(output: bytes, kind: str) -> int:
-    matches = END_PATTERN.findall(output)
-    if len(matches) != 1:
-        raise RuntimeError(f"expected one MSL_{kind}_END line, got {output!r}")
-    return int(matches[0])
+    if kind not in {"CERTIFIED", "RECOVERED"}:
+        raise RuntimeError(f"unknown end marker kind: {kind!r}")
+
+    prefix = f"MSL_{kind}_END=".encode("ascii")
+    if not output.endswith(b"\n") or output.count(b"\n") != 1:
+        raise RuntimeError(f"expected exactly one MSL_{kind}_END line, got {output!r}")
+
+    line = output[:-1]
+    if not line.startswith(prefix):
+        raise RuntimeError(f"expected exactly one MSL_{kind}_END line, got {output!r}")
+    digits = line[len(prefix) :]
+    if not digits or any(byte < ord("0") or byte > ord("9") for byte in digits):
+        raise RuntimeError(f"invalid MSL_{kind}_END value: {digits!r}")
+    if len(digits) > 1 and digits.startswith(b"0"):
+        raise RuntimeError(f"noncanonical MSL_{kind}_END value: {digits!r}")
+    if len(digits) > len(str(MAX_CERTIFIED_END)):
+        raise RuntimeError(f"MSL_{kind}_END exceeds the WAL capacity: {digits!r}")
+
+    end = int(digits)
+    if not 0 < end <= MAX_CERTIFIED_END:
+        raise RuntimeError(
+            f"MSL_{kind}_END must be in 1..{MAX_CERTIFIED_END}, got {end}"
+        )
+    return end
+
+
+def check_end_parser_contract() -> None:
+    if certified_end(b"MSL_CERTIFIED_END=20808\n", "CERTIFIED") != 20_808:
+        raise RuntimeError("certified end parser rejected its exact marker")
+    if certified_end(b"MSL_RECOVERED_END=20808\n", "RECOVERED") != 20_808:
+        raise RuntimeError("recovered end parser rejected its exact marker")
+
+    invalid_outputs = (
+        ("swapped marker", b"MSL_RECOVERED_END=20808\n", "CERTIFIED"),
+        ("missing marker", b"", "CERTIFIED"),
+        ("missing newline", b"MSL_CERTIFIED_END=20808", "CERTIFIED"),
+        ("leading diagnostic", b"COMMIT\nMSL_CERTIFIED_END=20808\n", "CERTIFIED"),
+        ("trailing diagnostic", b"MSL_CERTIFIED_END=20808\nCOMMIT\n", "CERTIFIED"),
+        (
+            "duplicate marker",
+            b"MSL_CERTIFIED_END=20808\nMSL_CERTIFIED_END=20808\n",
+            "CERTIFIED",
+        ),
+        ("zero end", b"MSL_CERTIFIED_END=0\n", "CERTIFIED"),
+        ("negative end", b"MSL_CERTIFIED_END=-1\n", "CERTIFIED"),
+        ("nondecimal end", b"MSL_CERTIFIED_END=twenty\n", "CERTIFIED"),
+        ("leading zero", b"MSL_CERTIFIED_END=020808\n", "CERTIFIED"),
+        (
+            "end beyond WAL capacity",
+            b"MSL_CERTIFIED_END=1048577\n",
+            "CERTIFIED",
+        ),
+        (
+            "u64 overflow",
+            b"MSL_CERTIFIED_END=18446744073709551616\n",
+            "CERTIFIED",
+        ),
+    )
+    for label, output, kind in invalid_outputs:
+        try:
+            certified_end(output, kind)
+        except RuntimeError:
+            continue
+        raise RuntimeError(f"end parser accepted {label}: {output!r}")
 
 
 def image_set(database: Path) -> tuple[bytes, ...]:
@@ -107,6 +167,7 @@ def main() -> int:
         parser.error(f"probe is not an executable file: {executable}")
 
     try:
+        check_end_parser_contract()
         with tempfile.TemporaryDirectory(prefix="bloodpg-multisession-linux-") as temp:
             parent = Path(temp)
             for scenario in SCENARIOS:

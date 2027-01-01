@@ -78,10 +78,14 @@ produce no success reply and end the run. There is no publish retry.
 
 The controller's two process reopens verify the recovered end and rows for
 each case and compare file images after the first repair. Existing shared
-session publication tests continue to cover the separate scheduler
-`PublicationCleanup` fault. No storage syscall hook exists here for injecting
-partial WAL writes or a failure after a successful write, so those real-I/O
-phases are not simulated by this probe.
+publication tests exercise the lower-level `SchedulerResolution` cleanup
+fault. The adapter's conversion to `PublicationCleanup` is only source-inspected
+and is not directly exercised by this probe. The controller also checks that
+stdout contains exactly one marker of the expected kind and rejects zero,
+over-capacity, noncanonical, missing, swapped, or extra-output values. No
+storage syscall hook exists here for injecting partial WAL writes or a failure
+after a successful write, so those real-I/O phases are not simulated by this
+probe.
 
 Local verification on 2027-01-01 used Linux 5.15.0-198-generic x86-64,
 Python 3.14.5, and Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`):
@@ -89,7 +93,7 @@ Python 3.14.5, and Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`):
 - `BLOOD_NO_VERDICT_CACHE=1 /home/ashutosh/.blood/blood build int4_probe.multisession_linux.main --offline -o <private-probe>` passed in normal mode.
 - The same explicit entry build with `--release` passed, followed by `PYTHONDONTWRITEBYTECODE=1 python3 tests/int4/multisession_linux_check.py <private-probe>`; all four cases passed with the rows, certified ends, and stable two-reopen images listed above.
 - The five focused session/publication test files passed 21/21 in both normal and release mode. The full uncached Blood test suite passed 356/356 in both modes, and `blood check` passed.
-- `BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 scripts/check` passed with `PG_BIN` unset. Its live PostgreSQL checks therefore did not run.
+- `env -u PG_BIN BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 scripts/check` passed on retry. Its first run failed at the existing multiplex backpressure assertion with `send_would_block=8` and `partial_sends=0`; the unchanged rerun passed that case with `send_would_block=11` and `partial_sends=1`. Live PostgreSQL checks did not run because `PG_BIN` was unset.
 
 This is real local file publication and recovery evidence for the successful
 host syscalls. It does not exercise socket transport, process interruption,
