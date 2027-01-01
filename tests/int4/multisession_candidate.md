@@ -182,13 +182,13 @@ directory:
 driver_dir=$(mktemp -d /tmp/bloodpg-deadlock-driver.XXXXXX)
 git archive 7b611f51d5fc4cb394942ef9694adaa20ed011af | tar -x -C "$driver_dir"
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
-  -s "$driver_dir/tests/live_multisession" \
+  -s tests/live_multisession \
   -p 'test_deadlock_candidate.py' -v
 PYTHONDONTWRITEBYTECODE=1 python3 \
   tests/int4/multisession_candidate_deadlock_check.py \
   --normal "$build_dir/multisession-candidate" \
   --release "$build_dir/multisession-candidate-release" \
-  --driver-dir "$driver_dir/tests/live_multisession"
+  --driver-dir tests/live_multisession
 ```
 
 For each binary, create three `socket.socketpair()` values and an existing
@@ -296,47 +296,30 @@ BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --release --offline \
   tests/int4/holder_disconnect_events_tests.blood --show-output
 ```
 
-This checkout does not include the v3 Python controller; that controller is
-owned by a separate workstream. A compatible private process driver creates
-three `AF_UNIX/SOCK_STREAM` socket pairs and an existing empty root, passes
-the server ends with `pass_fds`, and drives the six fixed queries. Require the
-exact 21-record stream, all six backend responses, process exit zero, and
-`MSL_CERTIFIED_END=12472`. Run
-`reopen-holder-disconnect <root> 12472` twice and require
-`MSL_RECOVERED_END=12472` each time. The controller also sends an early A
-action before B2's BLOCKED record, a truncated frontend packet followed by
-EOF, the opposite cause from the selected method, and a reverse event byte
-after RUN_END. Each negative case must exit nonzero without a certified-end
-marker. Use separate fresh roots for each case. The server implementation
-was exercised with an ephemeral standard-library socket probe and the merged
-v3 event validator; that probe is not part of this branch.
-
-The standalone process regression also uses the controller worktree's
-`tests/live_multisession/holder_disconnect_candidate.py` and tests both builds.
+The standalone process regression uses the controller in
+`tests/live_multisession/holder_disconnect_candidate.py`.
 It runs both clean disconnect methods, then sends a separate NUL on A after
 the observed `HOLDER_DISCONNECTED` event. If the server ignores it, the
 controller continues through B3, B4, and B Terminate and the test fails on the
 erroneous success marker. A second negative queues a separate NUL after B
 Terminate and checks the final-drain rejection. A third sends a reverse event
 NUL after RUN_END and requires rejection.
-Run it with an extracted controller tree:
+Run it from the repository root.
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 \
   tests/int4/multisession_candidate_holder_disconnect_check.py \
   --normal "$build_dir/multisession-candidate" \
   --release "$build_dir/multisession-candidate-release" \
-  --driver-dir "$driver_dir/tests/live_multisession"
+  --driver-dir tests/live_multisession
 ```
 
-`driver_dir` must contain the compatible v3 controller archive. The process
-check creates only private `/tmp` roots and local socket pairs; it does not
-start PostgreSQL. `scripts/check` does not run this process regression.
+The standalone check uses private temporary roots and local socket pairs.
+It runs separately from `scripts/check` and does not start PostgreSQL.
 
-Run the project checks against private PostgreSQL 18.6 references with
-`BLOOD_NO_VERDICT_CACHE=1 PG_BIN=/tmp/bpg-ref/pg/bin scripts/check`. That
-command does not launch the v3 holder-disconnect candidate; run the process
-driver above separately. Keep driver and database roots in `/tmp`.
+On Linux, `BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 PG_BIN=/tmp/bpg-ref/pg/bin scripts/check`
+runs a separate PostgreSQL 18.6 reference and candidate comparison for
+each disconnect method. See [the matched checks](../../docs/testing.md#matched-linux-holder-disconnect).
 
 These are finite local Linux checks for one fixed relation and one disconnect
 schedule. They do not establish power-loss durability, storage-device fault
@@ -361,7 +344,8 @@ normal and release deadlock process checks each passed with two reopens and
 rejected a NUL queued after RUN_END. The uncached full command also passed
 384 Blood tests, five PostgreSQL 18.6 multi-session reference schedules, the
 v1 matched candidate schedules, the v2 deadlock process check, and the
-remaining repository checks. That command does not launch this v3 mode.
+remaining repository checks. That earlier run predated v3 integration in
+`scripts/check`.
 
 ```sh
 BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 \
@@ -376,6 +360,5 @@ after the observed `HOLDER_DISCONNECTED`, a separate B NUL at the final drain,
 and reverse event input after RUN_END, all without a certified marker. The
 uncached PostgreSQL 18.6 `scripts/check` passed 384/384 Blood tests, five live
 multi-session reference schedules, and the existing v1/v2 candidate and
-repository checks. `git diff --check` passed. The v3 controller used for the
-standalone process run remains in its separate worktree and is not included in
-this branch.
+repository checks. `git diff --check` passed. That standalone run used a
+separate controller worktree.

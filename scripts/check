@@ -60,6 +60,12 @@ if [[ $(uname -s) == Linux ]]; then
     deadlock_dir=$(mktemp -d)/deadlock
     python3 tests/pg_multisession/check.py --deadlock --evidence-dir "$deadlock_dir"
     python3 tests/int4/multisession_candidate_check.py --deadlock "$tmp/shared-candidate" "$deadlock_dir/trace.jsonl"
+    for method in terminate socket-close; do
+      disconnect_dir=$(mktemp -d)/holder-disconnect-$method
+      python3 tests/pg_multisession/check.py --holder-disconnect "$method" --evidence-dir "$disconnect_dir"
+      python3 tests/int4/multisession_candidate_check.py --holder-disconnect "$method" \
+        "$tmp/shared-candidate" "$disconnect_dir/trace.jsonl"
+    done
   fi
   "$blood" build int4_probe.linux_socket.main -o "$tmp/linux-socket-probe"
   python3 tests/int4/linux_socket_check.py "$tmp/linux-socket-probe"

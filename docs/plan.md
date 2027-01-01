@@ -748,8 +748,15 @@ BloodPG recovered rows (1,11) and (2,111) at WAL end 12472 with stable images
 across two clean reopens per build. The PostgreSQL B-victim branch has
 offline coverage.
 
-Step 2 still needs matched disconnect schedules and interruptions during
-publication and repair with other sessions active.
+The [holder-disconnect check](testing.md#matched-linux-holder-disconnect)
+matched fresh PostgreSQL 18.6 Terminate and socket-close traces in local
+normal and release builds based on `324c329`. Before B committed, the
+BloodPG locked storage snapshot and PostgreSQL observer both showed
+(1,10) and (2,200). B’s final SELECT matched the observer at (1,20) and
+(2,200). All four runs recovered WAL end 12472 twice with stable file images.
+
+Step 2 still needs interruptions during publication and repair with other
+sessions active.
 Clean reopens cannot establish those outcomes. Steps 3 through 6 remain open.
 
 ### Dependent work and exit criteria
