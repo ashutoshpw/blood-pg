@@ -1347,6 +1347,18 @@ pub fn deadlock_b3_gate_ready(first_block_frame_sent: bool) -> bool {
     first_block_frame_sent
 }
 
+/// Keep the v2 event descriptor live until both clients have terminated and
+/// every queued backend and owner frame has drained.
+pub fn deadlock_event_close_ready(
+    finish_queued: bool,
+    a_terminated: bool,
+    b_terminated: bool,
+    backend_output_drained: bool,
+    event_output_drained: bool,
+) -> bool {
+    finish_queued && a_terminated && b_terminated && backend_output_drained && event_output_drained
+}
+
 fn DeadlockProbe.new(
     a_fd: i32,
     b_fd: i32,
@@ -2068,7 +2080,19 @@ fn serve_deadlock(
             probe.flush_a_first = !probe.flush_a_first
         }
 
-        if probe.finish_queued && !probe.event_closed && deadlock_pending_events(probe) == 0 {
+        let backend_output_drained = pending(probe.a) == 0 && pending(probe.b) == 0
+        let event_output_drained = deadlock_pending_events(probe) == 0
+        let close_ready = deadlock_event_close_ready(
+            probe.finish_queued,
+            probe.a.terminated,
+            probe.b.terminated,
+            backend_output_drained,
+            event_output_drained,
+        )
+        if close_ready && !probe.event_closed {
+            // A final nonblocking read catches late controller input queued
+            // after RUN_END but before the two Terminate packets.
+            probe = read_deadlock_event_input(move probe)?
             if probe.event_registered {
                 std.sys.Poll.deregister(mut poll, probe.event_fd)?
                 probe.event_registered = false
@@ -2078,8 +2102,7 @@ fn serve_deadlock(
             progressed = true
         }
 
-        if probe.finish_queued && probe.event_closed && probe.a.terminated && probe.b.terminated &&
-            pending(probe.a) == 0 && pending(probe.b) == 0 && deadlock_pending_events(probe) == 0 {
+        if close_ready && probe.event_closed {
             if probe.query_count != 11 || probe.next_ticket != 12 || !probe.first_block_sent {
                 fail .IncompleteRun
             }

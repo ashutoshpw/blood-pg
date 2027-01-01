@@ -172,14 +172,23 @@ BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --release --offline \
 ```
 
 The process driver for this slice is deliberately kept outside this branch.
-Extract the repaired #151 driver into a private temporary directory:
+The initial #152 positive run used repaired #151 commit
+`86889b822ac8d497cc26b5e30c34d310b4235f94`. The late-input regression below
+uses the newer #151 commit `7b611f51d5fc4cb394942ef9694adaa20ed011af`, which
+retains partial failure evidence. Extract it into a private temporary
+directory:
 
 ```sh
 driver_dir=$(mktemp -d /tmp/bloodpg-deadlock-driver.XXXXXX)
-git archive 86889b822ac8d497cc26b5e30c34d310b4235f94 | tar -x -C "$driver_dir"
+git archive 7b611f51d5fc4cb394942ef9694adaa20ed011af | tar -x -C "$driver_dir"
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
   -s "$driver_dir/tests/live_multisession" \
   -p 'test_deadlock_candidate.py' -v
+PYTHONDONTWRITEBYTECODE=1 python3 \
+  tests/int4/multisession_candidate_deadlock_check.py \
+  --normal "$build_dir/multisession-candidate" \
+  --release "$build_dir/multisession-candidate-release" \
+  --driver-dir "$driver_dir/tests/live_multisession"
 ```
 
 For each binary, create three `socket.socketpair()` values and an existing
@@ -189,15 +198,24 @@ empty temporary root. Pass the server socket descriptors to
 sockets. Require 11 captures, 31 accepted events, final rows
 `(('1', '11'), ('2', '111'))`, process exit 0, and the certified marker.
 Run `<binary> reopen-deadlock root 12472` twice and require the recovered
-marker both times. Keep the driver extraction and database roots in `/tmp`;
-do not add the driver to this branch.
+marker both times. The standalone check above runs this sequence for both
+builds, then queues a NUL on the event socket immediately after the controller
+receives the final B7 `RUN_END` record and before it sends Terminate. It
+requires that the NUL was accepted by the still-open socket, the candidate
+exits nonzero, and no certified-end marker is printed. The event socket stays
+monitored until both Terminate packets and all output have drained; a final
+nonblocking read rejects any late input already queued at that barrier. Keep
+the driver extraction and database roots in `/tmp`; do not add the driver to
+this branch.
 
 The archived driver's negative controls cover fragmented events and backend
 frames, both A3/B3 reply orders, delayed sideband data, early waiter replies,
 missing dispatch events, changed SQLSTATEs, event sequence gaps, deadlines,
 Terminate, and EOF. Candidate-side failures must withhold the success marker
 for nonempty roots, invalid descriptors, unexpected v2 event input, bad SQL,
-publication failure or receipt drift, and a mismatched reopen boundary.
+late event input, and a mismatched reopen boundary. Receipt drift is rejected
+by the Blood event test. A live filesystem publication failure is not injected
+by this checker.
 
 These are local BloodPG integration checks with the fixed controller contract.
 They do not compare the BloodPG deadlock run with a live PostgreSQL deadlock
