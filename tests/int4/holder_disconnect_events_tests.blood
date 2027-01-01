@@ -1,0 +1,928 @@
+namespace int4_probe.holder_disconnect_events_tests
+
+const BOOK_ID: u64 = 45_326
+const RELATION_OID: u32 = 16_400
+
+struct ScheduleRun {
+    state: bloodpg.session.concurrent_session.Shared,
+    recorder: int4_probe.holder_disconnect_events.Recorder,
+    stream: Vec<u8>,
+    simulator: storage.wal_publish.Simulator,
+    prepared: bloodpg.session.concurrent_publication.Prepared,
+    receipt: storage.linux_publish.Receipt,
+    blocked_event: bloodpg.session.row_scheduler.Event,
+    holder_terminal: bloodpg.session.row_scheduler.Event,
+    wake_event: bloodpg.session.row_scheduler.Event,
+    recheck_event: bloodpg.session.row_scheduler.Event,
+    row_id: bloodpg.session.shared_owner.RowId,
+    recorder_before_block: int4_probe.holder_disconnect_events.Recorder,
+    recorder_before_disconnect: int4_probe.holder_disconnect_events.Recorder,
+    recorder_before_recheck: int4_probe.holder_disconnect_events.Recorder,
+    recorder_before_baseline: int4_probe.holder_disconnect_events.Recorder,
+    recorder_before_publication: int4_probe.holder_disconnect_events.Recorder,
+    recorder_before_finish: int4_probe.holder_disconnect_events.Recorder,
+    xid_a: u64,
+    xid_b: u64,
+    wait_token: bloodpg.session.row_locks.WaitToken,
+    wait_ticket: u64,
+    final_rows_reply: Vec<u8>,
+}
+fn row(first: i32, second: i32) -> storage.int4_heap.Row {
+    storage.int4_heap.Row { first, second }
+}
+
+fn descriptor() -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: "items".clone(),
+        first_column: "id".clone(),
+        second_column: "value".clone(),
+        relation_oid: RELATION_OID,
+        heap_page_id: 1,
+    }
+}
+
+fn limits() -> bloodpg.session.row_locks.Limits {
+    bloodpg.session.row_locks.Limits {
+        active_transactions: 8,
+        live_keys: 8,
+        queued_requests: 8,
+    }
+}
+
+fn new_shared() -> bloodpg.session.concurrent_session.Shared {
+    let .Ok(value) = bloodpg.session.concurrent_session.Shared.new(
+        "bloodpg_multisession",
+        descriptor(),
+        bloodpg.session.visibility.BookId { value: BOOK_ID },
+        64,
+        limits(),
+        [row(1, 10), row(2, 200)],
+    ) else { assert false }
+    value
+}
+
+fn context(
+    actor: int4_probe.multisession_events.Actor,
+    ordinal: u32,
+    ticket: u64,
+) -> int4_probe.multisession_events.QueryContext {
+    int4_probe.multisession_events.QueryContext {
+        actor,
+        query_ordinal: ordinal,
+        transport_ticket: ticket,
+    }
+}
+
+fn wait_context(
+    token: bloodpg.session.row_locks.WaitToken,
+    row_id: bloodpg.session.shared_owner.RowId,
+) -> int4_probe.multisession_events.WaitContext {
+    int4_probe.multisession_events.WaitContext {
+        token,
+        actor: .B,
+        other: .A,
+        actor_query_ordinal: 2,
+        other_query_ordinal: 2,
+        actor_transport_ticket: 4,
+        other_transport_ticket: 2,
+        relation_oid: RELATION_OID,
+        row_id,
+    }
+}
+
+fn xid(
+    state: bloodpg.session.concurrent_session.Shared,
+    actor: bloodpg.session.concurrent_session.SessionId,
+) -> u64 {
+    let .Some(value) = bloodpg.session.concurrent_session.Shared.session_xid(state, actor) else { assert false }
+    value
+}
+
+fn take_record(
+    move transition: int4_probe.holder_disconnect_events.Transition<Vec<u8>>,
+) -> (int4_probe.holder_disconnect_events.Recorder, Vec<u8>) {
+    let recorder = transition.recorder
+    let .Ok(bytes) = transition.result else { assert false }
+    (recorder, bytes)
+}
+
+fn append_frame(stream: Vec<u8>, frame: [u8]) -> Vec<u8> {
+    let output = std.bytes.Bytes.with_capacity(stream.len() + frame.len())
+    output.push_bytes(stream)
+    output.push_bytes(frame)
+    output.into_vec()
+}
+
+fn append_record(
+    stream: Vec<u8>,
+    move transition: int4_probe.holder_disconnect_events.Transition<Vec<u8>>,
+) -> (int4_probe.holder_disconnect_events.Recorder, Vec<u8>) {
+    let (recorder, frame) = take_record(transition)
+    (recorder, append_frame(stream, frame))
+}
+
+fn dispatch(
+    move recorder: int4_probe.holder_disconnect_events.Recorder,
+    stream: Vec<u8>,
+    query: int4_probe.multisession_events.QueryContext,
+) -> (int4_probe.holder_disconnect_events.Recorder, Vec<u8>) {
+    append_record(
+        stream,
+        int4_probe.holder_disconnect_events.Recorder.record_dispatch(recorder, query),
+    )
+}
+
+fn begin_record(
+    move recorder: int4_probe.holder_disconnect_events.Recorder,
+    stream: Vec<u8>,
+    query: int4_probe.multisession_events.QueryContext,
+    book_id: u64,
+    transaction_xid: u64,
+) -> (int4_probe.holder_disconnect_events.Recorder, Vec<u8>) {
+    append_record(
+        stream,
+        int4_probe.holder_disconnect_events.Recorder.record_begin(
+            recorder,
+            query,
+            book_id,
+            transaction_xid,
+        ),
+    )
+}
+
+fn reply_record(
+    move recorder: int4_probe.holder_disconnect_events.Recorder,
+    stream: Vec<u8>,
+    query: int4_probe.multisession_events.QueryContext,
+    bytes: [u8],
+) -> (int4_probe.holder_disconnect_events.Recorder, Vec<u8>) {
+    append_record(
+        stream,
+        int4_probe.holder_disconnect_events.Recorder.record_reply(recorder, query, bytes),
+    )
+}
+
+fn take_reply(
+    move transition: bloodpg.session.concurrent_session.Transition<
+        bloodpg.session.concurrent_session.Step,
+    >,
+) -> (
+    bloodpg.session.concurrent_session.Shared,
+    Vec<u8>,
+    Vec<bloodpg.session.row_scheduler.Event>,
+) {
+    let state = transition.state
+    let events = transition.events
+    let .Ok(.Reply { bytes }) = transition.result else { assert false }
+    (state, bytes, events)
+}
+
+fn command_bytes(
+    command: bloodpg.wire.CommandComplete,
+    status: bloodpg.wire.TransactionStatus,
+) -> Vec<u8> {
+    let output = std.bytes.Bytes.new()
+    output.push_bytes(bloodpg.wire.encode_command_complete(command))
+    output.push_bytes(bloodpg.wire.encode_ready_for_query(status))
+    output.into_vec()
+}
+
+fn expected_pair_select(status: bloodpg.wire.TransactionStatus) -> Vec<u8> {
+    let output = std.bytes.Bytes.new()
+    let .Ok(description) = bloodpg.wire.encode_int4_pair_row_description(
+        b"id",
+        b"value",
+        RELATION_OID,
+        1,
+        2,
+    ) else { assert false }
+    output.push_bytes(description)
+    output.push_bytes(bloodpg.wire.encode_int4_pair_data_row(1, 20))
+    output.push_bytes(bloodpg.wire.encode_int4_pair_data_row(2, 200))
+    output.push_bytes(bloodpg.wire.encode_command_complete(.Select { rows: 2 }))
+    output.push_bytes(bloodpg.wire.encode_ready_for_query(status))
+    output.into_vec()
+}
+
+fn new_simulator() -> storage.wal_publish.Simulator {
+    let .Ok(simulator) = storage.wal_publish.Simulator.new() else { assert false }
+    simulator
+}
+
+fn seeded_simulator() -> storage.wal_publish.Simulator {
+    let simulator = new_simulator()
+    let .Ok(snapshot) = simulator.stable_snapshot() else { assert false }
+    let .Ok(catalog) = storage.int4_catalog.create(storage.int4_catalog.empty(), descriptor()) else { assert false }
+    let .Ok(heap) = storage.int4_heap.new(RELATION_OID) else { assert false }
+    let .Ok(heap) = storage.int4_heap.insert(heap, row(1, 10)) else { assert false }
+    let .Ok(heap) = storage.int4_heap.insert(heap, row(2, 200)) else { assert false }
+    let .Ok(.Changed { transaction_bytes, .. }) = storage.int4_delta.build(
+        snapshot.control,
+        snapshot.wal,
+        catalog,
+        [heap],
+    ) else { assert false }
+    let .Ok(.CommitEligible { transaction_id, terminal_lsn, wal_end }) = simulator.publish(
+        transaction_bytes,
+        storage.wal_publish.FaultHooks.clean(),
+    ) else { assert false }
+    assert transaction_id == 1
+    assert wal_end == int4_probe.holder_disconnect_events.BASELINE_CERTIFIED_END
+    assert terminal_lsn == 3
+    simulator
+}
+
+fn stable_snapshot(simulator: storage.wal_publish.Simulator) -> storage.wal_publish.Snapshot {
+    let .Ok(snapshot) = simulator.stable_snapshot() else { assert false }
+    snapshot
+}
+
+fn certified_end(snapshot: storage.wal_publish.Snapshot) -> u64 {
+    let .Ok(validation) = storage.wal_control.validate(snapshot.control, snapshot.wal) else { assert false }
+    validation.certified_end
+}
+
+fn run_schedule(
+    cause: int4_probe.holder_disconnect_events.DisconnectCause,
+) -> ScheduleRun {
+    let simulator = seeded_simulator()
+    let base_snapshot = stable_snapshot(simulator)
+    let base_end = certified_end(base_snapshot.clone())
+    assert base_end == int4_probe.holder_disconnect_events.BASELINE_CERTIFIED_END
+
+    let state = new_shared()
+    let recorder = int4_probe.holder_disconnect_events.Recorder.new()
+    let stream: Vec<u8> = []
+
+    let q1 = context(.A, 1, 1)
+    let (recorder, stream) = dispatch(recorder, stream, q1)
+    let (state, bytes, events) = take_reply(
+        bloodpg.session.concurrent_session.Shared.step(
+            state,
+            .A,
+            "BEGIN ISOLATION LEVEL READ COMMITTED",
+        ),
+    )
+    assert events.is_empty()
+    assert bytes == command_bytes(.Begin, .InTransaction)
+    let (recorder, stream) = begin_record(recorder, stream, q1, BOOK_ID, xid(state, .A))
+    let (recorder, stream) = reply_record(recorder, stream, q1, bytes)
+
+    let q2 = context(.A, 2, 2)
+    let (recorder, stream) = dispatch(recorder, stream, q2)
+    let (state, bytes, events) = take_reply(
+        bloodpg.session.concurrent_session.Shared.step(
+            state,
+            .A,
+            "UPDATE bloodpg_multisession.items SET value = 11 WHERE id = 1",
+        ),
+    )
+    assert events.is_empty()
+    assert bytes == command_bytes(.Update { rows: 1 }, .InTransaction)
+    let (recorder, stream) = reply_record(recorder, stream, q2, bytes)
+    let xid_a = xid(state, .A)
+
+    let q3 = context(.B, 1, 3)
+    let (recorder, stream) = dispatch(recorder, stream, q3)
+    let (state, bytes, events) = take_reply(
+        bloodpg.session.concurrent_session.Shared.step(
+            state,
+            .B,
+            "BEGIN ISOLATION LEVEL READ COMMITTED",
+        ),
+    )
+    assert events.is_empty()
+    assert bytes == command_bytes(.Begin, .InTransaction)
+    let (recorder, stream) = begin_record(recorder, stream, q3, BOOK_ID, xid(state, .B))
+    let (recorder, stream) = reply_record(recorder, stream, q3, bytes)
+    let xid_b = xid(state, .B)
+
+    let q4 = context(.B, 2, 4)
+    let (recorder, stream) = dispatch(recorder, stream, q4)
+    let blocked = bloodpg.session.concurrent_session.Shared.step(
+        state,
+        .B,
+        "UPDATE bloodpg_multisession.items SET value = 20 WHERE id = 1 AND value = 10",
+    )
+    state = blocked.state
+    let wait = match blocked.result {
+        .Ok(.Waiting { token, ticket }) => (token, ticket),
+        _ => { assert false; (fallback_wait_token(), 0u64) },
+    }
+    let wait_token = wait.0
+    let wait_ticket = wait.1
+    assert blocked.events.len() == 1
+    assert wait_ticket == bloodpg.session.row_locks.wait_ticket(wait_token)
+    let .Some(row_id) = bloodpg.session.concurrent_session.Shared.seeded_row_id_for_key(state, 1) else { assert false }
+    assert row_id.value == 1
+    let blocked_context = wait_context(wait_token, row_id)
+    let recorder_before_block = recorder.clone()
+    let (recorder, stream) = append_record(
+        stream,
+        int4_probe.holder_disconnect_events.Recorder.record_blocked(
+            recorder,
+            blocked.events[0],
+            blocked_context,
+        ),
+    )
+
+    let recorder_before_disconnect = recorder.clone()
+    let disconnected = bloodpg.session.concurrent_session.Shared.disconnect(state, .A)
+    state = disconnected.state
+    assert disconnected.result is .Ok(.Disconnected)
+    assert disconnected.events.len() == 2
+    match disconnected.events[0] {
+        .TransactionTerminal { transaction, outcome: .Disconnected } =>
+            assert bloodpg.session.row_locks.runtime_xid(transaction).value == xid_a,
+        _ => assert false,
+    }
+    let holder_terminal = disconnected.events[0]
+    let wake_event = disconnected.events[1]
+    let (recorder, stream) = append_record(
+        stream,
+        int4_probe.holder_disconnect_events.Recorder.record_holder_disconnected(
+            recorder,
+            holder_terminal,
+            q2,
+            cause,
+        ),
+    )
+    let (recorder, stream) = append_record(
+        stream,
+        int4_probe.holder_disconnect_events.Recorder.record_wake(
+            recorder,
+            wake_event,
+            blocked_context,
+        ),
+    )
+
+    let recorder_before_recheck = recorder.clone()
+    let resumed = bloodpg.session.concurrent_session.Shared.resume(state, .B, wait_token)
+    assert resumed.events.len() == 1
+    match resumed.events[0] {
+        .RecheckAccepted { token, row_id: rechecked_row } => {
+            assert token == wait_token
+            assert rechecked_row == row_id.value
+        },
+        _ => assert false,
+    }
+    let recheck_event = resumed.events[0]
+    let (state, bytes, reply_events) = take_reply(resumed)
+    assert reply_events.len() == 1
+    assert bytes == command_bytes(.Update { rows: 1 }, .InTransaction)
+    let (recorder, stream) = append_record(
+        stream,
+        int4_probe.holder_disconnect_events.Recorder.record_recheck(
+            recorder,
+            recheck_event,
+            blocked_context,
+        ),
+    )
+    let (recorder, stream) = reply_record(recorder, stream, q4, bytes)
+
+    let recorder_before_baseline = recorder.clone()
+    let (recorder, stream) = append_record(
+        stream,
+        int4_probe.holder_disconnect_events.Recorder.record_committed_baseline(
+            recorder,
+            q4,
+            base_snapshot.control.clone(),
+            base_snapshot.wal.clone(),
+        ),
+    )
+
+    let q5 = context(.B, 3, 5)
+    let (recorder, stream) = dispatch(recorder, stream, q5)
+    let pending = bloodpg.session.concurrent_session.Shared.step(state, .B, "COMMIT")
+    state = pending.state
+    let publication_token = match pending.result {
+        .Ok(.PendingPublication { token }) => token,
+        _ => { assert false; fallback_publication_token() },
+    }
+    let publication_snapshot = stable_snapshot(simulator)
+    assert certified_end(publication_snapshot.clone()) == base_end
+    let preparation = bloodpg.session.concurrent_session.Shared.prepare_publication(
+        state,
+        publication_token,
+        base_end,
+        publication_snapshot.control,
+        publication_snapshot.wal,
+    )
+    state = preparation.state
+    let .Ok(prepared) = preparation.result else { assert false }
+    assert bloodpg.session.concurrent_publication.Prepared.certified_end(prepared.clone()) == base_end
+    let submitted_bytes = bloodpg.session.concurrent_publication.Prepared.transaction_bytes(prepared.clone())
+    let .Ok(.CommitEligible { transaction_id, terminal_lsn, wal_end }) = simulator.publish(
+        submitted_bytes.clone(),
+        storage.wal_publish.FaultHooks.clean(),
+    ) else { assert false }
+    let receipt = storage.linux_publish.Receipt { transaction_id, terminal_lsn, wal_end }
+    assert receipt.transaction_id == int4_probe.holder_disconnect_events.EXPECTED_WAL_TRANSACTION_ID
+    assert receipt.terminal_lsn == int4_probe.holder_disconnect_events.EXPECTED_TERMINAL_LSN
+    assert receipt.wal_end == int4_probe.holder_disconnect_events.EXPECTED_CERTIFIED_END
+
+    let recorder_before_publication = recorder.clone()
+    let resolved = bloodpg.session.concurrent_session.Shared.resolve_publication(
+        state,
+        prepared.clone(),
+        .Completed {
+            submitted_bytes,
+            outcome: .Committed { receipt },
+        },
+    )
+    state = resolved.state
+    let events = resolved.events
+    let bytes = match resolved.result {
+        .Ok(.Reply { bytes }) => bytes,
+        _ => { assert false; Vec.new<u8>() },
+    }
+    assert events.len() == 1
+    match events[0] {
+        .TransactionTerminal { transaction, outcome: .Committed } => {
+            assert bloodpg.session.row_locks.runtime_xid(transaction).value == xid_b
+        },
+        _ => assert false,
+    }
+    assert bytes == command_bytes(.Commit, .Idle)
+    let (recorder, stream) = append_record(
+        stream,
+        int4_probe.holder_disconnect_events.Recorder.record_publication_committed(
+            recorder,
+            q5,
+            prepared.clone(),
+            receipt,
+        ),
+    )
+    let (recorder, stream) = reply_record(recorder, stream, q5, bytes)
+
+    let q6 = context(.B, 4, 6)
+    let (recorder, stream) = dispatch(recorder, stream, q6)
+    let (state, bytes, events) = take_reply(
+        bloodpg.session.concurrent_session.Shared.step(
+            state,
+            .B,
+            "SELECT id, value FROM bloodpg_multisession.items ORDER BY id",
+        ),
+    )
+    assert events.len() == 1
+    match events[0] {
+        .TransactionTerminal { outcome: .Committed, .. } => (),
+        _ => assert false,
+    }
+    assert bytes == expected_pair_select(.Idle)
+    let final_rows_reply = bytes.clone()
+    let (recorder, stream) = reply_record(recorder, stream, q6, bytes)
+    let recorder_before_finish = recorder.clone()
+    let (recorder, stream) = append_record(
+        stream,
+        int4_probe.holder_disconnect_events.Recorder.finish(
+            recorder,
+            receipt.wal_end,
+        ),
+    )
+
+    ScheduleRun {
+        state,
+        recorder,
+        stream,
+        simulator,
+        prepared,
+        receipt,
+        blocked_event: blocked.events[0],
+        holder_terminal,
+        wake_event,
+        recheck_event,
+        row_id,
+        recorder_before_block,
+        recorder_before_disconnect,
+        recorder_before_recheck,
+        recorder_before_baseline,
+        recorder_before_publication,
+        recorder_before_finish,
+        xid_a,
+        xid_b,
+        wait_token,
+        wait_ticket,
+        final_rows_reply,
+    }
+}
+
+fn fallback_wait_token() -> bloodpg.session.row_locks.WaitToken {
+    let begun_a = bloodpg.session.concurrent_session.Shared.step(
+        new_shared(),
+        .A,
+        "BEGIN ISOLATION LEVEL READ COMMITTED",
+    )
+    let (state, _, _) = take_reply(begun_a)
+    let update_a = bloodpg.session.concurrent_session.Shared.step(
+        state,
+        .A,
+        "UPDATE bloodpg_multisession.items SET value = 11 WHERE id = 1",
+    )
+    let (state, _, _) = take_reply(update_a)
+    let begun_b = bloodpg.session.concurrent_session.Shared.step(
+        state,
+        .B,
+        "BEGIN ISOLATION LEVEL READ COMMITTED",
+    )
+    let (state, _, _) = take_reply(begun_b)
+    let waiting = bloodpg.session.concurrent_session.Shared.step(
+        state,
+        .B,
+        "UPDATE bloodpg_multisession.items SET value = 20 WHERE id = 1 AND value = 10",
+    )
+    match waiting.result {
+        .Ok(.Waiting { token, .. }) => token,
+        _ => { assert false; fallback_wait_token() },
+    }
+}
+
+fn fallback_publication_token() -> bloodpg.session.shared_owner.PublicationToken {
+    let pending = bloodpg.session.concurrent_session.Shared.step(
+        new_shared(),
+        .A,
+        "UPDATE bloodpg_multisession.items SET value = 11 WHERE id = 1",
+    )
+    match pending.result {
+        .Ok(.PendingPublication { token }) => token,
+        _ => { assert false; fallback_publication_token() },
+    }
+}
+
+fn read_u16_be(bytes: [u8], position: u64) -> u64 {
+    bytes[position].to_u64() * 256 + bytes[position + 1].to_u64()
+}
+
+fn read_u32_be(bytes: [u8], position: u64) -> u64 {
+    bytes[position].to_u64() * 16_777_216 +
+        bytes[position + 1].to_u64() * 65_536 +
+        bytes[position + 2].to_u64() * 256 +
+        bytes[position + 3].to_u64()
+}
+
+fn read_u64_be(bytes: [u8], position: u64) -> u64 {
+    let value = 0u64
+    for index in 0..8 {
+        value = value * 256 + bytes[position + index].to_u64()
+    }
+    value
+}
+
+fn frame_offset(bytes: [u8], sequence: u64) -> u64 {
+    let offset = 0u64
+    let current = 1u64
+    while current < sequence {
+        let body_bytes = read_u32_be(bytes, offset)
+        offset += 4 + body_bytes
+        current += 1
+    }
+    offset
+}
+
+fn assert_header(
+    bytes: [u8],
+    sequence: u64,
+    body_bytes: u64,
+    kind: u8,
+    actor: u8,
+    other: u8,
+    value: u8,
+    actor_ordinal: u32,
+    other_ordinal: u32,
+) {
+    let offset = frame_offset(bytes, sequence)
+    assert read_u32_be(bytes, offset) == body_bytes
+    let header = offset + 4
+    assert read_u16_be(bytes, header) == int4_probe.holder_disconnect_events.EVENT_VERSION
+    assert bytes[header + 2] == kind
+    assert bytes[header + 3] == actor
+    assert bytes[header + 4] == other
+    assert bytes[header + 5] == value
+    assert read_u16_be(bytes, header + 6) == 0
+    assert read_u64_be(bytes, header + 8) == sequence
+    assert read_u32_be(bytes, header + 16) == actor_ordinal
+    assert read_u32_be(bytes, header + 20) == other_ordinal
+}
+
+fn assert_u64_payload(bytes: [u8], sequence: u64, payload_offset: u64, expected: u64) {
+    let payload = frame_offset(bytes, sequence) + 4 + 24
+    assert read_u64_be(bytes, payload + payload_offset) == expected
+}
+
+fn assert_pair_payload(
+    bytes: [u8],
+    sequence: u64,
+    waiter_book: u64,
+    waiter_xid: u64,
+    holder_book: u64,
+    holder_xid: u64,
+    wait_ticket: u64,
+) {
+    let payload = frame_offset(bytes, sequence) + 4 + 24
+    assert read_u64_be(bytes, payload) == waiter_book
+    assert read_u64_be(bytes, payload + 8) == waiter_xid
+    assert read_u64_be(bytes, payload + 16) == holder_book
+    assert read_u64_be(bytes, payload + 24) == holder_xid
+    assert read_u32_be(bytes, payload + 32) == RELATION_OID
+    assert read_u64_be(bytes, payload + 36) == 1
+    assert read_u64_be(bytes, payload + 44) == wait_ticket
+    assert read_u64_be(bytes, payload + 52) == 4
+    assert read_u64_be(bytes, payload + 60) == 2
+}
+
+fn assert_reply_payload(
+    bytes: [u8],
+    sequence: u64,
+    ticket: u64,
+    first_class: u8,
+    status: u8,
+) {
+    let payload = frame_offset(bytes, sequence) + 4 + 24
+    assert read_u64_be(bytes, payload) == ticket
+    assert bytes[payload + 8] == first_class
+    for index in 0..5 { assert bytes[payload + 9 + index] == 0 }
+    assert read_u16_be(bytes, payload + 14) == 0
+    assert bytes[frame_offset(bytes, sequence) + 4 + 5] == status
+}
+
+fn assert_complete_stream(
+    run: ScheduleRun,
+    cause: int4_probe.holder_disconnect_events.DisconnectCause,
+) {
+    let bytes = run.stream
+    let expected_kinds: [u8] = [
+        1, 2, 7, 1, 7, 1, 2, 7, 1, 3, 11, 5, 6, 7, 12, 1, 10, 7, 1, 7, 8,
+    ]
+    assert bytes.len() == 1_080
+    assert int4_probe.holder_disconnect_events.Recorder.stream_bytes(run.recorder) == 1_080
+    assert bytes.len() <= int4_probe.holder_disconnect_events.MAX_STREAM_BYTES
+    let offset = 0u64
+    let sequence = 1u64
+    while sequence <= expected_kinds.len() {
+        let body_bytes = read_u32_be(bytes, offset)
+        assert read_u16_be(bytes, offset + 4) == int4_probe.holder_disconnect_events.EVENT_VERSION
+        assert bytes[offset + 6] == expected_kinds[sequence - 1]
+        assert read_u16_be(bytes, offset + 10) == 0
+        assert read_u64_be(bytes, offset + 12) == sequence
+        assert body_bytes == match expected_kinds[sequence - 1] {
+            1 => 32,
+            2 => 48,
+            3 | 5 | 6 => 92,
+            7 | 8 | 11 => 40,
+            10 => 64,
+            12 => 48,
+            _ => 0,
+        }
+        offset += 4 + body_bytes
+        sequence += 1
+    }
+    assert sequence == int4_probe.holder_disconnect_events.EXPECTED_RECORDS + 1
+    assert offset == bytes.len()
+
+    assert_header(bytes, 1, 32, 1, 1, 0, 0, 1, 0)
+    assert_u64_payload(bytes, 1, 0, 1)
+    assert_header(bytes, 2, 48, 2, 1, 0, 0, 1, 0)
+    assert_u64_payload(bytes, 2, 0, BOOK_ID)
+    assert_u64_payload(bytes, 2, 8, run.xid_a)
+    assert_u64_payload(bytes, 2, 16, 1)
+    assert_header(bytes, 3, 40, 7, 1, 0, 2, 1, 0)
+    assert_reply_payload(bytes, 3, 1, 'C', 2)
+    assert_header(bytes, 4, 32, 1, 1, 0, 0, 2, 0)
+    assert_u64_payload(bytes, 4, 0, 2)
+    assert_header(bytes, 5, 40, 7, 1, 0, 2, 2, 0)
+    assert_reply_payload(bytes, 5, 2, 'C', 2)
+    assert_header(bytes, 6, 32, 1, 2, 0, 0, 1, 0)
+    assert_u64_payload(bytes, 6, 0, 3)
+    assert_header(bytes, 7, 48, 2, 2, 0, 0, 1, 0)
+    assert_u64_payload(bytes, 7, 0, BOOK_ID)
+    assert_u64_payload(bytes, 7, 8, run.xid_b)
+    assert_u64_payload(bytes, 7, 16, 3)
+    assert_header(bytes, 8, 40, 7, 2, 0, 2, 1, 0)
+    assert_reply_payload(bytes, 8, 3, 'C', 2)
+    assert_header(bytes, 9, 32, 1, 2, 0, 0, 2, 0)
+    assert_u64_payload(bytes, 9, 0, 4)
+    assert_header(bytes, 10, 92, 3, 2, 1, 0, 2, 2)
+    assert_pair_payload(bytes, 10, BOOK_ID, run.xid_b, BOOK_ID, run.xid_a, run.wait_ticket)
+    assert_header(bytes, 11, 40, 11, 1, 0, match cause {
+        .Terminate => 1,
+        .SocketClose => 2,
+    }, 2, 0)
+    assert_u64_payload(bytes, 11, 0, BOOK_ID)
+    assert_u64_payload(bytes, 11, 8, run.xid_a)
+    assert_header(bytes, 12, 92, 5, 2, 1, 0, 2, 2)
+    assert_pair_payload(bytes, 12, BOOK_ID, run.xid_b, BOOK_ID, run.xid_a, run.wait_ticket)
+    assert_header(bytes, 13, 92, 6, 2, 1, 1, 2, 2)
+    assert_pair_payload(bytes, 13, BOOK_ID, run.xid_b, BOOK_ID, run.xid_a, run.wait_ticket)
+    assert_header(bytes, 14, 40, 7, 2, 0, 2, 2, 0)
+    assert_reply_payload(bytes, 14, 4, 'C', 2)
+    assert_header(bytes, 15, 48, 12, 2, 0, 0, 2, 0)
+    assert_u64_payload(bytes, 15, 0, int4_probe.holder_disconnect_events.BASELINE_CERTIFIED_END)
+    let baseline = frame_offset(bytes, 15) + 4 + 24 + 8
+    assert read_u32_be(bytes, baseline) == 1
+    assert read_u32_be(bytes, baseline + 4) == 10
+    assert read_u32_be(bytes, baseline + 8) == 2
+    assert read_u32_be(bytes, baseline + 12) == 200
+    assert_header(bytes, 16, 32, 1, 2, 0, 0, 3, 0)
+    assert_u64_payload(bytes, 16, 0, 5)
+    assert_header(bytes, 17, 64, 10, 2, 0, 0, 3, 0)
+    let publication = frame_offset(bytes, 17) + 4 + 24
+    assert read_u64_be(bytes, publication) == BOOK_ID
+    assert read_u64_be(bytes, publication + 8) == run.xid_b
+    assert read_u64_be(bytes, publication + 16) == int4_probe.holder_disconnect_events.EXPECTED_WAL_TRANSACTION_ID
+    assert read_u64_be(bytes, publication + 24) == int4_probe.holder_disconnect_events.EXPECTED_TERMINAL_LSN
+    assert read_u64_be(bytes, publication + 32) == int4_probe.holder_disconnect_events.EXPECTED_CERTIFIED_END
+    assert read_u64_be(bytes, publication + 16) ==
+        bloodpg.session.concurrent_publication.Prepared.wal_transaction_id(run.prepared)
+    assert read_u64_be(bytes, publication + 24) == run.receipt.terminal_lsn
+    assert read_u64_be(bytes, publication + 32) == run.receipt.wal_end
+    assert_header(bytes, 18, 40, 7, 2, 0, 1, 3, 0)
+    assert_reply_payload(bytes, 18, 5, 'C', 1)
+    assert_header(bytes, 19, 32, 1, 2, 0, 0, 4, 0)
+    assert_u64_payload(bytes, 19, 0, 6)
+    assert_header(bytes, 20, 40, 7, 2, 0, 1, 4, 0)
+    assert_reply_payload(bytes, 20, 6, 'T', 1)
+    assert_header(bytes, 21, 40, 8, 0, 0, 0, 0, 0)
+    let ending = frame_offset(bytes, 21) + 4 + 24
+    assert read_u64_be(bytes, ending) == 20
+    assert read_u64_be(bytes, ending + 8) == run.receipt.wal_end
+    assert run.final_rows_reply == expected_pair_select(.Idle)
+}
+
+/// Return an actual recorded stream for a temporary cross-language capture.
+pub fn fixture_stream(
+    cause: int4_probe.holder_disconnect_events.DisconnectCause,
+) -> Vec<u8> {
+    run_schedule(cause).stream
+}
+
+test "real Shared holder disconnect emits the exact bounded v3 stream for Terminate" {
+    let run = run_schedule(.Terminate)
+    assert_complete_stream(run, .Terminate)
+    assert bloodpg.session.concurrent_session.Shared.session_status(run.state, .A) == .Disconnected
+    assert bloodpg.session.concurrent_session.Shared.session_status(run.state, .B) == .Idle
+    let observation = bloodpg.session.concurrent_session.Shared.observe(run.state)
+    assert observation.tracked_sessions == 0
+    assert observation.active_transactions == 0
+    assert observation.live_keys == 0
+    assert observation.queued_requests == 0
+    assert observation.waiting_sessions == 0
+    assert observation.pending_rechecks == 0
+    assert observation.publication_pending_sessions == 0
+}
+
+test "real Shared holder disconnect emits the exact bounded v3 stream for socket close" {
+    let run = run_schedule(.SocketClose)
+    assert_complete_stream(run, .SocketClose)
+    assert bloodpg.session.concurrent_session.Shared.session_status(run.state, .A) == .Disconnected
+    assert bloodpg.session.concurrent_session.Shared.session_status(run.state, .B) == .Idle
+}
+
+test "B3 receipt is retained across two modeled WAL reopens" {
+    let run = run_schedule(.Terminate)
+    let .Ok(first) = run.simulator.power_loss_reopen() else { assert false }
+    assert first.certified_end == run.receipt.wal_end
+    assert first.certified_end == int4_probe.holder_disconnect_events.EXPECTED_CERTIFIED_END
+    assert first.published_slot_count == 2
+    let .Ok(second) = run.simulator.power_loss_reopen() else { assert false }
+    assert second.certified_end == run.receipt.wal_end
+    assert second.published_slot_count == 2
+}
+
+test "wrong dispatch, reply, blocked identity, terminal, wake, and recheck are rejected" {
+    let empty = int4_probe.holder_disconnect_events.Recorder.new()
+    let wrong_dispatch = int4_probe.holder_disconnect_events.Recorder.record_dispatch(
+        empty.clone(),
+        context(.B, 1, 1),
+    )
+    assert wrong_dispatch.result == .Err(.WrongDispatchOrder)
+    assert wrong_dispatch.recorder == empty
+
+    let q1 = context(.A, 1, 1)
+    let (after_dispatch, _) = take_record(
+        int4_probe.holder_disconnect_events.Recorder.record_dispatch(empty, q1),
+    )
+    let (after_begin, _) = take_record(
+        int4_probe.holder_disconnect_events.Recorder.record_begin(
+            after_dispatch,
+            q1,
+            BOOK_ID,
+            1,
+        ),
+    )
+    let wrong_reply = int4_probe.holder_disconnect_events.Recorder.record_reply(
+        after_begin.clone(),
+        q1,
+        command_bytes(.Begin, .Idle),
+    )
+    assert wrong_reply.result == .Err(.WrongReply)
+    assert wrong_reply.recorder == after_begin
+
+    let run = run_schedule(.Terminate)
+    let .TransactionTerminal { transaction: holder_transaction, .. } = run.holder_terminal else { assert false }
+    let wrong_terminal = bloodpg.session.row_scheduler.Event.TransactionTerminal {
+        transaction: holder_transaction,
+        outcome: .Aborted,
+    }
+    let invalid_terminal = int4_probe.holder_disconnect_events.Recorder.record_holder_disconnected(
+        run.recorder_before_disconnect.clone(),
+        wrong_terminal,
+        context(.A, 2, 2),
+        .Terminate,
+    )
+    assert invalid_terminal.result == .Err(.WrongTransaction)
+    assert invalid_terminal.recorder == run.recorder_before_disconnect
+
+    let .Blocked { token, waiter, blocker, key, ticket } = run.blocked_event else { assert false }
+    let wrong_ticket_event = bloodpg.session.row_scheduler.Event.Blocked {
+        token,
+        waiter,
+        blocker,
+        key,
+        ticket: ticket + 1,
+    }
+    let wrong_ticket = int4_probe.holder_disconnect_events.Recorder.record_blocked(
+        run.recorder_before_block.clone(),
+        wrong_ticket_event,
+        wait_context(run.wait_token, run.row_id),
+    )
+    assert wrong_ticket.result == .Err(.WrongWaitTicket {
+        expected: bloodpg.session.row_locks.wait_ticket(run.wait_token),
+        found: bloodpg.session.row_locks.wait_ticket(run.wait_token) + 1,
+    })
+    assert wrong_ticket.recorder == run.recorder_before_block
+
+    let wrong_row_context = wait_context(
+        run.wait_token,
+        bloodpg.session.shared_owner.RowId {
+            book_id: bloodpg.session.visibility.BookId { value: BOOK_ID },
+            value: 2,
+        },
+    )
+    let wrong_row = int4_probe.holder_disconnect_events.Recorder.record_blocked(
+        run.recorder_before_block.clone(),
+        run.blocked_event,
+        wrong_row_context,
+    )
+    assert wrong_row.result == .Err(.WrongRow)
+    assert wrong_row.recorder == run.recorder_before_block
+
+    let .RecheckAccepted { token: recheck_token, row_id: recheck_row } = run.recheck_event else { assert false }
+    let wrong_recheck_event = bloodpg.session.row_scheduler.Event.RecheckAccepted {
+        token: recheck_token,
+        row_id: recheck_row + 1,
+    }
+    let wrong_recheck = int4_probe.holder_disconnect_events.Recorder.record_recheck(
+        run.recorder_before_recheck.clone(),
+        wrong_recheck_event,
+        wait_context(run.wait_token, run.row_id),
+    )
+    assert wrong_recheck.result == .Err(.WrongToken)
+    assert wrong_recheck.recorder == run.recorder_before_recheck
+
+    let premature_wake = int4_probe.holder_disconnect_events.Recorder.record_wake(
+        run.recorder_before_disconnect.clone(),
+        run.wake_event,
+        wait_context(run.wait_token, run.row_id),
+    )
+    assert premature_wake.result == .Err(.WrongOrder)
+    assert premature_wake.recorder == run.recorder_before_disconnect
+
+    let wrong_final_end = int4_probe.holder_disconnect_events.Recorder.finish(
+        run.recorder_before_finish.clone(),
+        run.receipt.wal_end + 1,
+    )
+    assert wrong_final_end.result == .Err(.IncompleteRun)
+}
+
+test "invalid baseline, receipt drift, and incomplete finish fail without mutation" {
+    let run = run_schedule(.Terminate)
+    let empty_snapshot = stable_snapshot(new_simulator())
+    let invalid_baseline = int4_probe.holder_disconnect_events.Recorder.record_committed_baseline(
+        run.recorder_before_baseline.clone(),
+        context(.B, 2, 4),
+        empty_snapshot.control,
+        empty_snapshot.wal,
+    )
+    assert invalid_baseline.result == .Err(.WrongBaseline)
+    assert invalid_baseline.recorder == run.recorder_before_baseline
+
+    let wrong_receipt = storage.linux_publish.Receipt {
+        transaction_id: run.receipt.transaction_id + 1,
+        terminal_lsn: run.receipt.terminal_lsn,
+        wal_end: run.receipt.wal_end,
+    }
+    let invalid_publication = int4_probe.holder_disconnect_events.Recorder.record_publication_committed(
+        run.recorder_before_publication.clone(),
+        context(.B, 3, 5),
+        run.prepared.clone(),
+        wrong_receipt,
+    )
+    assert invalid_publication.result == .Err(.WrongReceipt)
+    assert invalid_publication.recorder == run.recorder_before_publication
+
+    let incomplete = int4_probe.holder_disconnect_events.Recorder.finish(
+        int4_probe.holder_disconnect_events.Recorder.new(),
+        run.receipt.wal_end,
+    )
+    assert incomplete.result == .Err(.IncompleteRun)
+}
