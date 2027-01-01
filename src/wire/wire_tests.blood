@@ -1157,6 +1157,16 @@ test "encodes concurrent UPDATE serialization failure without build fields" {
     }
 }
 
+test "encodes deadlock detection with stable SQLSTATE and message fields only" {
+    let deadlock = bloodpg.wire.encode_error_response(.DeadlockDetected)
+    let expected: [u8; 46] =
+        b"\x45\x00\x00\x00\x2dSERROR\x00VERROR\x00C40P01\x00Mdeadlock detected\x00\x00"
+    assert match deadlock {
+        .Ok(actual) => bytes_equal(actual, expected)
+        _ => false,
+    }
+}
+
 test "encodes missing-relation and failed-transaction ErrorResponse oracle vectors" {
     let missing = bloodpg.wire.encode_error_response(.MissingRelation {
         relation_name: byte_vec(b"missing_relation"),

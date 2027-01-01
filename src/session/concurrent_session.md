@@ -26,7 +26,10 @@ matches `concurrent_binding_tests.blood`.
   A reply is a complete backend byte sequence using the existing wire encoders.
   A row-lock wait or changed commit returns a token and no bytes.
 - `Shared.resume(state, session, token)` resumes only the correlated waiting
-  statement and runs the scheduler's predicate recheck.
+  statement and runs the scheduler's predicate recheck. If deadlock cleanup has
+  already selected that pending statement's transaction as victim, resuming the
+  same token delivers its first SQL error (`40P01`) and clears the peer pending
+  marker. A wrong or replayed token remains a typed adapter error.
 - `Shared.cancel_wait(...)` is a deterministic control operation with no SQL
   response. The adapter returns a typed refusal from `cancellation_response()`
   because this scope has no PostgreSQL cancellation reply frame.
@@ -40,11 +43,15 @@ The SQL subset supports `BEGIN` at Read Uncommitted, Read Committed, or
 Repeatable Read, `COMMIT`, `ROLLBACK`, the bound one-column and ordered two-column
 `SELECT` forms, and the bound conditional int4 `UPDATE` forms. Read Uncommitted
 uses the scheduler's Read Committed visibility policy. A Repeatable Read write
-conflict returns `40001` and ReadyForQuery `E`. A later statement in that failed
-block returns `25P02`; `COMMIT` in the failed block performs rollback and emits
-the `ROLLBACK` tag with ReadyForQuery `I`. Supported statements are rejected
-before binding when the block has failed, including missing-key `SELECT` and
-`UPDATE` forms.
+conflict returns `40001` and ReadyForQuery `E`. A deadlock victim's first SQL
+error returns `40P01` and ReadyForQuery `E`, whether the victim is the current
+request or an earlier waiter resumed by its exact token. The scheduler has
+already discarded the victim's write set and released its locks; the adapter
+retains the failed transaction state until rollback. A later statement in that
+failed block returns `25P02`; `COMMIT` in the failed block performs rollback and
+emits the `ROLLBACK` tag with ReadyForQuery `I`. Supported statements are
+rejected before binding when the block has failed, including missing-key
+`SELECT` and `UPDATE` forms.
 
 Unsupported SQL or a binding refusal returns a typed adapter error. This
 bounded layer does not encode those cases as SQL ErrorResponse frames or mark
@@ -84,6 +91,9 @@ twelve SQL `UPDATE` statements through the same adapter. The tests check:
   after holder commit and rollback;
 - no dirty reads at Read Uncommitted and Read Committed, and retained
   Repeatable Read snapshots with `40001`, failed-block `25P02`, and rollback;
+- both deadlock victim orderings, first `40P01`, failed-block `25P02`, exact
+  token rejection and replay, victim rollback, survivor predicate recheck,
+  publication resolution, aborted-write exclusion, and final lock cleanup;
 - sourced relation descriptors, row values, command tags, and `I`, `T`, and `E`
   ReadyForQuery bytes;
 - withheld implicit-update and explicit-commit replies until simulated

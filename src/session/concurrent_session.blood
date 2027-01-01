@@ -444,6 +444,12 @@ fn scheduler_error_explicit(
     move events: Vec<bloodpg.session.row_scheduler.Event>,
 ) -> Transition<Step> {
     match error {
+        // The scheduler marks and cleans a deadlock victim before the adapter
+        // resumes its exact pending token. That resume is still the first
+        // completion for the blocked SQL statement, so it remains 40P01 even
+        // though `was_failed` is already true.
+        .TransactionFailed { reason: .DeadlockVictim, .. } =>
+            error_reply(move state, .DeadlockDetected, .Failed, move events),
         .TransactionFailed { reason: .SerializationConflict { .. }, .. } if !was_failed =>
             error_reply(move state, .ConcurrentUpdate, .Failed, move events),
         .TransactionFailed { .. } if was_failed =>

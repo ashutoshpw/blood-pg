@@ -105,13 +105,13 @@ behavior:
   at most 1,024 bytes, and an optional one-based character position. A present position must be
   from 1 through 4,294,967,295. Embedded NUL, malformed UTF-8, empty values, and over-limit inputs
   return typed errors before a frame is built.
-- `encode_error_response` writes one of three typed forms: `MissingRelation` (`42P01`),
-  `FailedTransaction` (`25P02`), or `ConcurrentUpdate` (`40001`). A missing-relation response
-  requires a 1-to-63-byte UTF-8, NUL-free name and a one-based character position from 1 through
-  4,294,967,295. `FailedTransaction` has a fixed message and no position. `ConcurrentUpdate` has
-  the fixed message `could not serialize access due to concurrent update` and no position. All three
-  forms include severity, nonlocalized severity, SQLSTATE, message, and the final terminator, while
-  omitting PostgreSQL-specific source fields `F`, `L`, and `R`.
+- `encode_error_response` writes one of four typed forms: `MissingRelation` (`42P01`),
+  `FailedTransaction` (`25P02`), `ConcurrentUpdate` (`40001`), or `DeadlockDetected` (`40P01`).
+  A missing-relation response requires a 1-to-63-byte UTF-8, NUL-free name and a one-based character
+  position from 1 through 4,294,967,295. `FailedTransaction` has a fixed message and no position.
+  `ConcurrentUpdate` has the fixed message `could not serialize access due to concurrent update`
+  and no position. All forms include severity, nonlocalized severity, SQLSTATE, message, and the
+  final terminator, while omitting PostgreSQL-specific source fields `F`, `L`, and `R`.
 
 Every backend frame writes its length from the finished bounded payload. Row descriptions and
 diagnostic messages use UTF-8 only; client encoding negotiation is outside this package. Error
@@ -131,7 +131,8 @@ captured by the standard-library client in the oracle's disposable private Postg
 Those two ErrorResponse vectors omit only the `F`, `L`, and `R` field triples and recompute the frame
 length. Tests also cover the unsigned 64-bit count limit, zero counts, full int4 signed boundaries,
 caller-varying OIDs and attributes, maximum names and positions, malformed UTF-8, and embedded NUL.
-The M4 `ConcurrentUpdate` case is documented separately below and is not part of that fixture file.
+The M4 `ConcurrentUpdate` and `DeadlockDetected` cases are documented separately below and are not
+part of that fixture file.
 
 PostgreSQL 18.6 source and protocol documents are covered by the PostgreSQL License. No PostgreSQL
 or pgrust implementation code, upstream fixture, test, or generated translation was copied. The
@@ -431,6 +432,17 @@ still covered by the tests above.
 and message `could not serialize access due to concurrent update`. It has no position and omits
 PostgreSQL build-specific file, line, and routine fields (`F`, `L`, and `R`). It only constructs the
 ErrorResponse frame. The caller owns transaction policy and ReadyForQuery ordering.
+
+`ErrorResponse.DeadlockDetected` encodes SQLSTATE `40P01`, severity `ERROR` in both `S` and `V`, and
+message `deadlock detected`. It only constructs these stable fields and the final terminator. It
+omits `D` detail, `H` hint, `W` context, and PostgreSQL-specific `F`, `L`, and `R` fields. The
+encoder does not invent process IDs, lock identities, or query text. A temporary, uncommitted
+PostgreSQL 18.6 reference trace at `/tmp/tmp.pG8EoT0enK/deadlock/trace.jsonl` records `S=ERROR`,
+`V=ERROR`, `C=40P01`, and `M=deadlock detected`, matching the stable fields encoded here. Reproduce
+the reference capture from `main` with merged #145 using
+`PG_BIN=/path/to/18.6/bin python3 tests/pg_multisession/check.py --deadlock`. The trace also has
+the omitted dynamic diagnostic and source fields; this bounded vector does not claim full
+diagnostic field parity or live BloodPG deadlock behavior.
 
 ### PostgreSQL provenance
 
