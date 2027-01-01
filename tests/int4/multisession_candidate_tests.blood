@@ -55,6 +55,11 @@ test "both independent wait gates require emitted BLOCKED and their own R" {
     assert int4_probe.multisession_candidate.release_gate_ready(true, true, true)
 }
 
+test "deadlock B3 waits for the real A3 BLOCKED frame to finish writing" {
+    assert !int4_probe.multisession_candidate.deadlock_b3_gate_ready(false)
+    assert int4_probe.multisession_candidate.deadlock_b3_gate_ready(true)
+}
+
 test "PendingPublication carries no SQL bytes before a real receipt" {
     let state = new_shared()
     let started = bloodpg.session.concurrent_session.Shared.step(

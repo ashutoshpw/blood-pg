@@ -23,6 +23,8 @@ const SQL_UPDATE_ROW2_201: str = "UPDATE bloodpg_multisession.items SET value = 
 const SQL_UPDATE_77: str = "UPDATE bloodpg_multisession.items SET value = 77 WHERE id = 1"
 const SQL_UPDATE_88: str = "UPDATE bloodpg_multisession.items SET value = 88 WHERE id = 1"
 const SQL_UPDATE_12: str = "UPDATE bloodpg_multisession.items SET value = 12 WHERE id = 1"
+const SQL_DEADLOCK_UPDATE_111: str = "UPDATE bloodpg_multisession.items SET value = 111 WHERE id = 2"
+const SQL_DEADLOCK_UPDATE_222: str = "UPDATE bloodpg_multisession.items SET value = 222 WHERE id = 1"
 const SQL_VERIFY: str = "SELECT id, value FROM bloodpg_multisession.items ORDER BY id"
 const SQL_VALUE: str = "SELECT value FROM bloodpg_multisession.items WHERE id = 1"
 const SQL_COMMIT: str = "COMMIT"
@@ -45,6 +47,7 @@ enum ProbeError {
     TrailingAfterTerminate { actor: int4_probe.multisession_events.Actor }
     UnexpectedEof { actor: int4_probe.multisession_events.Actor }
     UnexpectedEventEof
+    UnexpectedEventInput { bytes: u64 }
     InvalidGrant { bytes: u64 }
     EarlyGrant
     DuplicateGrant
@@ -125,6 +128,32 @@ struct Probe {
     wait_ticket: u64,
     release: Option<PendingRelease>,
     finish_queued: bool,
+}
+
+/// Separate v2 state uses the existing peer buffers and bounded poll helpers.
+/// The legacy v1 state machine keeps its reverse-grant fields and path intact.
+struct DeadlockProbe {
+    a: Peer,
+    b: Peer,
+    event_fd: i32,
+    event_registered: bool,
+    event_output: std.bytes.Bytes,
+    event_sent: u64,
+    event_total_enqueued: u64,
+    event_total_sent: u64,
+    first_block_end_total: u64,
+    first_block_sent: bool,
+    event_closed: bool,
+    next_ticket: u64,
+    shared: bloodpg.session.concurrent_session.Shared,
+    certified_end: u64,
+    query_count: u32,
+    recorder: int4_probe.deadlock_events.Recorder,
+    a2_context: Option<int4_probe.multisession_events.QueryContext>,
+    b2_context: Option<int4_probe.multisession_events.QueryContext>,
+    first_wait: Option<int4_probe.multisession_events.WaitContext>,
+    finish_queued: bool,
+    flush_a_first: bool,
 }
 
 fn relation() -> storage.int4_catalog.Relation {
@@ -246,10 +275,15 @@ fn session_id(actor: int4_probe.multisession_events.Actor) -> bloodpg.session.co
 }
 
 fn peer_query_ordinal(probe: Probe, actor: int4_probe.multisession_events.Actor) -> u32 {
-    match actor {
-        .A => probe.a.query_ordinal,
-        .B => probe.b.query_ordinal,
-    }
+    peer_query_ordinal_for(probe.a, probe.b, actor)
+}
+
+fn peer_query_ordinal_for(
+    a: Peer,
+    b: Peer,
+    actor: int4_probe.multisession_events.Actor,
+) -> u32 {
+    match actor { .A => a.query_ordinal, .B => b.query_ordinal }
 }
 
 fn consume_peer_input(
@@ -1307,6 +1341,802 @@ fn serve(
     }
 }
 
+/// The v2 controller does not grant progress through the event socket. B3 is
+/// dispatched only after the actual A3 BLOCKED frame has been fully written.
+pub fn deadlock_b3_gate_ready(first_block_frame_sent: bool) -> bool {
+    first_block_frame_sent
+}
+
+fn DeadlockProbe.new(
+    a_fd: i32,
+    b_fd: i32,
+    event_fd: i32,
+    certified_end: u64,
+) -> DeadlockProbe fails { ProbeError } {
+    if a_fd < 0 { fail .InvalidDescriptor { fd: a_fd } }
+    if b_fd < 0 { fail .InvalidDescriptor { fd: b_fd } }
+    if event_fd < 0 { fail .InvalidDescriptor { fd: event_fd } }
+    if a_fd == b_fd || a_fd == event_fd || b_fd == event_fd { fail .DuplicateDescriptor }
+    DeadlockProbe {
+        a: Peer.new(a_fd, .A),
+        b: Peer.new(b_fd, .B),
+        event_fd,
+        event_registered: false,
+        event_output: std.bytes.Bytes.with_capacity(EVENT_STREAM_LIMIT),
+        event_sent: 0,
+        event_total_enqueued: 0,
+        event_total_sent: 0,
+        first_block_end_total: 0,
+        first_block_sent: false,
+        event_closed: false,
+        next_ticket: 1,
+        shared: new_shared()?,
+        certified_end,
+        query_count: 0,
+        recorder: int4_probe.deadlock_events.Recorder.new(),
+        a2_context: .None,
+        b2_context: .None,
+        first_wait: .None,
+        finish_queued: false,
+        flush_a_first: true,
+    }
+}
+
+fn deadlock_pending_events(probe: DeadlockProbe) -> u64 {
+    probe.event_output.len() - probe.event_sent
+}
+
+fn append_deadlock_event(move probe: DeadlockProbe, bytes: [u8]) -> DeadlockProbe fails { ProbeError } {
+    if bytes.is_empty() { return probe }
+    if bytes.len() > EVENT_STREAM_LIMIT ||
+        probe.event_total_enqueued > EVENT_STREAM_LIMIT - bytes.len() {
+        fail .EventOutputLimit
+    }
+    if probe.event_sent == probe.event_output.len() {
+        probe.event_output.clear()
+        probe.event_sent = 0
+    } else if probe.event_sent > 0 {
+        let left = probe.event_output.len() - probe.event_sent
+        let next = std.bytes.Bytes.with_capacity(left + bytes.len())
+        next.push_bytes(probe.event_output.view_range(probe.event_sent, probe.event_output.len()))
+        probe.event_output = next
+        probe.event_sent = 0
+    }
+    probe.event_output.push_bytes(bytes)
+    probe.event_total_enqueued += bytes.len()
+    probe
+}
+
+fn take_deadlock_record(
+    move transition: int4_probe.deadlock_events.Transition<Vec<u8>>,
+) -> (int4_probe.deadlock_events.Recorder, Vec<u8>) fails { ProbeError } {
+    let recorder = transition.recorder
+    match transition.result {
+        .Ok(bytes) => (recorder, bytes),
+        .Err(_) => fail .Recorder,
+    }
+}
+
+fn record_deadlock_dispatch(
+    move probe: DeadlockProbe,
+    context: int4_probe.multisession_events.QueryContext,
+) -> DeadlockProbe fails { ProbeError } {
+    let (recorder, bytes) = take_deadlock_record(
+        int4_probe.deadlock_events.Recorder.record_dispatch(move probe.recorder, context),
+    )?
+    probe.recorder = recorder
+    append_deadlock_event(move probe, bytes.view_of())?
+}
+
+fn record_deadlock_begin(
+    move probe: DeadlockProbe,
+    context: int4_probe.multisession_events.QueryContext,
+) -> DeadlockProbe fails { ProbeError } {
+    let xid = match bloodpg.session.concurrent_session.Shared.session_xid(
+        probe.shared,
+        session_id(context.actor),
+    ) {
+        .Some(value) => value,
+        .None => fail .MissingXid { actor: context.actor },
+    }
+    let (recorder, bytes) = take_deadlock_record(
+        int4_probe.deadlock_events.Recorder.record_begin(
+            move probe.recorder,
+            context,
+            FIXTURE_BOOK_ID,
+            xid,
+        ),
+    )?
+    probe.recorder = recorder
+    append_deadlock_event(move probe, bytes.view_of())?
+}
+
+fn record_deadlock_reply(
+    move probe: DeadlockProbe,
+    context: int4_probe.multisession_events.QueryContext,
+    bytes: [u8],
+) -> DeadlockProbe fails { ProbeError } {
+    let (recorder, event_bytes) = take_deadlock_record(
+        int4_probe.deadlock_events.Recorder.record_reply(
+            move probe.recorder,
+            context,
+            bytes,
+        ),
+    )?
+    probe.recorder = recorder
+    append_deadlock_event(move probe, event_bytes.view_of())?
+}
+
+fn queue_deadlock_sql(
+    move probe: DeadlockProbe,
+    actor: int4_probe.multisession_events.Actor,
+    bytes: [u8],
+) -> DeadlockProbe fails { ProbeError } {
+    match actor {
+        .A => probe.a = append_peer_output(move probe.a, bytes)?,
+        .B => probe.b = append_peer_output(move probe.b, bytes)?,
+    }
+    probe
+}
+
+fn reserve_deadlock_identity(
+    move probe: DeadlockProbe,
+    actor: int4_probe.multisession_events.Actor,
+) -> (DeadlockProbe, int4_probe.multisession_events.QueryContext) fails { ProbeError } {
+    if probe.next_ticket == 0 || probe.next_ticket > 11 { fail .TicketExhausted }
+    let ordinal = peer_query_ordinal_for(probe.a, probe.b, actor)
+    if ordinal == std.u32.MAX { fail .QueryOrdinalExhausted { actor } }
+    let next_ordinal = ordinal + 1
+    let ticket = probe.next_ticket
+    probe.next_ticket = ticket + 1
+    match actor {
+        .A => probe.a.query_ordinal = next_ordinal,
+        .B => probe.b.query_ordinal = next_ordinal,
+    }
+    (
+        probe,
+        int4_probe.multisession_events.QueryContext {
+            actor,
+            query_ordinal: next_ordinal,
+            transport_ticket: ticket,
+        },
+    )
+}
+
+fn expected_deadlock_sql(
+    actor: int4_probe.multisession_events.Actor,
+    ordinal: u32,
+) -> str fails { ProbeError } {
+    match actor {
+        .A => match ordinal {
+            1 => SQL_BEGIN_RC,
+            2 => SQL_UPDATE_11,
+            3 => SQL_DEADLOCK_UPDATE_111,
+            4 => SQL_COMMIT,
+            _ => fail .UnexpectedQuery { actor, ordinal },
+        },
+        .B => match ordinal {
+            1 => SQL_BEGIN_RC,
+            2 => SQL_UPDATE_ROW2_201,
+            3 => SQL_DEADLOCK_UPDATE_222,
+            4 | 6 => SQL_VALUE,
+            5 => SQL_ROLLBACK,
+            7 => SQL_VERIFY,
+            _ => fail .UnexpectedQuery { actor, ordinal },
+        },
+    }
+}
+
+fn deadlock_record_blocked(
+    move probe: DeadlockProbe,
+    event: bloodpg.session.row_scheduler.Event,
+    context: int4_probe.multisession_events.WaitContext,
+) -> (DeadlockProbe, Vec<u8>) fails { ProbeError } {
+    let (recorder, bytes) = take_deadlock_record(
+        int4_probe.deadlock_events.Recorder.record_blocked(move probe.recorder, event, context),
+    )?
+    probe.recorder = recorder
+    let probe = append_deadlock_event(move probe, bytes.view_of())?
+    (probe, bytes)
+}
+
+fn process_deadlock_cycle(
+    move probe: DeadlockProbe,
+    context: int4_probe.multisession_events.QueryContext,
+    victim_bytes: Vec<u8>,
+    events: [bloodpg.session.row_scheduler.Event],
+) -> DeadlockProbe fails { ProbeError } {
+    if events.len() != 3 { fail .UnexpectedStep { operation: 6 } }
+    let first_wait = match probe.first_wait {
+        .Some(value) => value,
+        .None => fail .MissingBlocked,
+    }
+    let holder_context = match probe.a2_context {
+        .Some(value) => value,
+        .None => fail .MissingHolder,
+    }
+    let row_id = match bloodpg.session.concurrent_session.Shared.seeded_row_id_for_key(probe.shared, 1) {
+        .Some(value) => value,
+        .None => fail .SharedSetup,
+    }
+    let second_wait = wait_context(
+        match events[0] {
+            .Blocked { token, .. } => token,
+            _ => fail .MissingBlocked,
+        },
+        .B,
+        .A,
+        context,
+        holder_context,
+        row_id,
+        FIXTURE_RELATION_OID,
+    )
+    let (next, _) = deadlock_record_blocked(move probe, events[0], second_wait)?
+    probe = next
+    let (recorder, wake_bytes) = take_deadlock_record(
+        int4_probe.deadlock_events.Recorder.record_wake(
+            move probe.recorder,
+            events[1],
+            first_wait,
+        ),
+    )?
+    probe.recorder = recorder
+    probe = append_deadlock_event(move probe, wake_bytes.view_of())?
+    let (recorder, victim_bytes_event) = take_deadlock_record(
+        int4_probe.deadlock_events.Recorder.record_deadlock_victim(
+            move probe.recorder,
+            events[2],
+            context,
+        ),
+    )?
+    probe.recorder = recorder
+    probe = append_deadlock_event(move probe, victim_bytes_event.view_of())?
+    probe = record_deadlock_reply(move probe, context, victim_bytes.view_of())?
+
+    let token = first_wait.token
+    let resumed = bloodpg.session.concurrent_session.Shared.resume(move probe.shared, .A, token)
+    probe.shared = resumed.state
+    let resume_events = resumed.events
+    if resume_events.len() != 1 { fail .WrongWaiter }
+    let update_bytes = match resumed.result {
+        .Ok(.Reply { bytes }) => bytes,
+        _ => fail .UnexpectedStep { operation: 5 },
+    }
+    let (recorder, recheck_bytes) = take_deadlock_record(
+        int4_probe.deadlock_events.Recorder.record_recheck(
+            move probe.recorder,
+            resume_events[0],
+            first_wait,
+        ),
+    )?
+    probe.recorder = recorder
+    probe = append_deadlock_event(move probe, recheck_bytes.view_of())?
+    let a3_context = match probe.first_wait {
+        .Some(value) => int4_probe.multisession_events.QueryContext {
+            actor: value.actor,
+            query_ordinal: value.actor_query_ordinal,
+            transport_ticket: value.actor_transport_ticket,
+        },
+        .None => fail .MissingBlocked,
+    }
+    probe = record_deadlock_reply(move probe, a3_context, update_bytes.view_of())?
+    probe = queue_deadlock_sql(move probe, .B, victim_bytes.view_of())?
+    probe = queue_deadlock_sql(move probe, .A, update_bytes.view_of())?
+    probe.first_wait = .None
+    probe
+}
+
+fn publish_deadlock_pending(
+    move probe: DeadlockProbe,
+    token: bloodpg.session.shared_owner.PublicationToken,
+    database: str,
+    lock_fd: std.os.Fd,
+    control_fd: std.os.Fd,
+    wal_fd: std.os.Fd,
+    data_fd: std.os.Fd,
+) -> (
+    DeadlockProbe,
+    Vec<u8>,
+    bloodpg.session.concurrent_publication.Prepared,
+    storage.linux_publish.Receipt,
+) needs { std.sys.Fs } fails {
+    ProbeError,
+    std.sys.IoError,
+    storage.linux_files.Error,
+} {
+    let preparation = int4_probe.multisession_linux_publisher.prepare_locked(
+        database,
+        lock_fd,
+        control_fd,
+        wal_fd,
+        data_fd,
+        move probe.shared,
+        token,
+        probe.certified_end,
+    )?
+    probe.shared = preparation.state
+    let prepared = match preparation.result {
+        .Ok(value) => value,
+        .Err(_) => fail .PublicationNotCommitted,
+    }
+    let expected_end = bloodpg.session.concurrent_publication.Prepared.wal_end(prepared.clone())
+    let submission = int4_probe.multisession_linux_publisher.submit_locked(
+        control_fd,
+        wal_fd,
+        prepared.clone(),
+    )
+    let submitted_receipt: Option<storage.linux_publish.Receipt> = match submission.outcome.clone() {
+        .Ok(.Committed { receipt }) => .Some(receipt),
+        _ => .None,
+    }
+    let attempt = int4_probe.multisession_linux_publisher.resolve_submission(
+        move probe.shared,
+        submission,
+        probe.certified_end,
+    )
+    probe.shared = attempt.state
+    if attempt.publisher_error.is_some() { fail .PublicationNotCommitted }
+    if attempt.certified_end != expected_end { fail .PublicationNotAdvanced }
+    probe.certified_end = attempt.certified_end
+    let bytes = match attempt.result {
+        .Ok(.Reply { bytes }) => bytes,
+        _ => fail .PublicationNotCommitted,
+    }
+    let receipt = match submitted_receipt {
+        .Some(value) => value,
+        .None => fail .PublicationNotCommitted,
+    }
+    (probe, bytes, prepared, receipt)
+}
+
+fn process_deadlock_query(
+    move probe: DeadlockProbe,
+    context: int4_probe.multisession_events.QueryContext,
+    query: str,
+    database: str,
+    lock_fd: std.os.Fd,
+    control_fd: std.os.Fd,
+    wal_fd: std.os.Fd,
+    data_fd: std.os.Fd,
+) -> DeadlockProbe needs { std.sys.Fs } fails {
+    ProbeError,
+    std.sys.IoError,
+    storage.linux_files.Error,
+    bloodpg.session.concurrent_publication.Error,
+} {
+    if query != expected_deadlock_sql(context.actor, context.query_ordinal)? {
+        fail .UnexpectedQuery { actor: context.actor, ordinal: context.query_ordinal }
+    }
+    probe = record_deadlock_dispatch(move probe, context)?
+    if context.actor == .B && context.query_ordinal == 3 &&
+        !deadlock_b3_gate_ready(probe.first_block_sent) {
+        fail .MissingBlocked
+    }
+    if context.actor == .A && context.query_ordinal == 2 {
+        probe.a2_context = .Some(context)
+    }
+    if context.actor == .B && context.query_ordinal == 2 {
+        probe.b2_context = .Some(context)
+    }
+
+    let transition = bloodpg.session.concurrent_session.Shared.step(
+        move probe.shared,
+        session_id(context.actor),
+        query,
+    )
+    probe.shared = transition.state
+    let scheduler_events = transition.events
+    match transition.result {
+        .Ok(.Reply { bytes }) if context.transport_ticket == 6 =>
+            process_deadlock_cycle(move probe, context, bytes, scheduler_events.view_of())?,
+        .Ok(.Reply { bytes }) => {
+            if context.transport_ticket == 1 || context.transport_ticket == 3 {
+                probe = record_deadlock_begin(move probe, context)?
+            }
+            probe = record_deadlock_reply(move probe, context, bytes.view_of())?
+            if context.transport_ticket == 11 {
+                let (recorder, end_bytes) = take_deadlock_record(
+                    int4_probe.deadlock_events.Recorder.finish(
+                        move probe.recorder,
+                        probe.certified_end,
+                    ),
+                )?
+                probe.recorder = recorder
+                probe.finish_queued = true
+                probe = append_deadlock_event(move probe, end_bytes.view_of())?
+            }
+            queue_deadlock_sql(move probe, context.actor, bytes.view_of())?
+        },
+        .Ok(.Waiting { token, ticket }) if context.transport_ticket == 5 => {
+            if probe.first_wait.is_some() { fail .WrongWaiter }
+            if ticket != bloodpg.session.row_locks.wait_ticket(token) { fail .WrongWaitTicket }
+            let holder_context = match probe.b2_context {
+                .Some(value) => value,
+                .None => fail .MissingHolder,
+            }
+            let row_id = match bloodpg.session.concurrent_session.Shared.seeded_row_id_for_key(probe.shared, 2) {
+                .Some(value) => value,
+                .None => fail .SharedSetup,
+            }
+            let first_wait = wait_context(
+                token,
+                .A,
+                .B,
+                context,
+                holder_context,
+                row_id,
+                FIXTURE_RELATION_OID,
+            )
+            if scheduler_events.len() != 1 { fail .MissingBlocked }
+            let (next, _) = deadlock_record_blocked(move probe, scheduler_events[0], first_wait)?
+            probe = next
+            probe.first_wait = .Some(first_wait)
+            probe.first_block_end_total = probe.event_total_enqueued
+            probe.first_block_sent = false
+            probe
+        },
+        .Ok(.PendingPublication { token }) if context.transport_ticket == 10 => {
+            let (next, bytes, prepared, receipt) = publish_deadlock_pending(
+                move probe,
+                token,
+                database,
+                lock_fd,
+                control_fd,
+                wal_fd,
+                data_fd,
+            )?
+            probe = next
+            let (recorder, event_bytes) = take_deadlock_record(
+                int4_probe.deadlock_events.Recorder.record_publication_committed(
+                    move probe.recorder,
+                    context,
+                    prepared,
+                    receipt,
+                ),
+            )?
+            probe.recorder = recorder
+            probe = append_deadlock_event(move probe, event_bytes.view_of())?
+            probe = record_deadlock_reply(move probe, context, bytes.view_of())?
+            queue_deadlock_sql(move probe, context.actor, bytes.view_of())?
+        },
+        _ => fail .UnexpectedStep { operation: context.transport_ticket.to_u8() },
+    }
+}
+
+fn process_deadlock_peer_input(
+    move probe: DeadlockProbe,
+    actor: int4_probe.multisession_events.Actor,
+    database: str,
+    lock_fd: std.os.Fd,
+    control_fd: std.os.Fd,
+    wal_fd: std.os.Fd,
+    data_fd: std.os.Fd,
+) -> (DeadlockProbe, bool) needs { std.sys.Fs } fails {
+    ProbeError,
+    std.Malformed,
+    std.sys.IoError,
+    storage.linux_files.Error,
+    bloodpg.session.TestStartupError,
+    bloodpg.session.concurrent_publication.Error,
+} {
+    let ready = match actor { .A => probe.a.ready, .B => probe.b.ready }
+    let terminated = match actor { .A => probe.a.terminated, .B => probe.b.terminated }
+    if terminated { return (probe, false) }
+    let input = match actor { .A => probe.a.input.view_of(), .B => probe.b.input.view_of() }
+    if input.is_empty() { return (probe, false) }
+
+    if !ready {
+        let stage = match actor { .A => probe.a.stage, .B => probe.b.stage }
+        match bloodpg.session.test_startup_step(input, b"synthetic-user", true, stage)? {
+            .NeedMore { .. } => return (probe, false),
+            .SslRefused { consumed, bytes } => {
+                match actor {
+                    .A => {
+                        probe.a.input.consume(consumed)
+                        probe.a = append_peer_output(move probe.a, bytes.view_of())?
+                        probe.a.stage = .AfterSslRefusal
+                    },
+                    .B => {
+                        probe.b.input.consume(consumed)
+                        probe.b = append_peer_output(move probe.b, bytes.view_of())?
+                        probe.b.stage = .AfterSslRefusal
+                    },
+                }
+                return (probe, true)
+            },
+            .StartupComplete { consumed, bytes } => {
+                match actor {
+                    .A => {
+                        probe.a.input.consume(consumed)
+                        probe.a = append_peer_output(move probe.a, bytes.view_of())?
+                        probe.a.ready = true
+                    },
+                    .B => {
+                        probe.b.input.consume(consumed)
+                        probe.b = append_peer_output(move probe.b, bytes.view_of())?
+                        probe.b.ready = true
+                    },
+                }
+                return (probe, true)
+            },
+        }
+    }
+
+    match int4_probe.multiplex.decode_frontend(input) {
+        .NeedMore { .. } => (probe, false),
+        .Error { .. } => fail .InvalidFrontend { actor },
+        .Terminate { consumed } => {
+            if consumed != input.len() { fail .TrailingAfterTerminate { actor } }
+            if probe.query_count != 11 || probe.next_ticket != 12 ||
+                probe.first_wait.is_some() || !probe.finish_queued {
+                fail .PrematureTerminate
+            }
+            let disconnected = bloodpg.session.concurrent_session.Shared.disconnect(
+                move probe.shared,
+                session_id(actor),
+            )
+            probe.shared = disconnected.state
+            match disconnected.result {
+                .Ok(.Disconnected) => (),
+                _ => fail .UnexpectedStep { operation: 11 },
+            }
+            if !disconnected.events.is_empty() { fail .UnexpectedStep { operation: 11 } }
+            match actor {
+                .A => {
+                    probe.a.input.consume(consumed)
+                    probe.a.terminated = true
+                },
+                .B => {
+                    probe.b.input.consume(consumed)
+                    probe.b.terminated = true
+                },
+            }
+            (probe, true)
+        },
+        .Query { consumed, query } => {
+            let ordinal = peer_query_ordinal_for(probe.a, probe.b, actor) + 1
+            let sql = query.to_str()?
+            if sql != expected_deadlock_sql(actor, ordinal)? {
+                fail .UnexpectedQuery { actor, ordinal }
+            }
+            if actor == .B && ordinal == 3 && !deadlock_b3_gate_ready(probe.first_block_sent) {
+                return (probe, false)
+            }
+            if probe.query_count >= 11 { fail .IncompleteRun }
+            match actor {
+                .A => probe.a.input.consume(consumed),
+                .B => probe.b.input.consume(consumed),
+            }
+            let (next, context) = reserve_deadlock_identity(move probe, actor)?
+            probe = next
+            probe.query_count += 1
+            (
+                process_deadlock_query(
+                    move probe,
+                    context,
+                    sql,
+                    database,
+                    lock_fd,
+                    control_fd,
+                    wal_fd,
+                    data_fd,
+                )?,
+                true,
+            )
+        },
+    }
+}
+
+fn flush_deadlock_events(move probe: DeadlockProbe) -> (DeadlockProbe, bool) needs { std.sys.Net } fails {
+    ProbeError,
+    std.sys.IoError,
+} {
+    let available = deadlock_pending_events(probe)
+    if available == 0 { return (probe, false) }
+    match send_once(
+        probe.event_fd,
+        probe.event_output,
+        probe.event_sent,
+        min_u64(available, WRITE_BUDGET),
+    ) {
+        .Count { n } => {
+            if n == 0 { fail .NoSendProgress }
+            probe.event_sent += n
+            probe.event_total_sent += n
+            if probe.first_block_end_total > 0 &&
+                probe.event_total_sent >= probe.first_block_end_total {
+                probe.first_block_sent = true
+            }
+            if probe.event_sent == probe.event_output.len() {
+                probe.event_output.clear()
+                probe.event_sent = 0
+            }
+            (probe, true)
+        },
+        .Blocked => (probe, false),
+        .Failed { error } => fail error,
+    }
+}
+
+fn read_deadlock_event_input(move probe: DeadlockProbe) -> DeadlockProbe needs { std.sys.Net } fails {
+    ProbeError,
+    std.sys.IoError,
+} {
+    let incoming = std.bytes.Bytes.with_capacity(2)
+    match receive_once(probe.event_fd, mut incoming, 2) {
+        .Count { n } => fail .UnexpectedEventInput { bytes: n },
+        .Blocked => probe,
+        .Eof => fail .UnexpectedEventEof,
+        .Failed { error } => fail error,
+    }
+}
+
+fn serve_deadlock(
+    a_fd: i32,
+    b_fd: i32,
+    event_fd: i32,
+    database: str,
+    lock_fd: std.os.Fd,
+    control_fd: std.os.Fd,
+    wal_fd: std.os.Fd,
+    data_fd: std.os.Fd,
+    certified_end: u64,
+) -> u64 needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+} fails {
+    ProbeError,
+    std.Malformed,
+    std.Overflow,
+    std.sys.IoError,
+    storage.linux_files.Error,
+    storage.int4_delta.Error,
+    storage.linux_publish.PublishError,
+    bloodpg.session.concurrent_publication.Error,
+    bloodpg.session.TestStartupError,
+    bloodpg.session.SessionError,
+} {
+    for fd in [a_fd, b_fd, event_fd] {
+        let socket = std.os.from_raw(fd)
+        let configured: Result<(), std.sys.IoError> = try {
+            std.sys.Net.set_nonblocking(socket, true)?
+            .Ok(())
+        } catch { error => .Err(error) }
+        let _ = std.os.into_raw(move socket)
+        match configured {
+            .Ok(()) => (),
+            .Err(error) => fail error,
+        }
+    }
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll)?
+    let probe = DeadlockProbe.new(a_fd, b_fd, event_fd, certified_end)?
+    let poll_events = std.Vec.with_capacity<std.sys.PollEvent>(8)
+    let deadline = std.sys.Clock.now() + RUN_LIMIT_NS
+    let start_with_a = true
+
+    loop {
+        if std.sys.Clock.now() >= deadline { fail .Deadline }
+        let progressed = false
+        if start_with_a {
+            let (next, did_a) = process_deadlock_peer_input(
+                move probe, .A, database, lock_fd, control_fd, wal_fd, data_fd,
+            )?
+            probe = next
+            progressed = progressed || did_a
+            let (next, did_b) = process_deadlock_peer_input(
+                move probe, .B, database, lock_fd, control_fd, wal_fd, data_fd,
+            )?
+            probe = next
+            progressed = progressed || did_b
+        } else {
+            let (next, did_b) = process_deadlock_peer_input(
+                move probe, .B, database, lock_fd, control_fd, wal_fd, data_fd,
+            )?
+            probe = next
+            progressed = progressed || did_b
+            let (next, did_a) = process_deadlock_peer_input(
+                move probe, .A, database, lock_fd, control_fd, wal_fd, data_fd,
+            )?
+            probe = next
+            progressed = progressed || did_a
+        }
+        start_with_a = !start_with_a
+
+        let (next, wrote_events) = flush_deadlock_events(move probe)?
+        probe = next
+        progressed = progressed || wrote_events
+
+        // Keep owner chronology ahead of backend bytes. With independent
+        // sockets, the two peer replies remain free to complete in either order.
+        if deadlock_pending_events(probe) == 0 {
+            if probe.flush_a_first {
+                let (next_a, wrote_a) = flush_peer(move probe.a)?
+                probe.a = next_a
+                let (next_b, wrote_b) = flush_peer(move probe.b)?
+                probe.b = next_b
+                progressed = progressed || wrote_a || wrote_b
+            } else {
+                let (next_b, wrote_b) = flush_peer(move probe.b)?
+                probe.b = next_b
+                let (next_a, wrote_a) = flush_peer(move probe.a)?
+                probe.a = next_a
+                progressed = progressed || wrote_a || wrote_b
+            }
+            probe.flush_a_first = !probe.flush_a_first
+        }
+
+        if probe.finish_queued && !probe.event_closed && deadlock_pending_events(probe) == 0 {
+            if probe.event_registered {
+                std.sys.Poll.deregister(mut poll, probe.event_fd)?
+                probe.event_registered = false
+            }
+            std.sys.Net.close(std.os.from_raw(probe.event_fd))?
+            probe.event_closed = true
+            progressed = true
+        }
+
+        if probe.finish_queued && probe.event_closed && probe.a.terminated && probe.b.terminated &&
+            pending(probe.a) == 0 && pending(probe.b) == 0 && deadlock_pending_events(probe) == 0 {
+            if probe.query_count != 11 || probe.next_ticket != 12 || !probe.first_block_sent {
+                fail .IncompleteRun
+            }
+            let observation = bloodpg.session.concurrent_session.Shared.observe(probe.shared)
+            if observation.tracked_sessions != 0 || observation.active_transactions != 0 ||
+                observation.live_keys != 0 || observation.queued_requests != 0 ||
+                observation.waiting_sessions != 0 || observation.pending_rechecks != 0 ||
+                observation.failed_sessions != 0 || observation.publication_pending_sessions != 0 {
+                fail .IncompleteRun
+            }
+            if probe.a.registered { std.sys.Poll.deregister(mut poll, probe.a.fd)? }
+            if probe.b.registered { std.sys.Poll.deregister(mut poll, probe.b.fd)? }
+            std.sys.Net.close(std.os.from_raw(probe.a.fd))?
+            std.sys.Net.close(std.os.from_raw(probe.b.fd))?
+            return probe.certified_end
+        }
+
+        probe.a.registered = sync_interest(
+            mut poll, probe.a.fd, 1, probe.a.registered,
+            !probe.a.terminated, pending(probe.a) > 0,
+        )?
+        probe.b.registered = sync_interest(
+            mut poll, probe.b.fd, 2, probe.b.registered,
+            !probe.b.terminated, pending(probe.b) > 0,
+        )?
+        if !probe.event_closed {
+            probe.event_registered = sync_interest(
+                mut poll, probe.event_fd, 3, probe.event_registered,
+                true, deadlock_pending_events(probe) > 0,
+            )?
+        }
+        if progressed { continue }
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail .Deadline }
+        let timeout = min_u64(deadline - now, POLL_SLICE_NS)
+        poll_events.clear()
+        let count = std.sys.Poll.wait(mut poll, mut poll_events, .Some(timeout))?
+        for i in 0..count {
+            let event = poll_events[i]
+            if event.token.raw == 1 {
+                if event.readable || event.hangup || event.error {
+                    probe.a = read_peer(move probe.a)?
+                }
+            } else if event.token.raw == 2 {
+                if event.readable || event.hangup || event.error {
+                    probe.b = read_peer(move probe.b)?
+                }
+            } else if event.token.raw == 3 {
+                if event.readable { probe = read_deadlock_event_input(move probe)? }
+                if event.hangup || event.error { fail .UnexpectedEventEof }
+            } else {
+                fail .InvalidFrontend { actor: .A }
+            }
+        }
+    }
+}
+
 fn baseline_rows() -> Vec<storage.int4_heap.Row> {
     let rows: Vec<storage.int4_heap.Row> = []
     rows.push(row(1, 10))
@@ -1318,6 +2148,13 @@ fn final_rows() -> Vec<storage.int4_heap.Row> {
     let rows: Vec<storage.int4_heap.Row> = []
     rows.push(row(1, 11))
     rows.push(row(2, 200))
+    rows
+}
+
+fn deadlock_final_rows() -> Vec<storage.int4_heap.Row> {
+    let rows: Vec<storage.int4_heap.Row> = []
+    rows.push(row(1, 11))
+    rows.push(row(2, 111))
     rows
 }
 
@@ -1436,7 +2273,116 @@ fn fresh(
     recovered_end
 }
 
-fn reopen(root: str, expected_end: u64) -> u64 needs { std.os.Libc, std.sys.Fs } fails {
+fn fresh_deadlock(
+    a_fd: i32,
+    b_fd: i32,
+    event_fd: i32,
+    root: str,
+) -> u64 needs {
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+} fails {
+    ProbeError,
+    std.sys.IoError,
+    std.Malformed,
+    std.Overflow,
+    storage.linux_files.Error,
+    storage.int4_catalog.CreateError,
+    storage.int4_heap.Error,
+    storage.int4_delta.Error,
+    storage.linux_publish.PublishError,
+    storage.redo_apply.Error,
+    storage.linux_repair.Error,
+    storage.page_codec.DecodeError,
+    storage.int4_catalog.DecodeError,
+    int4_probe.multisession_linux_publisher.FixtureError,
+    bloodpg.session.concurrent_publication.Error,
+    bloodpg.session.TestStartupError,
+    bloodpg.session.SessionError,
+} {
+    validate_root(root)?
+    let entries = std.sys.Fs.list(root)?
+    if !entries.is_empty() { fail .FreshRootNotEmpty { entries: entries.len() } }
+
+    let database = std.path.join(root, storage.linux_files.DATABASE_DIR_NAME)
+    std.sys.Fs.create_dir_mode_os(
+        std.path.OsPath.from_str(database),
+        storage.linux_files.DIRECTORY_MODE.to_u32(),
+    )?
+    storage.linux_files.sync_directory(root)?
+
+    let lock_fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(std.path.join(database, storage.linux_files.LOCK_FILE_NAME)),
+        .ReadWriteCreateNew,
+        storage.linux_files.FILE_MODE.to_u32(),
+    )?
+    defer std.sys.Fs.close(move lock_fd)?
+    storage.linux_files.validate_lock_fd(lock_fd)?
+    std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)?
+
+    let control_fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(std.path.join(database, storage.linux_files.CONTROL_FILE_NAME)),
+        .ReadWriteCreateNew,
+        storage.linux_files.FILE_MODE.to_u32(),
+    )?
+    defer std.sys.Fs.close(move control_fd)?
+    let wal_fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(std.path.join(database, storage.linux_files.WAL_FILE_NAME)),
+        .ReadWriteCreateNew,
+        storage.linux_files.FILE_MODE.to_u32(),
+    )?
+    defer std.sys.Fs.close(move wal_fd)?
+    let data_fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(std.path.join(database, storage.linux_files.DATA_FILE_NAME)),
+        .ReadWriteCreateNew,
+        storage.linux_files.FILE_MODE.to_u32(),
+    )?
+    defer std.sys.Fs.close(move data_fd)?
+
+    storage.linux_files.initialize_fresh_locked(database, lock_fd, control_fd, wal_fd, data_fd)?
+    let certified_end = int4_probe.multisession_linux_publisher.seed_and_verify_locked(
+        database,
+        lock_fd,
+        control_fd,
+        wal_fd,
+        data_fd,
+        relation(),
+        baseline_rows(),
+    )?
+    let published_end = serve_deadlock(
+        a_fd,
+        b_fd,
+        event_fd,
+        database,
+        lock_fd,
+        control_fd,
+        wal_fd,
+        data_fd,
+        certified_end,
+    )?
+    let recovered_end = int4_probe.multisession_linux_publisher.verify_recovery_locked(
+        database,
+        lock_fd,
+        control_fd,
+        wal_fd,
+        data_fd,
+        relation(),
+        deadlock_final_rows(),
+    )?
+    if recovered_end != published_end {
+        fail ProbeError.RecoveredBoundaryMismatch { expected: published_end, found: recovered_end }
+    }
+    recovered_end
+}
+
+fn reopen_rows(
+    root: str,
+    expected_end: u64,
+    expected_rows: [storage.int4_heap.Row],
+) -> u64 needs { std.os.Libc, std.sys.Fs } fails {
     ProbeError,
     std.sys.IoError,
     storage.linux_files.Error,
@@ -1485,12 +2431,40 @@ fn reopen(root: str, expected_end: u64) -> u64 needs { std.os.Libc, std.sys.Fs }
         wal_fd,
         data_fd,
         relation(),
-        final_rows(),
+        expected_rows,
     )?
     if recovered_end != expected_end {
         fail ProbeError.RecoveredBoundaryMismatch { expected: expected_end, found: recovered_end }
     }
     recovered_end
+}
+
+fn reopen(root: str, expected_end: u64) -> u64 needs { std.os.Libc, std.sys.Fs } fails {
+    ProbeError,
+    std.sys.IoError,
+    storage.linux_files.Error,
+    storage.linux_repair.Error,
+    storage.redo_apply.Error,
+    storage.page_codec.DecodeError,
+    storage.int4_catalog.DecodeError,
+    storage.int4_heap.Error,
+    int4_probe.multisession_linux_publisher.FixtureError,
+} {
+    reopen_rows(root, expected_end, final_rows())?
+}
+
+fn reopen_deadlock(root: str, expected_end: u64) -> u64 needs { std.os.Libc, std.sys.Fs } fails {
+    ProbeError,
+    std.sys.IoError,
+    storage.linux_files.Error,
+    storage.linux_repair.Error,
+    storage.redo_apply.Error,
+    storage.page_codec.DecodeError,
+    storage.int4_catalog.DecodeError,
+    storage.int4_heap.Error,
+    int4_probe.multisession_linux_publisher.FixtureError,
+} {
+    reopen_rows(root, expected_end, deadlock_final_rows())?
 }
 
 pub fn main() needs { std.os.Libc } fails {
@@ -1514,6 +2488,20 @@ pub fn main() needs { std.os.Libc } fails {
 } {
     provide { std.sys.Host } {
         let args = std.os.args()
+        if args.len() == 5 {
+            let mode = args[0].clone()
+            if mode != "deadlock" { fail .UnknownMode { mode } }
+            let a_fd = std.num.parse_i32(args[1])?
+            let b_fd = std.num.parse_i32(args[2])?
+            let event_fd = std.num.parse_i32(args[3])?
+            let root = args[4].clone()
+            let certified_end = fresh_deadlock(a_fd, b_fd, event_fd, root)?
+            let line = "MSL_CERTIFIED_END="
+            std.text.push_u64(mut line, certified_end)
+            line.push("\n")
+            std.sys.Stdio.write_out(std.bytes.of_str(line))?
+            return
+        }
         if args.len() == 4 {
             let a_fd = std.num.parse_i32(args[0])?
             let b_fd = std.num.parse_i32(args[1])?
@@ -1528,10 +2516,15 @@ pub fn main() needs { std.os.Libc } fails {
         }
         if args.len() == 3 {
             let mode = args[0].clone()
-            if mode != "reopen" { fail .UnknownMode { mode } }
             let root = args[1].clone()
             let expected_end = std.num.parse_u64(args[2])?
-            let recovered_end = reopen(root, expected_end)?
+            let recovered_end = if mode == "reopen" {
+                reopen(root, expected_end)?
+            } else if mode == "reopen-deadlock" {
+                reopen_deadlock(root, expected_end)?
+            } else {
+                fail .UnknownMode { mode }
+            }
             let line = "MSL_RECOVERED_END="
             std.text.push_u64(mut line, recovered_end)
             line.push("\n")
