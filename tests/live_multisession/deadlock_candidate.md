@@ -34,11 +34,15 @@ The candidate sends these simple Query messages in this order:
 | B7 | B | `SELECT id, value FROM bloodpg_multisession.items ORDER BY id` |
 
 There is no `SET` query and no reverse `R` control byte. B3 is sent only after
-the v2 validator accepts A3's exact `BLOCKED` record. The driver rejects A3 or
-B3 reply bytes before B3 is fully sent, and it does not dispatch B4 until both
-deadlock UPDATE replies and their matching `REPLY_READY` events have been
-validated. The actual A3 and B3 socket completion order may vary; owner event
-sequence remains the independent chronology.
+the v2 validator accepts A3's exact `BLOCKED` record. The driver can receive a
+complete SQL reply before its owner events arrive. It keeps at most two such
+captures, preserves each physical completion sequence, and authorizes
+validation only after the matching `QUERY_DISPATCH` and `REPLY_READY` events.
+It rejects A3 or B3 reply bytes before B3 is fully sent, and it does not
+dispatch B4 until both deadlock UPDATE replies and their matching
+`REPLY_READY` events have been validated. The actual A3 and B3 socket
+completion order may vary; owner event sequence remains the independent
+chronology.
 
 The event validator requires B to have the greatest runtime xid and be the
 victim. The driver then requires B3 to return an error with ReadyForQuery `E`,
@@ -65,8 +69,9 @@ outcomes rather than require identical victim selection.
 ## Manual testing guide
 
 Run the isolated scripted socketpair controls, which include fragmented event
-and backend frames, both A3/B3 response orders, an early waiter reply, an
-altered SQLSTATE, an event-sequence gap, exact descriptors and final rows,
+and backend frames, delayed regular and deadlock-pair sideband events, both
+A3/B3 response orders, a missing dispatch event, an early waiter reply, altered
+error fields, an event-sequence gap, exact descriptors and final rows,
 deadlines, Terminate, and EOF handling:
 
 ```sh

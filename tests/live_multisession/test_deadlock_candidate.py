@@ -80,6 +80,10 @@ class FakeDeadlockOwner:
         bad_event_sequence: bool = False,
         stall_deadlock_pair: bool = False,
         pair_hold_seconds: float = 0.08,
+        delayed_event_operations: tuple[str, ...] = (),
+        pair_events_after_replies: bool = False,
+        missing_event_operation: str | None = None,
+        event_delay_seconds: float = 0.04,
     ) -> None:
         self.a_client, self.a_server = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self.b_client, self.b_server = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -95,6 +99,10 @@ class FakeDeadlockOwner:
         self.error_override = error_override
         self.stall_deadlock_pair = stall_deadlock_pair
         self.pair_hold_seconds = pair_hold_seconds
+        self.delayed_event_operations = frozenset(delayed_event_operations)
+        self.pair_events_after_replies = pair_events_after_replies
+        self.missing_event_operation = missing_event_operation
+        self.event_delay_seconds = event_delay_seconds
         self.events = list(test_deadlock_events.build_trace())
         if bad_event_sequence:
             self.events[1] = replace(self.events[1], sequence=99)
@@ -232,11 +240,20 @@ class FakeDeadlockOwner:
         if not received and not self._read_query(peer, operation):
             raise AssertionError(f"{peer}: received Terminate instead of {operation}")
         start, end = _EVENT_SLICES[operation]
+        if operation == self.missing_event_operation:
+            self._send(self.peer_sockets[peer], self._response(operation))
+            return
+        if operation in self.delayed_event_operations:
+            self._send(self.peer_sockets[peer], self._response(operation))
+            time.sleep(self.event_delay_seconds)
+            self._send_events(start, end)
+            return
         self._send_events(start, end)
         self._send(self.peer_sockets[peer], self._response(operation))
 
     def _process_deadlock_pair(self, queued_b4: bool) -> None:
-        self._send_events(*_EVENT_SLICES["B3"])
+        if not self.pair_events_after_replies:
+            self._send_events(*_EVENT_SLICES["B3"])
         first_operation, second_operation = self.response_order
         if set(self.response_order) != {"A3", "B3"}:
             raise AssertionError("response_order must contain A3 and B3 exactly once")
@@ -260,6 +277,9 @@ class FakeDeadlockOwner:
         time.sleep(0.02)
         self._send(self.peer_sockets[peer_for[second_operation]], self._response(second_operation))
         self.pair_responses_complete = True
+        if self.pair_events_after_replies:
+            time.sleep(self.event_delay_seconds)
+            self._send_events(*_EVENT_SLICES["B3"])
         if queued_b4:
             self._process_query("B", "B4", received=True)
         else:
@@ -434,6 +454,116 @@ class DeadlockCandidateDriverTests(unittest.TestCase):
                 self.assertEqual(event_operations, ("A1", "A2", "B1", "B2", "B3", "A3", "B4", "B5", "B6", "A4", "B7"))
                 self.assertFalse(owner.early_b4)
 
+    def test_buffers_regular_reply_until_delayed_fragmented_sideband_authorizes_it(self) -> None:
+        owner = FakeDeadlockOwner(
+            fragmented=True,
+            delayed_event_operations=("A1",),
+            event_delay_seconds=0.04,
+        )
+        try:
+            result = self._run_owner(owner)
+            owner.finish()
+        finally:
+            owner.close()
+
+        query_result = next(
+            item for item in result.timeline if item.kind == "query_result" and item.operation == "A1"
+        )
+        dispatch_received = next(
+            item
+            for item in result.timeline
+            if item.kind == "event_received"
+            and item.operation == "A1"
+            and item.details["event"].kind == deadlock_events.Kind.QUERY_DISPATCH
+        )
+        ready_received = next(
+            item
+            for item in result.timeline
+            if item.kind == "event_received"
+            and item.operation == "A1"
+            and item.details["event"].kind == deadlock_events.Kind.REPLY_READY
+        )
+        authorized = next(
+            item
+            for item in result.timeline
+            if item.kind == "capture_authorized" and item.operation == "A1"
+        )
+        capture = next(item for item in result.captures if item.operation == "A1")
+        self.assertLess(query_result.sequence, dispatch_received.sequence)
+        self.assertGreater(authorized.sequence, ready_received.sequence)
+        self.assertEqual(capture.completion_sequence, query_result.sequence)
+        self.assertEqual(capture.dispatch_event_sequence, dispatch_received.event_sequence)
+
+    def test_buffers_both_deadlock_replies_until_delayed_fragmented_pair_events(self) -> None:
+        owner = FakeDeadlockOwner(
+            response_order=("A3", "B3"),
+            fragmented=True,
+            pair_events_after_replies=True,
+            event_delay_seconds=0.04,
+        )
+        try:
+            result = self._run_owner(owner)
+            owner.finish()
+        finally:
+            owner.close()
+
+        pair_results = {
+            operation: next(
+                item
+                for item in result.timeline
+                if item.kind == "query_result" and item.operation == operation
+            )
+            for operation in ("A3", "B3")
+        }
+        pair_ready = {
+            operation: next(
+                item
+                for item in result.timeline
+                if item.kind == "event_received"
+                and item.operation == operation
+                and item.details["event"].kind == deadlock_events.Kind.REPLY_READY
+            )
+            for operation in ("A3", "B3")
+        }
+        self.assertLess(
+            max(item.sequence for item in pair_results.values()),
+            min(item.sequence for item in pair_ready.values()),
+        )
+        authorized_pair = [
+            item
+            for item in result.timeline
+            if item.kind == "capture_authorized" and item.operation in {"A3", "B3"}
+        ]
+        b4_dispatch = next(
+            item for item in result.timeline if item.kind == "query_sent" and item.operation == "B4"
+        )
+        self.assertEqual(len(authorized_pair), 2)
+        self.assertGreater(b4_dispatch.sequence, max(item.sequence for item in authorized_pair))
+        self.assertFalse(owner.early_b4)
+
+    def test_missing_dispatch_event_times_out_with_buffered_response_evidence(self) -> None:
+        owner = FakeDeadlockOwner(missing_event_operation="A1", fragmented=True)
+        try:
+            with self.assertRaisesRegex(
+                deadlock_candidate.DeadlockCandidateError,
+                "A1 QUERY_DISPATCH event: timed out|A1 QUERY_DISPATCH event: deadline expired",
+            ) as raised:
+                self._run_owner(owner, query_timeout=0.15)
+            query_result = next(
+                item
+                for item in raised.exception.timeline
+                if item.kind == "query_result" and item.operation == "A1"
+            )
+            self.assertIn("raw_backend_frames", query_result.details["capture"])
+            self.assertFalse(
+                any(
+                    item.kind == "capture_authorized" and item.operation == "A1"
+                    for item in raised.exception.timeline
+                )
+            )
+        finally:
+            owner.close()
+
     def test_rejects_a3_reply_before_b3_and_keeps_partial_timeline(self) -> None:
         owner = FakeDeadlockOwner(premature_a3_reply=True)
         try:
@@ -491,9 +621,53 @@ class DeadlockCandidateDriverTests(unittest.TestCase):
         try:
             with self.assertRaisesRegex(deadlock_candidate.DeadlockCandidateError, "event sequence") as raised:
                 self._run_owner(owner)
-            self.assertTrue(any(item.kind == "event_received" for item in raised.exception.timeline))
+            received = [item for item in raised.exception.timeline if item.kind == "event_received"]
+            accepted = [item for item in raised.exception.timeline if item.kind == "event_accepted"]
+            self.assertEqual(len(received), 1)
+            self.assertEqual(received[0].event_sequence, 1)
+            self.assertEqual(received[0].details["event"].kind, deadlock_events.Kind.QUERY_DISPATCH)
+            self.assertEqual(len(accepted), 1)
+            self.assertEqual(accepted[0].event_sequence, 1)
+            self.assertEqual(accepted[0].details["kind"], "QUERY_DISPATCH")
         finally:
             owner.close()
+
+    def test_coalesced_read_keeps_valid_prefix_before_invalid_event(self) -> None:
+        a_client, a_peer = socket.socketpair()
+        b_client, b_peer = socket.socketpair()
+        events_client, events_peer = socket.socketpair()
+        try:
+            events_client.setblocking(False)
+            driver = deadlock_candidate.DeadlockCandidateDriver(
+                a_client, b_client, events_client
+            )
+            driver._sent_operations.add("A1")
+            first, second = test_deadlock_events.build_trace()[:2]
+            invalid_second = replace(second, sequence=99)
+            coalesced = deadlock_events.encode_event(first) + deadlock_events.encode_event(invalid_second)
+            events_peer.sendall(coalesced)
+
+            with self.assertRaisesRegex(
+                deadlock_candidate.DeadlockCandidateError, "event sequence 99 received, expected 2"
+            ):
+                driver._read_events()
+
+            chunks = [item for item in driver.timeline if item.kind == "event_chunk_received"]
+            received = [item for item in driver.timeline if item.kind == "event_received"]
+            accepted = [item for item in driver.timeline if item.kind == "event_accepted"]
+            self.assertEqual(len(chunks), 1)
+            self.assertEqual(chunks[0].details["byte_count"], len(coalesced))
+            self.assertEqual(
+                [(item.event_sequence, item.details["event"].kind) for item in received],
+                [(1, deadlock_events.Kind.QUERY_DISPATCH)],
+            )
+            self.assertEqual(
+                [(item.event_sequence, item.details["kind"]) for item in accepted],
+                [(1, "QUERY_DISPATCH")],
+            )
+        finally:
+            for sock in (a_client, a_peer, b_client, b_peer, events_client, events_peer):
+                sock.close()
 
     def test_rejects_nonpositive_or_nonfinite_deadlines(self) -> None:
         for timeout in (0, -1, float("nan"), float("inf"), True):

@@ -33,6 +33,7 @@ RUN_TIMEOUT_SECONDS = 180.0
 SHUTDOWN_TIMEOUT_SECONDS = 10.0
 MAX_RECV_BYTES = 4096
 MAX_QUERY_SQL_BYTES = 4096
+MAX_PENDING_QUERY_CAPTURES = 2
 _QUERY_FRAME = b"Q"
 _TERMINATE_FRAME = b"X\x00\x00\x00\x04"
 _TABLE = "bloodpg_multisession.items"
@@ -56,6 +57,18 @@ class QueryCapture:
     ordinal: int
     sql: str
     dispatch_event_sequence: int
+    completion_sequence: int
+    capture: Mapping[str, object]
+
+
+@dataclass(frozen=True)
+class _PendingQueryCapture:
+    """A completed socket response awaiting its matching owner events."""
+
+    operation: str
+    peer: str
+    ordinal: int
+    sql: str
     completion_sequence: int
     capture: Mapping[str, object]
 
@@ -205,6 +218,7 @@ class DeadlockCandidateDriver:
         self.timeline: list[candidate.TimelineRecord] = []
         self.event_records: list[deadlock_events.Event] = []
         self.captures: dict[str, QueryCapture] = {}
+        self._pending_captures: dict[str, _PendingQueryCapture] = {}
         self._reply_ready: dict[str, deadlock_events.Event] = {}
         self._dispatch_sequences: dict[str, int] = {}
         self._query_contexts: dict[str, candidate._QueryContext] = {}
@@ -335,6 +349,8 @@ class DeadlockCandidateDriver:
             self._check_no_peer_input("A3 BLOCKED before B3 dispatch")
         if peer in self._pending_by_peer:
             self._fail(f"{peer}: a second Query was attempted before its prior response completed")
+        if any(item.peer == peer for item in self._pending_captures.values()):
+            self._fail(f"{peer}: a second Query was attempted before its prior response was event-authorized")
         sql = _SQL_BY_OPERATION[spec.operation]
         context = candidate._QueryContext(spec.operation, peer, sql, "deadlock")
         self._frames[peer].begin(context)
@@ -382,7 +398,6 @@ class DeadlockCandidateDriver:
         elif event.kind == deadlock_events.Kind.REPLY_READY:
             assert operation is not None
             self._reply_ready[operation] = event
-            self._validate_reply_against_event(operation)
         self._record(
             "event_accepted",
             peer=event.actor_peer.name if event.actor_peer != deadlock_events.Peer.NONE else None,
@@ -396,6 +411,41 @@ class DeadlockCandidateDriver:
                 "complete": progress.complete,
             },
         )
+        if operation is not None:
+            self._authorize_pending_capture(operation)
+
+    def _authorize_pending_capture(self, operation: str) -> None:
+        pending = self._pending_captures.get(operation)
+        dispatch_sequence = self._dispatch_sequences.get(operation)
+        ready_event = self._reply_ready.get(operation)
+        if pending is None or dispatch_sequence is None or ready_event is None:
+            return
+
+        self._check_capture(operation, pending.capture)
+        if operation in self.captures:
+            self._fail(f"{operation}: duplicate completed response")
+        self.captures[operation] = QueryCapture(
+            operation=pending.operation,
+            peer=pending.peer,
+            ordinal=pending.ordinal,
+            sql=pending.sql,
+            dispatch_event_sequence=dispatch_sequence,
+            completion_sequence=pending.completion_sequence,
+            capture=pending.capture,
+        )
+        del self._pending_captures[operation]
+        self._record(
+            "capture_authorized",
+            peer=pending.peer,
+            operation=operation,
+            event_sequence=ready_event.sequence,
+            details={
+                "dispatch_event_sequence": dispatch_sequence,
+                "reply_ready_event_sequence": ready_event.sequence,
+                "completion_sequence": pending.completion_sequence,
+            },
+        )
+        self._validate_reply_against_event(operation)
 
     def _read_events(self) -> None:
         if self._event_eof:
@@ -417,12 +467,16 @@ class DeadlockCandidateDriver:
             self._record("event_eof")
             return
         self._received_bytes["events"] += len(data)
-        try:
-            decoded = self.decoder.feed(data)
-        except deadlock_events.EventError as error:
-            self._fail(f"invalid v2 owner event stream: {error}")
-        for event in decoded:
-            self._accept_event(event)
+        self._record("event_chunk_received", details={"byte_count": len(data)})
+        # Feed bounded one-byte slices so an invalid later frame in this same
+        # recv cannot hide an earlier valid event from the evidence timeline.
+        for offset in range(len(data)):
+            try:
+                decoded = self.decoder.feed(data[offset : offset + 1])
+            except deadlock_events.EventError as error:
+                self._fail(f"invalid v2 owner event stream: {error}")
+            for event in decoded:
+                self._accept_event(event)
 
     def _check_capture(self, operation: str, capture: Mapping[str, object]) -> None:
         expected = _EXPECTED_REPLIES[operation]
@@ -539,22 +593,25 @@ class DeadlockCandidateDriver:
             event_sequence=self._dispatch_sequences.get(context.operation),
             details={"capture": capture},
         )
-        self._check_capture(context.operation, capture)
-        dispatch_sequence = self._dispatch_sequences.get(context.operation)
-        if dispatch_sequence is None:
-            self._fail(f"{context.operation}: response arrived before QUERY_DISPATCH event")
+        if context.operation in self.captures or context.operation in self._pending_captures:
+            self._fail(f"{context.operation}: duplicate completed response")
+        if any(item.peer == peer for item in self._pending_captures.values()):
+            self._fail(f"{peer}: response capture limit exceeded for one physical peer")
+        if len(self._pending_captures) >= MAX_PENDING_QUERY_CAPTURES:
+            self._fail(
+                f"completed responses exceeded the {MAX_PENDING_QUERY_CAPTURES}-capture event wait bound"
+            )
         spec = _DISPATCH_BY_OPERATION[context.operation]
-        self.captures[context.operation] = QueryCapture(
+        self._pending_captures[context.operation] = _PendingQueryCapture(
             operation=context.operation,
             peer=peer,
             ordinal=spec.ordinal,
             sql=context.sql,
-            dispatch_event_sequence=dispatch_sequence,
             completion_sequence=completion_sequence,
             capture=capture,
         )
         self._pending_by_peer.pop(peer, None)
-        self._validate_reply_against_event(context.operation)
+        self._authorize_pending_capture(context.operation)
 
     def _poll(self, deadline: float, context: str) -> None:
         remaining = self._remaining(deadline, context)
@@ -649,6 +706,8 @@ class DeadlockCandidateDriver:
         deadline = self._deadline(self.shutdown_timeout, "A and B Terminate packets")
         if self._pending_by_peer:
             self._fail("cannot send Terminate while a SQL response is outstanding")
+        if self._pending_captures:
+            self._fail("cannot send Terminate while a completed response lacks owner-event authorization")
         for peer in ("A", "B"):
             self._send_bytes(peer, _TERMINATE_FRAME, deadline, f"{peer} Terminate")
             self._terminated.add(peer)
@@ -670,6 +729,8 @@ class DeadlockCandidateDriver:
             )
         if len(self.captures) != len(deadlock_events.EXPECTED_DISPATCHES):
             self._fail("candidate did not capture all 11 scheduled Query responses")
+        if self._pending_captures:
+            self._fail("candidate ended with responses that lacked owner-event authorization")
         if self._sent_operations != {
             spec.operation for spec in deadlock_events.EXPECTED_DISPATCHES
         }:
