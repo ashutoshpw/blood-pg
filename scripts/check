@@ -49,6 +49,11 @@ if [[ $(uname -s) == Linux ]]; then
   python3 -m unittest discover -s tests/guest_restart
   "$blood" build int4_probe.multiplex.main --offline -o "$tmp/multiplex-probe"
   python3 tests/int4/multiplex_check.py "$tmp/multiplex-probe"
+  python3 tests/int4/multisession_socket_tests.py
+  "$blood" build int4_probe.multisession_socket.main --offline -o "$tmp/shared-socket-probe"
+  python3 tests/int4/multisession_socket_check.py "$tmp/shared-socket-probe"
+  "$blood" build int4_probe.multisession_linux.main --offline -o "$tmp/shared-file-probe"
+  python3 tests/int4/multisession_linux_check.py "$tmp/shared-file-probe"
   "$blood" build int4_probe.linux_socket.main -o "$tmp/linux-socket-probe"
   python3 tests/int4/linux_socket_check.py "$tmp/linux-socket-probe"
   python3 tests/linux_socket_interrupt/check.py "$tmp/linux-socket-probe"

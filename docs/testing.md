@@ -69,8 +69,24 @@ without a PostgreSQL installation. One Blood process serves two inherited
 Unix sockets. The controller checks startup and literal `SELECT 42` replies
 byte for byte. It requires B to finish while A has an incomplete startup,
 an incomplete query or a blocked send. Two EOF cases check cleanup and
-delivery of a completed reply. These checks cover transport only. Shared
-transaction waits need separate evidence from the scheduler.
+delivery of a completed reply. These checks cover transport only.
+
+On Linux the same suite runs two more probes without `PG_BIN` or external
+services. Each guide includes standalone build and run commands.
+
+* The [rollback smoke](../tests/int4/multisession_socket.md) runs seven SQL
+  queries on two sockets sharing one in-memory owner. The controller checks
+  15 events, including B waiting on A. After sending A’s rollback query it
+  withholds the grant for 200 ms and checks both clients and the event stream
+  for early output. The server requires the grant before applying rollback.
+  B rechecks its predicate, returns `UPDATE 1` and rolls back. A reads 10.
+  Run `python3 tests/int4/multisession_socket_tests.py` for the controller
+  regressions. The finite hold cannot prove atomic ordering across sockets.
+* The [Linux publisher](../tests/int4/multisession_linux.md) runs four
+  real-file cases without sockets. Each case checks rows and the certified
+  WAL boundary in two independent reopen processes and compares the repaired
+  file images. These checks leave concurrent client recovery and power loss
+  unverified.
 
 ## Differential gates
 
