@@ -171,16 +171,11 @@ BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --release --offline \
   tests/int4/deadlock_events_tests.blood
 ```
 
-The process driver for this slice is deliberately kept outside this branch.
-The initial #152 positive run used repaired #151 commit
-`86889b822ac8d497cc26b5e30c34d310b4235f94`. The late-input regression below
-uses the newer #151 commit `7b611f51d5fc4cb394942ef9694adaa20ed011af`, which
-retains partial failure evidence. Extract it into a private temporary
-directory:
+Run the deadlock controller tests and process check from the repository root
+in the same shell. Both commands use the current checkout’s driver in
+`tests/live_multisession`.
 
 ```sh
-driver_dir=$(mktemp -d /tmp/bloodpg-deadlock-driver.XXXXXX)
-git archive 7b611f51d5fc4cb394942ef9694adaa20ed011af | tar -x -C "$driver_dir"
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
   -s tests/live_multisession \
   -p 'test_deadlock_candidate.py' -v
@@ -204,11 +199,10 @@ receives the final B7 `RUN_END` record and before it sends Terminate. It
 requires that the NUL was accepted by the still-open socket, the candidate
 exits nonzero, and no certified-end marker is printed. The event socket stays
 monitored until both Terminate packets and all output have drained; a final
-nonblocking read rejects any late input already queued at that barrier. Keep
-the driver extraction and database roots in `/tmp`; do not add the driver to
-this branch.
+nonblocking read rejects any late input already queued at that barrier. The
+check creates private database roots in `/tmp`.
 
-The archived driver's negative controls cover fragmented events and backend
+The controller’s negative controls cover fragmented events and backend
 frames, both A3/B3 reply orders, delayed sideband data, early waiter replies,
 missing dispatch events, changed SQLSTATEs, event sequence gaps, deadlines,
 Terminate, and EOF. Candidate-side failures must withhold the success marker
