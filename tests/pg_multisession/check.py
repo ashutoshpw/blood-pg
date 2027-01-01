@@ -32,6 +32,8 @@ PORT = 55433
 QUERY_TIMEOUT_SECONDS = 20.0
 OBSERVER_QUERY_TIMEOUT_SECONDS = 3.0
 BLOCK_WAIT_TIMEOUT_SECONDS = 6.0
+DISCONNECT_OBSERVE_TIMEOUT_SECONDS = 6.0
+SESSION_DISCONNECT_TIMEOUT_SECONDS = 2.0
 DISJOINT_QUERY_TIMEOUT_SECONDS = 5.0
 SERVER_STATEMENT_TIMEOUT_MS = 15000
 DEADLOCK_TIMEOUT_MS = 5000
@@ -49,6 +51,7 @@ SCHEMA = "bloodpg_multisession"
 TABLE = f"{SCHEMA}.items"
 DEADLOCK_SQL_A = f"UPDATE {TABLE} SET value = 111 WHERE id = 2"
 DEADLOCK_SQL_B = f"UPDATE {TABLE} SET value = 222 WHERE id = 1"
+TERMINATE_FRAME = b"X\0\0\0\4"
 
 
 class HarnessError(Exception):
@@ -335,12 +338,79 @@ class Session:
         if self.closed:
             return
         try:
-            self.connection.sendall(b"X\0\0\0\4")
+            self.connection.sendall(TERMINATE_FRAME)
         except OSError:
             pass
         finally:
             self.connection.close()
             self.closed = True
+
+    def disconnect_for_evidence(self, method: str) -> None:
+        """Strictly record an intentional holder teardown for a live schedule."""
+        if method not in {"terminate", "socket-close"}:
+            fail(f"{self.name}: unknown evidence disconnect method {method!r}")
+        if self.closed:
+            fail(f"{self.name}: evidence disconnect attempted on a closed connection")
+        if self.active_worker is not None:
+            fail(f"{self.name}: evidence disconnect attempted with an active query worker")
+        if self.ready_status != "T":
+            fail(
+                f"{self.name}: evidence disconnect expected an open transaction, "
+                f"got ReadyForQuery {self.ready_status!r}"
+            )
+
+        terminate_expected = method == "terminate"
+        self.trace.record(
+            "holder_disconnect_intent",
+            session=self.name,
+            pid=self.backend_pid,
+            details={
+                "method": method,
+                "last_ready_status": self.ready_status,
+                "terminate_frame_expected": terminate_expected,
+                "timeout_seconds": SESSION_DISCONNECT_TIMEOUT_SECONDS,
+            },
+        )
+        terminate_frame_sent = False
+        try:
+            if terminate_expected:
+                self.connection.settimeout(SESSION_DISCONNECT_TIMEOUT_SECONDS)
+                self.connection.sendall(TERMINATE_FRAME)
+                terminate_frame_sent = True
+            self.connection.close()
+        except OSError as error:
+            close_error: OSError | None = None
+            try:
+                self.connection.close()
+            except OSError as close_failure:
+                close_error = close_failure
+            finally:
+                self.closed = True
+            message = f"{self.name}: evidence {method} teardown failed: {type(error).__name__}: {error}"
+            if close_error is not None:
+                message += f"; local close failed: {type(close_error).__name__}: {close_error}"
+            self.trace.record(
+                "holder_disconnect_failed",
+                session=self.name,
+                pid=self.backend_pid,
+                details={"method": method, "terminate_frame_sent": terminate_frame_sent},
+                error=message,
+            )
+            raise HarnessError(message) from error
+
+        self.closed = True
+        self.trace.record(
+            "holder_disconnect_complete",
+            session=self.name,
+            pid=self.backend_pid,
+            details={
+                "method": method,
+                "terminate_frame_sent": terminate_frame_sent,
+                "terminate_frame_hex": TERMINATE_FRAME.hex() if terminate_frame_sent else None,
+                "local_socket_closed": True,
+                "last_ready_status": self.ready_status,
+            },
+        )
 
 
 class QueryWorker:
@@ -533,6 +603,8 @@ def observe_blocked_update(
     waiter_pid: int,
     expected_sql: str,
     timeout: float = BLOCK_WAIT_TIMEOUT_SECONDS,
+    sample_name: str | None = None,
+    include_raw_response: bool = False,
 ) -> list[str | None]:
     deadline = _deadline(timeout, "blocked UPDATE observation")
     activity_sql = (
@@ -560,20 +632,56 @@ def observe_blocked_update(
             )
             if worker.done.is_set():
                 fail("waiter returned a response before the blocker release")
+            details = {
+                "holder_pid": holder_pid,
+                "waiter_pid": waiter_pid,
+                "blockers": sorted(blockers),
+                "wait_event": row[3],
+                "query": row[4],
+            }
+            if sample_name is not None:
+                details["sample_name"] = sample_name
             observer.trace.record(
                 "blocker_verified",
                 session=observer.name,
                 pid=observer.backend_pid,
                 sql=activity_sql,
-                details={
-                    "holder_pid": holder_pid,
-                    "waiter_pid": waiter_pid,
-                    "blockers": sorted(blockers),
-                    "wait_event": row[3],
-                    "query": row[4],
-                },
+                details=details,
+                response=result if include_raw_response else None,
             )
             return row
+        time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
+
+
+def observe_backend_disappearance(
+    observer: Session,
+    backend_pid: int,
+    *,
+    timeout: float = DISCONNECT_OBSERVE_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    if backend_pid <= 0 or backend_pid == observer.backend_pid:
+        fail(f"invalid holder PID for disconnect observation: {backend_pid}")
+    deadline = _deadline(timeout, "holder backend disappearance")
+    sql = f"SELECT pid::text FROM pg_stat_activity WHERE pid = {backend_pid}"
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            fail(f"holder backend PID {backend_pid} remained visible after disconnect")
+        result = observer.query(sql, timeout=min(OBSERVER_QUERY_TIMEOUT_SECONDS, remaining))
+        rows = result.get("rows", [])
+        require_select(result, "observe holder backend disappearance", rows, "I", ["pid"])
+        if not rows:
+            observer.trace.record(
+                "holder_backend_absent",
+                session=observer.name,
+                pid=observer.backend_pid,
+                sql=sql,
+                response=result,
+                details={"disconnected_holder_pid": backend_pid},
+            )
+            return result
+        if rows != [[str(backend_pid)]]:
+            fail(f"holder disappearance query returned unexpected rows: {rows!r}")
         time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
 
 
@@ -885,6 +993,158 @@ def run_read_committed_recheck(
                 require_command(session_b.query("ROLLBACK"), f"RC {release} B cleanup rollback", "ROLLBACK", "I")
             except BaseException as error:
                 observer.trace.record("cleanup_error", session=session_b.name, error=f"{type(error).__name__}: {error}")
+
+
+def run_holder_disconnect(
+    observer: Session,
+    session_a: Session,
+    session_b: Session,
+    *,
+    method: str,
+) -> dict[str, Any]:
+    if method not in {"terminate", "socket-close"}:
+        fail(f"unknown holder disconnect method {method!r}")
+    reset_rows(observer)
+    require_command(
+        session_a.query("BEGIN ISOLATION LEVEL READ COMMITTED"),
+        "holder-disconnect A begin",
+        "BEGIN",
+        "T",
+    )
+    require_command(
+        session_a.query(f"UPDATE {TABLE} SET value = 11 WHERE id = 1"),
+        "holder-disconnect A uncommitted update",
+        "UPDATE 1",
+        "T",
+    )
+    require_command(
+        session_b.query("BEGIN ISOLATION LEVEL READ COMMITTED"),
+        "holder-disconnect B begin",
+        "BEGIN",
+        "T",
+    )
+    sql = f"UPDATE {TABLE} SET value = 20 WHERE id = 1 AND value = 10"
+    worker = QueryWorker(session_b, sql)
+    try:
+        worker.start()
+        observe_blocked_update(
+            observer,
+            worker,
+            holder_pid=session_a.backend_pid or 0,
+            waiter_pid=session_b.backend_pid or 0,
+            expected_sql=sql,
+            sample_name="before_disconnect_1",
+            include_raw_response=True,
+        )
+        observe_blocked_update(
+            observer,
+            worker,
+            holder_pid=session_a.backend_pid or 0,
+            waiter_pid=session_b.backend_pid or 0,
+            expected_sql=sql,
+            sample_name="negative_control_holder_still_connected",
+            include_raw_response=True,
+        )
+        if worker.done.is_set():
+            fail("waiter completed before holder disconnect intent was recorded")
+
+        session_a.disconnect_for_evidence(method)
+        observe_backend_disappearance(observer, session_a.backend_pid or 0)
+        update_result = worker.wait(QUERY_TIMEOUT_SECONDS)
+        require_command(update_result, "waiter update after holder disconnect", "UPDATE 1", "T")
+
+        precommit_sql = f"SELECT id, value FROM {TABLE} ORDER BY id"
+        precommit_result = observer.query(precommit_sql)
+        require_select(
+            precommit_result,
+            "committed rows after holder disconnect and before waiter commit",
+            [["1", "10"], ["2", "200"]],
+            "I",
+            ["id", "value"],
+        )
+        observer.trace.record(
+            "holder_disconnect_precommit_baseline_verified",
+            session=observer.name,
+            pid=observer.backend_pid,
+            sql=precommit_sql,
+            response=precommit_result,
+            details={
+                "rows": precommit_result["rows"],
+                "holder_uncommitted_effect_absent": True,
+                "waiter_update_uncommitted": True,
+            },
+        )
+
+        commit_result = session_b.query("COMMIT")
+        require_command(commit_result, "waiter commit after holder disconnect", "COMMIT", "I")
+        final_sql = f"SELECT id, value FROM {TABLE} ORDER BY id"
+        final_result = observer.query(final_sql)
+        require_select(
+            final_result,
+            "holder-disconnect final rows",
+            [["1", "20"], ["2", "200"]],
+            "I",
+            ["id", "value"],
+        )
+        observer.trace.record(
+            "holder_disconnect_final_rows_verified",
+            session=observer.name,
+            pid=observer.backend_pid,
+            sql=final_sql,
+            response=final_result,
+            details={"rows": final_result["rows"]},
+        )
+        return {
+            "method": method,
+            "holder_pid": session_a.backend_pid,
+            "waiter_pid": session_b.backend_pid,
+            "observer_pid": observer.backend_pid,
+            "holder_last_ready_status_before_disconnect": "T",
+            "holder_ready_for_query_after_disconnect": None,
+            "wait_samples_before_disconnect": 2,
+            "waiter_update": {
+                "command": update_result["command"],
+                "ready_status": update_result["protocol"]["ready_status"],
+            },
+            "waiter_commit": {
+                "command": commit_result["command"],
+                "ready_status": commit_result["protocol"]["ready_status"],
+            },
+            "precommit_rows": precommit_result["rows"],
+            "final_rows": final_result["rows"],
+        }
+    finally:
+        if session_a.ready_status in {"T", "E"} and not session_a.closed and session_a.active_worker is None:
+            try:
+                result = session_a.query("ROLLBACK", timeout=5.0)
+                require_command(result, "holder-disconnect A cleanup rollback", "ROLLBACK", "I")
+                observer.trace.record("cleanup_rollback", session=session_a.name, pid=session_a.backend_pid)
+            except BaseException as error:
+                observer.trace.record(
+                    "cleanup_error",
+                    session=session_a.name,
+                    pid=session_a.backend_pid,
+                    error=f"{type(error).__name__}: {error}",
+                )
+        if worker.thread.is_alive():
+            worker.thread.join(QUERY_TIMEOUT_SECONDS + 1.0)
+        if (
+            not worker.thread.is_alive()
+            and session_b.ready_status in {"T", "E"}
+            and not session_b.closed
+            and session_b.active_worker is None
+        ):
+            try:
+                result = session_b.query("ROLLBACK", timeout=5.0)
+                require_command(result, "holder-disconnect B cleanup rollback", "ROLLBACK", "I")
+                observer.trace.record("cleanup_rollback", session=session_b.name, pid=session_b.backend_pid)
+            except BaseException as error:
+                observer.trace.record(
+                    "cleanup_error",
+                    session=session_b.name,
+                    pid=session_b.backend_pid,
+                    error=f"{type(error).__name__}: {error}",
+                )
 
 
 def run_non_dirty_reads(observer: Session, session_a: Session, session_b: Session) -> None:
@@ -1296,9 +1556,14 @@ def run_live(
     evidence_dir: Path,
     *,
     schedule_set: str = "five",
+    holder_disconnect: str | None = None,
 ) -> dict[str, Any]:
-    if schedule_set not in {"five", "deadlock"}:
+    if schedule_set not in {"five", "deadlock", "holder-disconnect"}:
         fail(f"unknown PostgreSQL reference schedule set {schedule_set!r}")
+    if schedule_set == "holder-disconnect" and holder_disconnect not in {"terminate", "socket-close"}:
+        fail(f"holder-disconnect mode requires terminate or socket-close, got {holder_disconnect!r}")
+    if schedule_set != "holder-disconnect" and holder_disconnect is not None:
+        fail(f"holder disconnect method is invalid for schedule set {schedule_set!r}")
     environment = clean_environment()
     tools = validate_pg_bin(pg_bin, environment)
     user = pwd.getpwuid(os.getuid()).pw_name
@@ -1403,7 +1668,7 @@ def run_live(
                 "tcp_listener": False,
                 "trace": str(evidence_dir / "trace.jsonl"),
             }
-        else:
+        elif schedule_set == "deadlock":
             deadlock = run_two_row_deadlock(observer, session_a, session_b)
             report = {
                 "postgres_version": EXPECTED_VERSION,
@@ -1419,6 +1684,27 @@ def run_live(
                 "deadlock_timeout_ms": DEADLOCK_TIMEOUT_MS,
                 "deadlock_cycle_observation_timeout_seconds": DEADLOCK_CYCLE_OBSERVE_TIMEOUT_SECONDS,
                 "server_statement_timeout_ms": SERVER_STATEMENT_TIMEOUT_MS,
+                "tcp_listener": False,
+                "trace": str(evidence_dir / "trace.jsonl"),
+            }
+        else:
+            assert holder_disconnect is not None
+            case = run_holder_disconnect(
+                observer,
+                session_a,
+                session_b,
+                method=holder_disconnect,
+            )
+            report = {
+                "postgres_version": EXPECTED_VERSION,
+                "server_version_num": EXPECTED_SERVER_VERSION_NUM,
+                "reference_mode": "holder-disconnect-only",
+                "holder_disconnect_case_count": 1,
+                "holder_disconnect_method": holder_disconnect,
+                "holder_disconnect": case,
+                "server_statement_timeout_ms": SERVER_STATEMENT_TIMEOUT_MS,
+                "block_wait_timeout_seconds": BLOCK_WAIT_TIMEOUT_SECONDS,
+                "disconnect_observe_timeout_seconds": DISCONNECT_OBSERVE_TIMEOUT_SECONDS,
                 "tcp_listener": False,
                 "trace": str(evidence_dir / "trace.jsonl"),
             }
@@ -1534,6 +1820,12 @@ def main() -> int:
         action="store_true",
         help="run the separate PostgreSQL 18.6 two-row deadlock and failed-block reference case",
     )
+    modes.add_argument(
+        "--holder-disconnect",
+        choices=("terminate", "socket-close"),
+        metavar="METHOD",
+        help="run the holder-disconnect reference with a Terminate frame or protocol socket close",
+    )
     parser.add_argument("--evidence-dir", help="new private directory to retain successful and failed evidence")
     args = parser.parse_args()
     if args.offline:
@@ -1541,7 +1833,7 @@ def main() -> int:
 
     configured_bin = os.environ.get("PG_BIN")
     if not configured_bin:
-        print("multi-session check failed: --live and --deadlock require PG_BIN", file=sys.stderr)
+        print("multi-session check failed: live modes require PG_BIN", file=sys.stderr)
         return 1
     pg_bin = Path(configured_bin).expanduser().resolve()
     if not pg_bin.is_dir():
@@ -1552,7 +1844,7 @@ def main() -> int:
     except OSError as error:
         print(f"multi-session check failed: cannot create evidence directory: {error}", file=sys.stderr)
         return 1
-    manifest = {
+    manifest: dict[str, Any] = {
         "format_version": 1,
         "oracle": "PostgreSQL 18.6",
         "source_license": "PostgreSQL License",
@@ -1563,12 +1855,22 @@ def main() -> int:
         "scope": "reference semantics only; no BloodPG behavior claim",
         "startup_backend_key_data": "discarded and never written to evidence",
     }
+    if args.holder_disconnect is not None:
+        manifest["mode"] = "holder-disconnect-only"
+        manifest["holder_disconnect_method"] = args.holder_disconnect
     write_json(evidence_dir / "manifest.json", manifest)
     try:
         report = run_live(
             pg_bin,
             evidence_dir,
-            schedule_set="deadlock" if args.deadlock else "five",
+            schedule_set=(
+                "deadlock"
+                if args.deadlock
+                else "holder-disconnect"
+                if args.holder_disconnect is not None
+                else "five"
+            ),
+            holder_disconnect=args.holder_disconnect,
         )
     except BaseException as error:
         write_failure(evidence_dir, error)
@@ -1583,6 +1885,15 @@ def main() -> int:
             f"victim_pid={deadlock['victim_pid']} survivor={deadlock['survivor']} "
             f"deadlock_SQLSTATE={deadlock['deadlock_error_fields']['sqlstate']} "
             f"failed_block_SQLSTATE={deadlock['failed_block_error_fields']['sqlstate']}"
+        )
+    elif args.holder_disconnect is not None:
+        case = report["holder_disconnect"]
+        print(
+            "multi-session PostgreSQL holder-disconnect reference passed: "
+            f"version={report['postgres_version']} method={case['method']} "
+            f"holder_pid={case['holder_pid']} waiter_pid={case['waiter_pid']} "
+            f"waiter_update={case['waiter_update']['command']} "
+            f"final_rows={case['final_rows']}"
         )
     else:
         print(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import socket
 import struct
 import tempfile
@@ -292,6 +293,114 @@ class DeadlockValidationTests(unittest.TestCase):
                 self.error_result(fields, status="I"),
                 "failed-block status mutation",
             )
+
+
+class EvidenceDisconnectTests(unittest.TestCase):
+    class FakeConnection:
+        def __init__(self, *, fail_send: bool = False) -> None:
+            self.fail_send = fail_send
+            self.sent: list[bytes] = []
+            self.closed = False
+            self.timeout: float | None = None
+
+        def settimeout(self, timeout: float) -> None:
+            self.timeout = timeout
+
+        def sendall(self, frame: bytes) -> None:
+            if self.fail_send:
+                raise OSError("injected Terminate send failure")
+            self.sent.append(frame)
+
+        def close(self) -> None:
+            self.closed = True
+
+    @staticmethod
+    def session(trace: check.Trace, connection: "EvidenceDisconnectTests.FakeConnection") -> check.Session:
+        session = object.__new__(check.Session)
+        session.name = "A"
+        session.trace = trace
+        session.connection = connection
+        session.backend_pid = 41
+        session.ready_status = "T"
+        session.closed = False
+        session.active_worker = None
+        return session
+
+    @staticmethod
+    def read_events(trace_path: Path) -> list[dict[str, object]]:
+        return [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines()]
+
+    def test_evidence_terminate_records_intent_then_successful_frame_and_close(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bloodpg-ms-disconnect-test-") as temporary:
+            trace_path = Path(temporary) / "trace.jsonl"
+            trace = check.Trace(trace_path)
+            connection = self.FakeConnection()
+            session = self.session(trace, connection)
+            try:
+                session.disconnect_for_evidence("terminate")
+            finally:
+                trace.close()
+
+            events = self.read_events(trace_path)
+            self.assertEqual([event["event"] for event in events], [
+                "holder_disconnect_intent",
+                "holder_disconnect_complete",
+            ])
+            self.assertEqual(connection.sent, [check.TERMINATE_FRAME])
+            self.assertEqual(connection.timeout, check.SESSION_DISCONNECT_TIMEOUT_SECONDS)
+            self.assertTrue(connection.closed)
+            self.assertTrue(session.closed)
+            complete_details = events[1]["details"]
+            self.assertIsInstance(complete_details, dict)
+            self.assertTrue(complete_details["terminate_frame_sent"])
+            self.assertEqual(complete_details["terminate_frame_hex"], check.TERMINATE_FRAME.hex())
+            self.assertTrue(complete_details["local_socket_closed"])
+
+    def test_evidence_socket_close_sends_no_terminate_frame(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bloodpg-ms-disconnect-test-") as temporary:
+            trace_path = Path(temporary) / "trace.jsonl"
+            trace = check.Trace(trace_path)
+            connection = self.FakeConnection()
+            session = self.session(trace, connection)
+            try:
+                session.disconnect_for_evidence("socket-close")
+            finally:
+                trace.close()
+
+            events = self.read_events(trace_path)
+            self.assertEqual([event["event"] for event in events], [
+                "holder_disconnect_intent",
+                "holder_disconnect_complete",
+            ])
+            self.assertEqual(connection.sent, [])
+            self.assertTrue(connection.closed)
+            complete_details = events[1]["details"]
+            self.assertIsInstance(complete_details, dict)
+            self.assertFalse(complete_details["terminate_frame_sent"])
+            self.assertIsNone(complete_details["terminate_frame_hex"])
+
+    def test_failed_terminate_send_never_records_disconnect_complete(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bloodpg-ms-disconnect-test-") as temporary:
+            trace_path = Path(temporary) / "trace.jsonl"
+            trace = check.Trace(trace_path)
+            connection = self.FakeConnection(fail_send=True)
+            session = self.session(trace, connection)
+            try:
+                with self.assertRaisesRegex(check.HarnessError, "injected Terminate send failure"):
+                    session.disconnect_for_evidence("terminate")
+            finally:
+                trace.close()
+
+            events = self.read_events(trace_path)
+            self.assertEqual([event["event"] for event in events], [
+                "holder_disconnect_intent",
+                "holder_disconnect_failed",
+            ])
+            self.assertTrue(connection.closed)
+            self.assertTrue(session.closed)
+            failed_details = events[1]["details"]
+            self.assertIsInstance(failed_details, dict)
+            self.assertFalse(failed_details["terminate_frame_sent"])
 
 
 class ResponseValidationTests(unittest.TestCase):
