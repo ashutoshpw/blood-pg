@@ -537,13 +537,26 @@ class EventDecoder:
     def feed(self, data: bytes | bytearray | memoryview) -> tuple[Event, ...]:
         if not isinstance(data, (bytes, bytearray, memoryview)):
             raise EventError("stream input must be bytes-like")
-        chunk = bytes(data)
-        if self._ended and chunk:
+        if isinstance(data, memoryview):
+            try:
+                chunk_size = data.nbytes
+            except ValueError as error:
+                raise EventError("stream input memoryview is released") from error
+        else:
+            chunk_size = len(data)
+        if self._ended and chunk_size:
             raise EventError("bytes arrived after RUN_END")
-        if self._total_bytes + len(chunk) > MAX_STREAM_BYTES:
+        remaining_bytes = MAX_STREAM_BYTES - self._total_bytes
+        if chunk_size > remaining_bytes:
             raise EventError("event stream exceeds its fixed byte budget")
-        self._total_bytes += len(chunk)
-        self._buffer.extend(chunk)
+        if isinstance(data, memoryview):
+            if data.c_contiguous:
+                self._buffer.extend(data.cast("B"))
+            else:
+                self._buffer.extend(data.tobytes())
+        else:
+            self._buffer.extend(data)
+        self._total_bytes += chunk_size
         events: list[Event] = []
         while len(self._buffer) >= _PREFIX.size:
             (body_length,) = _PREFIX.unpack_from(self._buffer)

@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+import socket
 import struct
 import time
+import tracemalloc
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
-import socket
 
 from events import (
     EXPECTED_DISPATCHES,
     EXPECTED_FRAME_COUNT,
     EXPECTED_RELATION_OID,
     EXPECTED_STABLE_ROW_ID,
+    MAX_STREAM_BYTES,
     Event,
     EventDecoder,
     EventError,
@@ -385,6 +387,65 @@ class EventWireTests(unittest.TestCase):
         decoder = EventDecoder()
         with self.assertRaisesRegex(EventError, "byte budget"):
             decoder.feed(bytes(8193))
+
+    def test_oversized_memoryviews_fail_before_proportional_copy(self) -> None:
+        source = bytearray(4 * 1024 * 1024)
+        view = memoryview(source).cast("I")
+        self.assertEqual(view.nbytes, len(source))
+        self.assertLess(len(view), view.nbytes)
+
+        def peak_for(decoder: EventDecoder, message: str) -> int:
+            tracemalloc.start()
+            try:
+                with self.assertRaisesRegex(EventError, message):
+                    decoder.feed(view)
+                return tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+
+        decoder = EventDecoder()
+        self.assertLess(peak_for(decoder, "byte budget"), 64 * 1024)
+        self.assertEqual(decoder._total_bytes, 0)
+        self.assertEqual(decoder._buffer, bytearray())
+
+        ended = EventDecoder()
+        run_end = replace(build_trace()[-1], sequence=1, records_before_end=0)
+        ended.feed(encode_event(run_end))
+        self.assertLess(peak_for(ended, "after RUN_END"), 64 * 1024)
+
+    def test_decoder_uses_remaining_budget_and_memoryview_nbytes(self) -> None:
+        event = build_trace()[0]
+        encoded = encode_event(event)
+
+        decoder = EventDecoder()
+        decoder.feed(encoded[:1])
+        typed_view = memoryview(bytearray(8196)).cast("I")
+        self.assertEqual(len(typed_view), 2049)
+        self.assertEqual(typed_view.nbytes, 8196)
+        with self.assertRaisesRegex(EventError, "byte budget"):
+            decoder.feed(typed_view)
+        self.assertEqual(decoder._total_bytes, 1)
+        self.assertEqual(decoder.feed(encoded[1:]), (event,))
+
+        decoder = EventDecoder()
+        decoder.feed(encoded[:3])
+        remaining = MAX_STREAM_BYTES - 3
+        over_budget_view = memoryview(bytearray((remaining + 1) * 2))[::2]
+        self.assertEqual(over_budget_view.nbytes, remaining + 1)
+        with self.assertRaisesRegex(EventError, "byte budget"):
+            decoder.feed(over_budget_view)
+        self.assertEqual(decoder._total_bytes, 3)
+        self.assertEqual(decoder.feed(encoded[3:]), (event,))
+
+        exact_decoder = EventDecoder()
+        exact_decoder.feed(b"\x00\x00\x00")
+        exact_view = memoryview(bytearray(remaining * 2))[::2]
+        self.assertEqual(exact_view.nbytes, remaining)
+        with self.assertRaisesRegex(
+            EventError, "frame body is shorter than the common header"
+        ):
+            exact_decoder.feed(exact_view)
+        self.assertEqual(exact_decoder._total_bytes, MAX_STREAM_BYTES)
 
     def test_socket_reader_requires_end_and_eof_under_one_deadline(self) -> None:
         events = build_trace()

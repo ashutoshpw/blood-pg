@@ -18,6 +18,13 @@ excludes its prefix. Version 1 accepts only the exact body size for each known
 kind, from 32 through 92 bytes. A stream is capped at 8,192 bytes and must end
 with one `RUN_END` frame followed immediately by EOF.
 
+`EventDecoder.feed` checks each input's remaining byte budget before
+normalizing a memoryview. It counts `memoryview.nbytes` so typed views include
+their full byte size. Contiguous views are appended as byte views; strided
+views are copied only after the remaining budget check. `decode_stream` uses
+the same bounded path, and the socket reader requests at most 4,096 bytes per
+read.
+
 Every body begins with this 24-byte header:
 
 | Offset | Size | Field |
@@ -162,12 +169,13 @@ inspect or normalize backend wire bytes.
 machine. It covers byte-at-a-time fragmentation, coalesced frames, exact kind
 lengths, zeroed unused fields, bad version/reserved/peer values, truncated
 prefix and body, overlong stream, event sequence gaps, missing or trailing
-`RUN_END`, EOF/deadline handling, dispatch ordinal/order drift, reused xids, mixed books, wrong
-blocker, wrong key, invalid or reused wait ticket, wrong terminal outcome,
-wake before terminal, wrong recheck result, wrong Ready status, early waiter
-bytes, and both valid RC commit/reject and rollback/accept chains. It also
-checks that numerical equality between a transport ticket and wait ticket is
-accepted.
+`RUN_END`, EOF/deadline handling, typed and strided memoryview byte-budget
+checks, allocation bounds for oversized views, dispatch ordinal/order drift,
+reused xids, mixed books, wrong blocker, wrong key, invalid or reused wait
+ticket, wrong terminal outcome, wake before terminal, wrong recheck result,
+wrong Ready status, early waiter bytes, and both valid RC commit/reject and
+rollback/accept chains. It also checks that numerical equality between a
+transport ticket and wait ticket is accepted.
 
 These are synthetic decoder and validator tests. They do not execute SQL, run
 the Blood probe, prove an actual lock wait, establish PostgreSQL equivalence,
