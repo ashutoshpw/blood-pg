@@ -59,7 +59,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import candidate
 import reference_trace
@@ -82,9 +82,13 @@ class ProcessOutcome:
     error: str | None
 
 
-def _new_evidence_dir(requested: Path | None) -> Path:
+def _new_evidence_dir(
+    requested: Path | None,
+    *,
+    prefix: str = "bloodpg-live-candidate-",
+) -> Path:
     if requested is None:
-        path = Path(tempfile.mkdtemp(prefix="bloodpg-live-candidate-"))
+        path = Path(tempfile.mkdtemp(prefix=prefix))
     else:
         path = requested.expanduser().absolute()
         path.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -330,28 +334,46 @@ def _candidate_payload(result: object) -> dict[str, object]:
     }
 
 
-def run_candidate_process(
+@dataclass(frozen=True)
+class _OwnedProcessRun:
+    """Result of one child lifecycle, before wrapper-specific postchecks."""
+
+    root: Path
+    argv: list[str] | None
+    process_id: int | None
+    return_code: int | None
+    result: object | None
+    failure: BaseException | None
+    partial_timeline: object
+    cleanup_errors: tuple[str, ...]
+    stdout_path: Path
+    stderr_path: Path
+
+
+def _run_owned_process(
     server_path: Path,
-    trace_path: Path,
-    evidence_dir: Path | None = None,
+    evidence_dir: Path,
     *,
-    candidate_options: Mapping[str, object] | None = None,
+    command_prefix: Sequence[str],
+    driver: Callable[[Sequence[socket.socket]], object],
+    root_name: str = "candidate-root",
     post_run_wait: float = POST_RUN_WAIT_SECONDS,
     terminate_grace: float = TERMINATE_GRACE_SECONDS,
     kill_grace: float = KILL_GRACE_SECONDS,
-) -> ProcessOutcome:
-    """Run ``candidate.run_candidate`` against one owned child process.
+) -> _OwnedProcessRun:
+    """Run one three-socket driver against a bounded, isolated child process.
 
-    The wrapper owns every socket, child-process endpoint, private root, log
-    file, and evidence file it creates. ``candidate_options`` exists for
-    short deterministic wrapper tests; ordinary use keeps the candidate
-    controller's documented deadlines.
+    The process lifecycle is shared by the v1 candidate wrapper and the
+    deadlock integration. The caller owns reference validation and all
+    post-run checks. ``command_prefix`` is inserted after the executable,
+    preserving the v1 command when it is empty.
     """
     post_run_wait = _positive_timeout(post_run_wait, "post-run process wait")
     terminate_grace = _positive_timeout(terminate_grace, "SIGTERM grace")
     kill_grace = _positive_timeout(kill_grace, "SIGKILL grace")
-    output_dir = _new_evidence_dir(evidence_dir)
-    root = output_dir / "candidate-root"
+    root = evidence_dir / root_name
+    stdout_path = evidence_dir / "server.stdout"
+    stderr_path = evidence_dir / "server.stderr"
     parent_sockets: list[socket.socket] = []
     child_sockets: list[socket.socket] = []
     process: subprocess.Popen[bytes] | None = None
@@ -361,21 +383,11 @@ def run_candidate_process(
     failure: BaseException | None = None
     partial_timeline: object = ()
     cleanup_errors: list[str] = []
-    reference_info: dict[str, object] = {"trace_path": str(trace_path)}
     argv: list[str] | None = None
     stdout_handle: Any = None
     stderr_handle: Any = None
 
     try:
-        trace = Path(trace_path).expanduser().resolve(strict=True)
-        reference = reference_trace.extract_reference_trace(trace)
-        reference_info = {
-            "trace_path": str(trace),
-            "trace_sha256": _sha256(trace),
-            "summary": _json_value(reference.summary()),
-        }
-        _write_json(output_dir / "reference.json", reference_info)
-
         server = Path(server_path).expanduser().resolve(strict=True)
         if not server.is_file() or not os.access(server, os.X_OK):
             raise ValueError(f"candidate server is not an executable file: {server}")
@@ -390,9 +402,14 @@ def run_candidate_process(
             child_sockets.append(child)
 
         fd_a, fd_b, fd_event = (sock.fileno() for sock in child_sockets)
-        argv = [str(server), str(fd_a), str(fd_b), str(fd_event), str(root)]
-        stdout_path = output_dir / "server.stdout"
-        stderr_path = output_dir / "server.stderr"
+        argv = [
+            str(server),
+            *(str(argument) for argument in command_prefix),
+            str(fd_a),
+            str(fd_b),
+            str(fd_event),
+            str(root),
+        ]
         stdout_handle = stdout_path.open("xb")
         stderr_handle = stderr_path.open("xb")
         os.chmod(stdout_path, 0o600)
@@ -403,7 +420,7 @@ def run_candidate_process(
             close_fds=True,
             start_new_session=True,
             cwd=str(root),
-            env=_child_environment(output_dir),
+            env=_child_environment(evidence_dir),
             stdout=stdout_handle,
             stderr=stderr_handle,
         )
@@ -411,13 +428,7 @@ def run_candidate_process(
         _close_sockets(child_sockets, cleanup_errors)
         child_sockets.clear()
 
-        run_result = candidate.run_candidate(
-            parent_sockets[0],
-            parent_sockets[1],
-            parent_sockets[2],
-            reference,
-            **dict(candidate_options or {}),
-        )
+        run_result = driver(parent_sockets)
         partial_timeline = tuple(getattr(run_result, "timeline", ()))
         try:
             return_code = process.wait(timeout=post_run_wait)
@@ -452,7 +463,83 @@ def run_candidate_process(
                 except OSError as error:
                     cleanup_errors.append(f"candidate log close failed: {error}")
 
+    return _OwnedProcessRun(
+        root=root,
+        argv=argv,
+        process_id=process_id,
+        return_code=return_code,
+        result=run_result,
+        failure=failure,
+        partial_timeline=partial_timeline,
+        cleanup_errors=tuple(cleanup_errors),
+        stdout_path=stdout_path,
+        stderr_path=stderr_path,
+    )
+
+
+def run_candidate_process(
+    server_path: Path,
+    trace_path: Path,
+    evidence_dir: Path | None = None,
+    *,
+    candidate_options: Mapping[str, object] | None = None,
+    post_run_wait: float = POST_RUN_WAIT_SECONDS,
+    terminate_grace: float = TERMINATE_GRACE_SECONDS,
+    kill_grace: float = KILL_GRACE_SECONDS,
+) -> ProcessOutcome:
+    """Run ``candidate.run_candidate`` against one owned child process.
+
+    The wrapper owns every socket, child-process endpoint, private root, log
+    file, and evidence file it creates. ``candidate_options`` exists for
+    short deterministic wrapper tests; ordinary use keeps the candidate
+    controller's documented deadlines.
+    """
+    post_run_wait = _positive_timeout(post_run_wait, "post-run process wait")
+    terminate_grace = _positive_timeout(terminate_grace, "SIGTERM grace")
+    kill_grace = _positive_timeout(kill_grace, "SIGKILL grace")
+    output_dir = _new_evidence_dir(evidence_dir)
+    failure: BaseException | None = None
+    partial_timeline: object = ()
+    cleanup_errors: tuple[str, ...] = ()
+    reference_info: dict[str, object] = {"trace_path": str(trace_path)}
+    execution: _OwnedProcessRun | None = None
+
+    try:
+        trace = Path(trace_path).expanduser().resolve(strict=True)
+        reference = reference_trace.extract_reference_trace(trace)
+        reference_info = {
+            "trace_path": str(trace),
+            "trace_sha256": _sha256(trace),
+            "summary": _json_value(reference.summary()),
+        }
+        _write_json(output_dir / "reference.json", reference_info)
+
+        def drive(sockets: Sequence[socket.socket]) -> object:
+            return candidate.run_candidate(
+                sockets[0],
+                sockets[1],
+                sockets[2],
+                reference,
+                **dict(candidate_options or {}),
+            )
+
+        execution = _run_owned_process(
+            server_path,
+            output_dir,
+            command_prefix=(),
+            driver=drive,
+            post_run_wait=post_run_wait,
+            terminate_grace=terminate_grace,
+            kill_grace=kill_grace,
+        )
+        failure = execution.failure
+        partial_timeline = execution.partial_timeline
+        cleanup_errors = execution.cleanup_errors
+    except BaseException as error:
+        failure = error
+
     candidate_data: dict[str, object] | None = None
+    run_result = None if execution is None else execution.result
     if run_result is not None:
         try:
             candidate_data = _candidate_payload(run_result)
@@ -460,6 +547,7 @@ def run_candidate_process(
             if failure is None:
                 failure = error
             partial_timeline = getattr(run_result, "timeline", partial_timeline)
+    return_code = None if execution is None else execution.return_code
     passed = failure is None and candidate_data is not None and return_code == 0 and not cleanup_errors
     error_message: str | None = None
     if failure is not None:
@@ -477,10 +565,10 @@ def run_candidate_process(
         "status": "passed" if passed else "failed",
         "reference": reference_info,
         "process": {
-            "argv": argv,
-            "pid": process_id,
+            "argv": None if execution is None else execution.argv,
+            "pid": None if execution is None else execution.process_id,
             "return_code": return_code,
-            "cleanup_errors": cleanup_errors,
+            "cleanup_errors": list(cleanup_errors),
         },
         "candidate": candidate_data,
         "partial_timeline": _json_value(partial_timeline),
@@ -500,7 +588,7 @@ def run_candidate_process(
     return ProcessOutcome(
         passed=passed,
         evidence_dir=output_dir,
-        process_id=process_id,
+        process_id=None if execution is None else execution.process_id,
         return_code=return_code,
         error=None if passed else (str(failure) if failure is not None else "; ".join(cleanup_errors)),
     )
