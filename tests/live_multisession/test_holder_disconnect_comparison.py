@@ -174,6 +174,72 @@ class HolderDisconnectComparisonTests(unittest.TestCase):
             timeline[index] = replace(item, details=details)
         return replace(run, timeline=tuple(timeline), captures=captures)
 
+    @classmethod
+    def move_timeline_slot(
+        cls,
+        run: holder_disconnect_candidate.HolderDisconnectCandidateRun,
+        *,
+        source: int,
+        destination: int,
+    ) -> holder_disconnect_candidate.HolderDisconnectCandidateRun:
+        if not (1 <= source <= len(run.timeline) and 1 <= destination <= len(run.timeline)):
+            raise AssertionError("timeline move slots must be in range")
+        if source == destination:
+            return run
+        if source < destination:
+            assignments = {
+                slot: slot + 1 for slot in range(source, destination)
+            }
+            assignments[destination] = source
+        else:
+            assignments = {destination: source}
+            assignments.update(
+                {slot: slot - 1 for slot in range(destination + 1, source + 1)}
+            )
+        return cls.reorder_timeline_slots(run, assignments)
+
+    @classmethod
+    def place_query_result_relative_to_event(
+        cls,
+        run: holder_disconnect_candidate.HolderDisconnectCandidateRun,
+        *,
+        operation: str,
+        event_kind: str,
+        relation: str,
+    ) -> holder_disconnect_candidate.HolderDisconnectCandidateRun:
+        spec = next(
+            item
+            for item in holder_events.EXPECTED_DISPATCHES
+            if item.operation == operation
+        )
+        event = next(
+            item
+            for item in run.events
+            if item.kind.name == event_kind
+            and item.actor_peer == spec.peer
+            and item.actor_query_ordinal == spec.ordinal
+        )
+        result = cls.timeline_slot(run, kind="query_result", operation=operation)
+        if relation == "before_receipt":
+            anchor = cls.timeline_slot(
+                run,
+                kind="event_received",
+                operation=operation,
+                event_sequence=event.sequence,
+            )
+            destination = anchor - 1
+        elif relation == "after_acceptance":
+            anchor = cls.timeline_slot(
+                run,
+                kind="event_accepted",
+                operation=operation,
+                event_sequence=event.sequence,
+            )
+            destination = anchor + 1
+        else:
+            raise AssertionError(f"unsupported event relation {relation}")
+        return cls.move_timeline_slot(run, source=result, destination=destination)
+
     def test_accepts_both_methods_and_reports_sources_and_six_roles(self) -> None:
         for method in ("terminate", "socket-close"):
             with self.subTest(method=method):
@@ -245,89 +311,132 @@ class HolderDisconnectComparisonTests(unittest.TestCase):
         self.assertEqual(samples[0]["polls"][-1]["capture"]["rows"][0][2:4], ["Lock", "transactionid"])
 
     def test_accepts_sql_result_before_or_after_reply_ready_visibility(self) -> None:
-        report = holder_disconnect_comparison.compare_holder_disconnect(
-            self.reference, self.candidate
-        )
-        a1_reply_ready = self.timeline_slot(
-            self.candidate,
-            kind="event_accepted",
-            operation="A1",
-            event_kind="REPLY_READY",
-        )
-        a1_result = self.timeline_slot(
-            self.candidate, kind="query_result", operation="A1"
-        )
-        b4_reply_ready = self.timeline_slot(
-            self.candidate,
-            kind="event_accepted",
-            operation="B4",
-            event_kind="REPLY_READY",
-        )
-        b4_dispatch = self.timeline_slot(
-            self.candidate,
-            kind="event_accepted",
-            operation="B4",
-            event_kind="QUERY_DISPATCH",
-        )
-        b4_result = self.timeline_slot(
-            self.candidate, kind="query_result", operation="B4"
-        )
+        for relation in ("before_receipt", "after_acceptance"):
+            with self.subTest(a1_result_relation=relation):
+                candidate_run = self.place_query_result_relative_to_event(
+                    self.candidate,
+                    operation="A1",
+                    event_kind="REPLY_READY",
+                    relation=relation,
+                )
+                candidate_run = self.place_query_result_relative_to_event(
+                    candidate_run,
+                    operation="B4",
+                    event_kind="QUERY_DISPATCH",
+                    relation="before_receipt",
+                )
+                report = holder_disconnect_comparison.compare_holder_disconnect(
+                    self.reference, candidate_run
+                )
 
-        self.assertLess(a1_reply_ready, a1_result)
-        self.assertLess(b4_result, b4_dispatch)
-        self.assertLess(b4_result, b4_reply_ready)
-        self.assertEqual(
-            report["comparison"], "matched under the fixed holder-disconnect contract"
-        )
+                a1_reply_received = self.timeline_slot(
+                    candidate_run,
+                    kind="event_received",
+                    operation="A1",
+                    event_kind=None,
+                    event_sequence=next(
+                        event.sequence
+                        for event in candidate_run.events
+                        if event.kind == holder_events.Kind.REPLY_READY
+                        and event.actor_peer == holder_events.Peer.A
+                        and event.actor_query_ordinal == 1
+                    ),
+                )
+                a1_reply_accepted = self.timeline_slot(
+                    candidate_run,
+                    kind="event_accepted",
+                    operation="A1",
+                    event_kind="REPLY_READY",
+                )
+                a1_result = self.timeline_slot(
+                    candidate_run, kind="query_result", operation="A1"
+                )
+                b4_dispatch_received = self.timeline_slot(
+                    candidate_run,
+                    kind="event_received",
+                    operation="B4",
+                    event_sequence=next(
+                        event.sequence
+                        for event in candidate_run.events
+                        if event.kind == holder_events.Kind.QUERY_DISPATCH
+                        and event.actor_peer == holder_events.Peer.B
+                        and event.actor_query_ordinal == 4
+                    ),
+                )
+                b4_result = self.timeline_slot(
+                    candidate_run, kind="query_result", operation="B4"
+                )
 
-    def test_accepts_b3_result_before_publication_receipt_visibility(self) -> None:
-        candidate_run = self.make_candidate(
-            "terminate", delayed_event_operations=("B3",)
+                if relation == "before_receipt":
+                    self.assertLess(a1_result, a1_reply_received)
+                else:
+                    self.assertLess(a1_reply_accepted, a1_result)
+                self.assertLess(b4_result, b4_dispatch_received)
+                self.assertEqual(
+                    report["comparison"],
+                    "matched under the fixed holder-disconnect contract",
+                )
+
+    def test_accepts_b3_result_before_and_after_publication_receipt_visibility(self) -> None:
+        for relation in ("before_receipt", "after_acceptance"):
+            with self.subTest(b3_result_relation=relation):
+                candidate_run = self.place_query_result_relative_to_event(
+                    self.candidate,
+                    operation="B3",
+                    event_kind="PUBLICATION_COMMITTED",
+                    relation=relation,
+                )
+                report = holder_disconnect_comparison.compare_holder_disconnect(
+                    self.reference, candidate_run
+                )
+                b3_result = self.timeline_slot(
+                    candidate_run, kind="query_result", operation="B3"
+                )
+                publication_event = next(
+                    event
+                    for event in candidate_run.events
+                    if event.kind == holder_events.Kind.PUBLICATION_COMMITTED
+                )
+                publication_received = self.timeline_slot(
+                    candidate_run,
+                    kind="event_received",
+                    operation="B3",
+                    event_sequence=publication_event.sequence,
+                )
+                publication_accepted = self.timeline_slot(
+                    candidate_run,
+                    kind="event_accepted",
+                    operation="B3",
+                    event_sequence=publication_event.sequence,
+                )
+                if relation == "before_receipt":
+                    self.assertLess(b3_result, publication_received)
+                else:
+                    self.assertLess(publication_accepted, b3_result)
+                self.assertEqual(
+                    report["comparison"],
+                    "matched under the fixed holder-disconnect contract",
+                )
+
+    def test_rejects_reordered_v3_event_pairs(self) -> None:
+        candidate_run = self.place_query_result_relative_to_event(
+            self.candidate,
+            operation="B3",
+            event_kind="REPLY_READY",
+            relation="after_acceptance",
         )
-        report = holder_disconnect_comparison.compare_holder_disconnect(
-            self.reference, candidate_run
-        )
-        b3_result = self.timeline_slot(
-            candidate_run, kind="query_result", operation="B3"
-        )
-        publication_receipt = self.timeline_slot(
+        publication_acceptance = self.timeline_slot(
             candidate_run,
             kind="event_accepted",
             operation="B3",
             event_kind="PUBLICATION_COMMITTED",
         )
-        publication_event_sequence = next(
-            item.event_sequence
-            for item in candidate_run.timeline
-            if item.sequence == publication_receipt
-        )
-        publication_received = next(
-            item.sequence
-            for item in candidate_run.timeline
-            if item.kind == "event_received"
-            and item.operation == "B3"
-            and item.event_sequence == publication_event_sequence
-        )
-
-        self.assertLess(b3_result, publication_received)
-        self.assertLess(b3_result, publication_receipt)
-        self.assertEqual(
-            report["comparison"], "matched under the fixed holder-disconnect contract"
-        )
-
-    def test_rejects_reordered_v3_event_pairs(self) -> None:
-        publication_acceptance = self.timeline_slot(
-            self.candidate,
-            kind="event_accepted",
-            operation="B3",
-            event_kind="PUBLICATION_COMMITTED",
-        )
         b3_result = self.timeline_slot(
-            self.candidate, kind="query_result", operation="B3"
+            candidate_run, kind="query_result", operation="B3"
         )
         self.assertLess(publication_acceptance, b3_result)
         changed = self.reorder_timeline_slots(
-            self.candidate,
+            candidate_run,
             {
                 publication_acceptance: b3_result,
                 b3_result: publication_acceptance,
@@ -542,21 +651,27 @@ class HolderDisconnectComparisonTests(unittest.TestCase):
                     )
 
     def test_rejects_authorization_before_accepted_reply_independent_of_result(self) -> None:
-        reply_ready = self.timeline_slot(
+        candidate_run = self.place_query_result_relative_to_event(
             self.candidate,
+            operation="A1",
+            event_kind="REPLY_READY",
+            relation="after_acceptance",
+        )
+        reply_ready = self.timeline_slot(
+            candidate_run,
             kind="event_accepted",
             operation="A1",
             event_kind="REPLY_READY",
         )
         result = self.timeline_slot(
-            self.candidate, kind="query_result", operation="A1"
+            candidate_run, kind="query_result", operation="A1"
         )
         authorization = self.timeline_slot(
-            self.candidate, kind="capture_authorized", operation="A1"
+            candidate_run, kind="capture_authorized", operation="A1"
         )
         self.assertLess(reply_ready, result)
         changed = self.reorder_timeline_slots(
-            self.candidate,
+            candidate_run,
             {
                 reply_ready: result,
                 result: authorization,
@@ -574,21 +689,27 @@ class HolderDisconnectComparisonTests(unittest.TestCase):
             holder_disconnect_comparison.compare_holder_disconnect(self.reference, changed)
 
     def test_rejects_authorization_before_result_independent_of_reply_acceptance(self) -> None:
-        reply_ready = self.timeline_slot(
+        candidate_run = self.place_query_result_relative_to_event(
             self.candidate,
+            operation="A1",
+            event_kind="REPLY_READY",
+            relation="after_acceptance",
+        )
+        reply_ready = self.timeline_slot(
+            candidate_run,
             kind="event_accepted",
             operation="A1",
             event_kind="REPLY_READY",
         )
         result = self.timeline_slot(
-            self.candidate, kind="query_result", operation="A1"
+            candidate_run, kind="query_result", operation="A1"
         )
         authorization = self.timeline_slot(
-            self.candidate, kind="capture_authorized", operation="A1"
+            candidate_run, kind="capture_authorized", operation="A1"
         )
         self.assertLess(reply_ready, result)
         changed = self.reorder_timeline_slots(
-            self.candidate, {result: authorization, authorization: result}
+            candidate_run, {result: authorization, authorization: result}
         )
         self.assertLess(
             self.timeline_slot(changed, kind="event_accepted", operation="A1", event_kind="REPLY_READY"),
