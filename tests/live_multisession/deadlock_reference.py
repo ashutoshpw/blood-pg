@@ -28,6 +28,114 @@ class DeadlockReferenceError(ValueError):
 
 
 @dataclass(frozen=True)
+class DeadlockResponseProjection:
+    """Immutable response fields retained from an already parsed capture."""
+
+    operation: str
+    peer: str
+    role: str
+    sql: str
+    command: str | None
+    ready_status: str
+    rows: tuple[tuple[str | None, ...], ...]
+    sqlstate: str | None
+    dispatch_sequence: int | None = None
+    completion_sequence: int | None = None
+
+    @classmethod
+    def from_capture(
+        cls,
+        *,
+        operation: str,
+        peer: str,
+        role: str,
+        sql: str,
+        capture: Mapping[str, object],
+        dispatch_sequence: int | None = None,
+        completion_sequence: int | None = None,
+    ) -> DeadlockResponseProjection:
+        """Copy comparison fields without decoding or reparsing backend frames."""
+
+        if (
+            not isinstance(operation, str)
+            or not operation
+            or not isinstance(peer, str)
+            or peer not in {"A", "B", "O"}
+            or not isinstance(role, str)
+            or not role
+            or not isinstance(sql, str)
+            or not sql
+        ):
+            raise DeadlockReferenceError("response projection identity is incomplete")
+        if not isinstance(capture, Mapping):
+            raise DeadlockReferenceError(f"{operation}: parsed response capture is malformed")
+        protocol = capture.get("protocol")
+        if not isinstance(protocol, Mapping):
+            raise DeadlockReferenceError(f"{operation}: parsed protocol metadata is missing")
+        ready_status = protocol.get("ready_status")
+        if not isinstance(ready_status, str) or ready_status not in {"I", "T", "E"}:
+            raise DeadlockReferenceError(f"{operation}: parsed ReadyForQuery status is invalid")
+
+        command = capture.get("command")
+        if command is not None and not isinstance(command, str):
+            raise DeadlockReferenceError(f"{operation}: parsed command tag is malformed")
+        raw_rows = capture.get("rows", [])
+        if not isinstance(raw_rows, (list, tuple)):
+            raise DeadlockReferenceError(f"{operation}: parsed rows are malformed")
+        rows: list[tuple[str | None, ...]] = []
+        for index, raw_row in enumerate(raw_rows):
+            if not isinstance(raw_row, (list, tuple)) or any(
+                value is not None and not isinstance(value, str) for value in raw_row
+            ):
+                raise DeadlockReferenceError(f"{operation}: parsed row {index + 1} is malformed")
+            rows.append(tuple(raw_row))
+
+        error = capture.get("error")
+        if error is not None and not isinstance(error, Mapping):
+            raise DeadlockReferenceError(f"{operation}: parsed ErrorResponse is malformed")
+        sqlstate = error.get("sqlstate") if isinstance(error, Mapping) else None
+        if sqlstate is not None and not isinstance(sqlstate, str):
+            raise DeadlockReferenceError(f"{operation}: parsed SQLSTATE is malformed")
+        if (dispatch_sequence is None) != (completion_sequence is None):
+            raise DeadlockReferenceError(f"{operation}: response order must include both sequence values")
+        if dispatch_sequence is not None and (
+            type(dispatch_sequence) is not int
+            or type(completion_sequence) is not int
+            or dispatch_sequence <= 0
+            or completion_sequence <= dispatch_sequence
+        ):
+            raise DeadlockReferenceError(f"{operation}: response order sequence is invalid")
+        return cls(
+            operation=operation,
+            peer=peer,
+            role=role,
+            sql=sql,
+            command=command,
+            ready_status=ready_status,
+            rows=tuple(rows),
+            sqlstate=sqlstate,
+            dispatch_sequence=dispatch_sequence,
+            completion_sequence=completion_sequence,
+        )
+
+    def as_dict(self) -> dict[str, object]:
+        """Return the immutable response projection as JSON-compatible data."""
+
+        return {
+            "operation": self.operation,
+            "peer": self.peer,
+            "role": self.role,
+            "sql": self.sql,
+            "command": self.command,
+            "ready_status": self.ready_status,
+            "rows": [list(row) for row in self.rows],
+            "sqlstate": self.sqlstate,
+            "dispatch_sequence": self.dispatch_sequence,
+            "completion_sequence": self.completion_sequence,
+        }
+
+
+@dataclass(frozen=True)
 class DeadlockReference:
     trace_path: Path
     backend_pids: Mapping[str, int]
@@ -40,6 +148,7 @@ class DeadlockReference:
     failed_block_raw_backend_frames: tuple[str, ...]
     final_rows: tuple[tuple[str, str], ...]
     event_count: int
+    response_projection: tuple[DeadlockResponseProjection, ...]
 
     def as_dict(self) -> dict[str, object]:
         """Return the validated evidence summary without discarding PG fields."""
@@ -714,6 +823,31 @@ def _validate_trace(trace_path: Path) -> DeadlockReference:
     if any(event.get("event") == "deadlock_cycle_verified" and event is not cycle_event for event in events):
         _fail("trace contains duplicate deadlock cycle evidence")
 
+    def project(operation: str, role: str, pair: reference_trace.QueryPair) -> DeadlockResponseProjection:
+        return DeadlockResponseProjection.from_capture(
+            operation=operation,
+            peer=pair.session,
+            role=role,
+            sql=pair.sql,
+            capture=pair.capture,
+            dispatch_sequence=pair.dispatch_sequence,
+            completion_sequence=pair.completion_sequence,
+        )
+
+    response_projection = (
+        project("A1", "a_begin", a_begin),
+        project("A2", "a_row1_update", a_first_update),
+        project("B1", "b_begin", b_begin),
+        project("B2", "b_row2_update", b_first_update),
+        project("A3", "deadlock_victim" if victim == "A" else "survivor_update", a_deadlock_pair),
+        project("B3", "deadlock_victim" if victim == "B" else "survivor_update", b_deadlock_pair),
+        project("victim_failed_block", "victim_failed_block", failed_pair),
+        project("victim_rollback", "victim_rollback", rollback_pair),
+        project("victim_recovery_read", "victim_recovery_read", recovered_read_pair),
+        project("survivor_commit", "survivor_commit", survivor_commit),
+        project("final_rows", "final_rows", final_pair),
+    )
+
     return DeadlockReference(
         trace_path=trace_path.resolve(),
         backend_pids=backend_pids,
@@ -726,6 +860,7 @@ def _validate_trace(trace_path: Path) -> DeadlockReference:
         failed_block_raw_backend_frames=tuple(failed_capture["raw_backend_frames"]),
         final_rows=tuple(tuple(row) for row in expected_rows),
         event_count=len(events),
+        response_projection=response_projection,
     )
 
 

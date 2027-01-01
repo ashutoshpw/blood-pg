@@ -519,6 +519,99 @@ class DeadlockReferenceTests(unittest.TestCase):
                 self.assertEqual(result.deadlock_error_fields["sqlstate"], "40P01")
                 self.assertEqual(result.failed_block_error_fields["sqlstate"], "25P02")
 
+    def test_projects_actual_fields_for_all_eleven_comparison_outcomes(self) -> None:
+        expected_roles = {
+            "a_begin",
+            "a_row1_update",
+            "b_begin",
+            "b_row2_update",
+            "deadlock_victim",
+            "survivor_update",
+            "victim_failed_block",
+            "victim_rollback",
+            "victim_recovery_read",
+            "survivor_commit",
+            "final_rows",
+        }
+        legacy_keys = {
+            "format_version",
+            "oracle",
+            "trace",
+            "event_count",
+            "backend_pids",
+            "victim",
+            "survivor",
+            "cycle",
+            "deadlock_error_fields",
+            "deadlock_raw_backend_frames",
+            "failed_block_error_fields",
+            "failed_block_raw_backend_frames",
+            "final_rows",
+        }
+
+        for victim in ("A", "B"):
+            with self.subTest(victim=victim):
+                result = deadlock.extract_deadlock_reference(
+                    self.write(f"projection-victim-{victim}.jsonl", _synthetic_trace(victim))
+                )
+                by_role = {item.role: item for item in result.response_projection}
+                self.assertEqual(len(result.response_projection), 11)
+                self.assertEqual(set(by_role), expected_roles)
+                self.assertEqual(
+                    (by_role["a_begin"].peer, by_role["a_begin"].command, by_role["a_begin"].ready_status),
+                    ("A", "BEGIN", "T"),
+                )
+                self.assertEqual(
+                    (by_role["a_row1_update"].peer, by_role["a_row1_update"].command),
+                    ("A", "UPDATE 1"),
+                )
+                self.assertEqual(
+                    (by_role["b_begin"].peer, by_role["b_begin"].command, by_role["b_begin"].ready_status),
+                    ("B", "BEGIN", "T"),
+                )
+                self.assertEqual(
+                    (by_role["b_row2_update"].peer, by_role["b_row2_update"].command),
+                    ("B", "UPDATE 1"),
+                )
+                self.assertEqual(by_role["deadlock_victim"].peer, victim)
+                self.assertEqual(by_role["deadlock_victim"].sqlstate, "40P01")
+                self.assertEqual(by_role["deadlock_victim"].ready_status, "E")
+                self.assertEqual(by_role["survivor_update"].peer, result.survivor)
+                self.assertEqual(by_role["survivor_update"].command, "UPDATE 1")
+                self.assertEqual(by_role["survivor_update"].ready_status, "T")
+                self.assertEqual(by_role["victim_failed_block"].peer, victim)
+                self.assertEqual(by_role["victim_failed_block"].sqlstate, "25P02")
+                self.assertEqual(by_role["victim_failed_block"].ready_status, "E")
+                self.assertEqual(
+                    (
+                        by_role["victim_rollback"].peer,
+                        by_role["victim_rollback"].command,
+                        by_role["victim_rollback"].ready_status,
+                    ),
+                    (victim, "ROLLBACK", "I"),
+                )
+                self.assertEqual(
+                    (
+                        by_role["victim_recovery_read"].peer,
+                        by_role["victim_recovery_read"].command,
+                        by_role["victim_recovery_read"].ready_status,
+                        by_role["victim_recovery_read"].rows,
+                    ),
+                    (victim, "SELECT 1", "I", (("10",),)),
+                )
+                self.assertLess(
+                    by_role["victim_recovery_read"].completion_sequence or 0,
+                    by_role["survivor_commit"].dispatch_sequence or 0,
+                )
+                self.assertEqual(
+                    (by_role["survivor_commit"].peer, by_role["survivor_commit"].command),
+                    (result.survivor, "COMMIT"),
+                )
+                self.assertEqual(by_role["final_rows"].peer, "O")
+                self.assertEqual(by_role["final_rows"].rows, result.final_rows)
+                self.assertEqual(set(result.as_dict()), legacy_keys)
+                json.dumps([item.as_dict() for item in result.response_projection])
+
     def test_accepts_mixed_width_pid_text_order_for_identity_and_cycle_polls(self) -> None:
         pids = {"O": 98, "A": 99, "B": 100}
         result = deadlock.extract_deadlock_reference(
