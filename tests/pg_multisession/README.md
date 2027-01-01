@@ -2,11 +2,14 @@
 
 The default live command exercises five bounded multi-session schedules against
 a fresh, private PostgreSQL 18.6 cluster. A separate deadlock-only mode records
-one two-row deadlock and failed-transaction recovery case without extending the
-five-schedule trace consumed by the matched workload adapter. Both use only
-Python 3.10+ standard-library orchestration and raw protocol 3.0 over a private
-Unix socket. The TCP listener is disabled. The reference harness records
-PostgreSQL behavior only and makes no BloodPG concurrency claim.
+one two-row deadlock and failed-transaction recovery case. A separate
+holder-disconnect-only mode runs the same row-lock schedule with either an
+explicit Terminate frame or a Unix socket close without Terminate. These two
+auxiliary modes write separate traces and do not extend the five-schedule trace
+consumed by the matched workload adapter. All modes use only Python 3.10+
+standard-library orchestration and raw protocol 3.0 over a private Unix socket.
+The TCP listener is disabled. The reference harness records PostgreSQL behavior
+only and makes no BloodPG concurrency claim.
 
 ## Reproduction
 
@@ -23,6 +26,16 @@ Run the live schedules with the unmodified PostgreSQL 18.6 tools:
 ```sh
 PG_BIN=/tmp/bpg-ref/pg/bin \
   PYTHONDONTWRITEBYTECODE=1 python3 tests/pg_multisession/check.py --live
+```
+
+Run the independent holder-disconnect variants. Each command creates its own
+private cluster and evidence directory:
+
+```sh
+PG_BIN=/tmp/bpg-ref/pg/bin PYTHONDONTWRITEBYTECODE=1 \
+  python3 tests/pg_multisession/check.py --holder-disconnect terminate
+PG_BIN=/tmp/bpg-ref/pg/bin PYTHONDONTWRITEBYTECODE=1 \
+  python3 tests/pg_multisession/check.py --holder-disconnect socket-close
 ```
 
 The harness requires `PG_BIN` to identify `postgres`, `initdb`, `pg_ctl`, and
@@ -76,6 +89,46 @@ schema. The schema name avoids PostgreSQL's reserved `pg_` prefix.
    ErrorResponse followed by ReadyForQuery `E`. A rolls back to `I`; the final
    committed value is 11.
 
+## Separate holder-disconnect reference
+
+The `--holder-disconnect terminate` and `--holder-disconnect socket-close`
+modes each start a separate private cluster and write a separate trace. They do
+not extend the five-schedule trace consumed by the matched workload adapter.
+Both begin with rows `(1,10),(2,200)` and run:
+
+1. A begins Read Committed and updates row 1 to 11, receiving `BEGIN`/`T` and
+   `UPDATE 1`/`T`.
+2. B begins Read Committed and sends
+   `UPDATE bloodpg_multisession.items SET value = 20 WHERE id = 1 AND value = 10`.
+   O must take two direct activity samples showing B active on that exact SQL,
+   waiting on `Lock`, with `pg_blocking_pids(B) = {A_pid}`. B must not have
+   completed before teardown intent. The second sample is the live negative
+   control: A is still connected and B remains blocked.
+3. The trace records holder teardown intent before the action and teardown
+   completion only after the requested action succeeded. `terminate` sends the
+   exact frontend frame `X 00 00 00 04`; `socket-close` sends no frontend frame.
+   O waits up to six seconds for A's PID to disappear from `pg_stat_activity`.
+4. B must then receive `UPDATE 1`/`T`. Before B commits, O must see the baseline
+   committed rows `(1,10),(2,200)`. After B receives `COMMIT`/`I`, O must see
+   exactly `(1,20),(2,200)`.
+
+Both direct lock samples, the holder PID disappearance query, the precommit
+baseline and the final row query retain parsed responses and raw backend frame
+hex. B completion may appear in the trace before teardown completion or before
+the observer records A's PID disappearance; each must occur after teardown
+intent. A has no ReadyForQuery response after disconnect, so `T` is its last
+client-observed status. The server statement deadline is 15 seconds, client
+queries are bounded to 20 seconds and private server cleanup is bounded to 20
+seconds.
+
+The Terminate case is orderly frontend shutdown. The socket-close case closes
+the private Unix stream without a Terminate frame. Neither is a CancelRequest
+or evidence that a running waiter was immediately canceled. The `UPDATE 1`
+result and final rows establish PostgreSQL's externally observed result after
+the holder's uncommitted transaction ended; the observer does not expose an
+internal predicate-recheck event. These schedules do not exercise disconnect
+during WAL publication or establish BloodPG behavior.
+
 The live checker validates the raw response frames through the existing
 `tests/oracle/check` parser, then checks tags, fields, row values, error fields,
 message order and transaction status. Each session has a unique
@@ -87,7 +140,10 @@ control.
 Offline controls mutate PIDs, blocker sets, query text, wait type, tags, frame
 order, SQLSTATE, error message and ReadyForQuery status. A local socketpair
 control checks that deadline expiry returns and that session cleanup sends only
-Terminate before closing the owned socket. Fragmented-message controls send a
+Terminate before closing the owned socket. Separate fake-socket controls require
+the evidence Terminate path to send exactly one complete frame, require the
+socket-close path to send no frame, and reject a failed Terminate send without a
+disconnect-complete event. Fragmented-message controls send a
 ReadyForQuery frame one byte at a time: a slow stream must expire against one
 absolute monotonic deadline across its header and payload, while a timely stream
 must still parse successfully. Startup and query reads share this receive path,
@@ -172,6 +228,8 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
   -s tests/pg_multisession -p 'test_check.py' -v
 PG_BIN=/tmp/bpg-ref/pg/bin PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
   -s tests/pg_multisession -p 'test_deadlock_live.py' -v
+PG_BIN=/tmp/bpg-ref/pg/bin PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s tests/pg_multisession -p 'test_holder_disconnect_live.py' -v
 ~~~
 
 Run the standalone CLI case, which creates and prints a private evidence
@@ -180,6 +238,10 @@ directory:
 ~~~sh
 PG_BIN=/tmp/bpg-ref/pg/bin PYTHONDONTWRITEBYTECODE=1 \
   python3 tests/pg_multisession/check.py --deadlock
+PG_BIN=/tmp/bpg-ref/pg/bin PYTHONDONTWRITEBYTECODE=1 \
+  python3 tests/pg_multisession/check.py --holder-disconnect terminate
+PG_BIN=/tmp/bpg-ref/pg/bin PYTHONDONTWRITEBYTECODE=1 \
+  python3 tests/pg_multisession/check.py --holder-disconnect socket-close
 ~~~
 
 Then run the full repository check. Its existing live adapter input remains the
@@ -206,11 +268,12 @@ session transport, schedules and assertions. No PostgreSQL implementation
 code, fixtures, pgrust code, generated translations, third-party packages,
 production data or secrets are used.
 
-The five default schedules and the separate deadlock case are PostgreSQL
-reference evidence only. They do not test BloodPG, general isolation
-conformance, uniqueness races, cancellation, crashes, durability, randomized
-interleavings, vacuum, throughput or pgbench correctness. Successful private
-evidence remains in the printed
+The five default schedules, separate deadlock case and holder-disconnect cases
+are PostgreSQL reference evidence only. They do not test BloodPG, general
+isolation conformance, uniqueness races, waiter cancellation or disconnect,
+crashes, durability, randomized interleavings, vacuum, throughput or pgbench
+correctness. They do not exercise disconnect during WAL publication. Successful
+private evidence remains in the printed
 `/tmp/bloodpg-multisession-*` directory for review.
 
 ## Recorded validation
