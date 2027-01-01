@@ -96,6 +96,8 @@ pub struct Recorder {
     priv query_ordinal_a: u32,
     priv query_ordinal_b: u32,
     priv dispatches: Vec<DispatchProof>,
+    priv seen_xids: Vec<u64>,
+    priv seen_wait_tickets: Vec<u64>,
     priv explicit_begins: u64,
     priv book_id: Option<u64>,
     priv transaction_a: Option<TransactionIdentity>,
@@ -125,6 +127,8 @@ pub enum Error {
     WrongToken,
     WrongWaitTicket { expected: u64, found: u64 },
     WrongTransaction,
+    ReusedXid { value: u64 },
+    ReusedWaitTicket { value: u64 },
     WrongRowBook { expected: u64, found: u64 },
     InvalidRelationOid { value: u32 },
     InvalidStableRowId { value: u64 },
@@ -156,6 +160,8 @@ pub fn Recorder.new() -> Recorder {
         query_ordinal_a: 0,
         query_ordinal_b: 0,
         dispatches: Vec.with_capacity<DispatchProof>(MAX_DISPATCHES),
+        seen_xids: Vec.with_capacity<u64>(MAX_EXPLICIT_BEGINS),
+        seen_wait_tickets: Vec.with_capacity<u64>(MAX_WAIT_CHAINS),
         explicit_begins: 0,
         book_id: .None,
         transaction_a: .None,
@@ -289,6 +295,9 @@ pub fn Recorder.record_begin(
         },
         _ => (),
     }
+    if recorder.seen_xids.contains(xid) {
+        return Transition { recorder, result: .Err(.ReusedXid { value: xid }) }
+    }
     let payload = std.bytes.Bytes.with_capacity(24)
     payload.push_u64_be(book_id)
     payload.push_u64_be(xid)
@@ -311,6 +320,7 @@ pub fn Recorder.record_begin(
             if recorder.book_id.is_none() {
                 recorder.book_id = .Some(book_id)
             }
+            recorder.seen_xids.push(xid)
             recorder.explicit_begins += 1
             Transition { recorder, result: .Ok(bytes) }
         },
@@ -740,6 +750,12 @@ fn record_blocked(
             result: .Err(.WrongWaitTicket { expected: actual_wait_ticket, found: ticket }),
         }
     }
+    if recorder.seen_wait_tickets.contains(actual_wait_ticket) {
+        return Transition {
+            recorder,
+            result: .Err(.ReusedWaitTicket { value: actual_wait_ticket }),
+        }
+    }
     if key != bloodpg.session.row_locks.wait_key(token) {
         return Transition { recorder, result: .Err(.BlockedKeyMismatch) }
     }
@@ -824,6 +840,7 @@ fn record_blocked(
                 wake_seen: false,
                 recheck_seen: false,
             })
+            recorder.seen_wait_tickets.push(actual_wait_ticket)
             Transition { recorder, result: .Ok(bytes) }
         },
     }

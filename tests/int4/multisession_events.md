@@ -28,9 +28,10 @@ globally and are separate from lock wait tickets.
 
 Unused actor, value, ordinal, and reserved fields are zero as appropriate.
 The encoder rejects non-contiguous tickets and ordinals, unknown dispatches,
-wrong actors, transactions, tokens, wait tickets, row identities, and event
-order. It compares a `RowKey` rebuilt from the seeded stable `RowId` and
-relation OID with both `wait_key(token)` and the actual `Blocked.key`.
+wrong actors, transactions, tokens, reused XIDs or wait tickets, row
+identities, and event order. It compares a `RowKey` rebuilt from the seeded
+stable `RowId` and relation OID with both `wait_key(token)` and the actual
+`Blocked.key`.
 
 The recorder is bounded for 64 dispatched queries, 12 explicit begins, and two
 wait chains. For the expected 59-query, 12-begin, two-chain stream, the test
@@ -52,25 +53,31 @@ BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 \
 git diff --check
 ```
 
-The focused test fixes the seed order as `[row(2,20), row(1,10)]`. It checks
-that SQL key 1 maps to the second owner-issued stable RowId, then verifies
-exact bytes for all eight record kinds. In one actual in-memory scheduler
-history, A's changed update commits, B wakes and its original predicate
-rejects (`NoMatch`, equivalent to `UPDATE 0`). In the second history, A's
-changed update rolls back, B's predicate is accepted, and B stages the row
-(`UPDATE 1`). The commit publication is resolved through the scheduler's test-only
-`Scheduler.resolve(..., .Committed)` hook; it is an in-memory simulation.
+The canonical fixture follows the same fixed global Query order as the
+separate Python v1 validator: 59 Query dispatches, 12 successful explicit
+begins, then two Read Committed wait chains. It seeds `[row(1,10), row(2,20)]`
+so key 1 maps to stable RowId 1 and relation OID 16400. The first wait records
+B ordinal 7 against A ordinal 9; the second records B ordinal 11 against A
+ordinal 14. It checks exact bytes for all eight record kinds, final physical
+ordinals A=32 and B=27, and `RUN_END` with 81 prior records. A ordinal 32 is
+paired with an actual scheduler rollback.
 
-The accepted schedule uses another seeded row so both wait chains share one
-scheduler lifetime without resetting committed state. The test records 59
-dispatches with final physical ordinals A=32 and B=27, plus 12 successful
-explicit begins. The remaining test supplied dispatch contexts check those
-counts and ordinal bounds. A physical Query ordinal 32 is the final A
-`ROLLBACK` dispatch and is paired with an actual scheduler rollback. The other
-fill dispatches are test supplied contexts; no synthetic dispatch is used as
-evidence for a blocked, terminal, wake, recheck, or reply event. Negative
-cases cover wrong XID, book, RowId/key, token, ticket, ordinal, transport
-order, reply state, and lifecycle limits.
+In the first actual scheduler history, A's changed update commits, B wakes,
+and the original predicate rejects (`NoMatch`, equivalent to `UPDATE 0`).
+In the second, A stages another change and rolls it back; B's predicate is
+accepted and stages the row (`UPDATE 1`). The commit publication is resolved
+through the scheduler's test-only `Scheduler.resolve(..., .Committed)` hook;
+it is an in-memory simulation. Only actual events returned by scheduler
+transitions produce kinds 3 through 7. Query dispatch contexts for the bounded
+fixture are supplied directly to the recorder; there is no transport loop.
+
+A separate alternate test permutes the seed to `[row(2,20), row(1,10)]` and
+checks that key 1 maps to the second owner-issued stable RowId. Its event trace
+checks generic recorder correlation and lifecycle limits; the canonical
+fixture above is the one that follows the Python validator's fixed dispatch
+map. Negative cases cover wrong and reused XIDs, book, RowId/key, token,
+wrong and reused wait tickets, ordinal, transport order, reply state, and
+lifecycle limits.
 
 ## Evidence and limits
 
