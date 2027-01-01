@@ -28,7 +28,8 @@ Build the private PostgreSQL 18.6 reference tools as described in
 [`docs/testing.md`](../../docs/testing.md), then retain a dedicated trace:
 
 ```sh
-reference_dir=$(mktemp -d)
+reference_parent=$(mktemp -d)
+reference_dir="$reference_parent/reference"
 PG_BIN=/tmp/bpg-ref/pg/bin PYTHONDONTWRITEBYTECODE=1 \
   python3 tests/pg_multisession/check.py --deadlock \
   --evidence-dir "$reference_dir"
@@ -44,7 +45,8 @@ An invalid trace prevents candidate launch.
 Build the candidate executable with the repository's existing Blood toolchain.
 After the comparison module is available on the integration branch, call:
 
-```python
+```sh
+PYTHONPATH=tests/live_multisession python3 - <<'PY'
 from pathlib import Path
 
 import deadlock_process
@@ -59,6 +61,7 @@ outcome = deadlock_process.run_deadlock_process(
 if not outcome.passed:
     raise SystemExit(outcome.error or "deadlock process integration failed")
 print(outcome.evidence_dir)
+PY
 ```
 
 The evidence path must not exist. When omitted, the function creates a new
