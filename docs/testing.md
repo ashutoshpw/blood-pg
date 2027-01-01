@@ -46,8 +46,8 @@ the release and reply rules without opening BloodPG connections.
 Inspect `trace.jsonl` for the two exact blocker observations, `UPDATE 0` after
 holder commit, `UPDATE 1` after rollback and Repeatable Read error `40001`.
 Check that cleanup completed without errors and `data/postmaster.pid` is absent.
-These results describe PostgreSQL. Replaying the schedules on BloodPG requires
-a shared owner serving independent sessions.
+The reference trace describes PostgreSQL. The Linux comparison below runs
+the same schedules on BloodPG.
 
 ## M4 response comparison
 
@@ -87,6 +87,27 @@ services. Each guide includes standalone build and run commands.
   WAL boundary in two independent reopen processes and compares the repaired
   file images. These checks leave concurrent client recovery and power loss
   unverified.
+
+## Matched Linux schedules
+
+On Linux with PostgreSQL 18.6 configured through `PG_BIN`, `scripts/check`
+uses the same fresh reference trace for the [file-backed candidate](../tests/int4/multisession_candidate.md).
+To repeat with a retained trace, build the executable using that guide and run
+`python3 tests/int4/multisession_candidate_check.py "$server" "$reference_dir/trace.jsonl"`.
+Without `PG_BIN`, the standard suite skips this live comparison.
+
+The [wrapper](../tests/live_multisession/process_wrapper.py) prints a private
+evidence directory. Inspect `run.json` for the two-client comparison, 47
+workload replies, 12 resets and 82 owner events. Both Read Committed waits
+require a matching blocker before release. The waiter updates zero rows
+after holder commit and one after rollback. The Repeatable Read conflict
+returns `40001`.
+
+The SQL report covers the candidate process only. The check then parses
+`server.stdout` and runs two independent clean reopens of `candidate-root`.
+Each verifies the final rows and certified WAL end. The check compares lock,
+control, WAL and data bytes across reopens and prints success only after both.
+A successful SQL report alone cannot establish recovery after interruption.
 
 ## Differential gates
 

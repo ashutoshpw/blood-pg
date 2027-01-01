@@ -721,7 +721,7 @@ all 22 [comparator tests](testing.md#m4-response-comparison) passed.
 The comparator checks 47 operations across the five schedules, including
 per-session replies and cross-session release order. The standard checks
 run these synthetic cases independently of the PostgreSQL reference.
-Live BloodPG blocker and wake evidence remains open.
+Those synthetic cases provide no live blocker or wake evidence.
 
 The [reference and event checks](testing.md#m4-multi-session-reference)
 now run offline in the standard suite. With PostgreSQL 18.6 configured,
@@ -734,11 +734,15 @@ in-memory owner. A separate file probe checks four publication cases with
 two reopens each. The [candidate driver](../tests/live_multisession/candidate.md)
 has offline coverage with scripted replies.
 
-Next, connect the two-client owner to the locked Linux publisher and run
-the candidate driver against all five reference schedules. Correlate each
-blocker, release grant, wake and predicate recheck with the original wait.
-Record live SQL results separately from receipt validation,
-interruption and reopen evidence. Steps 3 through 6 remain open.
+The [matched Linux run](testing.md#matched-linux-schedules) at
+`76155fe` used the file-backed owner and process wrapper in normal and release
+builds. Both matched all five PostgreSQL 18.6 schedules, including the two
+observed waits, across 47 workload operations and 12 resets. Two clean
+reopens per build recovered WAL end 54152 with stable file images.
+
+Step 2 still needs matched deadlock, failed-block and disconnect schedules,
+plus interruptions during publication and repair with other sessions active.
+Clean reopens cannot establish those outcomes. Steps 3 through 6 remain open.
 
 ### Dependent work and exit criteria
 
