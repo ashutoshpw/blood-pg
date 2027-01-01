@@ -240,7 +240,15 @@ The candidate sends B2's actual `BLOCKED` record and enables A's disconnect
 only after the whole frame has been written to the event socket. A input
 buffered before that boundary, partial frontend input at EOF, a method
 mismatch, and extra bytes in the same buffered frontend input as Terminate
-fail the run.
+fail the run. After an accepted A or B Terminate, the server continues to
+observe that peer through the final output drain. Any later byte fails with
+`TrailingAfterTerminate`, even when it arrives in a separate read. EOF after
+Terminate is recorded once and the socket is deregistered; Terminate does not
+require the controller to close its socket before the server can succeed. The
+server keeps both peers and the event stream live for one bounded 50 ms poll
+slice after both Terminate packets and queued output drain. The success barrier
+then makes one last nonblocking read of both peers before checking reverse
+event input and printing the certified-end marker.
 
 The v3 owner stream follows
 [`holder_disconnect_events.md`](holder_disconnect_events.md): six Query
@@ -303,6 +311,28 @@ marker. Use separate fresh roots for each case. The server implementation
 was exercised with an ephemeral standard-library socket probe and the merged
 v3 event validator; that probe is not part of this branch.
 
+The standalone process regression also uses the controller worktree's
+`tests/live_multisession/holder_disconnect_candidate.py` and tests both builds.
+It runs both clean disconnect methods, then sends a separate NUL on A after
+the observed `HOLDER_DISCONNECTED` event. If the server ignores it, the
+controller continues through B3, B4, and B Terminate and the test fails on the
+erroneous success marker. A second negative queues a separate NUL after B
+Terminate and checks the final-drain rejection. A third sends a reverse event
+NUL after RUN_END and requires rejection.
+Run it with an extracted controller tree:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 \
+  tests/int4/multisession_candidate_holder_disconnect_check.py \
+  --normal "$build_dir/multisession-candidate" \
+  --release "$build_dir/multisession-candidate-release" \
+  --driver-dir "$driver_dir/tests/live_multisession"
+```
+
+`driver_dir` must contain the compatible v3 controller archive. The process
+check creates only private `/tmp` roots and local socket pairs; it does not
+start PostgreSQL. `scripts/check` does not run this process regression.
+
 Run the project checks against private PostgreSQL 18.6 references with
 `BLOOD_NO_VERDICT_CACHE=1 PG_BIN=/tmp/bpg-ref/pg/bin scripts/check`. That
 command does not launch the v3 holder-disconnect candidate; run the process
@@ -337,3 +367,15 @@ remaining repository checks. That command does not launch this v3 mode.
 BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 \
   PG_BIN=/tmp/bpg-ref/pg/bin PYTHONDONTWRITEBYTECODE=1 scripts/check
 ```
+
+On 2027-01-01, the terminated-peer drain repair built and passed the focused
+candidate tests 6/6 and holder recorder tests 5/5 in both normal and release
+builds. The standalone process regression passed both clean disconnect methods
+in both builds, with two locked reopens per run. It rejected a separate A NUL
+after the observed `HOLDER_DISCONNECTED`, a separate B NUL at the final drain,
+and reverse event input after RUN_END, all without a certified marker. The
+uncached PostgreSQL 18.6 `scripts/check` passed 384/384 Blood tests, five live
+multi-session reference schedules, and the existing v1/v2 candidate and
+repository checks. `git diff --check` passed. The v3 controller used for the
+standalone process run remains in its separate worktree and is not included in
+this branch.

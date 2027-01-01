@@ -165,6 +165,10 @@ struct DeadlockProbe {
 struct HolderDisconnectProbe {
     a: Peer,
     b: Peer,
+    a_eof_seen: bool,
+    b_eof_seen: bool,
+    final_drain_started: bool,
+    final_drain_until: u64,
     event_fd: i32,
     event_registered: bool,
     event_output: std.bytes.Bytes,
@@ -2204,6 +2208,10 @@ fn HolderDisconnectProbe.new(
     HolderDisconnectProbe {
         a: Peer.new(a_fd, .A),
         b: Peer.new(b_fd, .B),
+        a_eof_seen: false,
+        b_eof_seen: false,
+        final_drain_started: false,
+        final_drain_until: 0,
         event_fd,
         event_registered: false,
         event_output: std.bytes.Bytes.with_capacity(
@@ -2776,8 +2784,11 @@ fn process_holder_peer_input(
 } {
     let ready = match actor { .A => probe.a.ready, .B => probe.b.ready }
     let terminated = match actor { .A => probe.a.terminated, .B => probe.b.terminated }
-    if terminated { return (probe, false) }
     let input = match actor { .A => probe.a.input.view_of(), .B => probe.b.input.view_of() }
+    if terminated {
+        if !input.is_empty() { fail .TrailingAfterTerminate { actor } }
+        return (probe, false)
+    }
     if input.is_empty() { return (probe, false) }
 
     // Any bytes already buffered from A before the complete BLOCKED frame was
@@ -2921,6 +2932,8 @@ fn read_holder_peer(
     storage.linux_files.Error,
     bloodpg.session.concurrent_publication.Error,
 } {
+    let eof_seen = match actor { .A => probe.a_eof_seen, .B => probe.b_eof_seen }
+    if eof_seen { return probe }
     let room = match actor {
         .A => INPUT_LIMIT - probe.a.input.len(),
         .B => INPUT_LIMIT - probe.b.input.len(),
@@ -2938,6 +2951,17 @@ fn read_holder_peer(
                 .A => probe.a.input.is_empty(),
                 .B => probe.b.input.is_empty(),
             }
+            let terminated = match actor {
+                .A => probe.a.terminated,
+                .B => probe.b.terminated,
+            }
+            if terminated {
+                match actor {
+                    .A => probe.a_eof_seen = true,
+                    .B => probe.b_eof_seen = true,
+                }
+                return probe
+            }
             if actor != .A {
                 if !input_empty { fail .TruncatedFrontend { actor } }
                 fail .UnexpectedEof { actor }
@@ -2953,17 +2977,17 @@ fn read_holder_peer(
                 if !input_empty { fail .TruncatedFrontend { actor } }
                 fail .WrongDisconnectCause
             }
-            (
-                disconnect_holder(
-                    move probe,
-                    int4_probe.holder_disconnect_events.DisconnectCause.SocketClose,
-                    database,
-                    lock_fd,
-                    control_fd,
-                    wal_fd,
-                    data_fd,
-                )?
-            )
+            probe = disconnect_holder(
+                move probe,
+                int4_probe.holder_disconnect_events.DisconnectCause.SocketClose,
+                database,
+                lock_fd,
+                control_fd,
+                wal_fd,
+                data_fd,
+            )?
+            probe.a_eof_seen = true
+            probe
         },
         .Failed { error } => fail error,
     }
@@ -3120,7 +3144,29 @@ fn serve_holder_disconnect(
             backend_output_drained,
             event_output_drained,
         )
-        if close_ready && !probe.event_closed {
+        if close_ready && !probe.final_drain_started {
+            // Give separately arriving trailing input one bounded observation
+            // slice after both Terminate packets and all output have drained.
+            probe.final_drain_started = true
+            probe.final_drain_until = std.sys.Clock.now() + POLL_SLICE_NS
+        }
+        if close_ready && !probe.event_closed &&
+            std.sys.Clock.now() >= probe.final_drain_until {
+            // Terminate does not require the controller to close its socket.
+            // Drain both streams once at the success barrier and reject any
+            // input that arrived after a Terminate in a separate read.
+            if !probe.a_eof_seen {
+                probe = read_holder_peer(
+                    move probe, .A, database, lock_fd, control_fd, wal_fd, data_fd,
+                )?
+                if !probe.a.input.is_empty() { fail .TrailingAfterTerminate { actor: .A } }
+            }
+            if !probe.b_eof_seen {
+                probe = read_holder_peer(
+                    move probe, .B, database, lock_fd, control_fd, wal_fd, data_fd,
+                )?
+                if !probe.b.input.is_empty() { fail .TrailingAfterTerminate { actor: .B } }
+            }
             // Catch reverse input queued after RUN_END and before B Terminate.
             probe = read_holder_event_input(move probe)?
             if probe.event_registered {
@@ -3154,11 +3200,11 @@ fn serve_holder_disconnect(
 
         probe.a.registered = sync_interest(
             mut poll, probe.a.fd, 1, probe.a.registered,
-            !probe.a.terminated, pending(probe.a) > 0,
+            !probe.a_eof_seen, pending(probe.a) > 0,
         )?
         probe.b.registered = sync_interest(
             mut poll, probe.b.fd, 2, probe.b.registered,
-            !probe.b.terminated, pending(probe.b) > 0,
+            !probe.b_eof_seen, pending(probe.b) > 0,
         )?
         if !probe.event_closed {
             probe.event_registered = sync_interest(
@@ -3169,7 +3215,11 @@ fn serve_holder_disconnect(
         if progressed { continue }
         let now = std.sys.Clock.now()
         if now >= deadline { fail .Deadline }
-        let timeout = min_u64(deadline - now, POLL_SLICE_NS)
+        let wait_budget = min_u64(deadline - now, POLL_SLICE_NS)
+        if close_ready && probe.final_drain_started && now < probe.final_drain_until {
+            wait_budget = min_u64(wait_budget, probe.final_drain_until - now)
+        }
+        let timeout = wait_budget
         poll_events.clear()
         let count = std.sys.Poll.wait(mut poll, mut poll_events, .Some(timeout))?
         for i in 0..count {
