@@ -9,6 +9,7 @@ they do not establish live BloodPG disconnect behavior.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -50,6 +51,24 @@ def _error_record(error: BaseException | None) -> dict[str, str] | None:
     return {"type": type(error).__name__, "message": str(error)}
 
 
+def _capture_trace_snapshot(source_path: Path, snapshot_path: Path) -> tuple[str, int]:
+    """Copy one source read into an exclusive private snapshot and hash its bytes."""
+    digest = hashlib.sha256()
+    byte_count = 0
+    with source_path.open("rb") as source, snapshot_path.open("xb") as snapshot:
+        os.fchmod(snapshot.fileno(), 0o600)
+        while chunk := source.read(1024 * 1024):
+            digest.update(chunk)
+            remaining = memoryview(chunk)
+            while remaining:
+                written = snapshot.write(remaining)
+                if written is None or written <= 0:
+                    raise OSError("reference snapshot write made no progress")
+                byte_count += written
+                remaining = remaining[written:]
+    return digest.hexdigest(), byte_count
+
+
 def run_holder_disconnect_process(
     server_path: Path,
     trace_path: Path,
@@ -76,8 +95,9 @@ def run_holder_disconnect_process(
     candidate_failure: BaseException | None = None
     reference: holder_disconnect_reference.HolderDisconnectReference | None = None
     reference_info: dict[str, object] = {
-        "trace_path": str(trace_path),
-        "status": "not_validated",
+        "source_trace_path": str(trace_path),
+        "snapshot_path": None,
+        "status": "not_captured",
     }
     execution: process_wrapper._OwnedProcessRun | None = None
     candidate_data: object = None
@@ -91,17 +111,50 @@ def run_holder_disconnect_process(
     cleanup_errors: tuple[str, ...] = ()
 
     try:
-        trace = Path(trace_path).expanduser().resolve(strict=True)
-        trace_sha256 = process_wrapper._sha256(trace)
-        reference = holder_disconnect_reference.extract_holder_disconnect_reference(
-            trace,
-            expected_method,
+        source_trace = Path(trace_path).expanduser().resolve(strict=True)
+        snapshot_path = output_dir / "reference-trace.jsonl"
+        reference_info = {
+            "source_trace_path": str(source_trace),
+            "snapshot_path": str(snapshot_path),
+            "status": "capturing",
+        }
+
+        trace_sha256, snapshot_byte_count = _capture_trace_snapshot(
+            source_trace,
+            snapshot_path,
         )
         reference_info = {
-            "trace_path": str(trace),
+            "source_trace_path": str(source_trace),
+            "snapshot_path": str(snapshot_path),
             "trace_sha256": trace_sha256,
+            "snapshot_byte_count": snapshot_byte_count,
+            "status": "captured",
+        }
+
+        try:
+            reference = holder_disconnect_reference.extract_holder_disconnect_reference(
+                snapshot_path,
+                expected_method,
+            )
+        except BaseException as error:
+            reference_info = {
+                **reference_info,
+                "status": "validation_failed",
+                "validation_error": _error_record(error),
+            }
+            raise
+
+        summary = {
+            **reference.as_dict(),
+            "source_trace_path": str(source_trace),
+            "snapshot_path": str(snapshot_path),
+            "trace_sha256": trace_sha256,
+            "snapshot_byte_count": snapshot_byte_count,
+        }
+        reference_info = {
+            **reference_info,
             "status": "validated",
-            "summary": reference.as_dict(),
+            "summary": summary,
         }
         process_wrapper._write_json(output_dir / "reference.json", reference_info)
         reference_file_written = True

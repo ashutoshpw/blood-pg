@@ -33,12 +33,19 @@ errors, `MSL_CERTIFIED_END` matches the candidate result, and both
 file images after both repairs.
 
 The evidence directory is created privately under the system temporary
-directory and retained. `run.json` summarizes each gate and its error.
-`reference.json` contains the validated trace summary and trace hash;
-`candidate.json` contains the serialized result or partial timeline;
-`comparison.json` exists only after a valid comparator result. The directory
-also retains `server.stdout` and `server.stderr`. The original reference trace
-is not copied into the evidence directory.
+directory and retained. Before validation or server launch, the wrapper reads
+the source trace once and writes those bytes to the exclusive
+`reference-trace.jsonl` snapshot with mode `0600`. The validator reads only
+that retained snapshot. `reference.json` records both the resolved source path
+and snapshot path, the SHA-256 and byte count of the captured bytes, and a
+summary whose `trace` path points to the snapshot. Invalid input still leaves
+the captured snapshot and validation error in `run.json`, and the server is
+not launched.
+
+`run.json` summarizes each gate and its error. `candidate.json` contains the
+serialized result or partial timeline; `comparison.json` exists only after a
+valid comparator result. The directory also retains `server.stdout` and
+`server.stderr`.
 
 ## Manual checks
 
@@ -78,9 +85,9 @@ third-party engine code, generated translations, production endpoints, user
 data, or real secrets.
 
 The scripted child processes verify argument order, process lifecycle,
-evidence retention, gate ordering, method-specific A socket cleanup, and
-comparator validation. They do not establish live BloodPG scheduling,
-disconnect semantics, event provenance, or storage durability. Clean reopens
-alone cannot prove those outcomes. A live claim requires a real built server,
-a fresh PostgreSQL reference trace for the same method, and an independently
-reviewed comparator.
+evidence retention, source mutation after capture, gate ordering,
+method-specific A socket cleanup, and comparator validation. They do not
+establish live BloodPG scheduling, disconnect semantics, event provenance, or
+storage durability. Clean reopens alone cannot prove those outcomes. A live
+claim requires a real built server, a fresh PostgreSQL reference trace for the
+same method, and an independently reviewed comparator.

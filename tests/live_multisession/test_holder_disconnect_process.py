@@ -8,8 +8,10 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import replace
+import hashlib
 import json
 from pathlib import Path
+import stat
 import sys
 import tempfile
 from typing import Callable
@@ -249,6 +251,80 @@ raise SystemExit("unknown mode")
         self.assertIsNone(report["process"]["pid"])
         self.assertFalse((outcome.evidence_dir / "candidate-root").exists())
         self.assertEqual(report["comparison"]["status"], "not_run")
+        reference = report["reference"]
+        snapshot_path = Path(reference["snapshot_path"])
+        self.assertEqual(snapshot_path.read_bytes(), b"not-json\n")
+        self.assertEqual(reference["status"], "validation_failed")
+        self.assertEqual(reference["source_trace_path"], str(invalid_trace.resolve()))
+        self.assertEqual(reference["trace_sha256"], hashlib.sha256(b"not-json\n").hexdigest())
+        self.assertEqual(reference["snapshot_byte_count"], len(b"not-json\n"))
+
+    def test_reference_hash_and_summary_use_retained_snapshot_after_source_changes(self) -> None:
+        source_trace = self._trace("terminate", "mutable-source.jsonl")
+        captured_bytes = source_trace.read_bytes()
+        changed_trace = deepcopy(
+            reference_fixtures._synthetic_trace(method="terminate")
+        )
+        for event in changed_trace:
+            event["monotonic_ns"] += 100_000_000
+        actual_extract = (
+            holder_disconnect_process.holder_disconnect_reference.extract_holder_disconnect_reference
+        )
+
+        def mutate_source_then_extract(
+            snapshot_path: Path,
+            method: str,
+        ) -> holder_disconnect_reference.HolderDisconnectReference:
+            self.assertEqual(snapshot_path.read_bytes(), captured_bytes)
+            source_trace.write_text(
+                "".join(json.dumps(event, sort_keys=True) + "\n" for event in changed_trace),
+                encoding="utf-8",
+            )
+            self.assertNotEqual(source_trace.read_bytes(), captured_bytes)
+            return actual_extract(snapshot_path, method)  # type: ignore[arg-type]
+
+        with mock.patch.object(
+            holder_disconnect_process.holder_disconnect_reference,
+            "extract_holder_disconnect_reference",
+            side_effect=mutate_source_then_extract,
+        ):
+            outcome = self._run(
+                self._server(),
+                "snapshot-evidence",
+                trace=source_trace,
+            )
+
+        self.assertTrue(outcome.passed, outcome.error)
+        evidence = self._read_json(outcome.evidence_dir / "reference.json")
+        snapshot_path = Path(evidence["snapshot_path"])
+        self.assertEqual(snapshot_path, outcome.evidence_dir / "reference-trace.jsonl")
+        self.assertEqual(stat.S_IMODE(snapshot_path.stat().st_mode), 0o600)
+        self.assertEqual(snapshot_path.read_bytes(), captured_bytes)
+        self.assertNotEqual(source_trace.read_bytes(), snapshot_path.read_bytes())
+        expected_hash = hashlib.sha256(captured_bytes).hexdigest()
+        self.assertEqual(evidence["trace_sha256"], expected_hash)
+        self.assertEqual(evidence["snapshot_byte_count"], len(captured_bytes))
+        self.assertEqual(evidence["summary"]["trace"], str(snapshot_path))
+        self.assertEqual(evidence["summary"]["source_trace_path"], str(source_trace.resolve()))
+        self.assertEqual(evidence["summary"]["trace_sha256"], expected_hash)
+        self.assertEqual(evidence["summary"]["snapshot_byte_count"], len(captured_bytes))
+
+        retained_reference = actual_extract(snapshot_path, "terminate")
+        changed_reference = actual_extract(source_trace, "terminate")
+        self.assertNotEqual(
+            retained_reference.wait_samples[0].event["monotonic_ns"],
+            changed_reference.wait_samples[0].event["monotonic_ns"],
+        )
+        self.assertEqual(
+            evidence["summary"],
+            {
+                **retained_reference.as_dict(),
+                "source_trace_path": str(source_trace.resolve()),
+                "snapshot_path": str(snapshot_path),
+                "trace_sha256": expected_hash,
+                "snapshot_byte_count": len(captured_bytes),
+            },
+        )
 
     def test_driver_error_retains_partial_timeline_and_skips_success_gates(self) -> None:
         partial = ({"kind": "query_sent", "operation": "B2"},)
