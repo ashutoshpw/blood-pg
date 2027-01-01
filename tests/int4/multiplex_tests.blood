@@ -1,0 +1,332 @@
+namespace int4_probe.multiplex
+
+fn repeated_bytes(value: u8, count: u64) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.with_capacity(count)
+    let index: u64 = 0
+    loop {
+        if index >= count { return bytes }
+        bytes.push_byte(value)
+        index += 1
+    }
+}
+
+fn push_pair(mut parameters: std.bytes.Bytes, name: [u8], value: [u8]) {
+    parameters.push_bytes(name)
+    parameters.push_byte(0)
+    parameters.push_bytes(value)
+    parameters.push_byte(0)
+}
+
+fn startup_packet_for_test() -> Vec<u8> {
+    let parameters = std.bytes.Bytes.new()
+    push_pair(mut parameters, b"user", b"synthetic-user")
+    push_pair(mut parameters, b"database", b"postgres")
+    push_pair(mut parameters, b"client_encoding", b"UTF8")
+    push_pair(mut parameters, b"options", b"-c TimeZone=UTC -c DateStyle=ISO,MDY")
+
+    let packet = std.bytes.Bytes.with_capacity(parameters.len() + 9)
+    packet.push_u32_be(0)
+    packet.push_u32_be(196608)
+    packet.push_bytes(parameters.view_of())
+    packet.push_byte(0)
+    packet.put_u32_be(0, packet.len().to_u32())
+    packet.into_vec()
+}
+
+fn attempt_resume(
+    mut peer: Peer,
+    identity: TransportIdentity,
+    bytes: [u8],
+) -> Result<(), TransportError> {
+    try {
+        resume_pending(mut peer, identity, bytes)?
+        .Ok(())
+    } catch {
+        error => .Err(error),
+    }
+}
+
+fn input_limit_rejected(peer: Peer, incoming: u64) -> bool {
+    try { guard_pending_input(peer, incoming)?; false } catch {
+        TransportError.InputLimit { token } => token == peer.token,
+        _ => false,
+    }
+}
+
+test "only complete Query results receive per-peer and process tickets" {
+    let tickets = TicketAllocator.new()
+    let a = Peer.new(-1, 1)
+    let b = Peer.new(-1, 2)
+
+    assert match bloodpg.session.test_startup_step(
+        startup_packet_for_test(),
+        b"synthetic-user",
+        true,
+        .Initial,
+    )? {
+        .StartupComplete { consumed, .. } => consumed > 8,
+        _ => false,
+    }
+    assert a.query_ordinal == 0
+    assert tickets.next_ticket == 1
+
+    let partial = dispatch_query(b"Q\x00\x00\x00\x0eSELECT 42")?
+    assert match identify_query_result(mut a, mut tickets, partial, 14)? {
+        .NeedMore { minimum } => minimum == 15,
+        _ => false,
+    }
+    assert a.query_ordinal == 0
+    assert tickets.next_ticket == 1
+
+    let terminate = dispatch_query(b"X\x00\x00\x00\x04")?
+    assert match identify_query_result(mut a, mut tickets, terminate, 5)? {
+        .Terminate { consumed } => consumed == 5,
+        _ => false,
+    }
+    assert a.query_ordinal == 0
+    assert tickets.next_ticket == 1
+
+    let invalid_progress: Result<QueryStep, TransportError> = try {
+        let invalid = identify_query_result(
+            mut a,
+            mut tickets,
+            .Reply { consumed: 0, bytes: std.bytes.Bytes.new().into_vec() },
+            15,
+        )?
+        .Ok(invalid)
+    } catch {
+        error => .Err(error),
+    }
+    assert match invalid_progress {
+        .Err(.InvalidProgress { .. }) => true,
+        _ => false,
+    }
+    assert a.query_ordinal == 0
+    assert tickets.next_ticket == 1
+
+    let complete = dispatch_query(b"Q\x00\x00\x00\x0eSELECT 42\x00")?
+    let first_a = match identify_query_result(
+        mut a,
+        mut tickets,
+        complete,
+        15,
+    )? {
+        .Reply { identity, .. } => identity,
+        _ => { assert false; TransportIdentity { peer: 0, ordinal: 0, ticket: 0 } },
+    }
+    assert first_a == TransportIdentity { peer: 1, ordinal: 1, ticket: 1 }
+    assert a.query_ordinal == 1
+
+    let first_b = match identify_query_result(
+        mut b,
+        mut tickets,
+        .Pending { consumed: 5 },
+        5,
+    )? {
+        .Pending { identity, .. } => identity,
+        _ => { assert false; TransportIdentity { peer: 0, ordinal: 0, ticket: 0 } },
+    }
+    assert first_b == TransportIdentity { peer: 2, ordinal: 1, ticket: 2 }
+
+    let second_query = dispatch_query(b"Q\x00\x00\x00\x0eSELECT 42\x00")?
+    let second_a = match identify_query_result(
+        mut a,
+        mut tickets,
+        second_query,
+        15,
+    )? {
+        .Reply { identity, .. } => identity,
+        _ => { assert false; TransportIdentity { peer: 0, ordinal: 0, ticket: 0 } },
+    }
+    assert second_a == TransportIdentity { peer: 1, ordinal: 2, ticket: 3 }
+    assert a.query_ordinal == 2
+    assert b.query_ordinal == 1
+    assert tickets.next_ticket == 4
+}
+
+test "pending resume checks exact identity, retains capacity failures, and happens once" {
+    let tickets = TicketAllocator.new()
+    let peer = Peer.new(-1, 7)
+    let identity = allocate_identity(mut peer, mut tickets)?
+    park_pending(mut peer, identity)?
+
+    let wrong = TransportIdentity {
+        peer: identity.peer,
+        ordinal: identity.ordinal,
+        ticket: identity.ticket + 9,
+    }
+    assert match attempt_resume(mut peer, wrong, b"wrong") {
+        .Err(.InvalidResume { token }) => token == peer.token,
+        _ => false,
+    }
+    assert match peer.pending {
+        .Some(current) => same_identity(current.identity, identity),
+        .None => false,
+    }
+
+    let block = repeated_bytes(0x2a, MAX_REPLY_BYTES)
+    let count: u64 = 0
+    loop {
+        if count >= OUTPUT_LIMIT / MAX_REPLY_BYTES { break }
+        append_output(mut peer, block.view_of())?
+        count += 1
+    }
+    assert peer.output.len() == OUTPUT_LIMIT
+
+    assert match attempt_resume(mut peer, identity, b"ok") {
+        .Ok(()) => true,
+        _ => false,
+    }
+    assert match peer.pending {
+        .Some(current) => same_identity(current.identity, identity) && current.completion.is_some(),
+        .None => false,
+    }
+    assert peer.output.len() == OUTPUT_LIMIT
+    assert match attempt_resume(mut peer, identity, b"again") {
+        .Err(.InvalidResume { .. }) => true,
+        _ => false,
+    }
+
+    // Simulate a short write: sent bytes are no longer pending, and compaction
+    // must keep the entire unsent suffix before appending the resumed result.
+    peer.sent = OUTPUT_LIMIT / 2
+    rebase_output(mut peer)
+    assert peer.output.len() == OUTPUT_LIMIT / 2
+    assert peer.sent == 0
+    queue_ready_pending(mut peer)?
+    assert peer.pending.is_none()
+    assert peer.output.len() == OUTPUT_LIMIT / 2 + 2
+    assert peer.output.byte(0) == 0x2a
+    assert peer.output.byte(OUTPUT_LIMIT / 2 - 1) == 0x2a
+    assert peer.output.byte(OUTPUT_LIMIT / 2) == 'o'
+    assert tickets.next_ticket == 2
+
+    assert match attempt_resume(mut peer, identity, b"again") {
+        .Err(.InvalidResume { .. }) => true,
+        _ => false,
+    }
+
+    let next = allocate_identity(mut peer, mut tickets)?
+    assert next == TransportIdentity { peer: 7, ordinal: 2, ticket: 2 }
+    park_pending(mut peer, next)?
+    assert match attempt_resume(mut peer, identity, b"stale") {
+        .Err(.InvalidResume { .. }) => true,
+        _ => false,
+    }
+    assert match peer.pending {
+        .Some(current) => same_identity(current.identity, next),
+        .None => false,
+    }
+
+    let oversized = repeated_bytes(0x55, MAX_REPLY_BYTES + 1)
+    assert match attempt_resume(mut peer, next, oversized.view_of()) {
+        .Err(.OutputLimit { token }) => token == peer.token,
+        _ => false,
+    }
+    assert match peer.pending {
+        .Some(current) => same_identity(current.identity, next) && current.completion.is_none(),
+        .None => false,
+    }
+    resume_pending(mut peer, next, b"next")?
+    assert peer.pending.is_none()
+    assert match attempt_resume(mut peer, next, b"again") {
+        .Err(.InvalidResume { .. }) => true,
+        _ => false,
+    }
+}
+
+test "pending state survives write EOF, input overflow fails, and disconnect cleans explicitly" {
+    let tickets = TicketAllocator.new()
+    let overflow_peer = Peer.new(-1, 9)
+    let overflow_identity = allocate_identity(mut overflow_peer, mut tickets)?
+    park_pending(mut overflow_peer, overflow_identity)?
+    let fill = repeated_bytes(0x33, INPUT_LIMIT)
+    overflow_peer.input.push_bytes(fill.view_of())
+    assert input_limit_rejected(overflow_peer, 1)
+    assert overflow_peer.input.len() == INPUT_LIMIT
+    assert match overflow_peer.pending {
+        .Some(current) => same_identity(current.identity, overflow_identity),
+        .None => false,
+    }
+
+    let peer = Peer.new(-1, 10)
+    let identity = allocate_identity(mut peer, mut tickets)?
+    park_pending(mut peer, identity)?
+    peer.input_eof = true
+    resume_pending(mut peer, identity, b"reply")?
+    assert peer.input_eof
+    assert peer.pending.is_none()
+    let queued_input = repeated_bytes(0x44, 1)
+    peer.input.push_bytes(queued_input.view_of())
+    assert eof_has_processable_input(peer)
+    assert !can_close(peer)
+    peer.input.clear()
+    assert !can_close(peer)
+    peer.sent = peer.output.len()
+    assert can_close(peer)
+
+    let disconnected = Peer.new(-1, 11)
+    let disconnect_identity = allocate_identity(mut disconnected, mut tickets)?
+    park_pending(mut disconnected, disconnect_identity)?
+    append_output(mut disconnected, b"unsent")?
+    let stats = Stats {
+        partial_sends: 0,
+        send_would_block: 0,
+        eof_count: 0,
+        disconnect_count: 0,
+        closed_count: 0,
+        startup_partial: 0,
+        query_partial: 0,
+        truncated_count: 0,
+        pending_disconnects: 0,
+        pending_overflows: 0,
+    }
+    mark_disconnected(mut disconnected, mut stats)
+    assert disconnected.disconnected
+    assert !disconnected.input_eof
+    assert disconnected.pending.is_none()
+    assert disconnected.output.is_empty()
+    assert stats.disconnect_count == 1
+    assert stats.pending_disconnects == 1
+    assert can_close(disconnected)
+}
+
+test "identity counters stop before u64 wrap and leave failed state unchanged" {
+    let peer = Peer.new(-1, 13)
+    let tickets = TicketAllocator { next_ticket: std.u64.MAX - 1 }
+    let last = allocate_identity(mut peer, mut tickets)?
+    assert last == TransportIdentity {
+        peer: 13,
+        ordinal: 1,
+        ticket: std.u64.MAX - 1,
+    }
+    assert tickets.next_ticket == std.u64.MAX
+
+    let ticket_result: Result<TransportIdentity, TransportError> = try {
+        let next = allocate_identity(mut peer, mut tickets)?
+        .Ok(next)
+    } catch {
+        error => .Err(error),
+    }
+    assert match ticket_result {
+        .Err(.TransportTicketExhausted) => true,
+        _ => false,
+    }
+    assert peer.query_ordinal == 1
+    assert tickets.next_ticket == std.u64.MAX
+
+    let exhausted_peer = Peer.new(-1, 15)
+    exhausted_peer.query_ordinal = std.u64.MAX
+    let fresh_tickets = TicketAllocator.new()
+    let ordinal_result: Result<TransportIdentity, TransportError> = try {
+        let next = allocate_identity(mut exhausted_peer, mut fresh_tickets)?
+        .Ok(next)
+    } catch {
+        error => .Err(error),
+    }
+    assert match ordinal_result {
+        .Err(.QueryOrdinalExhausted { token }) => token == exhausted_peer.token,
+        _ => false,
+    }
+    assert fresh_tickets.next_ticket == 1
+}
