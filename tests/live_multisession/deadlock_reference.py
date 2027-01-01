@@ -121,7 +121,7 @@ class DeadlockResponseProjection:
     def as_dict(self) -> dict[str, object]:
         """Return the immutable response projection as JSON-compatible data."""
 
-        return {
+        value: dict[str, object] = {
             "operation": self.operation,
             "peer": self.peer,
             "role": self.role,
@@ -130,9 +130,11 @@ class DeadlockResponseProjection:
             "ready_status": self.ready_status,
             "rows": [list(row) for row in self.rows],
             "sqlstate": self.sqlstate,
-            "dispatch_sequence": self.dispatch_sequence,
-            "completion_sequence": self.completion_sequence,
         }
+        if self.dispatch_sequence is not None:
+            value["dispatch_sequence"] = self.dispatch_sequence
+            value["completion_sequence"] = self.completion_sequence
+        return value
 
 
 @dataclass(frozen=True)
