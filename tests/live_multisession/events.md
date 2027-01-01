@@ -220,15 +220,24 @@ response comparator; this sideband module makes no engine-conformance claim.
 
 ## Recorded validation
 
-On 2027-01-01 at main `05e41cb04f6e84a7beef9bc5958dde3707c5558b`, with Blood
-0.0.26 (`#9278c48e`, store vintage `#33f2e756`) and the local PostgreSQL 18.6
-binaries at `/tmp/bpg-ref/pg/bin`, the focused offline suite passed 18/18
-tests. Uncached Blood default and release suites each passed 348/348. `blood
-guide std` and `blood map --in src/session --sig --all` passed. The full
-`scripts/check` also exited zero: 348 Blood checks, 44 Oracle checks, 19
-offline multi-session controls, three multi-session lifecycle controls, all
-five PostgreSQL reference schedules, the Linux/process checks, and 31
-benchmark contract checks passed.
+The base commit `05e41cb04f6e84a7beef9bc5958dde3707c5558b` does not contain
+this event suite. Independent focused reruns on archived commit snapshots
+passed 18/18 on `17b7722347b1a8dd74c9a7c9feb75a0ddfe50b83` and 20/20 on
+`43c5770cf86577bc7537ae61c5b641451b178bdc`. The focused suite was also rerun
+in the current working tree, based on `43c5770`, after the documentation edit:
+20/20 passed.
+
+The original uncached Blood default and release runs each passed 348/348;
+`blood guide std` and `blood map --in src/session --sig --all` passed. These
+commands and the first full `scripts/check` ran in the implementation working
+tree with the event files added over base `05e41cb` and before commit
+`17b7722`. The later full `scripts/check` ran with the memoryview fix present
+in a working tree based on `17b7722`, before that fix was committed as
+`43c5770`. Both full checks exited zero with 348 Blood checks, 44 Oracle
+checks, 19 offline multi-session controls, three multi-session lifecycle
+controls, all five PostgreSQL reference schedules, Linux/process checks, and
+31 benchmark contract checks. The local PostgreSQL 18.6 binaries were at
+`/tmp/bpg-ref/pg/bin`.
 
 The focused command is run separately because this task is limited to these
 three files and does not modify the parent-owned `scripts/check` integration.
