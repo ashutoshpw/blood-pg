@@ -55,6 +55,9 @@ After `server_ready`, the `SELECT pg_backend_pid()` query, response and
 matching `backend_identity` record must occur in O, A, B order. The observer's
 `pg_stat_activity` identity cross-check must follow all three identity records
 and complete before fixture setup and transaction workload.
+Because those queries project `pid::text`, their `ORDER BY pid` output is
+checked in ascending text order; with mixed-width values, `"100"` precedes
+`"99"`.
 
 The final fixture reset must complete before A begins. A's `BEGIN`, local
 deadlock timeout, and first-row UPDATE must complete in that order before B
@@ -75,7 +78,8 @@ from raw observer responses:
 2. One observer sample contains both exact active UPDATEs, with
    `pg_blocking_pids(A) = {B_pid}` and
    `pg_blocking_pids(B) = {A_pid}`. Both deadlock UPDATE responses follow this
-   verified reciprocal cycle.
+   verified reciprocal cycle. Every cycle poll, including retries, must keep
+   the projected PID text in ascending order.
 
 PostgreSQL may choose either victim. The adapter accepts exactly these
 complete branches:

@@ -256,6 +256,9 @@ def _validate_cycle_poll(
                 _fail(f"{context}: backend {pid_text} has the wrong direct blocker set")
         elif blockers:
             _fail(f"{context}: non-lock backend {pid_text} has unexpected blockers")
+    pid_texts = [str(row[0]) for row in rows]
+    if pid_texts != sorted(pid_texts):
+        _fail(f"{context}: PID text rows are not in canonical ascending order")
     if found != set(by_pid):
         _fail(f"{context}: observer sample does not contain both backends")
     return rows
@@ -362,9 +365,13 @@ def _validate_trace(trace_path: Path) -> DeadlockReference:
         "SELECT pid::text, application_name FROM pg_stat_activity WHERE pid IN "
         f"({observer_pid}, {a_pid}, {b_pid}) ORDER BY pid"
     )
-    identity_rows = [[str(pid), f"bloodpg-m4-{name}"] for pid, name in sorted(
-        (pid, name) for name, pid in backend_pids.items()
-    )]
+    identity_rows = [
+        [str(pid), f"bloodpg-m4-{name}"]
+        for pid, name in sorted(
+            ((pid, name) for name, pid in backend_pids.items()),
+            key=lambda item: str(item[0]),
+        )
+    ]
 
     observer_pairs = sessions["O"]
     observer_prefix = (

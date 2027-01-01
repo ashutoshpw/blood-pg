@@ -242,13 +242,32 @@ def _rewrite_error_evidence(
     outcome_details[f"{prefix}_raw_backend_frames"] = capture["raw_backend_frames"]
 
 
-def _synthetic_trace(victim: str) -> list[dict[str, object]]:
+def _rewrite_select_result(
+    events: list[dict[str, object]],
+    session: str,
+    sql: str,
+    rows: list[list[str]],
+    names: list[str],
+    occurrence: int = 0,
+) -> None:
+    results = [
+        event
+        for event in events
+        if event.get("event") == "query_result"
+        and event.get("session") == session
+        and event.get("sql") == sql
+    ]
+    results[occurrence]["response"] = _select_capture(rows, names)
+
+
+def _synthetic_trace(victim: str, pids: dict[str, int] | None = None) -> list[dict[str, object]]:
     if victim not in {"A", "B"}:
         raise ValueError("victim must be A or B")
+    pids = _PIDS if pids is None else pids
     harness = reference_trace._load_reference_harness()
     sql_a = harness.DEADLOCK_SQL_A
     sql_b = harness.DEADLOCK_SQL_B
-    pid_o, pid_a, pid_b = (_PIDS[name] for name in ("O", "A", "B"))
+    pid_o, pid_a, pid_b = (pids[name] for name in ("O", "A", "B"))
     cycle = {
         "a": {
             "pid": pid_a,
@@ -323,7 +342,10 @@ def _synthetic_trace(victim: str) -> list[dict[str, object]]:
         "SELECT pid::text, application_name FROM pg_stat_activity WHERE pid IN "
         f"({pid_o}, {pid_a}, {pid_b}) ORDER BY pid"
     )
-    identity_rows = [[str(pid), f"bloodpg-m4-{name}"] for name, pid in sorted(_PIDS.items(), key=lambda item: item[1])]
+    identity_rows = [
+        [str(pid), f"bloodpg-m4-{name}"]
+        for name, pid in sorted(pids.items(), key=lambda item: str(item[1]))
+    ]
     query("O", identity_sql, _select_capture(identity_rows, ["pid", "application_name"]), pid_o)
     query(
         "O",
@@ -401,6 +423,7 @@ def _synthetic_trace(victim: str) -> list[dict[str, object]]:
         [str(pid_a), "active", "Lock", "transactionid", sql_a, f"{{{pid_b}}}"],
         [str(pid_b), "active", "Lock", "transactionid", sql_b, f"{{{pid_a}}}"],
     ]
+    cycle_rows.sort(key=lambda row: row[0])
     for _ in range(2):
         query(
             "O",
@@ -418,9 +441,9 @@ def _synthetic_trace(victim: str) -> list[dict[str, object]]:
     result("A", sql_a, a_capture, pid_a)
     result("B", sql_b, b_capture, pid_b)
 
-    victim_pid = _PIDS[victim]
+    victim_pid = pids[victim]
     survivor = "B" if victim == "A" else "A"
-    survivor_pid = _PIDS[survivor]
+    survivor_pid = pids[survivor]
     query(victim, deadlock.FAILED_BLOCK_SQL, failed_error, victim_pid)
     query(victim, "ROLLBACK", _command_capture("ROLLBACK", "I"), victim_pid)
     query(victim, deadlock.FAILED_BLOCK_SQL, _select_capture([["10"]], ["value"]), victim_pid)
@@ -488,6 +511,55 @@ class DeadlockReferenceTests(unittest.TestCase):
                     self.assertIn(field, result.deadlock_error_fields)
                 self.assertEqual(result.deadlock_error_fields["sqlstate"], "40P01")
                 self.assertEqual(result.failed_block_error_fields["sqlstate"], "25P02")
+
+    def test_accepts_mixed_width_pid_text_order_for_identity_and_cycle_polls(self) -> None:
+        pids = {"O": 98, "A": 99, "B": 100}
+        result = deadlock.extract_deadlock_reference(
+            self.write("mixed-width-pids.jsonl", _synthetic_trace("A", pids))
+        )
+        self.assertEqual(result.backend_pids, pids)
+
+    def test_rejects_numeric_order_for_mixed_width_identity_crosscheck(self) -> None:
+        pids = {"O": 98, "A": 99, "B": 100}
+        events = _synthetic_trace("A", pids)
+        identity_sql = next(
+            str(event["sql"])
+            for event in events
+            if event.get("event") == "query_sent"
+            and event.get("session") == "O"
+            and "application_name" in str(event.get("sql"))
+        )
+        numeric_rows = [
+            [str(pid), f"bloodpg-m4-{name}"]
+            for name, pid in sorted(pids.items(), key=lambda item: item[1])
+        ]
+        _rewrite_select_result(events, "O", identity_sql, numeric_rows, ["pid", "application_name"])
+        with self.assertRaisesRegex(deadlock.DeadlockReferenceError, "observer backend identity"):
+            deadlock.extract_deadlock_reference(self.write("numeric-identity-pid-order.jsonl", events))
+
+    def test_rejects_numeric_order_in_every_mixed_width_cycle_poll(self) -> None:
+        pids = {"O": 98, "A": 99, "B": 100}
+        events = _synthetic_trace("A", pids)
+        harness = reference_trace._load_reference_harness()
+        cycle_sql = next(
+            str(event["sql"])
+            for event in events
+            if event.get("event") == "deadlock_cycle_verified"
+        )
+        numeric_rows = [
+            [str(pids["A"]), "active", "Lock", "transactionid", harness.DEADLOCK_SQL_A, f"{{{pids['B']}}}"],
+            [str(pids["B"]), "active", "Lock", "transactionid", harness.DEADLOCK_SQL_B, f"{{{pids['A']}}}"],
+        ]
+        _rewrite_select_result(
+            events,
+            "O",
+            cycle_sql,
+            numeric_rows,
+            ["pid", "state", "coalesce", "coalesce", "query", "pg_blocking_pids"],
+            occurrence=0,
+        )
+        with self.assertRaisesRegex(deadlock.DeadlockReferenceError, "PID text rows are not in canonical ascending order"):
+            deadlock.extract_deadlock_reference(self.write("numeric-cycle-pid-order.jsonl", events))
 
     def test_rejects_identity_triples_after_outcome(self) -> None:
         events = _synthetic_trace("A")
