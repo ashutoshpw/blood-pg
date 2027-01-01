@@ -1,0 +1,88 @@
+namespace int4_probe.multisession_candidate_tests
+
+const SCHEMA: str = "bloodpg_multisession"
+const RELATION_OID: u32 = 16_400
+
+fn relation() -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: "items".clone(),
+        first_column: "id".clone(),
+        second_column: "value".clone(),
+        relation_oid: RELATION_OID,
+        heap_page_id: 1,
+    }
+}
+
+fn new_shared() -> bloodpg.session.concurrent_session.Shared {
+    let rows: Vec<storage.int4_heap.Row> = []
+    rows.push(storage.int4_heap.Row { first: 1, second: 10 })
+    rows.push(storage.int4_heap.Row { first: 2, second: 200 })
+    let limits = bloodpg.session.row_locks.Limits {
+        active_transactions: 8,
+        live_keys: 8,
+        queued_requests: 8,
+    }
+    let created = bloodpg.session.concurrent_session.Shared.new(
+        SCHEMA,
+        relation(),
+        bloodpg.session.visibility.BookId { value: 45_325 },
+        64,
+        limits,
+        rows,
+    )
+    match created {
+        .Ok(value) => value,
+        .Err(_) => { assert false; new_shared() },
+    }
+}
+
+test "reverse R may arrive before the full release Query is consumed" {
+    // BLOCKED has been written and R has been read from the sideband, but A's
+    // Query packet is still incomplete. The server must retain R and wait.
+    assert !int4_probe.multisession_candidate.release_gate_ready(true, true, false)
+    assert int4_probe.multisession_candidate.release_gate_ready(true, true, true)
+}
+
+test "both independent wait gates require emitted BLOCKED and their own R" {
+    // Commit wait: the release Query can be buffered before R arrives.
+    assert !int4_probe.multisession_candidate.release_gate_ready(true, false, true)
+    assert int4_probe.multisession_candidate.release_gate_ready(true, true, true)
+
+    // Rollback wait starts with a fresh gate. A stale grant from the first
+    // chain cannot open the next release before its own BLOCKED and R.
+    assert !int4_probe.multisession_candidate.release_gate_ready(false, false, false)
+    assert !int4_probe.multisession_candidate.release_gate_ready(true, false, true)
+    assert int4_probe.multisession_candidate.release_gate_ready(true, true, true)
+}
+
+test "PendingPublication carries no SQL bytes before a real receipt" {
+    let state = new_shared()
+    let started = bloodpg.session.concurrent_session.Shared.step(
+        move state,
+        .A,
+        "BEGIN ISOLATION LEVEL READ COMMITTED",
+    )
+    let state = started.state
+    assert match started.result {
+        .Ok(.Reply { bytes }) => !bytes.is_empty(),
+        _ => false,
+    }
+
+    let updated = bloodpg.session.concurrent_session.Shared.step(
+        move state,
+        .A,
+        "UPDATE bloodpg_multisession.items SET value = 11 WHERE id = 1",
+    )
+    let state = updated.state
+    assert match updated.result {
+        .Ok(.Reply { bytes }) => !bytes.is_empty(),
+        _ => false,
+    }
+
+    let committed = bloodpg.session.concurrent_session.Shared.step(move state, .A, "COMMIT")
+    assert match committed.result {
+        .Ok(.PendingPublication { .. }) => true,
+        .Ok(.Reply { .. }) | .Ok(.Waiting { .. }) | .Err(_) => false,
+        .Ok(.PublicationAborted) | .Ok(.Cancelled { .. }) | .Ok(.Disconnected) => false,
+    }
+}
