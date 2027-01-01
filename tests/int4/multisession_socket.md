@@ -46,7 +46,7 @@ rotated between turns.
 
 The `Shared` fixture is constructed once with book ID `45325`, the descriptor
 for `bloodpg_multisession.items(id int4, value int4)` at relation OID `16400`,
-and seed rows `(1,10)` and `(2,20)`. The probe obtains row 1's stable ID from
+and seed rows `(1,10)` and `(2,200)`. The probe obtains row 1's stable ID from
 `Shared.seeded_row_id_for_key` and the relation OID from `Shared.relation`.
 It uses the original decoded Query strings when calling `Shared.step`.
 
@@ -72,15 +72,22 @@ The seven SQL Queries are:
 The Recorder stream has 15 records: seven `QUERY_DISPATCH`, two
 `TXN_BEGIN`, one five-record correlated rollback wait chain, and `RUN_END`.
 The controller requires clean EOF on all three server-to-client streams after
-both SQL Terminate messages. Before every chunk of A's release Query and again
-before the `R` grant, it polls A, B, and the sideband together. It rejects
-queued data or EOF from either SQL peer, partial or complete sideband bytes,
+both SQL Terminate messages. Before every chunk of A's release Query, it polls
+A, B, and the sideband together. After the complete Query is sent, it performs
+a zero-time poll of all three streams, then checks them again before each
+attempt to send the `R` grant. It rejects SQL data or EOF and partial or
+complete sideband bytes that are observable at those checks, as well as
 duplicate grants, truncated responses, unexpected pending results, and
 deadline expiry. The regression suite injects an A reply between partial
-release-query writes and verifies that the final write and grant are withheld;
-it also checks A data and EOF at the grant barrier. Any `PendingPublication`
-result fails closed; this rollback schedule has no successful publication
-path.
+release-query writes and verifies that the final Query write and grant are
+withheld; it also checks A data and EOF at the grant barrier.
+
+Separate sockets cannot establish an atomic order between the controller's
+last poll and the syscall that sends `R`. The server enforces the release
+ordering: it retains A's decoded release Query without calling `Shared.step`
+until it has received the complete Query, the `R` grant, and the fully emitted
+`BLOCKED` record. Any `PendingPublication` result fails closed; this rollback
+schedule has no successful publication path.
 
 The implicit final SELECT has an unrelated scheduler terminal. Version 1
 records only correlated wait-chain events, so the probe records the SELECT's

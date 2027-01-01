@@ -132,7 +132,7 @@ fn new_shared() -> bloodpg.session.concurrent_session.Shared fails { ProbeError 
         bloodpg.session.visibility.BookId { value: FIXTURE_BOOK_ID },
         64,
         limits(),
-        [row(1, 10), row(2, 20)],
+        [row(1, 10), row(2, 200)],
     ) {
         .Ok(value) => value,
         .Err(_) => fail .SharedSetup,
