@@ -46,13 +46,17 @@ def wait_ready(
 
 def readable_now(
     readers: Sequence[object],
+    deadline: float,
     *,
     context: str,
+    clock: Callable[[], float] = time.monotonic,
     select_fn: SelectFunction,
 ) -> tuple[object, ...]:
-    """Return descriptors readable at one nonblocking observation point."""
+    """Return descriptors readable now, retrying interrupts only to deadline."""
 
     while True:
+        if deadline - clock() <= 0:
+            raise TransportError(f"{context}: timed out")
         try:
             readable, _writable, _exceptional = select_fn(list(readers), [], [], 0)
         except InterruptedError:

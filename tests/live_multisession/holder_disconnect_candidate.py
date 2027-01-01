@@ -316,12 +316,14 @@ class HolderDisconnectCandidateDriver:
             self._fail("poll returned an unknown candidate stream")
         self._read_peer(peer)
 
-    def _check_inputs_now(self, context: str) -> None:
+    def _check_inputs_now(self, context: str, deadline: float) -> None:
         readers = self._active_readers()
         try:
             readable = candidate_transport.readable_now(
                 readers,
+                deadline,
                 context=context,
+                clock=self.clock,
                 select_fn=self.select_fn,
             )
         except candidate_transport.TransportError as error:
@@ -367,7 +369,9 @@ class HolderDisconnectCandidateDriver:
                 clock=self.clock,
                 select_fn=self.select_fn,
                 on_sent=on_sent,
-                before_send=lambda: self._check_inputs_now(f"{context}: pre-send input check"),
+                before_send=lambda: self._check_inputs_now(
+                    f"{context}: pre-send input check", deadline
+                ),
             )
         except candidate_transport.TransportError as error:
             self._fail(str(error))
@@ -731,7 +735,7 @@ class HolderDisconnectCandidateDriver:
             )
             return
 
-        self._check_inputs_now("immediately before A socket close")
+        self._check_inputs_now("immediately before A socket close", deadline)
         try:
             self.sockets["A"].close()
         except OSError as error:

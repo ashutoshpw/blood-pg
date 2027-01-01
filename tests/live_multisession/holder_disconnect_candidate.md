@@ -64,9 +64,11 @@ immediate active-reader check, and never polls or restores A afterward.
 
 The controller uses nonblocking sockets, absolute per-operation deadlines
 capped by one run deadline, bounded partial writes, and readiness checks of
-all active input streams before each write attempt. It rejects reply bytes for
-a request whose packet has not been fully sent, unsent-query dispatch events,
-unsolicited bytes, premature B2 bytes, and a
+all active input streams before each write attempt. Immediate pre-write and
+pre-close checks use the same operation deadline and injected clock; repeated
+`InterruptedError` cannot keep them alive past that deadline. It rejects reply
+bytes for a request whose packet has not been fully sent, unsent-query dispatch
+events, unsolicited bytes, premature B2 bytes, and a
 `HOLDER_DISCONNECTED` event observed before the selected physical action is
 complete. Backend frames are limited to 1 MiB, each response to 2 MiB, each
 SQL stream to 16 MiB, SQL text to 4 KiB, and the v3 stream to 8 KiB. Reads are

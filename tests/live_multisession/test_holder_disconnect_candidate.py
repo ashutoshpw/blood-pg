@@ -66,7 +66,6 @@ class FakeHolderOwner:
         delayed_event_operations: tuple[str, ...] = (),
         event_delay_seconds: float = 0.04,
         early_startup_event: bool = False,
-        early_b2_reply: bool = False,
         hold_holder_eof_until_b_terminate: bool = True,
     ) -> None:
         self.a_client, self.a_server = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -83,7 +82,6 @@ class FakeHolderOwner:
         self.delayed_event_operations = frozenset(delayed_event_operations)
         self.event_delay_seconds = event_delay_seconds
         self.early_startup_event = early_startup_event
-        self.early_b2_reply = early_b2_reply
         self.hold_holder_eof_until_b_terminate = hold_holder_eof_until_b_terminate
         self.events = list(test_holder_disconnect_events.build_trace(self.event_method))
         self.received_operations: list[str] = []
@@ -227,11 +225,8 @@ class FakeHolderOwner:
             self._send_query("B1")
             self._read_query("B", "B2")
             self._send_events(*_EVENT_SLICES["B2"])
-            if self.early_b2_reply:
-                self._send(self.b_server, self._response("B2"))
             self._read_holder_action()
-            if not self.early_b2_reply:
-                self._send(self.b_server, self._response("B2"))
+            self._send(self.b_server, self._response("B2"))
             if "B2" in self.delayed_event_operations:
                 time.sleep(self.event_delay_seconds)
             self._send_events(*_EVENT_SLICES["B2_AFTER_DISCONNECT"])
@@ -393,16 +388,79 @@ class HolderDisconnectCandidateTests(unittest.TestCase):
             owner.close()
 
     def test_rejects_b2_reply_before_physical_holder_action(self) -> None:
-        owner = FakeHolderOwner("terminate", early_b2_reply=True, fragmented=False)
+        owner = FakeHolderOwner("terminate", fragmented=False)
+        driver = holder_candidate.HolderDisconnectCandidateDriver(
+            owner.a_client,
+            owner.b_client,
+            owner.events_client,
+            expected_method="terminate",
+            startup_timeout=1.0,
+            query_timeout=1.5,
+            run_timeout=5.0,
+            shutdown_timeout=1.0,
+        )
+        original_disconnect = driver._disconnect_holder
+
+        def inject_before_terminate(deadline: float) -> None:
+            owner.b_server.sendall(
+                candidate._ORACLE.encode_backend_frame(b"C", b"UPDATE 1\0")
+                + candidate._ORACLE.encode_backend_frame(b"Z", b"T")
+            )
+            original_disconnect(deadline)
+
+        driver._disconnect_holder = inject_before_terminate  # type: ignore[method-assign]
         try:
             with self.assertRaisesRegex(
                 holder_candidate.HolderDisconnectCandidateError,
                 "B2 reply bytes arrived before the physical holder action completed",
             ):
-                self._run_owner(owner)
+                driver.run()
             self.assertIsNone(owner.holder_action)
         finally:
             owner.close()
+
+    def test_socket_close_reader_check_bounds_repeated_interrupts_by_operation_deadline(self) -> None:
+        class TickClock:
+            def __init__(self) -> None:
+                self.now = 0.0
+
+            def __call__(self) -> float:
+                value = self.now
+                self.now += 0.25
+                return value
+
+        a_client, a_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        b_client, b_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        event_client, event_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        calls = 0
+
+        def interrupted_select(_readers, _writers, _exceptional, _timeout):
+            nonlocal calls
+            calls += 1
+            raise InterruptedError
+
+        driver = holder_candidate.HolderDisconnectCandidateDriver(
+            a_client,
+            b_client,
+            event_client,
+            expected_method="socket-close",
+            clock=TickClock(),
+            select_fn=interrupted_select,
+        )
+        driver._prepare_sockets()
+        try:
+            with self.assertRaisesRegex(
+                holder_candidate.HolderDisconnectCandidateError,
+                "immediately before A socket close: timed out",
+            ):
+                driver._disconnect_holder(deadline=1.0)
+            self.assertEqual(calls, 3)
+            self.assertGreaterEqual(a_client.fileno(), 0)
+            self.assertFalse(driver._disconnect_action_complete)
+        finally:
+            driver._restore_sockets()
+            for sock in (a_client, a_peer, b_client, b_peer, event_client, event_peer):
+                sock.close()
 
     def test_rejects_disconnect_event_before_physical_holder_action(self) -> None:
         owner = FakeHolderOwner("socket-close", fragmented=False)
