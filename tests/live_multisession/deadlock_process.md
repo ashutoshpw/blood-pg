@@ -19,8 +19,8 @@ run_deadlock_process(
 
 `compare_deadlock` receives the validated `DeadlockReference` object and the
 complete `DeadlockCandidateRun`. It must return a JSON-compatible dictionary
-or raise. The parameter is mandatory. This module has no production CLI; the
-integration owner binds one after the comparator dependency is merged.
+or raise. The parameter is mandatory. The [candidate CLI](../int4/multisession_candidate_check.py)
+supplies the role-aware comparator when invoked with `--deadlock`.
 
 ## Generate the separate reference
 
@@ -40,10 +40,16 @@ PostgreSQL. `deadlock_reference.extract_deadlock_reference` reparses the raw
 response frames and checks the observer's blocker and reciprocal-cycle proof.
 An invalid trace prevents candidate launch.
 
-## Call the API after the comparator merges
+## Run the comparison
 
-Build the candidate executable with the repository's existing Blood toolchain.
-After the comparison module is available on the integration branch, call:
+Build the [candidate executable](../int4/multisession_candidate.md) and set
+`server` to its path. Run the following from the repository root.
+
+```sh
+python3 tests/int4/multisession_candidate_check.py --deadlock "$server" "$reference_dir/trace.jsonl"
+```
+
+To specify a new evidence directory, call the API directly.
 
 ```sh
 PYTHONPATH=tests/live_multisession python3 - <<'PY'
