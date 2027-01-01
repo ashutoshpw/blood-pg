@@ -30,11 +30,11 @@ INTERRUPT_EVENTS = (
     "after_marker_sync",
     "post_reply",
 )
-EXPECTED_END_BY_EVENT = {
-    "before_marker_write": 8304,
-    "after_marker_write": 12472,
-    "after_marker_sync": 12472,
-    "post_reply": 12472,
+ALLOWED_ENDS_BY_EVENT = {
+    "before_marker_write": (8304,),
+    "after_marker_write": (8304, 12472),
+    "after_marker_sync": (12472,),
+    "post_reply": (12472,),
 }
 BASELINE_END = 8304
 COMMITTED_END = 12472
@@ -152,9 +152,9 @@ def add_capabilities(path: Path, marker: str, capabilities: tuple[str, ...], lab
     _write(path, source[:start] + updated + source[end:], label)
 
 
-def event_end(event: str) -> int:
+def allowed_ends_for_event(event: str) -> tuple[int, ...]:
     try:
-        return EXPECTED_END_BY_EVENT[event]
+        return ALLOWED_ENDS_BY_EVENT[event]
     except KeyError:
         fail(f"unknown interruption event: {event!r}")
 
@@ -180,10 +180,22 @@ def parse_recovered_end(output: bytes) -> int:
 
 def check_event_reopen_end(event: str, output: bytes) -> int:
     actual = parse_recovered_end(output)
-    expected = event_end(event)
-    if actual != expected:
+    allowed_ends = allowed_ends_for_event(event)
+    if actual not in allowed_ends:
+        expected = " or ".join(str(end) for end in allowed_ends)
         fail(f"{event}: locked reopen returned end {actual}, expected {expected}")
     return actual
+
+
+def check_event_reopen_pair(event: str, first_output: bytes, second_output: bytes) -> int:
+    first_end = check_event_reopen_end(event, first_output)
+    second_end = check_event_reopen_end(event, second_output)
+    if first_end != second_end:
+        fail(
+            f"{event}: locked reopens disagreed, first returned {first_end} "
+            f"and second returned {second_end}"
+        )
+    return first_end
 
 
 def _patch_package_manifest(stage: Path) -> None:

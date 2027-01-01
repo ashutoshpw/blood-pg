@@ -147,34 +147,44 @@ A separate Python controller should:
    holds the lock. Compare database file images before and after that refused
    reopen.
 4. Send SIGKILL and reap the stopped server. Start two separate
-   `reopen-interrupt` children. Require both exact end markers and require the
-   control, WAL, and data images to be identical after the first repair and
-   the second reopen.
+   `reopen-interrupt` children. Require both exact end markers to be allowed
+   for the event and to agree with each other. Each reopen validates the
+   catalog and heap rows selected by its certified end. Require the control,
+   WAL, and data images to be identical after the first repair and the second
+   reopen. `build.check_event_reopen_pair` enforces the end and agreement
+   contract for the two captured marker lines.
 5. Preserve the private root, raw peer captures, sideband bytes, stderr,
    waitid observations, return codes, and file hashes whenever a case fails.
 
 Reject a missing, duplicated, reordered, or altered `MSI_PENDING` identity;
 the wrong or missing stop marker; a marker-stop COMMIT reply; a post-reply stop
 before complete B3 response bytes; a successful concurrent reopen while the
-lock is held; any end other than the one allowed for that event; and any reopen
-that reports the wrong rows or changes file images on the second pass. The
+lock is held; any end outside the allowed set for that event; disagreement
+between the two reopens; and any reopen that reports the wrong rows or changes
+file images on the second pass. `after_marker_write` is `MARKER_UNCERTAIN`:
+both 8304 (baseline) and 12472 (B committed) are allowed, but both reopens must
+return the same end. Other events retain their single exact allowed end. The
 included unit suite supplies negative controls for duplicate or renamed source
-anchors, malformed or extra reopen marker output, and event/end disagreement.
+anchors, malformed or extra reopen marker output, unrelated ends, disagreement,
+and wrong ends at the other events.
 
 The expected locked reopen evidence is:
 
 | Stop | Allowed end | Catalog and heap rows checked by Blood |
 |---|---:|---|
 | before marker write | 8304 | `(1, 10), (2, 200)` |
-| after marker write, before marker sync | 12472 | `(1, 10), (2, 201)` |
+| after marker write, before marker sync | 8304 or 12472 | 8304: `(1, 10), (2, 200)`<br>12472: `(1, 10), (2, 201)` |
 | after marker sync, before reply | 12472 | `(1, 10), (2, 201)` |
 | after complete B3 reply | 12472 | `(1, 10), (2, 201)` |
 
 `after_marker_write` is a completed host write followed by process termination
-while the kernel and page cache remain alive. The observed marker is visible to
-the locked reopen on this host. This result says nothing about a power cut or
-device cache loss. The exact row check ensures A's uncommitted `(1, 11)` never
-leaks into the reopened heap.
+while the kernel and page cache remain alive. In the recorded host runs, both
+reopens observed 12472 after this stop and validated B's committed row. The
+contract also permits 8304 if both reopens agree and validate the baseline
+rows. The observed 12472 remains evidence from this host run, not a narrower
+expectation for every `MARKER_UNCERTAIN` stop. This says nothing about a power
+cut or device cache loss. The exact row check ensures A's uncommitted `(1, 11)`
+never leaks into the reopened heap.
 
 ## Local evidence
 
@@ -187,8 +197,10 @@ pinned Blood 0.0.26:
   profiles. All eight direct-child stops were confirmed as `SIGSTOP`; the
   post-reply cases stopped only after the complete B3 response. Each case
   verified the held-lock rejection and two separate locked reopens.
-* Both reopens returned end 8304 before marker write. The other six cases
-  returned 12472. All second reopens preserved the repaired control, WAL, and
+* Both reopens returned end 8304 before marker write. Both reopens returned
+  12472 after marker write in these runs; the other four cases also returned
+  12472. The marker-uncertain contract permits either 8304 or 12472 when both
+  reopens agree. All second reopens preserved the repaired control, WAL, and
   data images. Blood's locked recovery path validated the catalog and heap
   against baseline or B-committed rows as appropriate.
 

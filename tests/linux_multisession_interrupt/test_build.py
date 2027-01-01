@@ -100,11 +100,11 @@ class FunctionScopedAnchorTests(unittest.TestCase):
 class ReopenMarkerContractTests(unittest.TestCase):
     def test_event_to_allowed_end_mapping(self) -> None:
         self.assertEqual(
-            [build.event_end(event) for event in build.INTERRUPT_EVENTS],
-            [8304, 12472, 12472, 12472],
+            [build.allowed_ends_for_event(event) for event in build.INTERRUPT_EVENTS],
+            [(8304,), (8304, 12472), (12472,), (12472,)],
         )
         with self.assertRaisesRegex(build.BuildError, "unknown interruption event"):
-            build.event_end("after_marker_sync_before_reply")
+            build.allowed_ends_for_event("after_marker_sync_before_reply")
 
     def test_recovered_end_requires_one_canonical_line(self) -> None:
         self.assertEqual(build.parse_recovered_end(b"MSL_RECOVERED_END=8304\n"), 8304)
@@ -121,15 +121,50 @@ class ReopenMarkerContractTests(unittest.TestCase):
             with self.subTest(output=output), self.assertRaises(build.BuildError):
                 build.parse_recovered_end(output)
 
+    def test_after_marker_write_accepts_both_uncertain_outcomes(self) -> None:
+        for end in (8304, 12472):
+            output = f"MSL_RECOVERED_END={end}\n".encode("ascii")
+            with self.subTest(end=end):
+                self.assertEqual(
+                    build.check_event_reopen_end("after_marker_write", output), end
+                )
+                self.assertEqual(
+                    build.check_event_reopen_pair("after_marker_write", output, output), end
+                )
+
     def test_event_end_mismatch_is_rejected(self) -> None:
         self.assertEqual(
             build.check_event_reopen_end("before_marker_write", b"MSL_RECOVERED_END=8304\n"),
             8304,
         )
+        with self.assertRaisesRegex(build.BuildError, "expected 8304"):
+            build.check_event_reopen_end(
+                "before_marker_write",
+                b"MSL_RECOVERED_END=12472\n",
+            )
         with self.assertRaisesRegex(build.BuildError, "expected 12472"):
             build.check_event_reopen_end(
+                "after_marker_sync",
+                b"MSL_RECOVERED_END=8304\n",
+            )
+        with self.assertRaisesRegex(build.BuildError, "expected 12472"):
+            build.check_event_reopen_end(
+                "post_reply",
+                b"MSL_RECOVERED_END=8304\n",
+            )
+
+    def test_marker_uncertain_reopens_must_agree_and_reject_unrelated_end(self) -> None:
+        with self.assertRaisesRegex(build.BuildError, "reopens disagreed"):
+            build.check_event_reopen_pair(
                 "after_marker_write",
                 b"MSL_RECOVERED_END=8304\n",
+                b"MSL_RECOVERED_END=12472\n",
+            )
+        with self.assertRaisesRegex(build.BuildError, "must be 8304 or 12472"):
+            build.check_event_reopen_pair(
+                "after_marker_write",
+                b"MSL_RECOVERED_END=8305\n",
+                b"MSL_RECOVERED_END=8305\n",
             )
 
 
