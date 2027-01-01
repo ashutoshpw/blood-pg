@@ -168,6 +168,80 @@ def _move_query_result_before(
     events.insert(target_index, result)
 
 
+def _move_identity_triples_before(
+    events: list[dict[str, object]],
+    sessions: tuple[str, ...],
+    target_event: dict[str, object],
+) -> None:
+    triples: list[dict[str, object]] = []
+    for session in sessions:
+        sent = next(
+            event
+            for event in events
+            if event.get("event") == "query_sent"
+            and event.get("session") == session
+            and event.get("sql") == "SELECT pg_backend_pid()"
+        )
+        sent_index = events.index(sent)
+        result = next(
+            event
+            for event in events[sent_index + 1 :]
+            if event.get("event") == "query_result"
+            and event.get("session") == session
+            and event.get("sql") == "SELECT pg_backend_pid()"
+        )
+        identity = next(
+            event
+            for event in events
+            if event.get("event") == "backend_identity" and event.get("session") == session
+        )
+        triple = [sent, result, identity]
+        for event in triple:
+            events.remove(event)
+        triples.extend(triple)
+    target_index = events.index(target_event)
+    events[target_index:target_index] = triples
+
+
+def _rewrite_error_evidence(
+    events: list[dict[str, object]],
+    session: str,
+    sql: str,
+    field: str,
+    value: str | None,
+) -> None:
+    result_event = next(
+        event
+        for event in events
+        if event.get("event") == "query_result"
+        and event.get("session") == session
+        and event.get("sql") == sql
+    )
+    response = result_event["response"]
+    if not isinstance(response, dict) or not isinstance(response.get("error"), dict):
+        raise AssertionError(f"missing original error capture for {session} {sql!r}")
+    original_fields = response["error"]
+    fields: list[tuple[str, str]] = []
+    for name, field_value in original_fields.items():
+        if name == field:
+            if value is not None:
+                fields.append((name, value))
+        else:
+            fields.append((name, field_value))
+    if field not in original_fields and value is not None:
+        fields.append((field, value))
+    capture = _error_capture(fields)
+    result_event["response"] = capture
+
+    outcome_event = next(event for event in events if event.get("event") == "deadlock_outcome_verified")
+    outcome_details = outcome_event["details"]
+    if not isinstance(outcome_details, dict):
+        raise AssertionError("missing outcome summary details")
+    prefix = "deadlock" if capture["error"]["sqlstate"] == "40P01" else "failed_block"
+    outcome_details[f"{prefix}_error_fields"] = capture["error"]
+    outcome_details[f"{prefix}_raw_backend_frames"] = capture["raw_backend_frames"]
+
+
 def _synthetic_trace(victim: str) -> list[dict[str, object]]:
     if victim not in {"A", "B"}:
         raise ValueError("victim must be A or B")
@@ -414,6 +488,63 @@ class DeadlockReferenceTests(unittest.TestCase):
                     self.assertIn(field, result.deadlock_error_fields)
                 self.assertEqual(result.deadlock_error_fields["sqlstate"], "40P01")
                 self.assertEqual(result.failed_block_error_fields["sqlstate"], "25P02")
+
+    def test_rejects_identity_triples_after_outcome(self) -> None:
+        events = _synthetic_trace("A")
+        stop = next(event for event in events if event.get("event") == "server_stop_requested")
+        _move_identity_triples_before(events, ("A", "B"), stop)
+        with self.assertRaisesRegex(
+            deadlock.DeadlockReferenceError,
+            "identity queries and records must follow O/A/B",
+        ):
+            deadlock.extract_deadlock_reference(self.write("identity-after-outcome.jsonl", events))
+
+    def test_rejects_identity_triples_out_of_order_before_observer_crosscheck(self) -> None:
+        events = _synthetic_trace("A")
+        crosscheck = next(
+            event
+            for event in events
+            if event.get("event") == "query_sent"
+            and event.get("session") == "O"
+            and "pg_stat_activity" in str(event.get("sql"))
+            and "application_name" in str(event.get("sql"))
+        )
+        _move_identity_triples_before(events, ("B", "A"), crosscheck)
+        with self.assertRaisesRegex(
+            deadlock.DeadlockReferenceError,
+            "identity queries and records must follow O/A/B",
+        ):
+            deadlock.extract_deadlock_reference(self.write("identity-b-before-a.jsonl", events))
+
+    def test_requires_error_severity_fields_on_both_postgres_errors(self) -> None:
+        harness = reference_trace._load_reference_harness()
+        cases = (
+            ("A", harness.DEADLOCK_SQL_A),
+            ("A", deadlock.FAILED_BLOCK_SQL),
+        )
+        for session, sql in cases:
+            for field in ("severity", "severity_nonlocalized"):
+                with self.subTest(sql=sql, field=field):
+                    events = _synthetic_trace("A")
+                    _rewrite_error_evidence(events, session, sql, field, "FATAL")
+                    with self.assertRaisesRegex(deadlock.DeadlockReferenceError, "expected 'ERROR'"):
+                        deadlock.extract_deadlock_reference(
+                            self.write(f"fatal-{field}-{sql[-8:]}.jsonl", events)
+                        )
+
+    def test_rejects_missing_nonlocalized_severity_on_both_postgres_errors(self) -> None:
+        harness = reference_trace._load_reference_harness()
+        for sql in (harness.DEADLOCK_SQL_A, deadlock.FAILED_BLOCK_SQL):
+            with self.subTest(sql=sql):
+                events = _synthetic_trace("A")
+                _rewrite_error_evidence(events, "A", sql, "severity_nonlocalized", None)
+                with self.assertRaisesRegex(
+                    deadlock.DeadlockReferenceError,
+                    "severity_nonlocalized|nonlocalized severity",
+                ):
+                    deadlock.extract_deadlock_reference(
+                        self.write(f"missing-nonlocalized-severity-{sql[-8:]}.jsonl", events)
+                    )
 
     def test_rejects_blocker_poll_before_a_wait_dispatch(self) -> None:
         events = _synthetic_trace("A")

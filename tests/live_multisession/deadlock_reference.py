@@ -101,6 +101,12 @@ def _positive_pid(value: object, context: str) -> int:
     return value
 
 
+def _require_error_severities(fields: Mapping[str, str], context: str) -> None:
+    for field in ("severity", "severity_nonlocalized"):
+        if fields.get(field) != "ERROR":
+            _fail(f"{context}: {field} {fields.get(field)!r}, expected 'ERROR'")
+
+
 def _validate_lifecycle(events: Sequence[Mapping[str, object]]) -> int:
     if len(events) < 3 or events[0].get("event") != "server_process_spawned":
         _fail("trace must begin with server_process_spawned")
@@ -288,6 +294,13 @@ def _validate_trace(trace_path: Path) -> DeadlockReference:
         _fail(f"trace contains unsupported event kinds: {unexpected_events!r}")
 
     process_pid = _validate_lifecycle(events)
+    spawn = _one([event for event in events if event.get("event") == "server_process_spawned"], "server_process_spawned")
+    ready = _one([event for event in events if event.get("event") == "server_ready"], "server_ready")
+    if spawn.get("sequence") != events[0].get("sequence") or ready.get("sequence") != events[1].get("sequence"):
+        _fail("PostgreSQL process startup evidence is out of order")
+    if process_pid != _event_details(ready, "server_ready").get("process_pid"):
+        _fail("server_ready process identity is inconsistent")
+
     harness = reference_trace._load_reference_harness()
     try:
         pairs = reference_trace.pair_query_events(events)
@@ -304,6 +317,8 @@ def _validate_trace(trace_path: Path) -> DeadlockReference:
     # Backend IDs must come from the captured pg_backend_pid() responses and
     # matching backend_identity records, not from a summary event.
     backend_pids: dict[str, int] = {}
+    identity_pairs: dict[str, reference_trace.QueryPair] = {}
+    identity_records: dict[str, Mapping[str, object]] = {}
     identity_events = [event for event in events if event.get("event") == "backend_identity"]
     if len(identity_events) != 3:
         _fail(f"expected three backend_identity records, found {len(identity_events)}")
@@ -331,19 +346,14 @@ def _validate_trace(trace_path: Path) -> DeadlockReference:
             _fail(f"{name} backend_identity does not match the query result")
         harness.require_select(identity_capture, f"{name} backend identity", [[str(pid)]], "I", ["pg_backend_pid"])
         backend_pids[name] = pid
+        identity_pairs[name] = identity_pair
+        identity_records[name] = event
     if len(set(backend_pids.values())) != 3:
         _fail(f"observer and A/B must have distinct PostgreSQL PIDs: {backend_pids!r}")
     for name in ("A", "B"):
         for pair in sessions[name]:
             if pair.sql != "SELECT pg_backend_pid()" and pair.pid != backend_pids[name]:
                 _fail(f"session {name} query {pair.sql!r} has the wrong backend PID")
-
-    spawn = _one([event for event in events if event.get("event") == "server_process_spawned"], "server_process_spawned")
-    ready = _one([event for event in events if event.get("event") == "server_ready"], "server_ready")
-    if spawn.get("sequence") != events[0].get("sequence") or ready.get("sequence") != events[1].get("sequence"):
-        _fail("PostgreSQL process startup evidence is out of order")
-    if process_pid != _event_details(ready, "server_ready").get("process_pid"):
-        _fail("server_ready process identity is inconsistent")
 
     observer_pid = backend_pids["O"]
     a_pid = backend_pids["A"]
@@ -373,6 +383,28 @@ def _validate_trace(trace_path: Path) -> DeadlockReference:
         _fail("observer query sequence is missing setup, blocker, cycle, or final-row evidence")
     if tuple(pair.sql for pair in observer_pairs[: len(observer_prefix)]) != observer_prefix:
         _fail("observer setup queries do not match the fixed private fixture")
+    identity_crosscheck_pair = _one(
+        [pair for pair in observer_pairs if pair.sql == identity_sql],
+        "observer backend identity cross-check",
+    )
+    identity_order = [ready["sequence"]]
+    for name in ("O", "A", "B"):
+        identity_order.extend(
+            [
+                identity_pairs[name].dispatch_sequence,
+                identity_pairs[name].completion_sequence,
+                identity_records[name]["sequence"],
+            ]
+        )
+    identity_order.extend(
+        [
+            identity_crosscheck_pair.dispatch_sequence,
+            identity_crosscheck_pair.completion_sequence,
+            observer_pairs[2].dispatch_sequence,
+        ]
+    )
+    if any(left >= right for left, right in zip(identity_order, identity_order[1:])):
+        _fail("backend identity queries and records must follow O/A/B after server_ready and before observer cross-check")
     for pair in observer_pairs:
         if pair.sql == "SELECT pg_backend_pid()" and pair.pid is None:
             continue
@@ -436,7 +468,9 @@ def _validate_trace(trace_path: Path) -> DeadlockReference:
     a_begin, a_timeout, a_first_update = transaction_setup["A"]
     b_begin, b_timeout, b_first_update = transaction_setup["B"]
     if not (
-        observer_pairs[len(observer_prefix) - 1].completion_sequence < a_begin.dispatch_sequence
+        identity_crosscheck_pair.completion_sequence
+        < observer_pairs[len(observer_prefix) - 1].completion_sequence
+        < a_begin.dispatch_sequence
         < a_begin.completion_sequence
         < a_timeout.dispatch_sequence
         < a_timeout.completion_sequence
@@ -562,6 +596,7 @@ def _validate_trace(trace_path: Path) -> DeadlockReference:
         a_pid=a_pid,
         b_pid=b_pid,
     )
+    _require_error_severities(deadlock_error_fields, f"deadlock victim {victim}")
     harness.require_command(
         survivor_pair.capture,
         f"deadlock survivor {survivor} blocked UPDATE",
@@ -589,6 +624,10 @@ def _validate_trace(trace_path: Path) -> DeadlockReference:
     failed_capture = _require_capture(captures, failed_pair)
     failed_block_error_fields = harness.require_failed_block_error(
         failed_capture,
+        f"deadlock victim {victim} failed-block query",
+    )
+    _require_error_severities(
+        failed_block_error_fields,
         f"deadlock victim {victim} failed-block query",
     )
     harness.require_command(rollback_pair.capture, f"victim {victim} rollback", "ROLLBACK", "I")

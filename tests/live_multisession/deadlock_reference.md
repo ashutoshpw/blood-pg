@@ -51,6 +51,11 @@ query response by decoding its preserved raw backend frames again. Missing
 queries, reordered proof, mismatched parsed fields, unsupported events and
 summary-only claims fail closed.
 
+After `server_ready`, the `SELECT pg_backend_pid()` query, response and
+matching `backend_identity` record must occur in O, A, B order. The observer's
+`pg_stat_activity` identity cross-check must follow all three identity records
+and complete before fixture setup and transaction workload.
+
 The final fixture reset must complete before A begins. A's `BEGIN`, local
 deadlock timeout, and first-row UPDATE must complete in that order before B
 begins the same sequence; B's first-row UPDATE must complete before A sends
@@ -96,7 +101,9 @@ select the same victim.
 ## Diagnostic comparison limits
 
 The report preserves the complete PostgreSQL `ErrorResponse` fields and raw
-frame hex. For a later cross-engine comparison, the stable fields are:
+frame hex. Both `S` and `V` must be present and equal `ERROR` on the deadlock
+and failed-block errors. For a later cross-engine comparison, the stable
+fields are:
 
 | PostgreSQL field | Blood field | Deadlock value |
 | --- | --- | --- |
