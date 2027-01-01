@@ -435,10 +435,14 @@ ErrorResponse frame. The caller owns transaction policy and ReadyForQuery orderi
 
 `ErrorResponse.DeadlockDetected` encodes SQLSTATE `40P01`, severity `ERROR` in both `S` and `V`, and
 message `deadlock detected`. It only constructs these stable fields and the final terminator. It
-omits `D` detail, `H` hint, and PostgreSQL-specific `F`, `L`, and `R` fields. The encoder does not
-invent process IDs, lock identities, or query text. A fresh PostgreSQL 18.6 deadlock capture is
-pending, so this vector establishes the bounded BloodPG response contract without claiming full
-diagnostic field parity.
+omits `D` detail, `H` hint, `W` context, and PostgreSQL-specific `F`, `L`, and `R` fields. The
+encoder does not invent process IDs, lock identities, or query text. A temporary, uncommitted
+PostgreSQL 18.6 reference trace at `/tmp/tmp.pG8EoT0enK/deadlock/trace.jsonl` records `S=ERROR`,
+`V=ERROR`, `C=40P01`, and `M=deadlock detected`, matching the stable fields encoded here. Reproduce
+the reference capture from `main` with merged #145 using
+`PG_BIN=/path/to/18.6/bin python3 tests/pg_multisession/check.py --deadlock`. The trace also has
+the omitted dynamic diagnostic and source fields; this bounded vector does not claim full
+diagnostic field parity or live BloodPG deadlock behavior.
 
 ### PostgreSQL provenance
 
