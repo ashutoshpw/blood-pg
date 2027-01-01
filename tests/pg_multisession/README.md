@@ -1,10 +1,12 @@
 # PostgreSQL multi-session oracle
 
-This directory exercises five bounded multi-session schedules against a fresh,
-private PostgreSQL 18.6 cluster. It uses only Python 3.10+ standard-library
-orchestration and raw protocol 3.0 over a private Unix socket. The TCP listener
-is disabled. The reference harness records PostgreSQL behavior only and makes
-no BloodPG concurrency claim.
+The default live command exercises five bounded multi-session schedules against
+a fresh, private PostgreSQL 18.6 cluster. A separate deadlock-only mode records
+one two-row deadlock and failed-transaction recovery case without extending the
+five-schedule trace consumed by the matched workload adapter. Both use only
+Python 3.10+ standard-library orchestration and raw protocol 3.0 over a private
+Unix socket. The TCP listener is disabled. The reference harness records
+PostgreSQL behavior only and makes no BloodPG concurrency claim.
 
 ## Reproduction
 
@@ -113,6 +115,88 @@ PG_BIN=/tmp/bpg-ref/pg/bin PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discove
   -s tests/pg_multisession -p 'test_*.py'
 ```
 
+## Separate two-row deadlock reference
+
+The --deadlock mode starts the same private cluster and A/B/O sessions, but
+writes a deadlock-only trace.jsonl. It does not add operations to the default
+five-schedule trace. The fixture begins at (1,10),(2,200). Inside their
+transactions, A and B locally set deadlock_timeout to 5 seconds, then:
+
+1. A updates row 1 to 11.
+2. B updates row 2 to 201.
+3. A updates row 2 to 111 and must be observed waiting on B.
+4. B updates row 1 to 222 and closes the cycle.
+
+The observer must capture both exact active UPDATE strings in one bounded
+pg_stat_activity sample, with wait_event_type = 'Lock',
+wait_event = 'transactionid', and reciprocal exact blocker sets
+pg_blocking_pids(A) = {B_pid} and pg_blocking_pids(B) = {A_pid}. The cycle
+observation deadline is 4 seconds, shorter than the per-transaction 5-second
+deadlock timeout. Each query retains its 20-second client deadline under the
+existing 15-second server statement timeout.
+
+PostgreSQL may choose either transaction as victim. The harness accepts only
+these complete outcomes:
+
+* If A is the victim, A receives SQLSTATE 40P01 and B's blocked UPDATE succeeds.
+  B commits, producing (1,222),(2,201).
+* If B is the victim, B receives SQLSTATE 40P01 and A's blocked UPDATE succeeds.
+  A commits, producing (1,11),(2,111).
+
+The victim then runs
+SELECT value FROM bloodpg_multisession.items WHERE id = 1, which must return
+SQLSTATE 25P02 and ReadyForQuery E. After ROLLBACK returns I, the same SELECT
+must see baseline value 10 with ReadyForQuery I, before the survivor commits.
+The observer finally checks both exact rows for the selected victim outcome.
+This confirms the victim's writes did not leak and the transaction failed-block
+state cleared on rollback.
+
+The ErrorResponse trace preserves its raw frame and every parsed diagnostic
+field, including dynamic detail, file, line, and routine values. Assertions
+require severity ERROR, SQLSTATE 40P01, message deadlock detected, and detail
+text describing both reciprocal PID edges; dynamic transaction IDs and source
+line numbers are retained without being pinned. The failed-block frame and
+complete 25P02 fields are retained as well.
+
+Offline negative controls cover malformed or non-reciprocal waiter observations,
+incorrect victim diagnostics, altered raw frames, wrong ErrorResponse order or
+status, and an incorrect failed-block SQLSTATE or message.
+
+## Manual testing guide
+
+From the repository root, run the offline mutation controls and the independent
+live deadlock test:
+
+~~~sh
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s tests/pg_multisession -p 'test_check.py' -v
+PG_BIN=/tmp/bpg-ref/pg/bin PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s tests/pg_multisession -p 'test_deadlock_live.py' -v
+~~~
+
+Run the standalone CLI case, which creates and prints a private evidence
+directory:
+
+~~~sh
+PG_BIN=/tmp/bpg-ref/pg/bin PYTHONDONTWRITEBYTECODE=1 \
+  python3 tests/pg_multisession/check.py --deadlock
+~~~
+
+Then run the full repository check. Its existing live adapter input remains the
+original five-schedule, 47-operation trace:
+
+~~~sh
+PG_BIN=/tmp/bpg-ref/pg/bin BLOOD=$HOME/.blood/blood \
+  BLOOD_NO_VERDICT_CACHE=1 scripts/check
+~~~
+
+Inspect the printed deadlock evidence directory's manifest.json, summary.json,
+trace.jsonl, and stopped private cluster. The summary records the selected
+victim and survivor, exact final rows, 40P01 and 25P02 diagnostic fields, raw
+frames, and timeout values. The trace records the reciprocal cycle observation,
+each SQL response, and verified cleanup. It is not input to the five-schedule
+reference adapter.
+
 ## Provenance and limits
 
 The behavior authority is PostgreSQL source release 18.6, distributed under
@@ -122,10 +206,11 @@ session transport, schedules and assertions. No PostgreSQL implementation
 code, fixtures, pgrust code, generated translations, third-party packages,
 production data or secrets are used.
 
-These are deterministic reference schedules on one private local cluster. They
-do not test BloodPG, general isolation conformance, uniqueness races, deadlocks,
-cancellation, crashes, durability, randomized interleavings, vacuum, throughput
-or pgbench correctness. Successful private evidence remains in the printed
+The five default schedules and the separate deadlock case are PostgreSQL
+reference evidence only. They do not test BloodPG, general isolation
+conformance, uniqueness races, cancellation, crashes, durability, randomized
+interleavings, vacuum, throughput or pgbench correctness. Successful private
+evidence remains in the printed
 `/tmp/bloodpg-multisession-*` directory for review.
 
 ## Recorded validation

@@ -97,6 +97,203 @@ class BlockerValidationTests(unittest.TestCase):
             )
 
 
+class DeadlockValidationTests(unittest.TestCase):
+    a_pid = 41
+    b_pid = 73
+    sql_a = "UPDATE bloodpg_multisession.items SET value = 111 WHERE id = 2"
+    sql_b = "UPDATE bloodpg_multisession.items SET value = 222 WHERE id = 1"
+
+    @classmethod
+    def cycle_rows(cls) -> list[list[str | None]]:
+        return [
+            [str(cls.a_pid), "active", "Lock", "transactionid", cls.sql_a, f"{{{cls.b_pid}}}"],
+            [str(cls.b_pid), "active", "Lock", "transactionid", cls.sql_b, f"{{{cls.a_pid}}}"],
+        ]
+
+    @classmethod
+    def error_result(cls, fields: dict[str, str], status: str = "E") -> dict[str, object]:
+        messages = [
+            check.oracle.backend_message(b"E", check.oracle.error_response_payload(fields)),
+            check.oracle.backend_message(b"Z", status.encode("ascii")),
+        ]
+        return check.oracle.parse_simple_query_response(messages)
+
+    @classmethod
+    def deadlock_fields(cls) -> dict[str, str]:
+        return {
+            "severity": "ERROR",
+            "severity_nonlocalized": "ERROR",
+            "sqlstate": "40P01",
+            "message": "deadlock detected",
+            "detail": (
+                f"Process {cls.a_pid} waits for ShareLock on transaction 101; blocked by process {cls.b_pid}. "
+                f"Process {cls.b_pid} waits for ShareLock on transaction 102; blocked by process {cls.a_pid}."
+            ),
+            "file": "deadlock.c",
+            "line": "1234",
+            "routine": "DeadLockReport",
+        }
+
+    def test_requires_exact_reciprocal_active_lock_edges(self) -> None:
+        self.assertEqual(
+            check.validate_deadlock_cycle_activity(
+                self.cycle_rows(),
+                a_pid=self.a_pid,
+                b_pid=self.b_pid,
+                sql_a=self.sql_a,
+                sql_b=self.sql_b,
+            ),
+            {
+                "a": {
+                    "pid": self.a_pid,
+                    "query": self.sql_a,
+                    "wait_event_type": "Lock",
+                    "wait_event": "transactionid",
+                    "blockers": [self.b_pid],
+                },
+                "b": {
+                    "pid": self.b_pid,
+                    "query": self.sql_b,
+                    "wait_event_type": "Lock",
+                    "wait_event": "transactionid",
+                    "blockers": [self.a_pid],
+                },
+            },
+        )
+
+    def test_predeclares_both_deadlock_victims_and_rejects_ambiguous_results(self) -> None:
+        deadlock = self.error_result(self.deadlock_fields())
+        success = {"error": None, "command": "UPDATE 1"}
+        self.assertEqual(
+            check.classify_deadlock_outcome(deadlock, success),
+            ("A", [["1", "222"], ["2", "201"]]),
+        )
+        self.assertEqual(
+            check.classify_deadlock_outcome(success, deadlock),
+            ("B", [["1", "11"], ["2", "111"]]),
+        )
+        with self.assertRaises(check.HarnessError):
+            check.classify_deadlock_outcome(success, success)
+        with self.assertRaises(check.HarnessError):
+            check.classify_deadlock_outcome(deadlock, deadlock)
+
+    def test_cycle_observation_deadline_must_precede_deadlock_timeout(self) -> None:
+        with self.assertRaisesRegex(check.HarnessError, "shorter than deadlock_timeout"):
+            check.observe_deadlock_cycle(
+                None,
+                None,
+                None,
+                a_pid=self.a_pid,
+                b_pid=self.b_pid,
+                sql_a=self.sql_a,
+                sql_b=self.sql_b,
+                timeout=check.DEADLOCK_TIMEOUT_MS / 1000,
+            )
+
+    def test_rejects_broken_reciprocal_edge_identity_or_activity(self) -> None:
+        mutations = (
+            (0, 0, str(self.b_pid)),
+            (0, 1, "idle in transaction"),
+            (0, 2, "IO"),
+            (0, 3, ""),
+            (0, 4, self.sql_b),
+            (0, 5, "{}"),
+            (1, 5, f"{{{self.b_pid}}}"),
+        )
+        for row_index, column_index, value in mutations:
+            rows = self.cycle_rows()
+            rows[row_index][column_index] = value
+            with self.subTest(row=row_index, column=column_index, value=value):
+                with self.assertRaises(check.HarnessError):
+                    check.validate_deadlock_cycle_activity(
+                        rows,
+                        a_pid=self.a_pid,
+                        b_pid=self.b_pid,
+                        sql_a=self.sql_a,
+                        sql_b=self.sql_b,
+                    )
+
+        with self.assertRaises(check.HarnessError):
+            check.validate_deadlock_cycle_activity(
+                self.cycle_rows()[:1],
+                a_pid=self.a_pid,
+                b_pid=self.b_pid,
+                sql_a=self.sql_a,
+                sql_b=self.sql_b,
+            )
+
+    def test_deadlock_error_requires_raw_reciprocal_diagnostics_and_failed_status(self) -> None:
+        good = self.error_result(self.deadlock_fields())
+        error = check.require_deadlock_error(
+            good,
+            "synthetic deadlock",
+            a_pid=self.a_pid,
+            b_pid=self.b_pid,
+        )
+        self.assertEqual(error, self.deadlock_fields())
+        mutations = (
+            ("sqlstate", "40001"),
+            ("severity_nonlocalized", "FATAL"),
+            ("message", "could not serialize access"),
+            ("detail", f"Process {self.a_pid} waits for ShareLock; blocked by process {self.b_pid}."),
+            ("file", ""),
+            ("line", "not-a-line"),
+            ("routine", ""),
+        )
+        for field, value in mutations:
+            changed_fields = self.deadlock_fields()
+            changed_fields[field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(check.HarnessError):
+                check.require_deadlock_error(
+                    self.error_result(changed_fields),
+                    "synthetic deadlock mutation",
+                    a_pid=self.a_pid,
+                    b_pid=self.b_pid,
+                )
+
+        with self.assertRaises(check.HarnessError):
+            check.require_deadlock_error(
+                self.error_result(self.deadlock_fields(), status="T"),
+                "synthetic deadlock wrong ReadyForQuery",
+                a_pid=self.a_pid,
+                b_pid=self.b_pid,
+            )
+
+        bad_raw = dict(good)
+        bad_raw["raw_backend_frames"] = ["4500000000", good["raw_backend_frames"][1]]
+        with self.assertRaises(check.HarnessError):
+            check.require_deadlock_error(
+                bad_raw,
+                "synthetic deadlock mismatched raw frame",
+                a_pid=self.a_pid,
+                b_pid=self.b_pid,
+            )
+
+    def test_failed_block_error_requires_25p02_message_raw_frame_and_failed_status(self) -> None:
+        fields = {
+            "severity": "ERROR",
+            "severity_nonlocalized": "ERROR",
+            "sqlstate": "25P02",
+            "message": "current transaction is aborted, commands ignored until end of transaction block",
+        }
+        good = self.error_result(fields)
+        self.assertEqual(check.require_failed_block_error(good, "failed-block query"), fields)
+        for bad_fields in (
+            {**fields, "sqlstate": "40P01"},
+            {**fields, "message": "current transaction is aborted"},
+        ):
+            with self.subTest(fields=bad_fields), self.assertRaises(check.HarnessError):
+                check.require_failed_block_error(
+                    self.error_result(bad_fields),
+                    "failed-block mutation",
+                )
+        with self.assertRaises(check.HarnessError):
+            check.require_failed_block_error(
+                self.error_result(fields, status="I"),
+                "failed-block status mutation",
+            )
+
+
 class ResponseValidationTests(unittest.TestCase):
     @staticmethod
     def update_result() -> dict[str, object]:
