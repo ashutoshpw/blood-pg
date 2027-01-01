@@ -104,11 +104,11 @@ used.
 
 ## Verification record
 
-At `c110546fbf1a5b94c31d640ee798d725d02b2536` on Linux x86-64 with Blood
+At `69dc37eefc4b600bf4f90e6b5a2038d474ebf1d5` on Linux x86-64 with Blood
 0.0.26 (`9278c48e`, store `33f2e756`), Python 3.14.5 and PostgreSQL 18.6,
-the focused event tests passed 4/4 in both default and release builds. The
-uncached full release suite passed 364/364 Blood tests. The `scripts/check`
-command above passed 364 default Blood tests, the offline multi-session
+the focused event tests passed 5/5 in both default and release builds. The
+uncached full release suite passed 365/365 Blood tests. The `scripts/check`
+command above passed 365 default Blood tests, the offline multi-session
 controls, and all five PostgreSQL 18.6 reference schedules.
 `blood guide std` and `blood map` were used to check the byte-writer and
 projection signatures. The reference schedules exercise PostgreSQL only.
