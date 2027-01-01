@@ -22,10 +22,14 @@ if [[ $(uname -s) == Linux ]]; then
 fi
 tests/oracle/check
 python3 -m unittest discover -s tests/matched_multisession
+python3 -m unittest discover -s tests/live_multisession
 python3 tests/pg_multisession/check.py --offline
 if [[ -n ${PG_BIN:-} ]]; then
   python3 -m unittest discover -s tests/pg_multisession -p 'test_live_startup.py'
-  python3 tests/pg_multisession/check.py --live
+  # Retain the oracle evidence and validate the same run after shutdown.
+  reference_dir=$(mktemp -d)/reference
+  python3 tests/pg_multisession/check.py --live --evidence-dir "$reference_dir"
+  python3 tests/live_multisession/reference_trace.py --trace "$reference_dir/trace.jsonl"
 fi
 python3 -m unittest discover -s tests/transaction
 python3 -m unittest discover -s tests/process_ledger
