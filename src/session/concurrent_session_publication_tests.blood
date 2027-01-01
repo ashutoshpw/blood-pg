@@ -1,0 +1,553 @@
+namespace bloodpg.session.concurrent_session
+
+const CP_TEST_BOOK_ID: u64 = 10_400
+
+fn cp_catalog() -> storage.int4_catalog.Catalog {
+    match storage.int4_catalog.create(storage.int4_catalog.empty(), descriptor()) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; storage.int4_catalog.empty() },
+    }
+}
+
+fn cp_empty_heap() -> storage.int4_heap.Heap {
+    match storage.int4_heap.new(RELATION_OID) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; cp_empty_heap() },
+    }
+}
+
+fn cp_heap(rows: [storage.int4_heap.Row]) -> storage.int4_heap.Heap {
+    let heap = cp_empty_heap()
+    for item in rows {
+        heap = match storage.int4_heap.insert(heap, item) {
+            .Ok(value) => value,
+            .Err(_) => { assert false; heap },
+        }
+    }
+    heap
+}
+
+fn cp_new_simulator() -> storage.wal_publish.Simulator {
+    match storage.wal_publish.Simulator.new() {
+        .Ok(value) => value,
+        .Err(_) => { assert false; cp_new_simulator() },
+    }
+}
+
+fn cp_snapshot(simulator: storage.wal_publish.Simulator) -> storage.wal_publish.Snapshot {
+    match simulator.stable_snapshot() {
+        .Ok(value) => value,
+        .Err(_) => { assert false; storage.wal_publish.Snapshot { wal: [], control: [] } },
+    }
+}
+
+fn cp_seeded_simulator() -> storage.wal_publish.Simulator {
+    let simulator = cp_new_simulator()
+    let snapshot = cp_snapshot(simulator)
+    let delta = match storage.int4_delta.build(
+        snapshot.control,
+        snapshot.wal,
+        cp_catalog(),
+        [cp_heap([row(1, 10), row(2, 200)])],
+    ) {
+        .Ok(.Changed { transaction_bytes, .. }) => transaction_bytes,
+        _ => { assert false; Vec.new<u8>() },
+    }
+    match storage.wal_publish.Simulator.publish(
+        mut simulator,
+        delta,
+        storage.wal_publish.FaultHooks.clean(),
+    ) {
+        .Ok(.CommitEligible { .. }) => simulator,
+        _ => { assert false; simulator },
+    }
+}
+
+fn cp_boundary(snapshot: storage.wal_publish.Snapshot) -> u64 {
+    match storage.wal_control.validate(snapshot.control, snapshot.wal) {
+        .Ok(value) => value.certified_end,
+        .Err(_) => { assert false; 0 },
+    }
+}
+
+fn cp_prepare(
+    move state: Shared,
+    token: bloodpg.session.shared_owner.PublicationToken,
+    simulator: storage.wal_publish.Simulator,
+) -> (Shared, bloodpg.session.concurrent_publication.Prepared) {
+    let snapshot = cp_snapshot(simulator)
+    let before_scheduler = state.scheduler.clone()
+    let before_pending = state.pending_publication
+    let prepared = Shared.prepare_publication(
+        move state,
+        token,
+        cp_boundary(snapshot.clone()),
+        snapshot.control,
+        snapshot.wal,
+    )
+    assert prepared.state.scheduler == before_scheduler
+    assert prepared.state.pending_publication == before_pending
+    match prepared.result {
+        .Ok(value) => (prepared.state, value),
+        .Err(_) => { assert false; (prepared.state, cp_fallback_prepared()) },
+    }
+}
+
+fn cp_fallback_prepared() -> bloodpg.session.concurrent_publication.Prepared {
+    let state = new_shared(CP_TEST_BOOK_ID + 900)
+    let pending = Shared.step(
+        state,
+        .A,
+        "UPDATE ${SCHEMA}.items SET value = 99 WHERE id = 1",
+    )
+    let token = match pending.result {
+        .Ok(.PendingPublication { token }) => token,
+        _ => { assert false; fallback_publication_token(CP_TEST_BOOK_ID + 901) },
+    }
+    let snapshot = cp_snapshot(cp_seeded_simulator())
+    let preparation = Shared.prepare_publication(
+        move pending.state,
+        token,
+        cp_boundary(snapshot.clone()),
+        snapshot.control,
+        snapshot.wal,
+    )
+    match preparation.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; cp_fallback_prepared() },
+    }
+}
+
+fn cp_evidence(
+    mut simulator: storage.wal_publish.Simulator,
+    prepared: bloodpg.session.concurrent_publication.Prepared,
+) -> bloodpg.session.concurrent_publication.PublicationEvidence {
+    let bytes = bloodpg.session.concurrent_publication.Prepared.transaction_bytes(prepared)
+    match storage.wal_publish.Simulator.publish(
+        mut simulator,
+        bytes.clone(),
+        storage.wal_publish.FaultHooks.clean(),
+    ) {
+        .Ok(.CommitEligible { transaction_id, terminal_lsn, wal_end }) => .Completed {
+            submitted_bytes: bytes,
+            outcome: .Committed {
+                receipt: storage.linux_publish.Receipt { transaction_id, terminal_lsn, wal_end },
+            },
+        },
+        .Ok(.Aborted { transaction_id, terminal_lsn, wal_end }) => .Completed {
+            submitted_bytes: bytes,
+            outcome: .Aborted {
+                receipt: storage.linux_publish.Receipt { transaction_id, terminal_lsn, wal_end },
+            },
+        },
+        .Ok(.Uncertain { .. }) | .Err(_) => .Uncertain,
+    }
+}
+
+fn cp_exact_evidence(
+    prepared: bloodpg.session.concurrent_publication.Prepared,
+    transaction_id: u64,
+    terminal_lsn: u64,
+    wal_end: u64,
+) -> bloodpg.session.concurrent_publication.PublicationEvidence {
+    .Completed {
+        submitted_bytes: bloodpg.session.concurrent_publication.Prepared.transaction_bytes(prepared),
+        outcome: .Committed {
+            receipt: storage.linux_publish.Receipt { transaction_id, terminal_lsn, wal_end },
+        },
+    }
+}
+
+fn cp_pending_token(
+    move transition: Transition<Step>,
+) -> (Shared, bloodpg.session.shared_owner.PublicationToken) {
+    let state = transition.state
+    match transition.result {
+        .Ok(.PendingPublication { token }) => (state, token),
+        _ => { assert false; (state, fallback_publication_token(CP_TEST_BOOK_ID + 902)) },
+    }
+}
+
+fn cp_assert_fenced(
+    state: Shared,
+    token: bloodpg.session.shared_owner.PublicationToken,
+    events: Vec<bloodpg.session.row_scheduler.Event>,
+) {
+    assert Shared.observe(state).fenced
+    assert Shared.observe(state).publication_pending_sessions == 1
+    assert Shared.observe(state).live_keys == 1
+    assert state.pending_publication.is_some()
+    assert events == [.PublicationFenced { token }]
+    match state.pending_publication {
+        .Some(pending) => assert pending.token == token,
+        .None => assert false,
+    }
+}
+
+test "implicit update publishes bytes and returns only its original update tag" {
+    let simulator = cp_seeded_simulator()
+    let pending = Shared.step(
+        new_shared(CP_TEST_BOOK_ID),
+        .A,
+        "UPDATE ${SCHEMA}.items SET value = 11 WHERE id = 1",
+    )
+    let (state, token) = cp_pending_token(pending)
+    assert Shared.session_status(state, .A) == .PublicationPending { token }
+
+    let (state, prepared) = cp_prepare(state, token, simulator)
+    let resolved = Shared.resolve_publication(
+        state,
+        prepared.clone(),
+        cp_evidence(mut simulator, prepared),
+    )
+    match resolved.result {
+        .Ok(.Reply { bytes }) => assert bytes == command_bytes(.Update { rows: 1 }, .Idle),
+        _ => assert false,
+    }
+    assert resolved.events.len() == 1
+    match resolved.events[0] {
+        .TransactionTerminal { outcome: .Committed, .. } => (),
+        _ => assert false,
+    }
+    assert Shared.session_status(resolved.state, .A) == .Idle
+}
+
+test "verified explicit commit wakes B and rejects its stale predicate" {
+    let simulator = cp_seeded_simulator()
+    let state = begin(new_shared(CP_TEST_BOOK_ID + 1), .A, "READ COMMITTED")
+    let state = update(state, .A, 1, 11, .None, .InTransaction)
+    let state = begin(state, .B, "READ COMMITTED")
+    let blocked = Shared.step(
+        state,
+        .B,
+        "UPDATE ${SCHEMA}.items SET value = 20 WHERE id = 1 AND value = 10",
+    )
+    let (state, waiter_token, _, _) = must_wait(blocked)
+    let (state, publisher_token) = cp_pending_token(Shared.step(state, .A, "COMMIT"))
+    let (state, prepared) = cp_prepare(state, publisher_token, simulator)
+    let committed = Shared.resolve_publication(
+        state,
+        prepared.clone(),
+        cp_evidence(mut simulator, prepared),
+    )
+    match committed.result {
+        .Ok(.Reply { bytes }) => assert bytes == command_bytes(.Commit, .Idle),
+        _ => assert false,
+    }
+    assert committed.events.len() == 2
+    match committed.events[0] {
+        .TransactionTerminal { outcome: .Committed, .. } => (),
+        _ => assert false,
+    }
+    match committed.events[1] {
+        .WakePendingRecheck { token, .. } => assert token == waiter_token,
+        _ => assert false,
+    }
+
+    let resumed = Shared.resume(committed.state, .B, waiter_token)
+    assert resumed.events == [.RecheckRejected { token: waiter_token, row_id: 1 }]
+    match resumed.result {
+        .Ok(.Reply { bytes }) => assert bytes == command_bytes(.Update { rows: 0 }, .InTransaction),
+        _ => assert false,
+    }
+    let finished = Shared.step(resumed.state, .B, "COMMIT")
+    match finished.result {
+        .Ok(.Reply { bytes }) => assert bytes == command_bytes(.Commit, .Idle),
+        _ => assert false,
+    }
+    let final_state = select_value(finished.state, .B, 11, .Idle)
+    assert Shared.session_status(final_state, .A) == .Idle
+    assert Shared.session_status(final_state, .B) == .Idle
+}
+
+test "stale token and certified boundary preflights leave all session state unchanged" {
+    let state = Shared.step(
+        new_shared(CP_TEST_BOOK_ID + 2),
+        .A,
+        "UPDATE ${SCHEMA}.items SET value = 12 WHERE id = 1",
+    )
+    let (state, token) = cp_pending_token(state)
+    let simulator = cp_seeded_simulator()
+    let snapshot = cp_snapshot(simulator)
+    let before_scheduler = state.scheduler.clone()
+    let before_a = state.peer_a
+    let before_b = state.peer_b
+    let before_pending = state.pending_publication
+
+    let stale_token = fallback_publication_token(CP_TEST_BOOK_ID + 200)
+    let stale = Shared.prepare_publication(
+        move state,
+        stale_token,
+        cp_boundary(snapshot.clone()),
+        snapshot.control.clone(),
+        snapshot.wal.clone(),
+    )
+    assert stale.state.scheduler == before_scheduler
+    assert stale.state.peer_a == before_a
+    assert stale.state.peer_b == before_b
+    assert stale.state.pending_publication == before_pending
+    assert match stale.result {
+        .Err(.Preflight { error: .Scheduler { .. } }) => true,
+        _ => false,
+    }
+
+    let wrong_end = Shared.prepare_publication(
+        move stale.state,
+        token,
+        cp_boundary(snapshot.clone()) + 1,
+        snapshot.control.clone(),
+        snapshot.wal.clone(),
+    )
+    assert wrong_end.state.scheduler == before_scheduler
+    assert wrong_end.state.peer_a == before_a
+    assert wrong_end.state.peer_b == before_b
+    assert wrong_end.state.pending_publication == before_pending
+    assert match wrong_end.result {
+        .Err(.Preflight {
+            error: .CertifiedBoundaryMismatch { expected, found },
+        }) => expected == cp_boundary(snapshot.clone()) + 1 && found == cp_boundary(snapshot),
+        _ => false,
+    }
+}
+
+test "wrong bytes and uncertain publication fence the active pending token" {
+    let simulator = cp_seeded_simulator()
+    let pending = Shared.step(
+        new_shared(CP_TEST_BOOK_ID + 3),
+        .A,
+        "UPDATE ${SCHEMA}.items SET value = 13 WHERE id = 1",
+    )
+    let (state, token) = cp_pending_token(pending)
+    let (state, prepared) = cp_prepare(state, token, simulator)
+    let bytes = bloodpg.session.concurrent_publication.Prepared.transaction_bytes(prepared.clone())
+    let wrong_bytes = Shared.resolve_publication(
+        state,
+        prepared.clone(),
+        .Completed {
+            submitted_bytes: [],
+            outcome: .Committed {
+                receipt: storage.linux_publish.Receipt {
+                    transaction_id: bloodpg.session.concurrent_publication.Prepared.wal_transaction_id(prepared.clone()),
+                    terminal_lsn: bloodpg.session.concurrent_publication.Prepared.terminal_lsn(prepared.clone()),
+                    wal_end: bloodpg.session.concurrent_publication.Prepared.wal_end(prepared.clone()),
+                },
+            },
+        },
+    )
+    assert match wrong_bytes.result {
+        .Err(.Resolution { error: .SubmittedBytesMismatch }) => true,
+        _ => false,
+    }
+    cp_assert_fenced(wrong_bytes.state, token, wrong_bytes.events)
+    assert bytes.len() > 0
+
+    let pending = Shared.step(
+        new_shared(CP_TEST_BOOK_ID + 10),
+        .A,
+        "UPDATE ${SCHEMA}.items SET value = 141 WHERE id = 1",
+    )
+    let (state, token) = cp_pending_token(pending)
+    let (state, prepared) = cp_prepare(state, token, cp_seeded_simulator())
+    let wrong_receipt = Shared.resolve_publication(
+        state,
+        prepared.clone(),
+        cp_exact_evidence(
+            prepared.clone(),
+            bloodpg.session.concurrent_publication.Prepared.wal_transaction_id(prepared.clone()) + 1,
+            bloodpg.session.concurrent_publication.Prepared.terminal_lsn(prepared.clone()),
+            bloodpg.session.concurrent_publication.Prepared.wal_end(prepared.clone()),
+        ),
+    )
+    assert match wrong_receipt.result {
+        .Err(.Resolution { error: .ReceiptMismatch }) => true,
+        _ => false,
+    }
+    cp_assert_fenced(wrong_receipt.state, token, wrong_receipt.events)
+
+    let simulator = cp_seeded_simulator()
+    let pending = Shared.step(
+        new_shared(CP_TEST_BOOK_ID + 4),
+        .A,
+        "UPDATE ${SCHEMA}.items SET value = 14 WHERE id = 1",
+    )
+    let (state, token) = cp_pending_token(pending)
+    let (state, prepared) = cp_prepare(state, token, simulator)
+    let uncertain = Shared.resolve_publication(state, prepared, .Uncertain)
+    assert match uncertain.result {
+        .Err(.Resolution { error: .UncertainPublication }) => true,
+        _ => false,
+    }
+    cp_assert_fenced(uncertain.state, token, uncertain.events)
+    let before_retry = uncertain.state.scheduler.clone()
+    let retry = Shared.resolve_publication(uncertain.state, cp_fallback_prepared(), .Uncertain)
+    assert retry.result is .Err(.AlreadyFenced)
+    assert retry.events.is_empty()
+    assert retry.state.scheduler == before_retry
+}
+
+test "a stale prepared value fences a newer pending publication and cannot be retried" {
+    let simulator = cp_seeded_simulator()
+    let first = Shared.step(
+        new_shared(CP_TEST_BOOK_ID + 5),
+        .A,
+        "UPDATE ${SCHEMA}.items SET value = 15 WHERE id = 1",
+    )
+    let (state, first_token) = cp_pending_token(first)
+    let (state, stale_prepared) = cp_prepare(state, first_token, simulator)
+    let completed = Shared.resolve_publication(
+        state,
+        stale_prepared.clone(),
+        cp_evidence(mut simulator, stale_prepared.clone()),
+    )
+    assert completed.result is .Ok(.Reply { .. })
+
+    let second = Shared.step(
+        completed.state,
+        .A,
+        "UPDATE ${SCHEMA}.items SET value = 16 WHERE id = 1",
+    )
+    let (state, second_token) = cp_pending_token(second)
+    assert second_token != first_token
+    let stale_resolution = Shared.resolve_publication(state, stale_prepared.clone(), .Uncertain)
+    assert match stale_resolution.result {
+        .Err(.Resolution { error: .Scheduler { .. } }) => true,
+        _ => false,
+    }
+    cp_assert_fenced(stale_resolution.state, second_token, stale_resolution.events)
+    match stale_resolution.state.pending_publication {
+        .Some(pending) => {
+            assert pending.session == .A
+            assert pending.tag == .Update { rows: 1 }
+        },
+        .None => assert false,
+    }
+    let before_retry = stale_resolution.state.scheduler.clone()
+    let retry = Shared.resolve_publication(stale_resolution.state, stale_prepared, .Uncertain)
+    assert retry.result is .Err(.AlreadyFenced)
+    assert retry.events.is_empty()
+    assert retry.state.scheduler == before_retry
+    let still_pending = retry.state.pending_publication
+    let rejected = Shared.step(retry.state, .B, "SELECT value FROM ${SCHEMA}.items WHERE id = 1")
+    assert rejected.result is .Err(.PublicationStillPending)
+    assert rejected.events.is_empty()
+    assert rejected.state.scheduler == before_retry
+    assert rejected.state.pending_publication == still_pending
+}
+
+test "publisher and peer disconnects are settled only after verified publication" {
+    let simulator = cp_seeded_simulator()
+    let pending = Shared.step(
+        new_shared(CP_TEST_BOOK_ID + 6),
+        .A,
+        "UPDATE ${SCHEMA}.items SET value = 17 WHERE id = 1",
+    )
+    let (state, token) = cp_pending_token(pending)
+    let (state, prepared) = cp_prepare(state, token, simulator)
+    let disconnected = Shared.disconnect(state, .A)
+    assert disconnected.result is .Ok(.Disconnected)
+    assert disconnected.events.is_empty()
+    let resolved = Shared.resolve_publication(
+        disconnected.state,
+        prepared.clone(),
+        cp_evidence(mut simulator, prepared),
+    )
+    assert resolved.result is .Ok(.Disconnected)
+    assert Shared.session_status(resolved.state, .A) == .Disconnected
+    assert Shared.observe(resolved.state).publication_pending_sessions == 0
+
+    let simulator = cp_seeded_simulator()
+    let state = begin(new_shared(CP_TEST_BOOK_ID + 7), .A, "READ COMMITTED")
+    let state = begin(state, .B, "READ COMMITTED")
+    let state = update(state, .A, 1, 18, .None, .InTransaction)
+    let (state, token) = cp_pending_token(Shared.step(state, .A, "COMMIT"))
+    let (state, prepared) = cp_prepare(state, token, simulator)
+    let disconnected_peer = Shared.disconnect(state, .B)
+    assert disconnected_peer.result is .Ok(.Disconnected)
+    assert Shared.observe(disconnected_peer.state).active_transactions == 2
+    let resolved = Shared.resolve_publication(
+        disconnected_peer.state,
+        prepared.clone(),
+        cp_evidence(mut simulator, prepared),
+    )
+    assert match resolved.result {
+        .Ok(.Reply { bytes }) => bytes == command_bytes(.Commit, .Idle),
+        _ => false,
+    }
+    assert Shared.session_status(resolved.state, .B) == .Disconnected
+    assert Shared.observe(resolved.state).active_transactions == 0
+}
+
+test "postcommit cleanup failure returns quarantine without reply or another resolution" {
+    let simulator = cp_seeded_simulator()
+    let state = begin(new_shared(CP_TEST_BOOK_ID + 8), .A, "READ COMMITTED")
+    let state = begin(state, .B, "READ COMMITTED")
+    let foreign = begin(new_shared(CP_TEST_BOOK_ID + 80), .B, "READ COMMITTED")
+    let foreign_handle = match foreign.peer_b.handle {
+        .Some(value) => value,
+        .None => { assert false; cp_fallback_session_handle() },
+    }
+    state.peer_b.handle = .Some(foreign_handle)
+    let state = update(state, .A, 1, 19, .None, .InTransaction)
+    let (state, token) = cp_pending_token(Shared.step(state, .A, "COMMIT"))
+    let (state, prepared) = cp_prepare(state, token, simulator)
+    let disconnected = Shared.disconnect(state, .B)
+    assert disconnected.result is .Ok(.Disconnected)
+
+    let resolved = Shared.resolve_publication(
+        disconnected.state,
+        prepared.clone(),
+        cp_evidence(mut simulator, prepared.clone()),
+    )
+    assert match resolved.result {
+        .Err(.PostCommitQuarantine {
+            cause: .SessionCleanup { error: .Scheduler { .. } },
+        }) => true,
+        _ => false,
+    }
+    assert Shared.observe(resolved.state).publication_pending_sessions == 0
+    assert Shared.session_status(resolved.state, .A) == .Idle
+    assert Shared.session_status(resolved.state, .B) == .Disconnected
+    assert !Shared.observe(resolved.state).fenced
+    assert resolved.events.len() == 1
+    match resolved.events[0] {
+        .TransactionTerminal { outcome: .Committed, .. } => (),
+        _ => assert false,
+    }
+
+    let retry = Shared.resolve_publication(resolved.state, prepared, .Uncertain)
+    assert retry.result is .Err(.NoPendingPublication)
+    assert retry.events.is_empty()
+}
+
+fn cp_fallback_session_handle() -> bloodpg.session.shared_owner.SessionHandle {
+    let created = bloodpg.session.row_scheduler.Scheduler.new(
+        bloodpg.session.visibility.BookId { value: CP_TEST_BOOK_ID + 999 },
+        descriptor(),
+        64,
+        limits(8, 8, 8),
+    )
+    let scheduler = match created {
+        .Ok(value) => value,
+        .Err(_) => { assert false; cp_fallback_session_handle() },
+    }
+    let started = bloodpg.session.row_scheduler.Scheduler.begin(scheduler, .ReadCommitted)
+    match started.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; cp_fallback_session_handle() },
+    }
+}
+
+test "resolve with no active publication preserves state and emits no events" {
+    let state = new_shared(CP_TEST_BOOK_ID + 9)
+    let prepared = cp_fallback_prepared()
+    let before_scheduler = state.scheduler.clone()
+    let before_a = state.peer_a
+    let before_b = state.peer_b
+    let result = Shared.resolve_publication(state, prepared, .Uncertain)
+    assert result.result is .Err(.NoPendingPublication)
+    assert result.events.is_empty()
+    assert result.state.scheduler == before_scheduler
+    assert result.state.peer_a == before_a
+    assert result.state.peer_b == before_b
+    assert result.state.pending_publication.is_none()
+}
