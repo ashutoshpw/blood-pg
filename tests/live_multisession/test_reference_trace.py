@@ -104,9 +104,20 @@ def _workload_capture(spec: object) -> dict[str, object]:
 
 
 def _select_capture(rows: list[list[str]], names: list[str], status: str = "I") -> dict[str, object]:
-    return {
+    capture = {
         "command": f"SELECT {len(rows)}",
-        "descriptor": [{"name": name} for name in names],
+        "descriptor": [
+            {
+                "name": name,
+                "table_oid": 0,
+                "attribute_number": 0,
+                "type_oid": 25,
+                "type_size": -1,
+                "type_modifier": -1,
+                "format_code": 0,
+            }
+            for name in names
+        ],
         "rows": rows,
         "error": None,
         "notices": [],
@@ -115,10 +126,12 @@ def _select_capture(rows: list[list[str]], names: list[str], status: str = "I") 
             "ready_status": status,
         },
     }
+    capture["raw_backend_frames"] = _encode_capture(capture)
+    return capture
 
 
 def _command_capture(tag: str, status: str = "I") -> dict[str, object]:
-    return {
+    capture = {
         "command": tag,
         "descriptor": [],
         "rows": [],
@@ -126,6 +139,15 @@ def _command_capture(tag: str, status: str = "I") -> dict[str, object]:
         "notices": [],
         "protocol": {"message_kinds": ["C", "Z"], "ready_status": status},
     }
+    capture["raw_backend_frames"] = _encode_capture(capture)
+    return capture
+
+
+def _show_capture(value: str, name: str) -> dict[str, object]:
+    capture = _select_capture([[value]], [name])
+    capture["command"] = "SHOW"
+    capture["raw_backend_frames"] = _encode_capture(capture)
+    return capture
 
 
 def _append_workload_query(
@@ -198,8 +220,8 @@ def _synthetic_trace(
     )
     setup_queries = (
         (identity_sql, _select_capture([["4100", "bloodpg-m4-O"], ["4101", "bloodpg-m4-A"], ["4102", "bloodpg-m4-B"]], ["pid", "application_name"])),
-        ("SHOW server_version", {**_select_capture([["18.6"]], ["server_version"]), "command": "SHOW"}),
-        ("SHOW server_version_num", {**_select_capture([["180006"]], ["server_version_num"]), "command": "SHOW"}),
+        ("SHOW server_version", _show_capture("18.6", "server_version")),
+        ("SHOW server_version_num", _show_capture("180006", "server_version_num")),
         ("CREATE SCHEMA bloodpg_multisession", _command_capture("CREATE SCHEMA")),
         (f"CREATE TABLE {_TABLE} (id int4 PRIMARY KEY, value int4 NOT NULL)", _command_capture("CREATE TABLE")),
         (f"INSERT INTO {_TABLE} (id, value) VALUES (1, 10), (2, 200)", _command_capture("INSERT 0 2")),
@@ -250,6 +272,7 @@ def _synthetic_trace(
         waiter = specs[index + 1]
         if waiter.operation != waiter_name:
             raise AssertionError("the fixed comparator release and waiter operations are not adjacent")
+        previous_b_sql = next(prior.sql for prior in reversed(specs[:index]) if prior.session == "B")
         waiter_dispatch = query_send("B", waiter.sql, _PIDS["B"])
         activity_sql = (
             "SELECT pid::text, state, COALESCE(wait_event_type, ''), COALESCE(wait_event, ''), "
@@ -260,7 +283,14 @@ def _synthetic_trace(
             if poll_index + 1 == observer_polls:
                 row = [str(_PIDS["B"]), "active", "Lock", "transactionid", waiter.sql, f"{{{_PIDS['A']}}}"]
             else:
-                row = [str(_PIDS["B"]), "active", "", "", waiter.sql, "{}"]
+                row = [
+                    str(_PIDS["B"]),
+                    "idle in transaction",
+                    "Client",
+                    "ClientRead",
+                    previous_b_sql,
+                    "{}",
+                ]
             query_result("O", activity_sql, _select_capture([row], ["pid", "state", "wait_event_type", "wait_event", "query", "pg_blocking_pids"]), _PIDS["O"])
         blocker_fields = {
             "session": "O",
@@ -291,9 +321,24 @@ def _synthetic_trace(
 
     if reset_number != 6:
         raise AssertionError(f"synthetic trace emitted {reset_number} reset pairs")
-    record("server_stop_requested", details={"process_pid": 4000})
-    record("server_stopped_verified", details={"process_pid": 4000})
-    record("cleanup_complete", details={"cleanup_errors": 0})
+    record("server_stop_requested", details={"signal": "SIGINT", "process_pid": 4000})
+    record(
+        "server_stopped_verified",
+        details={
+            "process_pid": 4000,
+            "process_returncode": 0,
+            "postmaster_pid_file_absent": True,
+        },
+    )
+    record(
+        "cleanup_complete",
+        details={
+            "server_launch_attempted": True,
+            "server_process_pid": 4000,
+            "server_process_returncode": 0,
+            "cleanup_errors": 0,
+        },
+    )
     return events
 
 
@@ -306,6 +351,31 @@ def _renumber(events: list[dict[str, object]]) -> list[dict[str, object]]:
     for sequence, event in enumerate(changed, 1):
         event["sequence"] = sequence
     return changed
+
+
+def _event_by_name(events: list[dict[str, object]], name: str) -> dict[str, object]:
+    return next(event for event in events if event.get("event") == name)
+
+
+def _is_lock_poll(event: dict[str, object]) -> bool:
+    response = event.get("response")
+    if not isinstance(response, dict):
+        return False
+    rows = response.get("rows")
+    return (
+        isinstance(rows, list)
+        and bool(rows)
+        and isinstance(rows[0], list)
+        and len(rows[0]) > 2
+        and rows[0][2] == "Lock"
+    )
+
+
+def _swap_ready_and_cleanup(events: list[dict[str, object]]) -> None:
+    ready = _event_by_name(events, "server_ready")
+    cleanup = _event_by_name(events, "cleanup_complete")
+    ready["event"], cleanup["event"] = cleanup["event"], ready["event"]
+    ready["details"], cleanup["details"] = cleanup["details"], ready["details"]
 
 
 class ReferenceTraceTests(unittest.TestCase):
@@ -341,6 +411,18 @@ class ReferenceTraceTests(unittest.TestCase):
                         self.assertLess(waiter.completion_sequence, release.completion_sequence)
                 self.assertEqual(trace.operations[0].operation, "disjoint.a_begin")
                 self.assertEqual(trace.operations[-1].operation, "repeatable_read_conflict.verify_final")
+
+    def test_accepts_preliminary_idle_polls_with_the_prior_b_query(self) -> None:
+        trace = self.extract(_synthetic_trace(observer_polls=2))
+        preliminary = [
+            pair
+            for pair in trace.observer_queries
+            if "pg_blocking_pids" in pair.sql and pair.capture["rows"][0][1] == "idle in transaction"
+        ]
+        self.assertEqual(len(preliminary), 2)
+        self.assertTrue(
+            all(pair.capture["rows"][0][4] == "BEGIN ISOLATION LEVEL READ COMMITTED" for pair in preliminary)
+        )
 
     def test_rejects_query_result_paired_with_different_sql(self) -> None:
         events = _synthetic_trace()
@@ -386,6 +468,55 @@ class ReferenceTraceTests(unittest.TestCase):
         reset["sql"] = "SELECT 1"
         result["sql"] = "SELECT 1"
         with self.assertRaisesRegex(reference.ReferenceTraceError, "expected 12 reset UPDATEs"):
+            self.extract(events)
+
+    def test_rejects_missing_or_empty_raw_frames_on_reset_and_blocker_poll(self) -> None:
+        for target in ("reset", "blocker"):
+            for frame_state in ("missing", "empty"):
+                with self.subTest(target=target, frame_state=frame_state):
+                    events = _synthetic_trace()
+                    if target == "reset":
+                        result = next(
+                            event
+                            for event in events
+                            if event.get("event") == "query_result" and event.get("sql") == _RESET[0]
+                        )
+                    else:
+                        result = next(
+                            event
+                            for event in events
+                            if event.get("event") == "query_result" and _is_lock_poll(event)
+                        )
+                    if frame_state == "missing":
+                        result["response"].pop("raw_backend_frames")
+                    else:
+                        result["response"]["raw_backend_frames"] = []
+                    with self.assertRaisesRegex(reference.ReferenceTraceError, "raw backend frames"):
+                        self.extract(events)
+
+    def test_rejects_parsed_capture_that_disagrees_with_raw_frames(self) -> None:
+        events = _synthetic_trace()
+        result = next(
+            event
+            for event in events
+            if event.get("event") == "query_result"
+            and _is_lock_poll(event)
+        )
+        result["response"]["rows"][0][5] = "{}"
+        with self.assertRaisesRegex(reference.ReferenceTraceError, "parsed response fields do not match preserved raw frames"):
+            self.extract(events)
+
+    def test_rejects_final_lock_poll_with_wrong_blocker_even_when_frames_match(self) -> None:
+        events = _synthetic_trace()
+        result = next(
+            event
+            for event in events
+            if event.get("event") == "query_result" and _is_lock_poll(event)
+        )
+        capture = result["response"]
+        capture["rows"][0][5] = "{9999}"
+        capture["raw_backend_frames"] = _encode_capture(capture)
+        with self.assertRaisesRegex(reference.ReferenceTraceError, "direct blocker set"):
             self.extract(events)
 
     def test_rejects_reset_while_another_session_query_is_in_flight(self) -> None:
@@ -434,6 +565,46 @@ class ReferenceTraceTests(unittest.TestCase):
     def test_rejects_blocker_proof_after_holder_release_dispatch(self) -> None:
         with self.assertRaisesRegex(reference.ReferenceTraceError, "before holder release"):
             self.extract(_synthetic_trace(blocker_after_release_dispatch=True))
+
+    def test_rejects_missing_or_inconsistent_lifecycle_evidence(self) -> None:
+        cases = (
+            (
+                "missing ready",
+                lambda events: events.pop(next(i for i, e in enumerate(events) if e["event"] == "server_ready")),
+                "expected one server_ready event",
+            ),
+            (
+                "swapped ready and cleanup",
+                lambda events: _swap_ready_and_cleanup(events),
+                "startup, stop, and cleanup events are out of order",
+            ),
+            (
+                "different stopped process",
+                lambda events: _event_by_name(events, "server_stopped_verified")["details"].__setitem__("process_pid", 4001),
+                "differs from the spawned process",
+            ),
+            (
+                "unsuccessful stop",
+                lambda events: _event_by_name(events, "server_stopped_verified")["details"].__setitem__("process_returncode", 1),
+                "did not stop successfully",
+            ),
+            (
+                "pid file remains",
+                lambda events: _event_by_name(events, "server_stopped_verified")["details"].__setitem__("postmaster_pid_file_absent", False),
+                "absence was not verified",
+            ),
+            (
+                "unclean final event",
+                lambda events: _event_by_name(events, "cleanup_complete")["details"].__setitem__("cleanup_errors", 1),
+                "cleanup was not verified clean",
+            ),
+        )
+        for name, mutate, message in cases:
+            with self.subTest(case=name):
+                events = _synthetic_trace()
+                mutate(events)
+                with self.assertRaisesRegex(reference.ReferenceTraceError, message):
+                    self.extract(_renumber(events) if name == "missing ready" else events)
 
     def test_rejects_incomplete_query_and_trace_sequence_gap(self) -> None:
         events = _synthetic_trace()

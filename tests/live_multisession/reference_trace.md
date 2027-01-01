@@ -7,7 +7,8 @@ It does not run a BloodPG candidate or claim candidate concurrency.
 
 ## Manual checks
 
-Run the offline trace, pairing, reset-position, and blocker mutation controls:
+Run the offline trace pairing, raw-frame, reset-position, lifecycle, and blocker
+mutation controls:
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
@@ -44,8 +45,11 @@ import boundary. It does not duplicate expected SQL outcomes. It pairs each
 `query_sent` with the next `query_result` for the same physical session,
 requiring matching SQL and PIDs. It retains the original global trace sequence
 for dispatch and completion, then assembles `WorkloadResponse` values in the
-comparator's canonical operation order. Response captures, including raw
-backend frames, are passed through the comparator's reference-side validator.
+comparator's canonical operation order. Every response capture, including
+setup, reset, observer, and workload queries, is decoded through the
+comparator's raw-frame parser and must exactly match its parsed fields. The 47
+workload responses also pass the comparator's reference-side schedule
+validator.
 
 The six calls to the PostgreSQL harness's `reset_rows()` helper remain separate
 fixture records. Each is two idle `UPDATE 1` responses, row 1 followed by row
@@ -59,10 +63,19 @@ disjoint control retains its holder-open query. Each RC recheck must have a
 COMMIT or ROLLBACK dispatch. The event must name the actual A and B PIDs, exact
 predicate SQL, and direct blocker `{A_pid}`. The observer query response that
 precedes the event must independently show B active on that SQL in a `Lock`
-wait with the exact blocker set. Any number of earlier observer polls is
-accepted when they belong to the same waiter and occur before the verified
-poll. A missing, extra, malformed, or misplaced workload, reset, or blocker
-record fails closed.
+wait with the exact blocker set. Earlier polls may show B active on the exact
+waiter SQL with no blocker, or idle in a transaction on B's preceding query
+with the expected `ClientRead` wait and no blocker. The verified poll itself
+must match the waiter SQL and direct blocker exactly. A missing, extra,
+malformed, or misplaced workload, reset, or blocker record fails closed.
+
+Lifecycle evidence must show one private process starting before readiness,
+all queries and blocker observations before stop, and stop verification before
+the final `cleanup_complete`. Spawn, readiness, stop, and cleanup must identify
+the same positive PostgreSQL process PID. The stop must report exit code zero
+and no `postmaster.pid`; cleanup must report zero errors. Cleanup rollback or
+error events, missing lifecycle records, or reordered startup and cleanup
+events fail closed.
 
 The two RC completion orders are preserved as observed. The output list stays
 in canonical operation order even when B's recheck response completes before
@@ -72,8 +85,9 @@ A's release response. Observer poll records do not become workload responses.
 
 The driver uses only Python standard-library modules and repository-local
 helpers from `tests/pg_multisession/check.py` and
-`tests/matched_multisession/comparator.py`. PostgreSQL 18.6 remains the
-behavioral authority recorded in [ADR 0001](../../docs/adr/0001-foundations.md).
+`tests/matched_multisession/comparator.py`, including its raw-frame parser.
+PostgreSQL 18.6 remains the behavioral authority recorded in
+[ADR 0001](../../docs/adr/0001-foundations.md).
 The adapter consumes private Unix-socket harness evidence; it does not open a
 listener, use TCP, or read PostgreSQL BackendKeyData into its trace.
 

@@ -147,6 +147,7 @@ class ReferenceTrace:
 class _ComparatorContract:
     operation_specs: tuple[object, ...]
     WorkloadResponse: type
+    parse_capture: Any
     validate_reference_side: Any
 
 
@@ -170,6 +171,7 @@ def _load_comparator_contract() -> _ComparatorContract:
     return _ComparatorContract(
         operation_specs=specs,
         WorkloadResponse=module.WorkloadResponse,
+        parse_capture=module._parse_capture,
         validate_reference_side=module._validate_side,
     )
 
@@ -332,18 +334,122 @@ def _backend_pids(
     return identities
 
 
-def _validate_lifecycle(events: Sequence[Mapping[str, object]]) -> None:
-    for kind in ("server_process_spawned", "server_ready", "server_stop_requested", "server_stopped_verified", "cleanup_complete"):
-        count = sum(event.get("event") == kind for event in events)
-        if count != 1:
-            raise ReferenceTraceError(f"expected one {kind} event, found {count}")
+def _validate_captured_frames(pairs: Sequence[QueryPair]) -> None:
+    """Require every recorded response, including support queries, to match its wire frames."""
+    contract = _load_comparator_contract()
+    for pair in pairs:
+        context = f"{pair.session} query at sequence {pair.dispatch_sequence} ({pair.sql})"
+        try:
+            contract.parse_capture(pair.capture, context)
+        except Exception as error:
+            raise ReferenceTraceError(f"{context}: raw backend frames do not validate: {error}") from error
+
+
+def _validate_lifecycle(
+    events: Sequence[Mapping[str, object]],
+    pairs: Sequence[QueryPair],
+    backend_pids: Mapping[str, int],
+) -> None:
+    required_counts = {
+        "server_process_spawned": 1,
+        "server_ready": 1,
+        "server_stopped_verified": 1,
+        "cleanup_complete": 1,
+    }
+    by_kind: dict[str, list[Mapping[str, object]]] = defaultdict(list)
+    for event in events:
+        if isinstance(event.get("event"), str):
+            by_kind[event["event"]].append(event)
+    for kind, count in required_counts.items():
+        if len(by_kind[kind]) != count:
+            raise ReferenceTraceError(f"expected one {kind} event, found {len(by_kind[kind])}")
+    stop_events = by_kind["server_stop_requested"]
+    if not stop_events:
+        raise ReferenceTraceError("expected at least one server_stop_requested event")
+
     failures = [event for event in events if event.get("event") in {"cleanup_error", "cleanup_rollback"}]
     if failures:
         raise ReferenceTraceError(f"reference harness recorded cleanup failures: {failures!r}")
-    cleanup = next(event for event in events if event.get("event") == "cleanup_complete")
-    details = cleanup.get("details")
-    if not isinstance(details, dict) or details.get("cleanup_errors") != 0:
+
+    spawned = by_kind["server_process_spawned"][0]
+    ready = by_kind["server_ready"][0]
+    stopped = by_kind["server_stopped_verified"][0]
+    cleanup = by_kind["cleanup_complete"][0]
+
+    def details(event: Mapping[str, object], kind: str) -> Mapping[str, object]:
+        value = event.get("details")
+        if not isinstance(value, dict):
+            raise ReferenceTraceError(f"{kind} has malformed details: {event!r}")
+        return value
+
+    process_pid = details(spawned, "server_process_spawned").get("process_pid")
+    if type(process_pid) is not int or process_pid <= 0:
+        raise ReferenceTraceError(f"server process PID must be a positive integer: {spawned!r}")
+    ready_details = details(ready, "server_ready")
+    if ready_details.get("process_pid") != process_pid:
+        raise ReferenceTraceError("server_ready process PID differs from the spawned process")
+    ready_backend_pid = ready.get("pid")
+    if ready_backend_pid is not None and (
+        type(ready_backend_pid) is not int or ready_backend_pid != backend_pids["O"]
+    ):
+        raise ReferenceTraceError("server_ready observer PID differs from the identified O backend")
+
+    for event in stop_events:
+        stop_details = details(event, "server_stop_requested")
+        if stop_details.get("process_pid") != process_pid:
+            raise ReferenceTraceError("server_stop_requested process PID differs from the spawned process")
+        stop_signal = stop_details.get("signal")
+        if not isinstance(stop_signal, str) or stop_signal not in {"SIGINT", "SIGQUIT", "SIGKILL"}:
+            raise ReferenceTraceError(f"server_stop_requested has an unknown signal: {event!r}")
+
+    stopped_details = details(stopped, "server_stopped_verified")
+    if stopped_details.get("process_pid") != process_pid:
+        raise ReferenceTraceError("server_stopped_verified process PID differs from the spawned process")
+    stopped_returncode = stopped_details.get("process_returncode")
+    if type(stopped_returncode) is not int or stopped_returncode != 0:
+        raise ReferenceTraceError("private PostgreSQL process did not stop successfully")
+    if stopped_details.get("postmaster_pid_file_absent") is not True:
+        raise ReferenceTraceError("private PostgreSQL postmaster.pid absence was not verified")
+
+    cleanup_details = details(cleanup, "cleanup_complete")
+    if cleanup_details.get("server_launch_attempted") is not True:
+        raise ReferenceTraceError("cleanup did not confirm an attempted private server launch")
+    if cleanup_details.get("server_process_pid") != process_pid:
+        raise ReferenceTraceError("cleanup process PID differs from the spawned process")
+    cleanup_returncode = cleanup_details.get("server_process_returncode")
+    if type(cleanup_returncode) is not int or cleanup_returncode != 0:
+        raise ReferenceTraceError("cleanup did not confirm a successful private PostgreSQL exit")
+    cleanup_errors = cleanup_details.get("cleanup_errors")
+    if type(cleanup_errors) is not int or cleanup_errors != 0:
         raise ReferenceTraceError(f"reference harness cleanup was not verified clean: {cleanup!r}")
+
+    spawned_sequence = spawned["sequence"]
+    ready_sequence = ready["sequence"]
+    first_stop_sequence = min(event["sequence"] for event in stop_events)
+    last_stop_sequence = max(event["sequence"] for event in stop_events)
+    stopped_sequence = stopped["sequence"]
+    cleanup_sequence = cleanup["sequence"]
+    if not (
+        spawned_sequence
+        < ready_sequence
+        < first_stop_sequence
+        <= last_stop_sequence
+        < stopped_sequence
+        < cleanup_sequence
+    ):
+        raise ReferenceTraceError("private server startup, stop, and cleanup events are out of order")
+    if cleanup_sequence != events[-1]["sequence"]:
+        raise ReferenceTraceError("cleanup_complete must be the final trace event")
+    if any(
+        pair.dispatch_sequence <= ready_sequence or pair.completion_sequence >= first_stop_sequence
+        for pair in pairs
+    ):
+        raise ReferenceTraceError("query dispatch or completion is outside the live server interval")
+    if any(
+        event["sequence"] <= ready_sequence or event["sequence"] >= first_stop_sequence
+        for event in by_kind["backend_identity"] + by_kind["blocker_verified"]
+    ):
+        raise ReferenceTraceError("identity or blocker evidence is outside the live server interval")
 
 
 def _validate_setup(
@@ -419,6 +525,45 @@ def _require_idle_select(pair: QueryPair, context: str) -> list[object]:
     if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], list):
         raise ReferenceTraceError(f"{context}: expected one observer row, found {rows!r}")
     return rows[0]
+
+
+def _validate_preliminary_wait_poll(
+    row: list[object],
+    *,
+    waiter: ReferenceOperation,
+    previous_b_query: str,
+    holder_pid: int,
+    waiter_pid: int,
+    harness: ModuleType,
+    context: str,
+) -> None:
+    if len(row) != 6 or row[0] != str(waiter_pid):
+        raise ReferenceTraceError(f"{context}: poll does not name waiter B: {row!r}")
+    blockers = harness.parse_blocker_ids(row[5] or "")
+    if row[2] == "Lock":
+        harness.validate_blocked_activity(
+            row,
+            holder_pid=holder_pid,
+            waiter_pid=waiter_pid,
+            expected_sql=waiter.sql,
+        )
+        if blockers != {holder_pid}:
+            raise ReferenceTraceError(f"{context}: lock poll has the wrong direct blocker set")
+        return
+    if blockers:
+        raise ReferenceTraceError(f"{context}: preliminary poll has unexpected blockers {sorted(blockers)!r}")
+    if row[1] == "active" and row[4] == waiter.sql:
+        return
+    if (
+        row[1] in {"idle", "idle in transaction"}
+        and row[4] == previous_b_query
+        and row[2] == "Client"
+        and row[3] == "ClientRead"
+    ):
+        return
+    raise ReferenceTraceError(
+        f"{context}: preliminary poll is not a valid idle or active waiter state: {row!r}"
+    )
 
 
 def _validate_resets(
@@ -532,6 +677,14 @@ def _validate_blockers(
     for (waiter_name, release_name), event in zip(_RC_BLOCKER_PAIRS, blocker_events, strict=True):
         waiter = by_operation[waiter_name]
         release = by_operation[release_name]
+        previous_b_queries = [
+            entry
+            for entry in operations
+            if entry.session == "B" and entry.completion_sequence < waiter.dispatch_sequence
+        ]
+        if not previous_b_queries:
+            raise ReferenceTraceError(f"{waiter_name}: no completed B query precedes the waiter dispatch")
+        previous_b_query = max(previous_b_queries, key=lambda entry: entry.completion_sequence).sql
         sequence = event.get("sequence")
         details = event.get("details")
         if type(sequence) is not int or not isinstance(details, dict):
@@ -564,19 +717,15 @@ def _validate_blockers(
             if poll.pid != backend_pids["O"]:
                 raise ReferenceTraceError(f"{waiter_name}: blocker poll used an unexpected observer PID")
             row = _require_idle_select(poll, f"{waiter_name} blocker poll")
-            if len(row) != 6 or row[0] != str(backend_pids["B"]) or row[4] != waiter.sql:
-                raise ReferenceTraceError(f"{waiter_name}: poll does not observe the dispatched B query: {row!r}")
-            parse_blockers = harness.parse_blocker_ids
-            blockers = parse_blockers(row[5] or "")
-            if row[2] == "Lock":
-                harness.validate_blocked_activity(
-                    row,
-                    holder_pid=backend_pids["A"],
-                    waiter_pid=backend_pids["B"],
-                    expected_sql=waiter.sql,
-                )
-                if blockers != {backend_pids["A"]}:
-                    raise ReferenceTraceError(f"{waiter_name}: lock poll has the wrong direct blocker set")
+            _validate_preliminary_wait_poll(
+                row,
+                waiter=waiter,
+                previous_b_query=previous_b_query,
+                holder_pid=backend_pids["A"],
+                waiter_pid=backend_pids["B"],
+                harness=harness,
+                context=f"{waiter_name} blocker poll",
+            )
             consumed_polls.add(id(poll))
         last_poll = max(polls, key=lambda pair: pair.completion_sequence)
         last_row = _require_idle_select(last_poll, f"{waiter_name} verified blocker poll")
@@ -605,9 +754,10 @@ def _validate_blockers(
 def _extract_reference_trace(path: Path) -> ReferenceTrace:
     """Convert one successful PostgreSQL harness trace into the canonical 47 operations."""
     events = read_trace_events(path)
-    _validate_lifecycle(events)
     pairs = pair_query_events(events)
+    _validate_captured_frames(pairs)
     pids = _backend_pids(events, pairs)
+    _validate_lifecycle(events, pairs, pids)
     reset_candidates = [pair for pair in pairs if pair.sql in _RESET_SQL]
     if any(pair.session != "O" for pair in reset_candidates):
         raise ReferenceTraceError("fixture reset UPDATE appeared on a non-observer connection")
