@@ -58,6 +58,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any, Mapping, Sequence
 
 import candidate
@@ -184,34 +185,135 @@ def _signal_group(process: subprocess.Popen[bytes], sig: signal.Signals) -> str 
         return f"could not send {sig.name} to candidate process group: {error}"
 
 
+def _process_group_state(process_group_id: int) -> tuple[bool | None, str | None]:
+    """Return whether the owned group exists, or why that could not be checked."""
+    try:
+        os.killpg(process_group_id, 0)
+        return True, None
+    except ProcessLookupError:
+        return False, None
+    except PermissionError as error:
+        return True, f"could not inspect candidate process group: {error}"
+    except OSError as error:
+        return None, f"could not inspect candidate process group: {error}"
+
+
+def _wait_for_shutdown(
+    process: subprocess.Popen[bytes],
+    timeout: float,
+) -> tuple[int | None, bool, str | None]:
+    """Reap the leader and keep checking its original group until the deadline."""
+    deadline = time.monotonic() + timeout
+    while True:
+        return_code = process.poll()
+        group_exists, group_error = _process_group_state(process.pid)
+        if group_error is not None:
+            return return_code, False, group_error
+        if not group_exists:
+            return return_code, True, None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return return_code, False, None
+        time.sleep(min(0.01, remaining))
+
+
+def _reap_direct_child(
+    process: subprocess.Popen[bytes],
+    *,
+    wait_timeout: float,
+    kill_timeout: float,
+    errors: list[str],
+) -> int | None:
+    """Reap the directly owned child, escalating to a bounded direct SIGKILL."""
+    return_code = process.poll()
+    if return_code is not None:
+        return return_code
+    try:
+        return process.wait(timeout=wait_timeout)
+    except subprocess.TimeoutExpired:
+        errors.append("candidate direct child remained after group shutdown; sending direct SIGKILL")
+    except OSError as error:
+        errors.append(f"could not wait for candidate direct child: {error}")
+
+    try:
+        process.kill()
+    except ProcessLookupError:
+        pass
+    except OSError as error:
+        errors.append(f"could not kill candidate direct child: {error}")
+    try:
+        return process.wait(timeout=kill_timeout)
+    except subprocess.TimeoutExpired:
+        errors.append("candidate direct child was not reaped after bounded SIGKILL wait")
+    except OSError as error:
+        errors.append(f"could not reap candidate direct child: {error}")
+    return process.poll()
+
+
 def _stop_process(
     process: subprocess.Popen[bytes],
     *,
     terminate_grace: float,
     kill_grace: float,
 ) -> tuple[int | None, list[str]]:
-    """Bound child shutdown and reap it after a driver or transport failure."""
+    """Bound shutdown of the owned process group and reap its direct child.
+
+    The server starts a new session, so its PID is also the private process
+    group ID. The leader can exit before descendants; all checks and signals
+    therefore continue to target that original group after the leader is
+    reaped.
+    """
     errors: list[str] = []
     return_code = process.poll()
-    if return_code is not None:
+    group_exists, group_error = _process_group_state(process.pid)
+    if group_error is not None:
+        errors.append(group_error)
+    if group_exists is False:
+        if return_code is None:
+            errors.append("candidate leader remained alive after its owned process group disappeared")
+            try:
+                process.terminate()
+            except OSError as error:
+                errors.append(f"could not terminate candidate direct child: {error}")
+            return_code = _reap_direct_child(
+                process,
+                wait_timeout=terminate_grace,
+                kill_timeout=kill_grace,
+                errors=errors,
+            )
         return return_code, errors
+
+    if return_code is not None:
+        errors.append("candidate server exited while its owned process group still had members")
 
     signal_error = _signal_group(process, signal.SIGTERM)
     if signal_error is not None:
         errors.append(signal_error)
-    try:
-        return process.wait(timeout=terminate_grace), errors
-    except subprocess.TimeoutExpired:
-        pass
+    return_code, group_exited, group_error = _wait_for_shutdown(process, terminate_grace)
+    if group_error is not None:
+        errors.append(group_error)
 
-    signal_error = _signal_group(process, signal.SIGKILL)
-    if signal_error is not None:
-        errors.append(signal_error)
-    try:
-        return process.wait(timeout=kill_grace), errors
-    except subprocess.TimeoutExpired:
-        errors.append("candidate process was not reaped after bounded SIGKILL wait")
-        return process.poll(), errors
+    if not group_exited:
+        signal_error = _signal_group(process, signal.SIGKILL)
+        if signal_error is not None:
+            errors.append(signal_error)
+        return_code, group_exited, group_error = _wait_for_shutdown(process, kill_grace)
+        if group_error is not None:
+            errors.append(group_error)
+        if not group_exited:
+            errors.append(
+                "could not verify candidate process group exit after bounded SIGKILL; "
+                "live processes or unreaped zombies may remain"
+            )
+
+    if return_code is None:
+        return_code = _reap_direct_child(
+            process,
+            wait_timeout=kill_grace,
+            kill_timeout=kill_grace,
+            errors=errors,
+        )
+    return return_code, errors
 
 
 def _candidate_payload(result: object) -> dict[str, object]:
@@ -359,6 +461,17 @@ def run_candidate_process(
                 failure = error
             partial_timeline = getattr(run_result, "timeline", partial_timeline)
     passed = failure is None and candidate_data is not None and return_code == 0 and not cleanup_errors
+    error_message: str | None = None
+    if failure is not None:
+        error_message = str(failure)
+    if cleanup_errors:
+        cleanup_message = "; ".join(cleanup_errors)
+        error_message = (
+            f"{error_message}; cleanup: {cleanup_message}"
+            if error_message
+            else cleanup_message
+        )
+
     report: dict[str, object] = {
         "format_version": 1,
         "status": "passed" if passed else "failed",
@@ -371,14 +484,12 @@ def run_candidate_process(
         },
         "candidate": candidate_data,
         "partial_timeline": _json_value(partial_timeline),
-        "error": (
-            None
-            if failure is None and not cleanup_errors
-            else {
-                "type": type(failure).__name__ if failure is not None else "CleanupError",
-                "message": str(failure) if failure is not None else "; ".join(cleanup_errors),
-            }
-        ),
+        "error": None
+        if error_message is None
+        else {
+            "type": type(failure).__name__ if failure is not None else "CleanupError",
+            "message": error_message,
+        },
     }
     try:
         _write_json_atomic(output_dir / "run.json", report)
