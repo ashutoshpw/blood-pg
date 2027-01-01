@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import platform
 import subprocess
@@ -113,37 +114,73 @@ def image_set(database: Path) -> tuple[bytes, ...]:
     return tuple((database / name).read_bytes() for name in FILE_NAMES)
 
 
+class ReopenVerificationError(RuntimeError):
+    """A locked reopen failed, with observations retained up to the failure."""
+
+    def __init__(self, message: str, attempts: list[dict[str, object]]) -> None:
+        self.attempts = tuple(dict(attempt) for attempt in attempts)
+        super().__init__(message)
+
+
 def verify_reopens(
-    executable: Path, root: Path, expected_end: int, label: str, arguments: list[str]
-) -> None:
+    executable: Path,
+    root: Path,
+    expected_end: int,
+    label: str,
+    arguments: list[str],
+    *,
+    reopen_command: str = "reopen",
+) -> dict[str, object]:
+    if not reopen_command or "\0" in reopen_command:
+        raise ValueError("reopen command must be a nonempty argument")
     database = root / "database"
 
     first_images: tuple[bytes, ...] | None = None
+    attempts: list[dict[str, object]] = []
     for reopen_number in (1, 2):
-        output = run_probe(
-            executable,
-            ["reopen", *arguments, str(root), str(expected_end)],
-        )
-        reopened_end = certified_end(output, "RECOVERED")
-        if reopened_end != expected_end:
-            raise RuntimeError(
-                f"{label}: reopen {reopen_number} certified end "
-                f"{reopened_end}, expected {expected_end}"
+        attempt: dict[str, object] = {"number": reopen_number}
+        attempts.append(attempt)
+        try:
+            output = run_probe(
+                executable,
+                [reopen_command, *arguments, str(root), str(expected_end)],
             )
+            reopened_end = certified_end(output, "RECOVERED")
+            attempt["recovered_end"] = reopened_end
+            if reopened_end != expected_end:
+                raise RuntimeError(
+                    f"certified end {reopened_end}, expected {expected_end}"
+                )
 
-        images = image_set(database)
-        if first_images is None:
-            first_images = images
-        elif images != first_images:
-            changed = [
-                name
-                for name, first, second in zip(FILE_NAMES, first_images, images)
-                if first != second
-            ]
-            raise RuntimeError(
-                f"{label}: file images changed after the first repaired "
-                f"reopen: {', '.join(changed)}"
-            )
+            images = image_set(database)
+            attempt["image_sha256"] = {
+                name: hashlib.sha256(image).hexdigest()
+                for name, image in zip(FILE_NAMES, images)
+            }
+            if first_images is None:
+                first_images = images
+            elif images != first_images:
+                changed = [
+                    name
+                    for name, first, second in zip(FILE_NAMES, first_images, images)
+                    if first != second
+                ]
+                raise RuntimeError(
+                    "file images changed after the first repaired reopen: "
+                    f"{', '.join(changed)}"
+                )
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            raise ReopenVerificationError(
+                f"{label}: reopen {reopen_number} failed: {error}", attempts
+            ) from error
+
+    return {
+        "command": reopen_command,
+        "expected_end": expected_end,
+        "attempts": attempts,
+        "file_names": list(FILE_NAMES),
+        "stable_images": True,
+    }
 
 
 def run_case(executable: Path, parent: Path, scenario: str) -> None:
