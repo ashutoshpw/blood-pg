@@ -352,6 +352,161 @@ fn assert_recheck(
     }
 }
 
+fn has_deadlock_victim(events: Vec<bloodpg.session.row_scheduler.Event>, xid: u64) -> bool {
+    let found = false
+    for event in events {
+        match event {
+            .DeadlockVictim { transaction } if
+                bloodpg.session.row_locks.runtime_xid(transaction).value == xid => found = true,
+            _ => (),
+        }
+    }
+    found
+}
+
+fn has_wake(
+    events: Vec<bloodpg.session.row_scheduler.Event>,
+    token: bloodpg.session.row_locks.WaitToken,
+) -> bool {
+    events.contains(.WakePendingRecheck {
+        token,
+        transaction: bloodpg.session.row_locks.wait_transaction(token),
+    })
+}
+
+fn has_accepted_recheck(
+    events: Vec<bloodpg.session.row_scheduler.Event>,
+    token: bloodpg.session.row_locks.WaitToken,
+    row_id: u64,
+) -> bool {
+    for event in events {
+        match event {
+            .RecheckAccepted { token: observed, row_id: observed_row } if
+                observed == token && observed_row == row_id => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+test "current deadlock victim gets 40P01, failed COMMIT rolls back, and survivor commits" {
+    let state = new_shared(TEST_BOOK_ID + 40)
+    let state = begin(state, .A, "READ COMMITTED")
+    let state = update(state, .A, 1, 11, .None, .InTransaction)
+    let state = begin(state, .B, "READ COMMITTED")
+    let state = update(state, .B, 2, 201, .None, .InTransaction)
+    let victim_xid = session_xid(state, .B)
+
+    let waiting = Shared.step(
+        state,
+        .A,
+        "UPDATE ${SCHEMA}.items SET value = 111 WHERE id = 2 AND value = 200",
+    )
+    let (state, survivor_token, _, _) = must_wait(waiting)
+    let cycle = Shared.step(
+        state,
+        .B,
+        "UPDATE ${SCHEMA}.items SET value = 222 WHERE id = 1 AND value = 10",
+    )
+    let cycle_events = cycle.events.clone()
+    assert has_deadlock_victim(cycle_events.clone(), victim_xid)
+    assert has_wake(cycle_events, survivor_token)
+    let state = expect_reply(cycle, expected_error(.DeadlockDetected, .Failed))
+    assert Shared.session_status(state, .B) is .Failed { reason: .DeadlockVictim }
+    assert Shared.session_status(state, .A) == .PendingRecheck { token: survivor_token }
+
+    let wrong_token = Shared.resume(state, .B, survivor_token)
+    assert wrong_token.result is .Err(.PendingTokenMismatch { session: .B })
+    let state = expect_reply(
+        Shared.step(wrong_token.state, .B, "SELECT value FROM ${SCHEMA}.items WHERE id = 1"),
+        expected_error(.FailedTransaction, .Failed),
+    )
+    let state = command(state, .B, "COMMIT", .Rollback, .Idle)
+    let state = select_value(state, .B, 10, .Idle)
+
+    let resumed = Shared.resume(state, .A, survivor_token)
+    let resume_events = resumed.events.clone()
+    assert has_accepted_recheck(resume_events, survivor_token, 2)
+    let state = expect_reply(resumed, command_bytes(.Update { rows: 1 }, .InTransaction))
+    let commit = Shared.step(state, .A, "COMMIT")
+    let publication = match commit.result {
+        .Ok(.PendingPublication { token }) => token,
+        _ => { assert false; fallback_publication_token(TEST_BOOK_ID + 140) },
+    }
+    let (state, _) = commit_published(commit.state, publication, .Commit)
+    let state = select_rows(state, .B, 1, 11, 2, 111, .Idle)
+    let observation = Shared.observe(state)
+    assert observation.tracked_sessions == 0
+    assert observation.active_transactions == 0
+    assert observation.live_keys == 0
+    assert observation.queued_requests == 0
+    assert observation.waiting_sessions == 0
+    assert observation.pending_rechecks == 0
+    assert observation.failed_sessions == 0
+    assert observation.publication_pending_sessions == 0
+}
+
+test "pending deadlock victim receives 40P01 once and exact survivor token proceeds" {
+    let state = new_shared(TEST_BOOK_ID + 41)
+    let state = begin(state, .B, "READ COMMITTED")
+    let state = update(state, .B, 2, 201, .None, .InTransaction)
+    let state = begin(state, .A, "READ COMMITTED")
+    let state = update(state, .A, 1, 11, .None, .InTransaction)
+    let victim_xid = session_xid(state, .A)
+
+    let victim_wait = Shared.step(
+        state,
+        .A,
+        "UPDATE ${SCHEMA}.items SET value = 111 WHERE id = 2 AND value = 200",
+    )
+    let (state, victim_token, _, _) = must_wait(victim_wait)
+    let cycle = Shared.step(
+        state,
+        .B,
+        "UPDATE ${SCHEMA}.items SET value = 222 WHERE id = 1 AND value = 10",
+    )
+    let cycle_events = cycle.events.clone()
+    assert has_deadlock_victim(cycle_events.clone(), victim_xid)
+    let (state, survivor_token, _, _) = must_wait(cycle)
+    assert has_wake(cycle_events, survivor_token)
+    assert Shared.session_status(state, .A) is .Failed { reason: .DeadlockVictim }
+    assert Shared.session_status(state, .B) == .PendingRecheck { token: survivor_token }
+
+    let wrong_token = Shared.resume(state, .A, survivor_token)
+    assert wrong_token.result is .Err(.PendingTokenMismatch { session: .A })
+    let deadlock = Shared.resume(wrong_token.state, .A, victim_token)
+    let state = expect_reply(deadlock, expected_error(.DeadlockDetected, .Failed))
+    let replayed = Shared.resume(state, .A, victim_token)
+    assert replayed.result is .Err(.PendingTokenMismatch { session: .A })
+    let state = expect_reply(
+        Shared.step(replayed.state, .A, "SELECT value FROM ${SCHEMA}.items WHERE id = 1"),
+        expected_error(.FailedTransaction, .Failed),
+    )
+    let state = command(state, .A, "ROLLBACK", .Rollback, .Idle)
+    let state = select_value(state, .A, 10, .Idle)
+
+    let resumed = Shared.resume(state, .B, survivor_token)
+    let resume_events = resumed.events.clone()
+    assert has_accepted_recheck(resume_events, survivor_token, 1)
+    let state = expect_reply(resumed, command_bytes(.Update { rows: 1 }, .InTransaction))
+    let commit = Shared.step(state, .B, "COMMIT")
+    let publication = match commit.result {
+        .Ok(.PendingPublication { token }) => token,
+        _ => { assert false; fallback_publication_token(TEST_BOOK_ID + 141) },
+    }
+    let (state, _) = commit_published(commit.state, publication, .Commit)
+    let state = select_rows(state, .A, 1, 222, 2, 201, .Idle)
+    let observation = Shared.observe(state)
+    assert observation.tracked_sessions == 0
+    assert observation.active_transactions == 0
+    assert observation.live_keys == 0
+    assert observation.queued_requests == 0
+    assert observation.waiting_sessions == 0
+    assert observation.pending_rechecks == 0
+    assert observation.failed_sessions == 0
+    assert observation.publication_pending_sessions == 0
+}
+
 test "one seeded shared scheduler replays the five reference schedules and reset SQL" {
     let state = new_shared(TEST_BOOK_ID)
     assert Shared.relation(state) == descriptor()

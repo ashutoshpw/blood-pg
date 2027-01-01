@@ -172,6 +172,7 @@ pub enum ErrorResponse {
     MissingRelation { pub relation_name: Vec<u8>, pub position: u32 }
     FailedTransaction
     ConcurrentUpdate
+    DeadlockDetected
 }
 
 /// Input for the SQLSTATE 42601 ErrorResponse subset used for syntax diagnostics.
@@ -528,14 +529,16 @@ pub fn encode_syntax_error(error: SyntaxError) -> Result<Vec<u8>, EncodeError> {
     .Ok(finish_backend_frame(mut frame))
 }
 
-/// Encode a missing-relation, failed-transaction, or concurrent-update ErrorResponse.
+/// Encode a bounded SQL ErrorResponse used by the transaction and concurrency adapters.
 ///
 /// The missing relation name is non-empty UTF-8, NUL-free, and at most 63 bytes. Its position is
-/// a one-based character position. The failed-transaction and concurrent-update forms have no
-/// position. All forms emit severity `ERROR`, nonlocalized severity `ERROR`, SQLSTATE, and message
-/// fields, while omitting PostgreSQL build-specific file, line, and routine fields (`F`, `L`, and
-/// `R`). ConcurrentUpdate uses SQLSTATE 40001 and PostgreSQL's concurrent-update message. The caller
-/// owns ReadyForQuery ordering and transaction status.
+/// a one-based character position. The failed-transaction, concurrent-update, and deadlock forms
+/// have no position. All forms emit severity `ERROR`, nonlocalized severity `ERROR`, SQLSTATE, and
+/// message fields, while omitting PostgreSQL build-specific file, line, and routine fields (`F`,
+/// `L`, and `R`). ConcurrentUpdate uses SQLSTATE 40001 and PostgreSQL's concurrent-update message.
+/// DeadlockDetected uses SQLSTATE 40P01 and the fixed message `deadlock detected`; it does not
+/// synthesize PostgreSQL process IDs or blocked-query detail and hint fields. The caller owns
+/// ReadyForQuery ordering and transaction status.
 pub fn encode_error_response(error: ErrorResponse) -> Result<Vec<u8>, EncodeError> {
     match error {
         .MissingRelation { relation_name, position } => {
@@ -569,6 +572,11 @@ pub fn encode_error_response(error: ErrorResponse) -> Result<Vec<u8>, EncodeErro
         .ConcurrentUpdate => encode_error_fields(
             "40001",
             std.bytes.of_str("could not serialize access due to concurrent update"),
+            .None,
+        ),
+        .DeadlockDetected => encode_error_fields(
+            "40P01",
+            std.bytes.of_str("deadlock detected"),
             .None,
         ),
     }
