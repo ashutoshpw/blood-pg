@@ -61,6 +61,7 @@ MAX_QUERY_FRAMES = 64
 MAX_RECV_BYTES = 4096
 _QUERY_FRAME = b"Q"
 _TERMINATE = b"X\x00\x00\x00\x04"
+_RELEASE_GRANT = b"R"
 
 _WAIT_OPERATION_PAIRS = (
     ("rc_commit_recheck.b_recheck", "rc_commit_recheck.a_commit"),
@@ -68,6 +69,7 @@ _WAIT_OPERATION_PAIRS = (
 )
 _WAITER_OPERATIONS = frozenset(waiter for waiter, _release in _WAIT_OPERATION_PAIRS)
 _RELEASE_TO_WAITER = {release: waiter for waiter, release in _WAIT_OPERATION_PAIRS}
+_MAX_RELEASE_GRANT_BYTES = len(_WAIT_OPERATION_PAIRS)
 
 
 class CandidateError(RuntimeError):
@@ -272,8 +274,9 @@ class CandidateDriver:
         self._reset_responses: dict[tuple[int, int], ResetCapture] = {}
         self._completed_waiters: dict[str, object] = {}
         self._accepted_waiters: set[str] = set()
+        self._granted_waiters: set[str] = set()
         self._received_bytes = {"A": 0, "B": 0, "events": 0}
-        self._sent_bytes = {"A": 0, "B": 0}
+        self._sent_bytes = {"A": 0, "B": 0, "events": 0}
         self._peer_eof: set[str] = set()
         self._terminated: set[str] = set()
         self._event_eof = False
@@ -433,6 +436,12 @@ class CandidateDriver:
             spec = self._dispatch_by_identity.get((record.actor_peer, record.actor_query_ordinal))
             if spec is None:
                 self._fail("QUERY_DISPATCH identity is absent from the fixed query plan")
+            if spec.operation in _RELEASE_TO_WAITER:
+                waiter = _RELEASE_TO_WAITER[spec.operation]
+                if waiter not in self._granted_waiters:
+                    self._fail(
+                        f"QUERY_DISPATCH for {spec.operation} arrived before its reverse release grant"
+                    )
             if len(self._event_dispatches) >= len(self._sent_operations):
                 self._fail(
                     f"QUERY_DISPATCH for {spec.operation} arrived before its full Query packet was sent"
@@ -493,6 +502,10 @@ class CandidateDriver:
             if not context.sent:
                 self._fail(f"{peer} {context.operation}: backend bytes arrived before the request was fully sent")
             if context.operation in _WAITER_OPERATIONS:
+                if context.operation not in self._granted_waiters:
+                    self._fail(
+                        f"{peer} {context.operation}: early or invalid waiter bytes before release grant"
+                    )
                 try:
                     self.validator.observe_waiter_bytes(context.operation)
                 except events.EventError as error:
@@ -658,7 +671,14 @@ class CandidateDriver:
         release: bool = False,
         startup: bool = False,
     ) -> None:
-        sock = self.sockets[peer]
+        if peer == "events":
+            if data != _RELEASE_GRANT or query is not None or release or startup:
+                self._fail("event stream supports only the fixed one-byte release grant")
+            if self._sent_bytes["events"] + len(data) > _MAX_RELEASE_GRANT_BYTES:
+                self._fail("reverse release-grant byte budget is exhausted")
+            sock = self.event_stream
+        else:
+            sock = self.sockets[peer]
         offset = 0
         while offset < len(data):
             if release:
@@ -681,18 +701,13 @@ class CandidateDriver:
                 self._fail(f"{peer}: write made no progress while sending {context}")
             offset += sent
             self._sent_bytes[peer] += sent
-            if self._sent_bytes[peer] > MAX_PEER_STREAM_BYTES:
-                self._fail(f"{peer}: stream exceeded {MAX_PEER_STREAM_BYTES} sent bytes")
+            limit = _MAX_RELEASE_GRANT_BYTES if peer == "events" else MAX_PEER_STREAM_BYTES
+            if self._sent_bytes[peer] > limit:
+                self._fail(f"{peer}: stream exceeded {limit} sent bytes")
         if query is not None:
             self._record_query_sent(query)
             if release:
-                try:
-                    progress = self.validator.mark_release_sent(query.operation)
-                except events.EventError as error:
-                    self._fail(f"{query.operation}: release sent without authorization: {error}")
                 self._record("release_fully_sent", peer=peer, operation=query.operation)
-                if progress.authorized_release is not None:
-                    self._fail("release authorization remained active after its Query was fully sent")
         elif startup:
             context = self._frames[peer].pending
             if context is None or context.kind != "startup":
@@ -702,6 +717,31 @@ class CandidateDriver:
         elif data == _TERMINATE:
             self._terminated.add(peer)
             self._record("terminate_sent", peer=peer)
+
+    def _send_release_grant(self, operation: str, deadline: float) -> None:
+        waiter = _RELEASE_TO_WAITER.get(operation)
+        if waiter is None:
+            self._fail(f"{operation}: no fixed waiter is associated with a release grant")
+        if waiter in self._granted_waiters:
+            self._fail(f"{operation}: duplicate reverse release grant")
+        if len(self._granted_waiters) >= _MAX_RELEASE_GRANT_BYTES:
+            self._fail("reverse release-grant byte budget is exhausted")
+        expected_waiter = _WAIT_OPERATION_PAIRS[len(self._granted_waiters)][0]
+        if waiter != expected_waiter:
+            self._fail(f"{operation}: reverse release grant is out of fixed schedule order")
+        self._send_bytes(
+            "events",
+            _RELEASE_GRANT,
+            deadline,
+            f"reverse release grant for {operation}",
+        )
+        self._granted_waiters.add(waiter)
+        self._record(
+            "release_grant_sent",
+            peer="events",
+            operation=operation,
+            details={"byte": _RELEASE_GRANT.hex()},
+        )
 
     def _start_startup(self, peer: str) -> None:
         context = _QueryContext("startup", peer, "", "startup")
@@ -791,14 +831,29 @@ class CandidateDriver:
         if release and self.validator.progress.authorized_release != context.operation:
             self._fail(f"{context.operation}: no validated B BLOCKED event authorized this release")
         packet = self._query_packet(context.sql, context.operation)
+        deadline = self._deadline(self.query_timeout, context.operation)
         self._send_bytes(
             context.peer,
             packet,
-            self._deadline(self.query_timeout, context.operation),
+            deadline,
             f"Query {context.operation}",
             query=context,
             release=release,
         )
+        if release:
+            # The owner withholds release dispatch and replies until it reads
+            # the reverse grant. Drain B after the final Query byte and before
+            # changing validator state so a queued early reply cannot race the
+            # last per-write readiness check.
+            self._check_waiter_readable_now()
+            try:
+                progress = self.validator.mark_release_sent(context.operation)
+            except events.EventError as error:
+                self._fail(f"{context.operation}: release sent without authorization: {error}")
+            if progress.authorized_release is not None:
+                self._fail("release authorization remained active after its Query was fully sent")
+            self._record("release_armed", peer=context.peer, operation=context.operation)
+            self._send_release_grant(context.operation, deadline)
         self._dispatch_index += 1
         return context
 
@@ -870,6 +925,13 @@ class CandidateDriver:
             )
         if self._accepted_waiters != _WAITER_OPERATIONS:
             self._fail(f"candidate accepted waiter set {sorted(self._accepted_waiters)!r}")
+        if self._granted_waiters != _WAITER_OPERATIONS:
+            self._fail(f"candidate reverse-granted waiter set {sorted(self._granted_waiters)!r}")
+        if self._sent_bytes["events"] != _MAX_RELEASE_GRANT_BYTES:
+            self._fail(
+                f"candidate sent {self._sent_bytes['events']} reverse control bytes, "
+                f"expected {_MAX_RELEASE_GRANT_BYTES}"
+            )
 
     def run(self) -> CandidateRun:
         try:

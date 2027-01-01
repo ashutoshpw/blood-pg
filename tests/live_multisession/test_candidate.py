@@ -51,6 +51,7 @@ class FakeCandidateOwner:
         bad_startup: bool = False,
         unsolicited_after_query: bool = False,
         await_waiter_observation: bool = False,
+        premature_release_dispatch: bool = False,
     ) -> None:
         self.reference = reference
         self.response_order = response_order
@@ -58,6 +59,8 @@ class FakeCandidateOwner:
         self.bad_startup = bad_startup
         self.unsolicited_after_query = unsolicited_after_query
         self.await_waiter_observation = await_waiter_observation
+        self.premature_release_dispatch = premature_release_dispatch
+        self.premature_release_event_sent = threading.Event()
         self.a_client, self.a_server = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self.b_client, self.b_server = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self.events_client, self.events_server = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -80,8 +83,11 @@ class FakeCandidateOwner:
         self.received_operations: list[str] = []
         self.terminate_count = 0
         self.errors: list[BaseException] = []
+        self.release_grants: list[str] = []
+        self.forward_event_count = 0
         self.waiter_answered = {waiter: threading.Event() for waiter in candidate._WAITER_OPERATIONS}
         self.waiter_observed = {waiter: threading.Event() for waiter in candidate._WAITER_OPERATIONS}
+        self.waiter_reply_counts = {waiter: 0 for waiter in candidate._WAITER_OPERATIONS}
         self.prefix_seen = threading.Event()
         self.premature_answer_sent = threading.Event()
         self.event_closed = False
@@ -203,6 +209,7 @@ class FakeCandidateOwner:
             raise AssertionError(f"no event records for {operation}")
         with self.event_lock:
             self.events_server.sendall(b"".join(events.encode_event(record) for record in selected))
+            self.forward_event_count += len(selected)
             if any(record.kind == events.Kind.RUN_END for record in selected):
                 self.event_closed = True
                 self.events_server.close()
@@ -210,62 +217,51 @@ class FakeCandidateOwner:
     def _waiter_for_release(self, operation: str) -> str:
         return candidate._RELEASE_TO_WAITER[operation]
 
+    def _read_release_grant(self, operation: str) -> None:
+        grant = self._read_exact(self.events_server, 1)
+        if grant != candidate._RELEASE_GRANT:
+            raise AssertionError(f"{operation}: expected one reverse R grant, got {grant!r}")
+        self.release_grants.append(operation)
+
+    def _send_waiter_response(self, operation: str) -> None:
+        if operation not in self.waiter_reply_counts:
+            raise AssertionError(f"{operation}: not a fixed waiter response")
+        self.waiter_reply_counts[operation] += 1
+        self.b_server.sendall(self._capture_bytes(operation))
+
     def _serve_release(self, operation: str) -> None:
         waiter = self._waiter_for_release(operation)
         group = self.event_groups[operation]
-        if self.response_order == "waiter_before_ready":
+        sent_dispatch_before_grant = False
+        if self.premature_release_dispatch:
             self._write_events(operation, records=group[:1])
-            self.b_server.sendall(self._capture_bytes(waiter))
+            self.premature_release_event_sent.set()
+            sent_dispatch_before_grant = True
+            self.premature_release_dispatch = False
+        self._read_release_grant(operation)
+        if self.response_order == "waiter_before_ready":
+            if not sent_dispatch_before_grant:
+                self._write_events(operation, records=group[:1])
+            if self.waiter_reply_counts[waiter] == 0:
+                self._send_waiter_response(waiter)
             if self.await_waiter_observation and not self.waiter_observed[waiter].wait(2.0):
                 raise TimeoutError(f"controller did not capture {waiter} before the event chain")
             self._write_events(operation, records=group[1:])
             self.a_server.sendall(self._capture_bytes(operation))
         else:
-            self._write_events(operation)
+            self._write_events(
+                operation,
+                records=group[1:] if sent_dispatch_before_grant else None,
+            )
             self.a_server.sendall(self._capture_bytes(operation))
-            self.b_server.sendall(self._capture_bytes(waiter))
+            if self.waiter_reply_counts[waiter] == 0:
+                self._send_waiter_response(waiter)
         self.waiter_answered[waiter].set()
 
     def _serve(self, peer: str) -> None:
         try:
             self._read_startup(peer)
             while True:
-                if peer == "A" and self.premature_waiter == "release_prefix":
-                    first = self._read_exact(self.a_server, 1)
-                    if first == b"Q":
-                        next_ordinal = self.query_counts["A"] + 1
-                        dispatch = self.by_identity[(events.Peer.A, next_ordinal)]
-                        if dispatch.operation in candidate._RELEASE_TO_WAITER:
-                            waiter = self._waiter_for_release(dispatch.operation)
-                            self.prefix_seen.set()
-                            self.b_server.sendall(self._capture_bytes(waiter))
-                            self.premature_answer_sent.set()
-                        length_bytes = self._read_exact(self.a_server, 4)
-                        (length,) = struct.unpack("!I", length_bytes)
-                        payload = self._read_exact(self.a_server, length - 4)
-                        if not payload.endswith(b"\0"):
-                            raise AssertionError("partial-release test saw malformed Query")
-                        sql = payload[:-1].decode("utf-8")
-                        self.query_counts[peer] += 1
-                        dispatch = self.by_identity[(events.Peer.A, self.query_counts[peer])]
-                        expected_sql = self._expected_sql(dispatch.operation)
-                        if sql != expected_sql:
-                            raise AssertionError(f"{dispatch.operation}: SQL differs")
-                        with self.condition:
-                            while dispatch.global_ordinal != self.next_global_dispatch:
-                                self.condition.wait(1.0)
-                            self.next_global_dispatch += 1
-                            self.received_operations.append(dispatch.operation)
-                            self.condition.notify_all()
-                        self._serve_query(peer, dispatch.operation)
-                        continue
-                    if first == b"X":
-                        length_bytes = self._read_exact(self.a_server, 4)
-                        if length_bytes != b"\0\0\0\4":
-                            raise AssertionError("malformed A Terminate")
-                        self.terminate_count += 1
-                        break
-                    raise AssertionError(f"unexpected A frontend tag {first!r}")
                 result = self._read_query(peer)
                 if result is None:
                     self.terminate_count += 1
@@ -288,7 +284,7 @@ class FakeCandidateOwner:
         if operation in candidate._WAITER_OPERATIONS:
             self._write_events(operation)
             if self.premature_waiter == "blocked":
-                self.b_server.sendall(self._capture_bytes(operation))
+                self._send_waiter_response(operation)
                 self.premature_answer_sent.set()
             if not self.waiter_answered[operation].wait(3.0):
                 raise TimeoutError(f"waiter {operation} was never released")
@@ -307,6 +303,8 @@ class FakeCandidateOwner:
             pass
 
     def close(self) -> None:
+        for answered in self.waiter_answered.values():
+            answered.set()
         for sock in self.client_sockets + self.server_sockets:
             try:
                 sock.close()
@@ -324,12 +322,18 @@ class _OneByteReleaseDriver(candidate.CandidateDriver):
 
     def _send_once(self, sock: socket.socket, data: bytes) -> int:
         context = self._pending.get("A")
-        if context is not None and context.operation in candidate._RELEASE_TO_WAITER:
+        if (
+            sock is self.sockets["A"]
+            and context is not None
+            and context.operation in candidate._RELEASE_TO_WAITER
+        ):
             self.release_write_calls += 1
             sent = sock.send(data[:1])
             if self.owner.premature_waiter == "release_prefix" and self.release_write_calls == 1:
-                if not self.owner.prefix_seen.wait(2.0) or not self.owner.premature_answer_sent.wait(2.0):
-                    raise TimeoutError("fake owner did not publish its early waiter byte")
+                waiter = candidate._RELEASE_TO_WAITER[context.operation]
+                self.owner.prefix_seen.set()
+                self.owner._send_waiter_response(waiter)
+                self.owner.premature_answer_sent.set()
             return sent
         return sock.send(data)
 
@@ -337,6 +341,69 @@ class _OneByteReleaseDriver(candidate.CandidateDriver):
         super()._complete_response(completed)
         if completed.context.operation in candidate._WAITER_OPERATIONS:
             self.owner.waiter_observed[completed.context.operation].set()
+
+
+class _FinalReleaseWriteInjectionDriver(candidate.CandidateDriver):
+    """Inject one premature waiter response from inside A's final Query write."""
+
+    def __init__(self, *args: object, owner: FakeCandidateOwner, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self.owner = owner
+        self.release_packet_lengths: dict[str, int] = {}
+        self.release_bytes_written: dict[str, int] = {}
+        self.injected_waiters: list[str] = []
+
+    def _send_once(self, sock: socket.socket, data: bytes) -> int:
+        context = self._pending.get("A")
+        if (
+            sock is not self.sockets["A"]
+            or context is None
+            or context.operation not in candidate._RELEASE_TO_WAITER
+        ):
+            return sock.send(data)
+        operation = context.operation
+        if operation not in self.release_packet_lengths:
+            self.release_packet_lengths[operation] = len(data)
+            self.release_bytes_written[operation] = 0
+        sent = sock.send(data)
+        self.release_bytes_written[operation] += sent
+        if (
+            self.release_bytes_written[operation] == self.release_packet_lengths[operation]
+            and operation not in self.injected_waiters
+        ):
+            waiter = candidate._RELEASE_TO_WAITER[operation]
+            self.owner._send_waiter_response(waiter)
+            self.injected_waiters.append(operation)
+        return sent
+
+
+class _FinalReleaseDispatchInjectionDriver(candidate.CandidateDriver):
+    """Hold A's final write return until an early release dispatch is queued."""
+
+    def __init__(self, *args: object, owner: FakeCandidateOwner, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self.owner = owner
+        self.packet_length: int | None = None
+        self.bytes_written = 0
+        self.injected_operations: list[str] = []
+
+    def _send_once(self, sock: socket.socket, data: bytes) -> int:
+        context = self._pending.get("A")
+        if (
+            sock is not self.sockets["A"]
+            or context is None
+            or context.operation not in candidate._RELEASE_TO_WAITER
+        ):
+            return sock.send(data)
+        if self.packet_length is None:
+            self.packet_length = len(data)
+        sent = sock.send(data)
+        self.bytes_written += sent
+        if self.bytes_written == self.packet_length and not self.injected_operations:
+            if not self.owner.premature_release_event_sent.wait(2.0):
+                raise TimeoutError("fake owner did not queue its early release dispatch")
+            self.injected_operations.append(context.operation)
+        return sent
 
 
 class CandidateDriverTests(unittest.TestCase):
@@ -392,6 +459,10 @@ class CandidateDriverTests(unittest.TestCase):
                 self.assertEqual(len(result.events), 82)
                 self.assertEqual(len(owner.received_operations), 59)
                 self.assertEqual(owner.terminate_count, 2)
+                self.assertEqual(owner.release_grants, [release for _waiter, release in candidate._WAIT_OPERATION_PAIRS])
+                self.assertEqual(owner.waiter_reply_counts, {waiter: 1 for waiter in candidate._WAITER_OPERATIONS})
+                self.assertEqual(owner.forward_event_count, 82)
+                self.assertEqual(result.sent_bytes["events"], 2)
                 by_name = {item.operation: item for item in result.workload}
                 waiter = by_name["rc_commit_recheck.b_recheck"]
                 release = by_name["rc_commit_recheck.a_commit"]
@@ -399,6 +470,18 @@ class CandidateDriverTests(unittest.TestCase):
                     self.assertLess(waiter.completion_sequence, release.completion_sequence)
                 else:
                     self.assertLess(release.completion_sequence, waiter.completion_sequence)
+                release_timeline = [
+                    item for item in result.timeline if item.operation == "rc_commit_recheck.a_commit"
+                ]
+                grant_index = next(
+                    index for index, item in enumerate(release_timeline)
+                    if item.kind == "release_grant_sent"
+                )
+                dispatch_index = next(
+                    index for index, item in enumerate(release_timeline)
+                    if item.kind == "owner_event" and item.details["kind"] == "QUERY_DISPATCH"
+                )
+                self.assertLess(grant_index, dispatch_index)
 
     def test_b_bytes_preloaded_before_release_fail_even_when_a_is_writable(self) -> None:
         owner = FakeCandidateOwner(self.reference)
@@ -451,6 +534,60 @@ class CandidateDriverTests(unittest.TestCase):
             with self.assertRaisesRegex(candidate.CandidateError, "early or invalid waiter bytes"):
                 driver.run()
             self.assertEqual(driver._accepted_waiters, set())
+            self.assertEqual(driver.release_write_calls, 1)
+            self.assertEqual(driver._sent_bytes["events"], 0)
+            self.assertEqual(owner.waiter_reply_counts["rc_commit_recheck.b_recheck"], 1)
+            self.assertNotIn("rc_commit_recheck.b_commit", owner.received_operations)
+        finally:
+            owner.close()
+
+    def test_premature_waiter_response_inside_final_release_write_fails_without_grant_or_duplicate(self) -> None:
+        owner = FakeCandidateOwner(self.reference)
+        driver = _FinalReleaseWriteInjectionDriver(
+            owner.a_client,
+            owner.b_client,
+            owner.events_client,
+            owner.reference,
+            owner=owner,
+            query_timeout=2.0,
+            run_timeout=10.0,
+            shutdown_timeout=2.0,
+        )
+        try:
+            with self.assertRaisesRegex(candidate.CandidateError, "early or invalid waiter bytes"):
+                driver.run()
+            self.assertEqual(driver.injected_waiters, ["rc_commit_recheck.a_commit"])
+            self.assertEqual(driver._granted_waiters, set())
+            self.assertEqual(driver._sent_bytes["events"], 0)
+            self.assertNotIn("release_grant_sent", [item.kind for item in driver.timeline])
+            self.assertEqual(owner.waiter_reply_counts["rc_commit_recheck.b_recheck"], 1)
+            self.assertNotIn("rc_commit_recheck.b_commit", owner.received_operations)
+        finally:
+            owner.close()
+
+    def test_release_dispatch_before_reverse_grant_fails(self) -> None:
+        owner = FakeCandidateOwner(self.reference, premature_release_dispatch=True)
+        driver = _FinalReleaseDispatchInjectionDriver(
+            owner.a_client,
+            owner.b_client,
+            owner.events_client,
+            owner.reference,
+            owner=owner,
+            query_timeout=2.0,
+            run_timeout=10.0,
+            shutdown_timeout=2.0,
+        )
+        try:
+            with self.assertRaisesRegex(candidate.CandidateError, "before its reverse release grant"):
+                driver.run()
+            self.assertEqual(driver.injected_operations, ["rc_commit_recheck.a_commit"])
+            self.assertEqual(driver._granted_waiters, set())
+            self.assertEqual(driver._sent_bytes["events"], 0)
+            self.assertEqual(
+                owner.forward_event_count,
+                owner.event_groups["rc_commit_recheck.a_commit"][0].sequence,
+            )
+            self.assertEqual(owner.release_grants, [])
             self.assertNotIn("rc_commit_recheck.b_commit", owner.received_operations)
         finally:
             owner.close()
