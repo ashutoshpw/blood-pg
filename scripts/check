@@ -54,6 +54,10 @@ if [[ $(uname -s) == Linux ]]; then
   python3 tests/int4/multisession_socket_check.py "$tmp/shared-socket-probe"
   "$blood" build int4_probe.multisession_linux.main --offline -o "$tmp/shared-file-probe"
   python3 tests/int4/multisession_linux_check.py "$tmp/shared-file-probe"
+  if [[ -n ${PG_BIN:-} ]]; then
+    "$blood" build int4_probe.multisession_candidate.main --offline -o "$tmp/shared-candidate"
+    python3 tests/int4/multisession_candidate_check.py "$tmp/shared-candidate" "$reference_dir/trace.jsonl"
+  fi
   "$blood" build int4_probe.linux_socket.main -o "$tmp/linux-socket-probe"
   python3 tests/int4/linux_socket_check.py "$tmp/linux-socket-probe"
   python3 tests/linux_socket_interrupt/check.py "$tmp/linux-socket-probe"

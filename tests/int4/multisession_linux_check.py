@@ -113,25 +113,21 @@ def image_set(database: Path) -> tuple[bytes, ...]:
     return tuple((database / name).read_bytes() for name in FILE_NAMES)
 
 
-def run_case(executable: Path, parent: Path, scenario: str) -> None:
-    root = parent / scenario
-    root.mkdir(mode=0o700)
-    os.chmod(root, 0o700)
-
-    fresh_output = run_probe(executable, ["fresh", scenario, str(root)])
-    expected_end = certified_end(fresh_output, "CERTIFIED")
+def verify_reopens(
+    executable: Path, root: Path, expected_end: int, label: str, arguments: list[str]
+) -> None:
     database = root / "database"
 
     first_images: tuple[bytes, ...] | None = None
     for reopen_number in (1, 2):
         output = run_probe(
             executable,
-            ["reopen", scenario, str(root), str(expected_end)],
+            ["reopen", *arguments, str(root), str(expected_end)],
         )
         reopened_end = certified_end(output, "RECOVERED")
         if reopened_end != expected_end:
             raise RuntimeError(
-                f"{scenario}: reopen {reopen_number} certified end "
+                f"{label}: reopen {reopen_number} certified end "
                 f"{reopened_end}, expected {expected_end}"
             )
 
@@ -145,9 +141,19 @@ def run_case(executable: Path, parent: Path, scenario: str) -> None:
                 if first != second
             ]
             raise RuntimeError(
-                f"{scenario}: file images changed after the first repaired "
+                f"{label}: file images changed after the first repaired "
                 f"reopen: {', '.join(changed)}"
             )
+
+
+def run_case(executable: Path, parent: Path, scenario: str) -> None:
+    root = parent / scenario
+    root.mkdir(mode=0o700)
+    os.chmod(root, 0o700)
+
+    fresh_output = run_probe(executable, ["fresh", scenario, str(root)])
+    expected_end = certified_end(fresh_output, "CERTIFIED")
+    verify_reopens(executable, root, expected_end, scenario, [scenario])
 
     print(
         f"{scenario}: rows={SCENARIOS[scenario]} certified_end={expected_end} "
