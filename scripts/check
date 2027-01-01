@@ -57,6 +57,9 @@ if [[ $(uname -s) == Linux ]]; then
   if [[ -n ${PG_BIN:-} ]]; then
     "$blood" build int4_probe.multisession_candidate.main --offline -o "$tmp/shared-candidate"
     python3 tests/int4/multisession_candidate_check.py "$tmp/shared-candidate" "$reference_dir/trace.jsonl"
+    deadlock_dir=$(mktemp -d)/deadlock
+    python3 tests/pg_multisession/check.py --deadlock --evidence-dir "$deadlock_dir"
+    python3 tests/int4/multisession_candidate_check.py --deadlock "$tmp/shared-candidate" "$deadlock_dir/trace.jsonl"
   fi
   "$blood" build int4_probe.linux_socket.main -o "$tmp/linux-socket-probe"
   python3 tests/int4/linux_socket_check.py "$tmp/linux-socket-probe"

@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Run the fixed deadlock controller against an isolated candidate process.
 
-This module exposes a Python API only. The integration owner binds a user
-facing command after the deadlock comparator has merged. A caller must supply
-the comparator explicitly so a missing dependency cannot turn into a pass.
+The multisession candidate CLI supplies the comparator explicitly so a
+missing dependency cannot turn into a pass.
 """
 
 from __future__ import annotations

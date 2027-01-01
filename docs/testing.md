@@ -109,6 +109,21 @@ Each verifies the final rows and certified WAL end. The check compares lock,
 control, WAL and data bytes across reopens and prints success only after both.
 A successful SQL report alone cannot establish recovery after interruption.
 
+### Matched Linux deadlock
+
+With the same Linux and `PG_BIN` prerequisites, `scripts/check` captures a
+second private PostgreSQL 18.6 trace for the two-row deadlock. To replay it
+with the same executable, run
+`python3 tests/int4/multisession_candidate_check.py --deadlock "$server" "$deadlock_dir/trace.jsonl"`.
+The two trace formats are separate. The [process wrapper](../tests/live_multisession/deadlock_process.md)
+validates the reference before starting BloodPG. Its `run.json` includes
+process cleanup and both locked reopens. Inspect `comparison.json` for the
+[11 response roles](../tests/live_multisession/deadlock_comparison.md),
+both wait edges, the victim's `40P01` and subsequent `25P02`, rollback,
+baseline read before survivor commit and final rows. PostgreSQL may abort
+either participant. BloodPG aborts B. Each engine must produce the final rows
+for its own survivor. The PostgreSQL-only diagnostics remain in the evidence.
+
 ## Differential gates
 
 Use identical fresh fixtures, role, search_path, UTC, DateStyle, encoding, collation and deterministic seeds. Verify server_version_num before capture. Store raw frames and normalized transcripts separately. Compare message order, descriptor fields, bytes, NULLs, row multiplicity, tags, notices, severity, SQLSTATE, message, detail, hint, position, constraint identity, transaction status and next command. Sort only explicitly unordered results. Remap volatile IDs consistently, retaining originals. Require a reviewed reason for every exclusion. Run PG src/test/regress and src/test/isolation subsets against both endpoints, list all skipped cases and expand to full suites. Never regenerate expected output from BloodPG.

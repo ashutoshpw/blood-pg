@@ -740,8 +740,16 @@ builds. Both matched all five PostgreSQL 18.6 schedules, including the two
 observed waits, across 47 workload operations and 12 resets. Two clean
 reopens per build recovered WAL end 54152 with stable file images.
 
-Step 2 still needs matched deadlock, failed-block and disconnect schedules,
-plus interruptions during publication and repair with other sessions active.
+The [deadlock and failed-block comparison](testing.md#matched-linux-deadlock)
+uses a separate PostgreSQL 18.6 trace. In local normal and release runs of
+the integrated tree at `28ac0d9`, PostgreSQL chose A as victim and BloodPG
+chose B. Both matched all 11 response roles under the permitted branches.
+BloodPG recovered rows (1,11) and (2,111) at WAL end 12472 with stable images
+across two clean reopens per build. The PostgreSQL B-victim branch has
+offline coverage.
+
+Step 2 still needs matched disconnect schedules and interruptions during
+publication and repair with other sessions active.
 Clean reopens cannot establish those outcomes. Steps 3 through 6 remain open.
 
 ### Dependent work and exit criteria
