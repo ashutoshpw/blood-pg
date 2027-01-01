@@ -1,0 +1,1114 @@
+namespace int4_probe.multisession_events
+
+pub const MAX_DISPATCHES: u64 = 64
+pub const MAX_EXPLICIT_BEGINS: u64 = 12
+pub const MAX_WAIT_CHAINS: u64 = 2
+pub const MAX_EVENT_BODY_BYTES: u64 = 92
+pub const EVENT_VERSION: u16 = 1
+
+const HEADER_BYTES: u64 = 24
+const MAX_TRANSITION_BYTES: u64 = 16 * (MAX_EVENT_BODY_BYTES + 4)
+const KIND_DISPATCH: u8 = 1
+const KIND_BEGIN: u8 = 2
+const KIND_BLOCKED: u8 = 3
+const KIND_TERMINAL: u8 = 4
+const KIND_WAKE: u8 = 5
+const KIND_RECHECK: u8 = 6
+const KIND_REPLY_READY: u8 = 7
+const KIND_RUN_END: u8 = 8
+
+/// The two SQL peers represented by the event stream.
+@derive(Copy, Eq, Show)
+pub enum Actor {
+    A,
+    B,
+}
+
+/// ReadyForQuery state observed after the adapter produced the waiter reply.
+@derive(Copy, Eq)
+pub enum ReadyStatus {
+    Idle,
+    InTransaction,
+    Failed,
+}
+
+/// One real frontend Query dispatch supplied by the transport owner.
+@derive(Copy, Eq)
+pub struct QueryContext {
+    pub actor: Actor,
+    pub query_ordinal: u32,
+    pub transport_ticket: u64,
+}
+
+/// Correlation data supplied when an actual scheduler event is consumed.
+///
+/// Kinds 3, 6, and 7 orient actor/other as waiter/holder (B/A). Kinds 4 and 5
+/// orient them as releasing holder/waiter (A/B).
+@derive(Copy, Eq)
+pub struct WaitContext {
+    pub token: bloodpg.session.row_locks.WaitToken,
+    pub actor: Actor,
+    pub other: Actor,
+    pub actor_query_ordinal: u32,
+    pub other_query_ordinal: u32,
+    pub actor_transport_ticket: u64,
+    pub other_transport_ticket: u64,
+    pub relation_oid: u32,
+    pub row_id: bloodpg.session.shared_owner.RowId,
+}
+
+@derive(Copy, Eq)
+struct TransactionIdentity {
+    book_id: u64,
+    xid: u64,
+}
+
+@derive(Copy, Eq)
+struct DispatchProof {
+    context: QueryContext,
+}
+
+@derive(Copy, Eq)
+struct WaitChain {
+    token: bloodpg.session.row_locks.WaitToken,
+    waiter: TransactionIdentity,
+    holder: TransactionIdentity,
+    relation_oid: u32,
+    row_id: u64,
+    waiter_query_ordinal: u32,
+    holder_query_ordinal: u32,
+    waiter_transport_ticket: u64,
+    holder_transport_ticket: u64,
+    release_query_ordinal: u32,
+    release_transport_ticket: u64,
+    terminal_value: u8,
+    terminal_seen: bool,
+    wake_seen: bool,
+    recheck_seen: bool,
+}
+
+/// Bounded v1 event encoding and correlation state for two actual wait chains.
+@derive(Eq)
+pub struct Recorder {
+    priv next_event_sequence: u64,
+    priv prior_record_count: u64,
+    priv last_transport_ticket: u64,
+    priv query_ordinal_a: u32,
+    priv query_ordinal_b: u32,
+    priv dispatches: Vec<DispatchProof>,
+    priv pending_begin_dispatch: Option<QueryContext>,
+    priv seen_xids: Vec<u64>,
+    priv seen_wait_tickets: Vec<u64>,
+    priv explicit_begins: u64,
+    priv book_id: Option<u64>,
+    priv transaction_a: Option<TransactionIdentity>,
+    priv transaction_b: Option<TransactionIdentity>,
+    priv chain: Option<WaitChain>,
+    priv completed_chains: u64,
+    priv finished: bool,
+}
+
+@derive(Show, Eq)
+pub enum Error {
+    Finished,
+    EventSequenceExhausted,
+    RecordCountExhausted,
+    QueryOrdinalExhausted,
+    InvalidTicket { value: u64 },
+    InvalidOrdinal { actor: Actor, expected: u32, found: u32 },
+    DispatchLimit { capacity: u64 },
+    BeginLimit { capacity: u64 },
+    ChainLimit { capacity: u64 },
+    UnknownDispatch { ticket: u64 },
+    DispatchMismatch { ticket: u64 },
+    TransactionAlreadyActive { actor: Actor },
+    UnknownTransaction { book_id: u64, xid: u64 },
+    InvalidTransaction { book_id: u64, xid: u64 },
+    WrongActorPair,
+    WrongToken,
+    WrongWaitTicket { expected: u64, found: u64 },
+    WrongTransaction,
+    ReusedXid { value: u64 },
+    ReusedWaitTicket { value: u64 },
+    WrongRowBook { expected: u64, found: u64 },
+    InvalidRelationOid { value: u32 },
+    InvalidStableRowId { value: u64 },
+    ReconstructedKeyMismatch,
+    BlockedKeyMismatch,
+    UnexpectedWaitChain,
+    MissingWaitChain,
+    WrongOrder,
+    UnsupportedTerminal,
+    UnsupportedSchedulerEvent,
+    WrongRowId { expected: u64, found: u64 },
+    WrongReplyStatus,
+    IncompleteWaitChain,
+    WrongCompletedChainCount { expected: u64, found: u64 },
+    TransitionOutputLimit { capacity: u64 },
+}
+
+/// State and exact bytes from one recorder operation.
+pub struct Transition<T> {
+    pub recorder: Recorder,
+    pub result: Result<T, Error>,
+}
+
+pub fn Recorder.new() -> Recorder {
+    Recorder {
+        next_event_sequence: 1,
+        prior_record_count: 0,
+        last_transport_ticket: 0,
+        query_ordinal_a: 0,
+        query_ordinal_b: 0,
+        dispatches: Vec.with_capacity<DispatchProof>(MAX_DISPATCHES),
+        pending_begin_dispatch: .None,
+        seen_xids: Vec.with_capacity<u64>(MAX_EXPLICIT_BEGINS),
+        seen_wait_tickets: Vec.with_capacity<u64>(MAX_WAIT_CHAINS),
+        explicit_begins: 0,
+        book_id: .None,
+        transaction_a: .None,
+        transaction_b: .None,
+        chain: .None,
+        completed_chains: 0,
+        finished: false,
+    }
+}
+
+/// Encode one dispatched Query and retain its independent transport ticket.
+pub fn Recorder.record_dispatch(
+    move recorder: Recorder,
+    context: QueryContext,
+) -> Transition<Vec<u8>> {
+    if recorder.finished {
+        return Transition { recorder, result: .Err(.Finished) }
+    }
+    if recorder.dispatches.len() >= MAX_DISPATCHES {
+        return Transition {
+            recorder,
+            result: .Err(.DispatchLimit { capacity: MAX_DISPATCHES }),
+        }
+    }
+    if context.transport_ticket == 0 {
+        return Transition { recorder, result: .Err(.InvalidTicket { value: 0 }) }
+    }
+    if recorder.last_transport_ticket == std.u64.MAX {
+        return Transition {
+            recorder,
+            result: .Err(.InvalidTicket { value: context.transport_ticket }),
+        }
+    }
+    let expected_ticket = recorder.last_transport_ticket + 1
+    if context.transport_ticket != expected_ticket {
+        return Transition {
+            recorder,
+            result: .Err(.InvalidTicket { value: context.transport_ticket }),
+        }
+    }
+    let previous_ordinal = query_ordinal(recorder, context.actor)
+    if previous_ordinal == std.u32.MAX {
+        return Transition { recorder, result: .Err(.QueryOrdinalExhausted) }
+    }
+    let expected_ordinal = previous_ordinal + 1
+    if context.query_ordinal != expected_ordinal {
+        return Transition {
+            recorder,
+            result: .Err(.InvalidOrdinal {
+                actor: context.actor,
+                expected: expected_ordinal,
+                found: context.query_ordinal,
+            }),
+        }
+    }
+    let payload = std.bytes.Bytes.with_capacity(8)
+    payload.push_u64_be(context.transport_ticket)
+    let written = write_record(
+        recorder,
+        KIND_DISPATCH,
+        actor_value(context.actor),
+        0,
+        0,
+        context.query_ordinal,
+        0,
+        payload.view_of(),
+    )
+    match written.result {
+        .Err(error) => Transition { recorder: written.recorder, result: .Err(error) },
+        .Ok(bytes) => {
+            let recorder = written.recorder
+            recorder.last_transport_ticket = context.transport_ticket
+            match context.actor {
+                .A => recorder.query_ordinal_a = context.query_ordinal,
+                .B => recorder.query_ordinal_b = context.query_ordinal,
+            }
+            recorder.dispatches.push(DispatchProof { context })
+            recorder.pending_begin_dispatch = .Some(context)
+            Transition { recorder, result: .Ok(bytes) }
+        },
+    }
+}
+
+/// Record a successful explicit BEGIN against its actual dispatch and XID.
+pub fn Recorder.record_begin(
+    move recorder: Recorder,
+    context: QueryContext,
+    book_id: u64,
+    xid: u64,
+) -> Transition<Vec<u8>> {
+    if recorder.finished {
+        return Transition { recorder, result: .Err(.Finished) }
+    }
+    if book_id == 0 || xid == 0 {
+        return Transition { recorder, result: .Err(.InvalidTransaction { book_id, xid }) }
+    }
+    if recorder.explicit_begins >= MAX_EXPLICIT_BEGINS {
+        return Transition {
+            recorder,
+            result: .Err(.BeginLimit { capacity: MAX_EXPLICIT_BEGINS }),
+        }
+    }
+    match lookup_dispatch(recorder, context) {
+        .Err(error) => return Transition { recorder, result: .Err(error) },
+        .Ok(()) => (),
+    }
+    match recorder.book_id {
+        .Some(expected) if expected != book_id => return Transition {
+            recorder,
+            result: .Err(.WrongRowBook { expected, found: book_id }),
+        },
+        _ => (),
+    }
+    if transaction_for(recorder, context.actor).is_some() {
+        return Transition {
+            recorder,
+            result: .Err(.TransactionAlreadyActive { actor: context.actor }),
+        }
+    }
+    if recorder.pending_begin_dispatch != .Some(context) {
+        return Transition { recorder, result: .Err(.WrongOrder) }
+    }
+    let other_actor = match context.actor {
+        .A => Actor.B,
+        .B => Actor.A,
+    }
+    match transaction_for(recorder, other_actor) {
+        .Some(other) if other.book_id != book_id => return Transition {
+            recorder,
+            result: .Err(.WrongRowBook { expected: other.book_id, found: book_id }),
+        },
+        .Some(other) if other.xid == xid => return Transition {
+            recorder,
+            result: .Err(.WrongTransaction),
+        },
+        _ => (),
+    }
+    if recorder.seen_xids.contains(xid) {
+        return Transition { recorder, result: .Err(.ReusedXid { value: xid }) }
+    }
+    let payload = std.bytes.Bytes.with_capacity(24)
+    payload.push_u64_be(book_id)
+    payload.push_u64_be(xid)
+    payload.push_u64_be(context.transport_ticket)
+    let written = write_record(
+        recorder,
+        KIND_BEGIN,
+        actor_value(context.actor),
+        0,
+        0,
+        context.query_ordinal,
+        0,
+        payload.view_of(),
+    )
+    match written.result {
+        .Err(error) => Transition { recorder: written.recorder, result: .Err(error) },
+        .Ok(bytes) => {
+            let recorder = written.recorder
+            set_transaction(mut recorder, context.actor, .Some(TransactionIdentity { book_id, xid }))
+            if recorder.book_id.is_none() {
+                recorder.book_id = .Some(book_id)
+            }
+            recorder.seen_xids.push(xid)
+            recorder.explicit_begins += 1
+            Transition { recorder, result: .Ok(bytes) }
+        },
+    }
+}
+
+/// Consume scheduler events returned by actual scheduler transitions.
+///
+/// Unrelated terminal and publication events do not produce v1 wait-chain
+/// records. A correlated event requires its exact caller-supplied query context.
+pub fn Recorder.record_scheduler_events(
+    move recorder: Recorder,
+    events: [bloodpg.session.row_scheduler.Event],
+    context: Option<WaitContext>,
+) -> Transition<Vec<u8>> {
+    if recorder.finished {
+        return Transition { recorder, result: .Err(.Finished) }
+    }
+    let original = recorder.clone()
+    let output = std.bytes.Bytes.with_capacity(4 * (MAX_EVENT_BODY_BYTES + 4))
+    let recorder = recorder
+    for event in events {
+        match event {
+            .Blocked { token, waiter, blocker, key, ticket } => {
+                let context = match context {
+                    .Some(value) => value,
+                    .None => return Transition {
+                        recorder: original,
+                        result: .Err(.MissingWaitChain),
+                    },
+                }
+                let handled = record_blocked(move recorder, context, token, waiter, blocker, key, ticket)
+                recorder = handled.recorder
+                match handled.result {
+                    .Ok(bytes) => output.push_bytes(bytes.view_of()),
+                    .Err(error) => return Transition { recorder: original, result: .Err(error) },
+                }
+            },
+            .TransactionTerminal { transaction, outcome } => {
+                let handled = record_terminal(move recorder, context, transaction, outcome)
+                recorder = handled.recorder
+                match handled.result {
+                    .Ok(.Some(bytes)) => output.push_bytes(bytes.view_of()),
+                    .Ok(.None) => (),
+                    .Err(error) => return Transition { recorder: original, result: .Err(error) },
+                }
+            },
+            .WakePendingRecheck { token, transaction } => {
+                let context = match context {
+                    .Some(value) => value,
+                    .None => return Transition {
+                        recorder: original,
+                        result: .Err(.MissingWaitChain),
+                    },
+                }
+                let handled = record_wake(move recorder, context, token, transaction)
+                recorder = handled.recorder
+                match handled.result {
+                    .Ok(bytes) => output.push_bytes(bytes.view_of()),
+                    .Err(error) => return Transition { recorder: original, result: .Err(error) },
+                }
+            },
+            .RecheckAccepted { token, row_id } => {
+                let context = match context {
+                    .Some(value) => value,
+                    .None => return Transition {
+                        recorder: original,
+                        result: .Err(.MissingWaitChain),
+                    },
+                }
+                let handled = record_recheck(move recorder, context, token, row_id, 1)
+                recorder = handled.recorder
+                match handled.result {
+                    .Ok(bytes) => output.push_bytes(bytes.view_of()),
+                    .Err(error) => return Transition { recorder: original, result: .Err(error) },
+                }
+            },
+            .RecheckRejected { token, row_id } => {
+                let context = match context {
+                    .Some(value) => value,
+                    .None => return Transition {
+                        recorder: original,
+                        result: .Err(.MissingWaitChain),
+                    },
+                }
+                let handled = record_recheck(move recorder, context, token, row_id, 2)
+                recorder = handled.recorder
+                match handled.result {
+                    .Ok(bytes) => output.push_bytes(bytes.view_of()),
+                    .Err(error) => return Transition { recorder: original, result: .Err(error) },
+                }
+            },
+            .RecheckConflict { token, row_id: _ } => {
+                if recorder.chain is .Some(chain) && chain.token == token {
+                    return Transition {
+                        recorder: original,
+                        result: .Err(.UnsupportedSchedulerEvent),
+                    }
+                }
+            },
+            .WaitCancelled { token } => {
+                if recorder.chain is .Some(chain) && chain.token == token {
+                    return Transition {
+                        recorder: original,
+                        result: .Err(.UnsupportedSchedulerEvent),
+                    }
+                }
+            },
+            .DeadlockVictim { transaction } => {
+                match recorder.chain {
+                    .Some(chain) if identity(transaction) == chain.waiter ||
+                        identity(transaction) == chain.holder => return Transition {
+                        recorder: original,
+                        result: .Err(.UnsupportedSchedulerEvent),
+                    },
+                    _ => (),
+                }
+            },
+            .PublicationPending { token: _ } | .PublicationFenced { token: _ } => (),
+        }
+        if output.len() > MAX_TRANSITION_BYTES {
+            return Transition {
+                recorder: original,
+                result: .Err(.TransitionOutputLimit { capacity: MAX_TRANSITION_BYTES }),
+            }
+        }
+    }
+    Transition { recorder, result: .Ok(output.into_vec()) }
+}
+
+/// Record reply-ready only after the actual waiter resumes in-transaction.
+pub fn Recorder.record_reply_ready(
+    move recorder: Recorder,
+    context: WaitContext,
+    status: ReadyStatus,
+) -> Transition<Vec<u8>> {
+    if recorder.finished {
+        return Transition { recorder, result: .Err(.Finished) }
+    }
+    let chain = match recorder.chain {
+        .Some(value) => value,
+        .None => return Transition { recorder, result: .Err(.MissingWaitChain) },
+    }
+    if !chain.terminal_seen || !chain.wake_seen || !chain.recheck_seen {
+        return Transition { recorder, result: .Err(.WrongOrder) }
+    }
+    if status != .InTransaction || transaction_for(recorder, Actor.B) != .Some(chain.waiter) {
+        return Transition { recorder, result: .Err(.WrongReplyStatus) }
+    }
+    match validate_saved_context(recorder, chain, context, Actor.B, Actor.A) {
+        .Err(error) => return Transition { recorder, result: .Err(error) },
+        .Ok(()) => (),
+    }
+    let payload = correlated_payload(
+        chain.waiter,
+        chain.holder,
+        chain.relation_oid,
+        chain.row_id,
+        bloodpg.session.row_locks.wait_ticket(chain.token),
+        context.actor_transport_ticket,
+        context.other_transport_ticket,
+    )
+    let written = write_record(
+        recorder,
+        KIND_REPLY_READY,
+        actor_value(context.actor),
+        actor_value(context.other),
+        2,
+        context.actor_query_ordinal,
+        context.other_query_ordinal,
+        payload.view_of(),
+    )
+    match written.result {
+        .Err(error) => Transition { recorder: written.recorder, result: .Err(error) },
+        .Ok(bytes) => {
+            let recorder = written.recorder
+            recorder.chain = .None
+            recorder.completed_chains += 1
+            Transition { recorder, result: .Ok(bytes) }
+        },
+    }
+}
+
+/// Finish the stream and append the number of earlier records in kind 8.
+pub fn Recorder.finish(
+    move recorder: Recorder,
+    expected_wait_chains: u64,
+) -> Transition<Vec<u8>> {
+    if recorder.finished {
+        return Transition { recorder, result: .Err(.Finished) }
+    }
+    if recorder.chain.is_some() {
+        return Transition { recorder, result: .Err(.IncompleteWaitChain) }
+    }
+    if recorder.completed_chains != expected_wait_chains {
+        return Transition {
+            recorder,
+            result: .Err(.WrongCompletedChainCount {
+                expected: expected_wait_chains,
+                found: recorder.completed_chains,
+            }),
+        }
+    }
+    let prior = recorder.prior_record_count
+    let payload = std.bytes.Bytes.with_capacity(8)
+    payload.push_u64_be(prior)
+    let written = write_record(recorder, KIND_RUN_END, 0, 0, 0, 0, 0, payload.view_of())
+    match written.result {
+        .Err(error) => Transition { recorder: written.recorder, result: .Err(error) },
+        .Ok(bytes) => {
+            let recorder = written.recorder
+            recorder.finished = true
+            Transition { recorder, result: .Ok(bytes) }
+        },
+    }
+}
+
+fn query_ordinal(recorder: Recorder, actor: Actor) -> u32 {
+    match actor {
+        .A => recorder.query_ordinal_a,
+        .B => recorder.query_ordinal_b,
+    }
+}
+
+fn actor_value(actor: Actor) -> u8 {
+    match actor {
+        .A => 1,
+        .B => 2,
+    }
+}
+
+fn transaction_for(recorder: Recorder, actor: Actor) -> Option<TransactionIdentity> {
+    match actor {
+        .A => recorder.transaction_a,
+        .B => recorder.transaction_b,
+    }
+}
+
+fn set_transaction(
+    mut recorder: Recorder,
+    actor: Actor,
+    value: Option<TransactionIdentity>,
+) {
+    match actor {
+        .A => recorder.transaction_a = value,
+        .B => recorder.transaction_b = value,
+    }
+}
+
+fn identity(transaction: bloodpg.session.row_locks.TxnRef) -> TransactionIdentity {
+    TransactionIdentity {
+        book_id: bloodpg.session.row_locks.transaction_book_id(transaction).value,
+        xid: bloodpg.session.row_locks.runtime_xid(transaction).value,
+    }
+}
+
+fn lookup_dispatch(recorder: Recorder, context: QueryContext) -> Result<(), Error> {
+    for proof in recorder.dispatches {
+        if proof.context.transport_ticket == context.transport_ticket {
+            if proof.context == context { return .Ok(()) }
+            return .Err(.DispatchMismatch { ticket: context.transport_ticket })
+        }
+    }
+    .Err(.UnknownDispatch { ticket: context.transport_ticket })
+}
+
+fn lookup_event_dispatch(
+    recorder: Recorder,
+    actor: Actor,
+    ordinal: u32,
+    ticket: u64,
+) -> Result<(), Error> {
+    lookup_dispatch(recorder, QueryContext {
+        actor,
+        query_ordinal: ordinal,
+        transport_ticket: ticket,
+    })
+}
+
+fn reconstruct_key(
+    token: bloodpg.session.row_locks.WaitToken,
+    relation_oid: u32,
+    row_id: bloodpg.session.shared_owner.RowId,
+) -> Result<(TransactionIdentity, bloodpg.session.row_locks.RowKey), Error> {
+    if relation_oid == 0 { return .Err(.InvalidRelationOid { value: relation_oid }) }
+    if row_id.value == 0 { return .Err(.InvalidStableRowId { value: row_id.value }) }
+    let transaction = bloodpg.session.row_locks.wait_transaction(token)
+    let transaction_id = identity(transaction)
+    if row_id.book_id.value != transaction_id.book_id {
+        return .Err(.WrongRowBook {
+            expected: transaction_id.book_id,
+            found: row_id.book_id.value,
+        })
+    }
+    let book_id = bloodpg.session.row_locks.transaction_book_id(transaction)
+    let relation = match bloodpg.session.row_locks.RelationId.new(book_id, relation_oid) {
+        .Ok(value) => value,
+        .Err(_) => return .Err(.InvalidRelationOid { value: relation_oid }),
+    }
+    let stable = match bloodpg.session.row_locks.StableRowId.new(book_id, row_id.value) {
+        .Ok(value) => value,
+        .Err(_) => return .Err(.InvalidStableRowId { value: row_id.value }),
+    }
+    let reconstructed = match bloodpg.session.row_locks.RowKey.new(relation, stable) {
+        .Ok(value) => value,
+        .Err(_) => return .Err(.ReconstructedKeyMismatch),
+    }
+    if reconstructed != bloodpg.session.row_locks.wait_key(token) {
+        return .Err(.ReconstructedKeyMismatch)
+    }
+    .Ok((transaction_id, reconstructed))
+}
+
+fn same_row_context(chain: WaitChain, context: WaitContext) -> bool {
+    context.relation_oid == chain.relation_oid &&
+        context.row_id.book_id.value == chain.waiter.book_id &&
+        context.row_id.value == chain.row_id
+}
+
+fn validate_saved_context(
+    recorder: Recorder,
+    chain: WaitChain,
+    context: WaitContext,
+    actor: Actor,
+    other: Actor,
+) -> Result<(), Error> {
+    if context.token != chain.token { return .Err(.WrongToken) }
+    if context.actor != actor || context.other != other { return .Err(.WrongActorPair) }
+    if !same_row_context(chain, context) { return .Err(.ReconstructedKeyMismatch) }
+    let waiter_first = actor is .B
+    let expected_actor_ticket = if waiter_first {
+        chain.waiter_transport_ticket
+    } else {
+        chain.release_transport_ticket
+    }
+    let expected_other_ticket = if waiter_first {
+        chain.release_transport_ticket
+    } else {
+        chain.waiter_transport_ticket
+    }
+    let expected_actor_ordinal = if waiter_first {
+        chain.waiter_query_ordinal
+    } else {
+        chain.release_query_ordinal
+    }
+    let expected_other_ordinal = if waiter_first {
+        chain.release_query_ordinal
+    } else {
+        chain.waiter_query_ordinal
+    }
+    if context.actor_transport_ticket != expected_actor_ticket ||
+        context.other_transport_ticket != expected_other_ticket ||
+        context.actor_query_ordinal != expected_actor_ordinal ||
+        context.other_query_ordinal != expected_other_ordinal {
+        return .Err(.DispatchMismatch { ticket: context.actor_transport_ticket })
+    }
+    match lookup_event_dispatch(
+        recorder,
+        context.actor,
+        context.actor_query_ordinal,
+        context.actor_transport_ticket,
+    ) {
+        .Err(error) => return .Err(error),
+        .Ok(()) => (),
+    }
+    match lookup_event_dispatch(
+        recorder,
+        context.other,
+        context.other_query_ordinal,
+        context.other_transport_ticket,
+    ) {
+        .Err(error) => return .Err(error),
+        .Ok(()) => (),
+    }
+    .Ok(())
+}
+
+fn correlated_payload(
+    actor: TransactionIdentity,
+    other: TransactionIdentity,
+    relation_oid: u32,
+    row_id: u64,
+    wait_ticket: u64,
+    actor_transport_ticket: u64,
+    other_transport_ticket: u64,
+) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.with_capacity(68)
+    payload.push_u64_be(actor.book_id)
+    payload.push_u64_be(actor.xid)
+    payload.push_u64_be(other.book_id)
+    payload.push_u64_be(other.xid)
+    payload.push_u32_be(relation_oid)
+    payload.push_u64_be(row_id)
+    payload.push_u64_be(wait_ticket)
+    payload.push_u64_be(actor_transport_ticket)
+    payload.push_u64_be(other_transport_ticket)
+    payload
+}
+
+fn record_blocked(
+    move recorder: Recorder,
+    context: WaitContext,
+    token: bloodpg.session.row_locks.WaitToken,
+    waiter: bloodpg.session.row_locks.TxnRef,
+    blocker: bloodpg.session.row_locks.TxnRef,
+    key: bloodpg.session.row_locks.RowKey,
+    ticket: u64,
+) -> Transition<Vec<u8>> {
+    if recorder.chain.is_some() || recorder.completed_chains >= MAX_WAIT_CHAINS {
+        return Transition {
+            recorder,
+            result: .Err(if recorder.chain.is_some() {
+                Error.UnexpectedWaitChain
+            } else {
+                Error.ChainLimit { capacity: MAX_WAIT_CHAINS }
+            }),
+        }
+    }
+    if context.token != token { return Transition { recorder, result: .Err(.WrongToken) } }
+    if context.actor != Actor.B || context.other != Actor.A {
+        return Transition { recorder, result: .Err(.WrongActorPair) }
+    }
+    let actual_wait_ticket = bloodpg.session.row_locks.wait_ticket(token)
+    if ticket != actual_wait_ticket {
+        return Transition {
+            recorder,
+            result: .Err(.WrongWaitTicket { expected: actual_wait_ticket, found: ticket }),
+        }
+    }
+    if recorder.seen_wait_tickets.contains(actual_wait_ticket) {
+        return Transition {
+            recorder,
+            result: .Err(.ReusedWaitTicket { value: actual_wait_ticket }),
+        }
+    }
+    if key != bloodpg.session.row_locks.wait_key(token) {
+        return Transition { recorder, result: .Err(.BlockedKeyMismatch) }
+    }
+    let waiter_id = identity(waiter)
+    let holder_id = identity(blocker)
+    if identity(bloodpg.session.row_locks.wait_transaction(token)) != waiter_id ||
+        transaction_for(recorder, Actor.B) != .Some(waiter_id) ||
+        transaction_for(recorder, Actor.A) != .Some(holder_id) {
+        return Transition { recorder, result: .Err(.WrongTransaction) }
+    }
+    if waiter_id.book_id != holder_id.book_id {
+        return Transition {
+            recorder,
+            result: .Err(.WrongRowBook { expected: waiter_id.book_id, found: holder_id.book_id }),
+        }
+    }
+    match lookup_event_dispatch(
+        recorder,
+        Actor.B,
+        context.actor_query_ordinal,
+        context.actor_transport_ticket,
+    ) {
+        .Err(error) => return Transition { recorder, result: .Err(error) },
+        .Ok(()) => (),
+    }
+    match lookup_event_dispatch(
+        recorder,
+        Actor.A,
+        context.other_query_ordinal,
+        context.other_transport_ticket,
+    ) {
+        .Err(error) => return Transition { recorder, result: .Err(error) },
+        .Ok(()) => (),
+    }
+    if context.other_transport_ticket >= context.actor_transport_ticket {
+        return Transition { recorder, result: .Err(.WrongOrder) }
+    }
+    let expected = match reconstruct_key(token, context.relation_oid, context.row_id) {
+        .Ok(value) => value.1,
+        .Err(error) => return Transition { recorder, result: .Err(error) },
+    }
+    if expected != key || expected != bloodpg.session.row_locks.wait_key(token) {
+        return Transition { recorder, result: .Err(.BlockedKeyMismatch) }
+    }
+    let payload = correlated_payload(
+        waiter_id,
+        holder_id,
+        context.relation_oid,
+        context.row_id.value,
+        actual_wait_ticket,
+        context.actor_transport_ticket,
+        context.other_transport_ticket,
+    )
+    let written = write_record(
+        recorder,
+        KIND_BLOCKED,
+        actor_value(context.actor),
+        actor_value(context.other),
+        0,
+        context.actor_query_ordinal,
+        context.other_query_ordinal,
+        payload.view_of(),
+    )
+    match written.result {
+        .Err(error) => Transition { recorder: written.recorder, result: .Err(error) },
+        .Ok(bytes) => {
+            let recorder = written.recorder
+            recorder.chain = .Some(WaitChain {
+                token,
+                waiter: waiter_id,
+                holder: holder_id,
+                relation_oid: context.relation_oid,
+                row_id: context.row_id.value,
+                waiter_query_ordinal: context.actor_query_ordinal,
+                holder_query_ordinal: context.other_query_ordinal,
+                waiter_transport_ticket: context.actor_transport_ticket,
+                holder_transport_ticket: context.other_transport_ticket,
+                release_query_ordinal: 0,
+                release_transport_ticket: 0,
+                terminal_value: 0,
+                terminal_seen: false,
+                wake_seen: false,
+                recheck_seen: false,
+            })
+            recorder.seen_wait_tickets.push(actual_wait_ticket)
+            Transition { recorder, result: .Ok(bytes) }
+        },
+    }
+}
+
+fn record_terminal(
+    move recorder: Recorder,
+    context: Option<WaitContext>,
+    transaction: bloodpg.session.row_locks.TxnRef,
+    outcome: bloodpg.session.row_scheduler.TerminalOutcome,
+) -> Transition<Option<Vec<u8>>> {
+    let found = identity(transaction)
+    let chain = match recorder.chain {
+        .Some(value) => value,
+        .None => {
+            if transaction_for(recorder, Actor.A) == .Some(found) {
+                set_transaction(mut recorder, Actor.A, .None)
+                return Transition { recorder, result: .Ok(.None) }
+            }
+            if transaction_for(recorder, Actor.B) == .Some(found) {
+                set_transaction(mut recorder, Actor.B, .None)
+                return Transition { recorder, result: .Ok(.None) }
+            }
+            return Transition {
+                recorder,
+                result: .Err(.UnknownTransaction { book_id: found.book_id, xid: found.xid }),
+            }
+        },
+    }
+    if found != chain.holder {
+        return Transition { recorder, result: .Err(.WrongTransaction) }
+    }
+    if chain.terminal_seen {
+        return Transition { recorder, result: .Err(.WrongOrder) }
+    }
+    let context = match context {
+        .Some(value) => value,
+        .None => return Transition { recorder, result: .Err(.MissingWaitChain) },
+    }
+    if context.actor != Actor.A || context.other != Actor.B ||
+        context.token != chain.token || !same_row_context(chain, context) {
+        return Transition { recorder, result: .Err(.WrongActorPair) }
+    }
+    if context.other_query_ordinal != chain.waiter_query_ordinal ||
+        context.other_transport_ticket != chain.waiter_transport_ticket {
+        return Transition { recorder, result: .Err(.DispatchMismatch {
+            ticket: context.other_transport_ticket,
+        }) }
+    }
+    match lookup_event_dispatch(
+        recorder,
+        Actor.A,
+        context.actor_query_ordinal,
+        context.actor_transport_ticket,
+    ) {
+        .Err(error) => return Transition { recorder, result: .Err(error) },
+        .Ok(()) => (),
+    }
+    if context.actor_transport_ticket <= chain.waiter_transport_ticket {
+        return Transition { recorder, result: .Err(.WrongOrder) }
+    }
+    let value = match outcome {
+        .Committed => 1u8,
+        .Aborted => 2u8,
+        .Disconnected => return Transition { recorder, result: .Err(.UnsupportedTerminal) },
+    }
+    let payload = correlated_payload(
+        chain.holder,
+        chain.waiter,
+        chain.relation_oid,
+        chain.row_id,
+        bloodpg.session.row_locks.wait_ticket(chain.token),
+        context.actor_transport_ticket,
+        context.other_transport_ticket,
+    )
+    let written = write_record(
+        recorder,
+        KIND_TERMINAL,
+        actor_value(Actor.A),
+        actor_value(Actor.B),
+        value,
+        context.actor_query_ordinal,
+        context.other_query_ordinal,
+        payload.view_of(),
+    )
+    match written.result {
+        .Err(error) => Transition { recorder: written.recorder, result: .Err(error) },
+        .Ok(bytes) => {
+            let recorder = written.recorder
+            let current = match recorder.chain {
+                .Some(item) => item,
+                .None => return Transition { recorder, result: .Err(.MissingWaitChain) },
+            }
+            current.terminal_seen = true
+            current.terminal_value = value
+            current.release_query_ordinal = context.actor_query_ordinal
+            current.release_transport_ticket = context.actor_transport_ticket
+            recorder.chain = .Some(current)
+            set_transaction(mut recorder, Actor.A, .None)
+            Transition { recorder, result: .Ok(.Some(bytes)) }
+        },
+    }
+}
+
+fn record_wake(
+    move recorder: Recorder,
+    context: WaitContext,
+    token: bloodpg.session.row_locks.WaitToken,
+    transaction: bloodpg.session.row_locks.TxnRef,
+) -> Transition<Vec<u8>> {
+    let chain = match recorder.chain {
+        .Some(value) => value,
+        .None => return Transition { recorder, result: .Err(.MissingWaitChain) },
+    }
+    if !chain.terminal_seen || chain.wake_seen || chain.token != token || context.token != token {
+        return Transition { recorder, result: .Err(.WrongOrder) }
+    }
+    if identity(transaction) != chain.waiter ||
+        bloodpg.session.row_locks.wait_transaction(token) != transaction {
+        return Transition { recorder, result: .Err(.WrongTransaction) }
+    }
+    match validate_saved_context(recorder, chain, context, Actor.A, Actor.B) {
+        .Err(error) => return Transition { recorder, result: .Err(error) },
+        .Ok(()) => (),
+    }
+    let payload = correlated_payload(
+        chain.holder,
+        chain.waiter,
+        chain.relation_oid,
+        chain.row_id,
+        bloodpg.session.row_locks.wait_ticket(token),
+        context.actor_transport_ticket,
+        context.other_transport_ticket,
+    )
+    let written = write_record(
+        recorder,
+        KIND_WAKE,
+        actor_value(context.actor),
+        actor_value(context.other),
+        0,
+        context.actor_query_ordinal,
+        context.other_query_ordinal,
+        payload.view_of(),
+    )
+    match written.result {
+        .Err(error) => Transition { recorder: written.recorder, result: .Err(error) },
+        .Ok(bytes) => {
+            let recorder = written.recorder
+            let current = match recorder.chain {
+                .Some(value) => value,
+                .None => return Transition { recorder, result: .Err(.MissingWaitChain) },
+            }
+            current.wake_seen = true
+            recorder.chain = .Some(current)
+            Transition { recorder, result: .Ok(bytes) }
+        },
+    }
+}
+
+fn record_recheck(
+    move recorder: Recorder,
+    context: WaitContext,
+    token: bloodpg.session.row_locks.WaitToken,
+    found_row_id: u64,
+    value: u8,
+) -> Transition<Vec<u8>> {
+    let chain = match recorder.chain {
+        .Some(current) => current,
+        .None => return Transition { recorder, result: .Err(.MissingWaitChain) },
+    }
+    if !chain.wake_seen || chain.recheck_seen || chain.token != token || context.token != token {
+        return Transition { recorder, result: .Err(.WrongOrder) }
+    }
+    if found_row_id != chain.row_id {
+        return Transition {
+            recorder,
+            result: .Err(.WrongRowId { expected: chain.row_id, found: found_row_id }),
+        }
+    }
+    match validate_saved_context(recorder, chain, context, Actor.B, Actor.A) {
+        .Err(error) => return Transition { recorder, result: .Err(error) },
+        .Ok(()) => (),
+    }
+    let payload = correlated_payload(
+        chain.waiter,
+        chain.holder,
+        chain.relation_oid,
+        chain.row_id,
+        bloodpg.session.row_locks.wait_ticket(token),
+        context.actor_transport_ticket,
+        context.other_transport_ticket,
+    )
+    let written = write_record(
+        recorder,
+        KIND_RECHECK,
+        actor_value(context.actor),
+        actor_value(context.other),
+        value,
+        context.actor_query_ordinal,
+        context.other_query_ordinal,
+        payload.view_of(),
+    )
+    match written.result {
+        .Err(error) => Transition { recorder: written.recorder, result: .Err(error) },
+        .Ok(bytes) => {
+            let recorder = written.recorder
+            let current = match recorder.chain {
+                .Some(value) => value,
+                .None => return Transition { recorder, result: .Err(.MissingWaitChain) },
+            }
+            current.recheck_seen = true
+            recorder.chain = .Some(current)
+            Transition { recorder, result: .Ok(bytes) }
+        },
+    }
+}
+
+fn write_record(
+    move recorder: Recorder,
+    kind: u8,
+    actor: u8,
+    other: u8,
+    value: u8,
+    actor_query_ordinal: u32,
+    other_query_ordinal: u32,
+    payload: [u8],
+) -> Transition<Vec<u8>> {
+    if recorder.finished {
+        return Transition { recorder, result: .Err(.Finished) }
+    }
+    if recorder.next_event_sequence == std.u64.MAX {
+        return Transition { recorder, result: .Err(.EventSequenceExhausted) }
+    }
+    if recorder.prior_record_count == std.u64.MAX {
+        return Transition { recorder, result: .Err(.RecordCountExhausted) }
+    }
+    let body_len = HEADER_BYTES + payload.len()
+    if body_len > MAX_EVENT_BODY_BYTES {
+        return Transition { recorder, result: .Err(.RecordCountExhausted) }
+    }
+    let body = std.bytes.Bytes.with_capacity(body_len)
+    body.push_u16_be(EVENT_VERSION)
+    body.push_byte(kind)
+    body.push_byte(actor)
+    body.push_byte(other)
+    body.push_byte(value)
+    body.push_u16_be(0)
+    body.push_u64_be(recorder.next_event_sequence)
+    body.push_u32_be(actor_query_ordinal)
+    body.push_u32_be(other_query_ordinal)
+    body.push_bytes(payload)
+    if body.len() != body_len {
+        return Transition { recorder, result: .Err(.RecordCountExhausted) }
+    }
+    let frame = std.bytes.Bytes.with_capacity(body_len + 4)
+    frame.push_u32_be(body_len.to_u32())
+    frame.push_bytes(body.view_of())
+    let bytes = frame.into_vec()
+    recorder.next_event_sequence += 1
+    recorder.prior_record_count += 1
+    if kind != KIND_DISPATCH {
+        recorder.pending_begin_dispatch = .None
+    }
+    Transition { recorder, result: .Ok(bytes) }
+}
