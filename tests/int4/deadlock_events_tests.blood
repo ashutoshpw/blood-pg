@@ -747,6 +747,9 @@ fn assert_complete_stream(run: ScheduleRun) {
     let publication = frame_offset(bytes, 27) + 4 + 24
     assert read_u64_be(bytes, publication) == BOOK_ID
     assert read_u64_be(bytes, publication + 8) == run.xid_a
+    assert read_u64_be(bytes, publication + 16) == 2
+    assert read_u64_be(bytes, publication + 24) == 5
+    assert read_u64_be(bytes, publication + 32) == 12472
     assert read_u64_be(bytes, publication + 16) ==
         bloodpg.session.concurrent_publication.Prepared.wal_transaction_id(run.prepared)
     assert read_u64_be(bytes, publication + 24) == run.receipt.terminal_lsn
@@ -760,6 +763,7 @@ fn assert_complete_stream(run: ScheduleRun) {
     assert_header(bytes, 31, 40, 8, 0, 0, 0, 0, 0)
     let ending = frame_offset(bytes, 31) + 4 + 24
     assert read_u64_be(bytes, ending) == 30
+    assert read_u64_be(bytes, ending + 8) == 12472
     assert read_u64_be(bytes, ending + 8) == run.receipt.wal_end
     assert run.final_rows_reply == expected_pair_select(.Idle)
 }
