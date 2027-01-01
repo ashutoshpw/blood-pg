@@ -124,6 +124,42 @@ baseline read before survivor commit and final rows. PostgreSQL may abort
 either participant. BloodPG aborts B. Each engine must produce the final rows
 for its own survivor. The PostgreSQL-only diagnostics remain in the evidence.
 
+### Matched Linux holder disconnect
+
+With `PG_BIN` set on Linux, `scripts/check` captures a fresh PostgreSQL 18.6
+trace for each method and runs the file-backed BloodPG server against it.
+To run these checks separately from the repository root, set `BLOOD` to
+the pinned executable and `PG_BIN` to the private reference bin directory.
+
+```sh
+set -eu
+work=$(mktemp -d)
+"$BLOOD" build int4_probe.multisession_candidate.main --offline -o "$work/server"
+for method in terminate socket-close; do
+  python3 tests/pg_multisession/check.py --holder-disconnect "$method" --evidence-dir "$work/$method"
+  python3 tests/int4/multisession_candidate_check.py --holder-disconnect "$method" \
+    "$work/server" "$work/$method/trace.jsonl"
+done
+```
+
+The [process wrapper](../tests/live_multisession/holder_disconnect_process.md)
+prints the private evidence directory. Inspect `run.json` for the trace
+snapshot hash, process outcome and both reopen attempts. See `comparison.json`
+for the [six response roles](../tests/live_multisession/holder_disconnect_comparison.md)
+and the two baseline sources.
+
+PostgreSQL must show B waiting directly on A in two confirmed lock samples
+before teardown intent. BloodPG reports the blocked update before the
+controller sends Terminate or closes A. The server records the observed
+cause, wake and predicate recheck. Before B commits, PostgreSQL observer O
+reads (1,10) and (2,200). BloodPG reads that baseline from locked control
+and WAL using pure redo after synchronizing the files. After B commits,
+compare O’s final rows with B’s SELECT of (1,20) and (2,200).
+The candidate must exit cleanly and recover certified end 12472 twice with
+stable file images. These clean reopens do not exercise interrupted publication
+or repair. The [standalone process regression](../tests/int4/multisession_candidate.md#manual-checks)
+also checks trailing input within the bounded drain window.
+
 ## Differential gates
 
 Use identical fresh fixtures, role, search_path, UTC, DateStyle, encoding, collation and deterministic seeds. Verify server_version_num before capture. Store raw frames and normalized transcripts separately. Compare message order, descriptor fields, bytes, NULLs, row multiplicity, tags, notices, severity, SQLSTATE, message, detail, hint, position, constraint identity, transaction status and next command. Sort only explicitly unordered results. Remap volatile IDs consistently, retaining originals. Require a reviewed reason for every exclusion. Run PG src/test/regress and src/test/isolation subsets against both endpoints, list all skipped cases and expand to full suites. Never regenerate expected output from BloodPG.
