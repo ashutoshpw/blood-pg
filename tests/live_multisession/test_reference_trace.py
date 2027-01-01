@@ -86,7 +86,8 @@ def _encode_capture(capture: dict[str, object]) -> list[str]:
         elif kind == "E":
             frames.append(_frame(b"E", _diagnostic(capture["error"])))
         elif kind == "N":
-            raise AssertionError("the fixed comparator schedule has no notices")
+            notice_index = sum(frame[:1] == b"N" for frame in frames)
+            frames.append(_frame(b"N", _diagnostic(capture["notices"][notice_index])))
         elif kind == "Z":
             frames.append(_frame(b"Z", capture["protocol"]["ready_status"].encode("ascii")))
         else:
@@ -111,8 +112,8 @@ def _select_capture(rows: list[list[str]], names: list[str], status: str = "I") 
                 "name": name,
                 "table_oid": 0,
                 "attribute_number": 0,
-                "type_oid": 25,
-                "type_size": -1,
+                "type_oid": 23 if name in {"pg_backend_pid", "id", "value"} else 25,
+                "type_size": 4 if name in {"pg_backend_pid", "id", "value"} else -1,
                 "type_modifier": -1,
                 "format_code": 0,
             }
@@ -254,7 +255,7 @@ def _synthetic_trace(
                 holder_sql,
                 _select_capture([[
                     str(_PIDS["A"]), "idle in transaction", "true"
-                ]], ["pid", "state", "?column?"]),
+                ]], ["pid", "state", "text"]),
                 _PIDS["O"],
             )
 
@@ -291,7 +292,7 @@ def _synthetic_trace(
                     previous_b_sql,
                     "{}",
                 ]
-            query_result("O", activity_sql, _select_capture([row], ["pid", "state", "wait_event_type", "wait_event", "query", "pg_blocking_pids"]), _PIDS["O"])
+            query_result("O", activity_sql, _select_capture([row], ["pid", "state", "coalesce", "coalesce", "query", "pg_blocking_pids"]), _PIDS["O"])
         blocker_fields = {
             "session": "O",
             "pid": _PIDS["O"],
@@ -505,6 +506,132 @@ class ReferenceTraceTests(unittest.TestCase):
         result["response"]["rows"][0][5] = "{}"
         with self.assertRaisesRegex(reference.ReferenceTraceError, "parsed response fields do not match preserved raw frames"):
             self.extract(events)
+
+    def test_rejects_update_command_tag_for_all_support_selects(self) -> None:
+        cases = (
+            ("backend identity", lambda event: event.get("sql") == "SELECT pg_backend_pid()"),
+            (
+                "observer identity list",
+                lambda event: isinstance(event.get("sql"), str)
+                and "application_name FROM pg_stat_activity" in event["sql"],
+            ),
+            (
+                "holder query",
+                lambda event: isinstance(event.get("sql"), str)
+                and reference._HOLDER_QUERY.fullmatch(event["sql"]) is not None,
+            ),
+            (
+                "activity poll",
+                lambda event: isinstance(event.get("sql"), str)
+                and reference._ACTIVITY_QUERY.fullmatch(event["sql"]) is not None,
+            ),
+        )
+        for target, matches in cases:
+            baseline = _synthetic_trace(observer_polls=2)
+            indices = [
+                index
+                for index, event in enumerate(baseline)
+                if event.get("event") == "query_result" and matches(event)
+            ]
+            self.assertTrue(indices, target)
+            for index in indices:
+                with self.subTest(target=target, sequence=baseline[index]["sequence"]):
+                    events = _synthetic_trace(observer_polls=2)
+                    capture = events[index]["response"]
+                    capture["command"] = "UPDATE 1"
+                    capture["raw_backend_frames"] = _encode_capture(capture)
+                    with self.assertRaisesRegex(reference.ReferenceTraceError, "command tag 'UPDATE 1'"):
+                        self.extract(events)
+
+    def test_rejects_wrong_descriptor_for_all_support_selects(self) -> None:
+        cases = (
+            ("backend identity", lambda event: event.get("sql") == "SELECT pg_backend_pid()"),
+            (
+                "observer identity list",
+                lambda event: isinstance(event.get("sql"), str)
+                and "application_name FROM pg_stat_activity" in event["sql"],
+            ),
+            (
+                "holder query",
+                lambda event: isinstance(event.get("sql"), str)
+                and reference._HOLDER_QUERY.fullmatch(event["sql"]) is not None,
+            ),
+            (
+                "activity poll",
+                lambda event: isinstance(event.get("sql"), str)
+                and reference._ACTIVITY_QUERY.fullmatch(event["sql"]) is not None,
+            ),
+        )
+        for target, matches in cases:
+            baseline = _synthetic_trace(observer_polls=2)
+            indices = [
+                index
+                for index, event in enumerate(baseline)
+                if event.get("event") == "query_result" and matches(event)
+            ]
+            self.assertTrue(indices, target)
+            for index in indices:
+                with self.subTest(target=target, sequence=baseline[index]["sequence"]):
+                    events = _synthetic_trace(observer_polls=2)
+                    capture = events[index]["response"]
+                    capture["descriptor"][0]["name"] = "wrong_name"
+                    capture["raw_backend_frames"] = _encode_capture(capture)
+                    with self.assertRaisesRegex(reference.ReferenceTraceError, "descriptor field 0 differs"):
+                        self.extract(events)
+
+    def test_rejects_support_select_errors_notices_and_non_idle_status(self) -> None:
+        mutations = (
+            (
+                "error",
+                lambda capture: capture.update(
+                    command=None,
+                    descriptor=[],
+                    rows=[],
+                    error={
+                        "severity": "ERROR",
+                        "severity_nonlocalized": "ERROR",
+                        "sqlstate": "XX000",
+                        "message": "synthetic support query error",
+                    },
+                    notices=[],
+                    protocol={"message_kinds": ["E", "Z"], "ready_status": "I"},
+                ),
+                "SELECT returned an error",
+            ),
+            (
+                "notice",
+                lambda capture: (
+                    capture["notices"].append(
+                        {
+                            "severity": "NOTICE",
+                            "severity_nonlocalized": "NOTICE",
+                            "message": "synthetic support query notice",
+                        }
+                    ),
+                    capture["protocol"].update(message_kinds=["N", "T", "D", "C", "Z"]),
+                ),
+                "SELECT returned notices",
+            ),
+            (
+                "non-idle status",
+                lambda capture: capture["protocol"].update(ready_status="T"),
+                "expected .*'I'",
+            ),
+        )
+        for name, mutate, message in mutations:
+            with self.subTest(case=name):
+                events = _synthetic_trace()
+                result = next(
+                    event
+                    for event in events
+                    if event.get("event") == "query_result"
+                    and event.get("sql") == "SELECT pg_backend_pid()"
+                )
+                capture = result["response"]
+                mutate(capture)
+                capture["raw_backend_frames"] = _encode_capture(capture)
+                with self.assertRaisesRegex(reference.ReferenceTraceError, message):
+                    self.extract(events)
 
     def test_rejects_final_lock_poll_with_wrong_blocker_even_when_frames_match(self) -> None:
         events = _synthetic_trace()

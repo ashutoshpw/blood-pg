@@ -49,6 +49,14 @@ _HOLDER_QUERY = re.compile(
     r"SELECT pid::text, state, \(xact_start IS NOT NULL\)::text "
     r"FROM pg_stat_activity WHERE pid = ([1-9][0-9]*)\Z"
 )
+_PID_COLUMNS = (("pg_backend_pid", 23, 4),)
+_OBSERVER_IDENTITY_COLUMNS = (("pid", 25, -1), ("application_name", 25, -1))
+_INITIAL_ROW_COLUMNS = (("id", 23, 4), ("value", 23, 4))
+_HOLDER_COLUMNS = (("pid", 25, -1), ("state", 25, -1), ("text", 25, -1))
+_ACTIVITY_COLUMNS = tuple(
+    (name, 25, -1)
+    for name in ("pid", "state", "coalesce", "coalesce", "query", "pg_blocking_pids")
+)
 
 
 class ReferenceTraceError(ValueError):
@@ -279,6 +287,70 @@ def pair_query_events(events: Sequence[Mapping[str, object]]) -> tuple[QueryPair
     return tuple(sorted(pairs, key=lambda pair: pair.dispatch_sequence))
 
 
+def _require_support_select(
+    capture: Mapping[str, object],
+    context: str,
+    expected_columns: Sequence[tuple[str, int, int]],
+    expected_rows: int = 1,
+) -> list[list[str]]:
+    if capture.get("error") is not None:
+        raise ReferenceTraceError(f"{context}: SELECT returned an error")
+    if capture.get("notices") != []:
+        raise ReferenceTraceError(f"{context}: SELECT returned notices")
+    if capture.get("command") != f"SELECT {expected_rows}":
+        raise ReferenceTraceError(
+            f"{context}: command tag {capture.get('command')!r}, expected SELECT {expected_rows!r}"
+        )
+
+    protocol = capture.get("protocol")
+    if not isinstance(protocol, Mapping):
+        raise ReferenceTraceError(f"{context}: SELECT has no protocol summary")
+    expected_kinds = ["T", *("D" for _ in range(expected_rows)), "C", "Z"]
+    if protocol.get("message_kinds") != expected_kinds or protocol.get("ready_status") != "I":
+        raise ReferenceTraceError(
+            f"{context}: SELECT frame order/status is {protocol.get('message_kinds')!r}/"
+            f"{protocol.get('ready_status')!r}, expected {expected_kinds!r}/'I'"
+        )
+
+    descriptor = capture.get("descriptor")
+    if not isinstance(descriptor, list) or len(descriptor) != len(expected_columns):
+        raise ReferenceTraceError(
+            f"{context}: SELECT descriptor has {len(descriptor) if isinstance(descriptor, list) else 'invalid'} "
+            f"columns, expected {len(expected_columns)}"
+        )
+    for index, (field, expected) in enumerate(zip(descriptor, expected_columns, strict=True)):
+        name, type_oid, type_size = expected
+        if not isinstance(field, Mapping):
+            raise ReferenceTraceError(f"{context}: descriptor field {index} is malformed")
+        if (
+            field.get("name") != name
+            or field.get("type_oid") != type_oid
+            or field.get("type_size") != type_size
+            or field.get("type_modifier") != -1
+            or field.get("format_code") != 0
+        ):
+            raise ReferenceTraceError(
+                f"{context}: descriptor field {index} differs from {(name, type_oid, type_size)!r}"
+            )
+        for key in ("table_oid", "attribute_number"):
+            value = field.get(key)
+            if type(value) is not int or value < 0:
+                raise ReferenceTraceError(f"{context}: descriptor field {index} has invalid {key} {value!r}")
+
+    rows = capture.get("rows")
+    if not isinstance(rows, list) or len(rows) != expected_rows:
+        raise ReferenceTraceError(
+            f"{context}: SELECT returned {len(rows) if isinstance(rows, list) else 'invalid'} rows, "
+            f"expected {expected_rows}"
+        )
+    for row in rows:
+        if not isinstance(row, list) or len(row) != len(expected_columns) or any(
+            not isinstance(value, str) for value in row
+        ):
+            raise ReferenceTraceError(f"{context}: SELECT row has invalid shape or NULL values: {row!r}")
+    return rows
+
+
 def _backend_pids(
     events: Sequence[Mapping[str, object]], pairs: Sequence[QueryPair]
 ) -> dict[str, int]:
@@ -312,13 +384,15 @@ def _backend_pids(
             if event.get("session") == session
         ):
             raise ReferenceTraceError(f"session {session}: identity event preceded its query result")
-        rows = identity.capture.get("rows")
+        rows = _require_support_select(
+            identity.capture,
+            f"session {session} backend PID identity",
+            _PID_COLUMNS,
+        )
         if rows != [[str(pid)]]:
             raise ReferenceTraceError(
                 f"session {session}: backend PID response {rows!r} differs from identity {pid}"
             )
-        if identity.capture.get("protocol", {}).get("ready_status") != "I":
-            raise ReferenceTraceError(f"session {session}: backend identity query did not leave the session idle")
         if identity.pid not in {None, pid}:
             raise ReferenceTraceError(f"session {session}: identity query carried PID {identity.pid!r}")
 
@@ -485,7 +559,13 @@ def _validate_setup(
 
     identity_rows = [[str(backend_pids[session]), f"bloodpg-m4-{session}"] for session in sorted(backend_pids, key=backend_pids.get)]
     identity = by_session["O"][1]
-    if identity.capture.get("rows") != identity_rows or identity.capture.get("protocol", {}).get("ready_status") != "I":
+    observed_identity_rows = _require_support_select(
+        identity.capture,
+        "observer backend identity list",
+        _OBSERVER_IDENTITY_COLUMNS,
+        expected_rows=3,
+    )
+    if observed_identity_rows != identity_rows:
         raise ReferenceTraceError("observer identity query did not verify the three named backends")
     harness.require_show(by_session["O"][2].capture, "server version", [[harness.EXPECTED_VERSION]], "server_version")
     harness.require_show(
@@ -497,10 +577,18 @@ def _validate_setup(
     harness.require_command(by_session["O"][4].capture, "create isolated schema", "CREATE SCHEMA", "I")
     harness.require_command(by_session["O"][5].capture, "create isolated table", "CREATE TABLE", "I")
     harness.require_command(by_session["O"][6].capture, "seed isolated rows", "INSERT 0 2", "I")
-    harness.require_select(by_session["O"][7].capture, "initial rows", [["1", "10"], ["2", "200"]], "I", ["id", "value"])
+    initial_rows = _require_support_select(
+        by_session["O"][7].capture,
+        "initial rows",
+        _INITIAL_ROW_COLUMNS,
+        expected_rows=2,
+    )
+    if initial_rows != [["1", "10"], ["2", "200"]]:
+        raise ReferenceTraceError(f"initial fixture rows were unexpected: {initial_rows!r}")
     for session in ("A", "B"):
         identity_pair = by_session[session][0]
-        if identity_pair.capture.get("rows") != [[str(backend_pids[session])]]:
+        rows = _require_support_select(identity_pair.capture, f"session {session} setup identity", _PID_COLUMNS)
+        if rows != [[str(backend_pids[session])]]:
             raise ReferenceTraceError(f"session {session}: setup PID response differs from backend identity")
     return setup
 
@@ -515,15 +603,12 @@ def _holder_query_pid(sql: str) -> int | None:
     return int(match.group(1)) if match is not None else None
 
 
-def _require_idle_select(pair: QueryPair, context: str) -> list[object]:
-    response = pair.capture
-    if response.get("error") is not None:
-        raise ReferenceTraceError(f"{context}: observer query returned an error")
-    if response.get("protocol", {}).get("ready_status") != "I":
-        raise ReferenceTraceError(f"{context}: observer query did not return idle ReadyForQuery")
-    rows = response.get("rows")
-    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], list):
-        raise ReferenceTraceError(f"{context}: expected one observer row, found {rows!r}")
+def _require_idle_select(
+    pair: QueryPair,
+    context: str,
+    expected_columns: Sequence[tuple[str, int, int]],
+) -> list[str]:
+    rows = _require_support_select(pair.capture, context, expected_columns)
     return rows[0]
 
 
@@ -716,7 +801,7 @@ def _validate_blockers(
         for poll in polls:
             if poll.pid != backend_pids["O"]:
                 raise ReferenceTraceError(f"{waiter_name}: blocker poll used an unexpected observer PID")
-            row = _require_idle_select(poll, f"{waiter_name} blocker poll")
+            row = _require_idle_select(poll, f"{waiter_name} blocker poll", _ACTIVITY_COLUMNS)
             _validate_preliminary_wait_poll(
                 row,
                 waiter=waiter,
@@ -728,7 +813,11 @@ def _validate_blockers(
             )
             consumed_polls.add(id(poll))
         last_poll = max(polls, key=lambda pair: pair.completion_sequence)
-        last_row = _require_idle_select(last_poll, f"{waiter_name} verified blocker poll")
+        last_row = _require_idle_select(
+            last_poll,
+            f"{waiter_name} verified blocker poll",
+            _ACTIVITY_COLUMNS,
+        )
         harness.validate_blocked_activity(
             last_row,
             holder_pid=backend_pids["A"],
@@ -855,7 +944,7 @@ def _extract_reference_trace(path: Path) -> ReferenceTrace:
     disjoint_verify = by_operation["disjoint.verify_during_a"]
     if not (disjoint_commit.completion_sequence < holder_query.dispatch_sequence < holder_query.completion_sequence < disjoint_verify.dispatch_sequence):
         raise ReferenceTraceError("disjoint holder-open observation is outside its required schedule boundary")
-    holder_row = _require_idle_select(holder_query, "disjoint holder-open observer")
+    holder_row = _require_idle_select(holder_query, "disjoint holder-open observer", _HOLDER_COLUMNS)
     if holder_row != [str(pids["A"]), "idle in transaction", "true"]:
         raise ReferenceTraceError(f"disjoint holder-open query returned {holder_row!r}")
 

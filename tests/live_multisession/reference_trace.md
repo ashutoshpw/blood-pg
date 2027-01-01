@@ -69,6 +69,19 @@ with the expected `ClientRead` wait and no blocker. The verified poll itself
 must match the waiter SQL and direct blocker exactly. A missing, extra,
 malformed, or misplaced workload, reset, or blocker record fails closed.
 
+Support `SELECT` responses are checked independently of their parsed rows.
+They must have the exact `SELECT n` command tag and `T`, `D` (one per expected
+row), `C`, `Z` frame sequence, finish with idle `ReadyForQuery`, and contain no
+error or notice. Each query has its own expected column count, field names,
+type OIDs, type lengths, typmods and formats, plus the expected row count and
+non-null text values. Backend PID identities, holder-open observations and
+every preliminary or verified activity poll require one row. The observer's
+three-backend identity list and the initial two-row fixture check require
+three and two rows respectively. Descriptor checks do not pin catalog table
+OIDs or attribute numbers; those values are validated as nonnegative protocol
+integers because PostgreSQL may assign different catalog identities in a
+fresh private cluster.
+
 Lifecycle evidence must show one private process starting before readiness,
 all queries and blocker observations before stop, and stop verification before
 the final `cleanup_complete`. Spawn, readiness, stop, and cleanup must identify
