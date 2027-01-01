@@ -31,7 +31,8 @@ The encoder rejects non-contiguous tickets and ordinals, unknown dispatches,
 wrong actors, transactions, tokens, reused XIDs or wait tickets, row
 identities, and event order. It compares a `RowKey` rebuilt from the seeded
 stable `RowId` and relation OID with both `wait_key(token)` and the actual
-`Blocked.key`.
+`Blocked.key`. A `TXN_BEGIN` must immediately follow its exact Query dispatch
+in the emitted stream; a dispatch can authorize at most one begin.
 
 The recorder is bounded for 64 dispatched queries, 12 explicit begins, and two
 wait chains. For the expected 59-query, 12-begin, two-chain stream, the test
@@ -76,7 +77,8 @@ checks that key 1 maps to the second owner-issued stable RowId. Its event trace
 checks generic recorder correlation and lifecycle limits; the canonical
 fixture above is the one that follows the Python validator's fixed dispatch
 map. Negative cases cover wrong and reused XIDs, book, RowId/key, token,
-wrong and reused wait tickets, ordinal, transport order, reply state, and
+wrong and reused wait tickets, ordinal, transport order, delayed and
+interposed BEGIN dispatches, BEGIN reuse after terminal, reply state, and
 lifecycle limits.
 
 ## Evidence and limits

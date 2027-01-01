@@ -1430,3 +1430,53 @@ test "dispatch sequence and explicit begin bounds fail closed" {
     )
     assert wrong_context.result == .Err(.TransactionAlreadyActive { actor: .A })
 }
+
+test "explicit begin consumes only the immediately preceding matching dispatch" {
+    let recorder = int4_probe.multisession_events.Recorder.new()
+    let recorder = dispatch_range(recorder, .A, 1, 1, 4)
+    let delayed = int4_probe.multisession_events.Recorder.record_begin(
+        recorder.clone(),
+        query_context(.A, 3, 3),
+        BOOK_ID,
+        1,
+    )
+    assert delayed.result == .Err(.WrongOrder)
+    assert delayed.recorder == recorder
+
+    let recorder = int4_probe.multisession_events.Recorder.new()
+    let (recorder, _) = dispatch(recorder, .A, 1, 1)
+    let (recorder, _) = dispatch(recorder, .B, 1, 2)
+    let interposed = int4_probe.multisession_events.Recorder.record_begin(
+        recorder.clone(),
+        query_context(.A, 1, 1),
+        BOOK_ID,
+        1,
+    )
+    assert interposed.result == .Err(.WrongOrder)
+    assert interposed.recorder == recorder
+
+    let scheduler = new_scheduler(BOOK_ID)
+    let recorder = int4_probe.multisession_events.Recorder.new()
+    let (recorder, _) = dispatch(recorder, .A, 1, 1)
+    let started = bloodpg.session.row_scheduler.Scheduler.begin(scheduler, .ReadCommitted)
+    let scheduler = started.scheduler
+    let handle = match started.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; holder_started_handle_fallback(scheduler, BOOK_ID + 1) },
+    }
+    let xid = bloodpg.session.shared_owner.SessionHandle.xid(handle).value
+    let (recorder, _) = begin_record(recorder, query_context(.A, 1, 1), BOOK_ID, xid)
+    let terminal = bloodpg.session.row_scheduler.Scheduler.commit(scheduler, handle)
+    assert terminal.result == .Ok(.CommittedNoChange)
+    let (recorder, frames) = scheduler_records(recorder, terminal.events, .None)
+    assert frames.is_empty()
+
+    let reused_after_terminal = int4_probe.multisession_events.Recorder.record_begin(
+        recorder.clone(),
+        query_context(.A, 1, 1),
+        BOOK_ID,
+        xid + 1,
+    )
+    assert reused_after_terminal.result == .Err(.WrongOrder)
+    assert reused_after_terminal.recorder == recorder
+}

@@ -96,6 +96,7 @@ pub struct Recorder {
     priv query_ordinal_a: u32,
     priv query_ordinal_b: u32,
     priv dispatches: Vec<DispatchProof>,
+    priv pending_begin_dispatch: Option<QueryContext>,
     priv seen_xids: Vec<u64>,
     priv seen_wait_tickets: Vec<u64>,
     priv explicit_begins: u64,
@@ -160,6 +161,7 @@ pub fn Recorder.new() -> Recorder {
         query_ordinal_a: 0,
         query_ordinal_b: 0,
         dispatches: Vec.with_capacity<DispatchProof>(MAX_DISPATCHES),
+        pending_begin_dispatch: .None,
         seen_xids: Vec.with_capacity<u64>(MAX_EXPLICIT_BEGINS),
         seen_wait_tickets: Vec.with_capacity<u64>(MAX_WAIT_CHAINS),
         explicit_begins: 0,
@@ -239,6 +241,7 @@ pub fn Recorder.record_dispatch(
                 .B => recorder.query_ordinal_b = context.query_ordinal,
             }
             recorder.dispatches.push(DispatchProof { context })
+            recorder.pending_begin_dispatch = .Some(context)
             Transition { recorder, result: .Ok(bytes) }
         },
     }
@@ -279,6 +282,9 @@ pub fn Recorder.record_begin(
             recorder,
             result: .Err(.TransactionAlreadyActive { actor: context.actor }),
         }
+    }
+    if recorder.pending_begin_dispatch != .Some(context) {
+        return Transition { recorder, result: .Err(.WrongOrder) }
     }
     let other_actor = match context.actor {
         .A => Actor.B,
@@ -1101,5 +1107,8 @@ fn write_record(
     let bytes = frame.into_vec()
     recorder.next_event_sequence += 1
     recorder.prior_record_count += 1
+    if kind != KIND_DISPATCH {
+        recorder.pending_begin_dispatch = .None
+    }
     Transition { recorder, result: .Ok(bytes) }
 }
