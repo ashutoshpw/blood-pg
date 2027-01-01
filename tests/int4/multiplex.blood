@@ -23,14 +23,40 @@ enum TransportError {
     NoInterest { token: u64 }
     InvalidPendingTicket { token: u64 }
     InvalidResume { token: u64 }
+    PendingAlreadyActive { token: u64 }
+    QueryOrdinalExhausted { token: u64 }
+    TransportTicketExhausted
     Deadline
 }
 
 enum DispatchStep {
     NeedMore { minimum: u64 }
     Reply { consumed: u64, bytes: Vec<u8> }
-    Pending { consumed: u64, ticket: u64 }
+    Pending { consumed: u64 }
     Terminate { consumed: u64 }
+}
+
+@derive(Copy, Eq, Show)
+struct TransportIdentity {
+    peer: u64
+    ordinal: u64
+    ticket: u64
+}
+
+enum QueryStep {
+    NeedMore { minimum: u64 }
+    Reply { consumed: u64, bytes: Vec<u8>, identity: TransportIdentity }
+    Pending { consumed: u64, identity: TransportIdentity }
+    Terminate { consumed: u64 }
+}
+
+struct TicketAllocator {
+    next_ticket: u64
+}
+
+struct PendingRequest {
+    identity: TransportIdentity
+    completion: Option<Vec<u8>>
 }
 
 enum SocketStep {
@@ -48,10 +74,14 @@ struct Peer {
     sent: u64
     stage: bloodpg.session.TestStartupStage
     ready: bool
-    dispatch_ticket: u64
+    query_ordinal: u64
+    last_query: Option<TransportIdentity>
+    pending: Option<PendingRequest>
     input_eof: bool
     terminating: bool
+    disconnected: bool
     closed: bool
+    poll_registered: bool
     startup_partial_reported: bool
     query_partial_reported: bool
     blocked_reported: bool
@@ -79,14 +109,22 @@ fn Peer.new(fd: i32, token: u64) -> Peer {
         sent: 0,
         stage: .Initial,
         ready: false,
-        dispatch_ticket: 0,
+        query_ordinal: 0,
+        last_query: .None,
+        pending: .None,
         input_eof: false,
         terminating: false,
+        disconnected: false,
         closed: false,
+        poll_registered: false,
         startup_partial_reported: false,
         query_partial_reported: false,
         blocked_reported: false,
     }
+}
+
+fn TicketAllocator.new() -> TicketAllocator {
+    TicketAllocator { next_ticket: 1 }
 }
 
 fn min_u64(a: u64, b: u64) -> u64 {
@@ -97,10 +135,101 @@ fn pending_output(peer: Peer) -> u64 {
     peer.output.len() - peer.sent
 }
 
+fn output_has_room(peer: Peer, count: u64) -> bool {
+    count <= OUTPUT_LIMIT && pending_output(peer) <= OUTPUT_LIMIT - count
+}
+
+fn copy_bytes(bytes: [u8]) -> Vec<u8> {
+    let copy = std.bytes.Bytes.with_capacity(bytes.len())
+    copy.push_bytes(bytes)
+    copy.into_vec()
+}
+
+fn same_identity(a: TransportIdentity, b: TransportIdentity) -> bool {
+    a.peer == b.peer && a.ordinal == b.ordinal && a.ticket == b.ticket
+}
+
+fn is_current_identity(peer: Peer, identity: TransportIdentity) -> bool {
+    let .Some(current) = peer.last_query else { return false }
+    same_identity(current, identity)
+}
+
+fn validate_consumed(token: u64, consumed: u64, available: u64) fails { TransportError } {
+    if consumed == 0 || consumed > available {
+        fail .InvalidProgress { token, consumed, available }
+    }
+}
+
+fn allocate_identity(
+    mut peer: Peer,
+    mut tickets: TicketAllocator,
+) -> TransportIdentity fails { TransportError } {
+    if peer.query_ordinal == std.u64.MAX {
+        fail .QueryOrdinalExhausted { token: peer.token }
+    }
+    if tickets.next_ticket == 0 || tickets.next_ticket == std.u64.MAX {
+        fail .TransportTicketExhausted
+    }
+
+    let ordinal = peer.query_ordinal + 1
+    let ticket = tickets.next_ticket
+    peer.query_ordinal = ordinal
+    tickets.next_ticket = ticket + 1
+    let identity = TransportIdentity { peer: peer.token, ordinal, ticket }
+    peer.last_query = .Some(identity)
+    identity
+}
+
+fn identify_query_result(
+    mut peer: Peer,
+    mut tickets: TicketAllocator,
+    move step: DispatchStep,
+    available: u64,
+) -> QueryStep fails { TransportError } {
+    match step {
+        .NeedMore { minimum } => .NeedMore { minimum },
+        .Reply { consumed, bytes } => {
+            validate_consumed(peer.token, consumed, available)?
+            let identity = allocate_identity(mut peer, mut tickets)?
+            .Reply { consumed, bytes, identity }
+        },
+        .Pending { consumed } => {
+            validate_consumed(peer.token, consumed, available)?
+            let identity = allocate_identity(mut peer, mut tickets)?
+            .Pending { consumed, identity }
+        },
+        .Terminate { consumed } => {
+            validate_consumed(peer.token, consumed, available)?
+            .Terminate { consumed }
+        },
+    }
+}
+
+fn park_pending(mut peer: Peer, identity: TransportIdentity) fails { TransportError } {
+    if peer.pending.is_some() {
+        fail .PendingAlreadyActive { token: peer.token }
+    }
+    if identity.peer != peer.token || !is_current_identity(peer, identity) {
+        fail .InvalidPendingTicket { token: peer.token }
+    }
+    peer.pending = .Some(PendingRequest { identity, completion: .None })
+}
+
 fn can_read(peer: Peer) -> bool {
-    !peer.closed && !peer.input_eof && !peer.terminating &&
-        (peer.input.len() < INPUT_LIMIT || peer.dispatch_ticket != 0) &&
-        (pending_output(peer) <= OUTPUT_LIMIT - MAX_REPLY_BYTES || peer.dispatch_ticket != 0)
+    let pending_ready = match peer.pending {
+        .Some(pending) => pending.completion.is_some(),
+        .None => false,
+    }
+    !peer.closed && !peer.disconnected && !peer.input_eof && !peer.terminating &&
+        !pending_ready &&
+        (peer.input.len() < INPUT_LIMIT || peer.pending.is_some()) &&
+        (pending_output(peer) <= OUTPUT_LIMIT - MAX_REPLY_BYTES || peer.pending.is_some())
+}
+
+fn guard_pending_input(peer: Peer, incoming: u64) fails { TransportError } {
+    if incoming > 0 && peer.pending.is_some() && peer.input.len() >= INPUT_LIMIT {
+        fail .InputLimit { token: peer.token }
+    }
 }
 
 fn write_need_more(token: u64, phase: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -123,10 +252,10 @@ fn append_output(mut peer: Peer, bytes: [u8]) fails { TransportError } {
     if bytes.len() > MAX_REPLY_BYTES {
         fail .OutputLimit { token: peer.token }
     }
-    let pending = pending_output(peer)
-    if pending > OUTPUT_LIMIT - bytes.len() {
+    if !output_has_room(peer, bytes.len()) {
         fail .OutputLimit { token: peer.token }
     }
+    rebase_output(mut peer)
     peer.output.push_bytes(bytes)
 }
 
@@ -142,16 +271,38 @@ fn dispatch_query(input: [u8]) -> DispatchStep fails {
     }
 }
 
-fn resume_pending(mut peer: Peer, ticket: u64, bytes: [u8]) fails { TransportError } {
-    if ticket == 0 || peer.dispatch_ticket != ticket || peer.closed || peer.input_eof || peer.terminating {
+fn resume_pending(mut peer: Peer, identity: TransportIdentity, bytes: [u8]) fails { TransportError } {
+    if identity.ticket == 0 || peer.closed || peer.disconnected || peer.terminating {
         fail .InvalidResume { token: peer.token }
     }
-    append_output(mut peer, bytes)?
-    peer.dispatch_ticket = 0
+    let .Some(current) = peer.pending else {
+        fail .InvalidResume { token: peer.token }
+    }
+    if !same_identity(current.identity, identity) || identity.peer != peer.token || current.completion.is_some() {
+        fail .InvalidResume { token: peer.token }
+    }
+    if bytes.len() > MAX_REPLY_BYTES {
+        fail .OutputLimit { token: peer.token }
+    }
+    if output_has_room(peer, bytes.len()) {
+        append_output(mut peer, bytes)?
+        peer.pending = .None
+    } else {
+        peer.pending = .Some(PendingRequest { identity, completion: .Some(copy_bytes(bytes)) })
+    }
+}
+
+fn queue_ready_pending(mut peer: Peer) fails { TransportError } {
+    let .Some(pending) = peer.pending else { return }
+    let .Some(bytes) = pending.completion else { return }
+    if !output_has_room(peer, bytes.len()) { return }
+    append_output(mut peer, bytes.view_of())?
+    peer.pending = .None
 }
 
 fn advance_protocol(
     mut peer: Peer,
+    mut tickets: TicketAllocator,
     mut stats: Stats,
 ) -> bool needs { std.sys.Stdio } fails {
     TransportError,
@@ -162,7 +313,7 @@ fn advance_protocol(
 } {
     let completed: u64 = 0
     loop {
-        if peer.closed || peer.terminating || peer.dispatch_ticket != 0 ||
+        if peer.closed || peer.disconnected || peer.terminating || peer.pending.is_some() ||
             completed >= FRAME_BUDGET || peer.input.is_empty() {
             return completed >= FRAME_BUDGET && !peer.input.is_empty()
         }
@@ -195,32 +346,22 @@ fn advance_protocol(
                     return false
                 },
                 .SslRefused { consumed, bytes } => {
-                    if consumed == 0 || consumed > peer.input.len() {
-                        fail .InvalidProgress {
-                            token: peer.token,
-                            consumed,
-                            available: peer.input.len(),
-                        }
-                    }
+                    validate_consumed(peer.token, consumed, peer.input.len())?
                     append_output(mut peer, bytes)?
                     peer.input.consume(consumed)
                     peer.stage = .AfterSslRefusal
                 },
                 .StartupComplete { consumed, bytes } => {
-                    if consumed == 0 || consumed > peer.input.len() {
-                        fail .InvalidProgress {
-                            token: peer.token,
-                            consumed,
-                            available: peer.input.len(),
-                        }
-                    }
+                    validate_consumed(peer.token, consumed, peer.input.len())?
                     append_output(mut peer, bytes)?
                     peer.input.consume(consumed)
                     peer.ready = true
                 },
             }
         } else {
-            match dispatch_query(peer.input.view_of())? {
+            let available = peer.input.len()
+            let dispatched = dispatch_query(peer.input.view_of())?
+            match identify_query_result(mut peer, mut tickets, dispatched, available)? {
                 .NeedMore { minimum } => {
                     stats.query_partial += 1
                     if !peer.query_partial_reported {
@@ -238,40 +379,19 @@ fn advance_protocol(
                     }
                     return false
                 },
-                .Reply { consumed, bytes } => {
-                    if consumed == 0 || consumed > peer.input.len() {
-                        fail .InvalidProgress {
-                            token: peer.token,
-                            consumed,
-                            available: peer.input.len(),
-                        }
+                .Reply { consumed, bytes, identity } => {
+                    if identity.peer != peer.token || !is_current_identity(peer, identity) {
+                        fail .InvalidPendingTicket { token: peer.token }
                     }
                     append_output(mut peer, bytes)?
                     peer.input.consume(consumed)
                 },
-                .Pending { consumed, ticket } => {
-                    if consumed == 0 || consumed > peer.input.len() {
-                        fail .InvalidProgress {
-                            token: peer.token,
-                            consumed,
-                            available: peer.input.len(),
-                        }
-                    }
-                    if ticket == 0 {
-                        fail .InvalidPendingTicket { token: peer.token }
-                    }
+                .Pending { consumed, identity } => {
+                    park_pending(mut peer, identity)?
                     peer.input.consume(consumed)
-                    peer.dispatch_ticket = ticket
                     return false
                 },
                 .Terminate { consumed } => {
-                    if consumed == 0 || consumed > peer.input.len() {
-                        fail .InvalidProgress {
-                            token: peer.token,
-                            consumed,
-                            available: peer.input.len(),
-                        }
-                    }
                     if consumed != peer.input.len() {
                         fail .TrailingAfterTerminate { token: peer.token }
                     }
@@ -329,6 +449,28 @@ fn rebase_output(mut peer: Peer) {
     }
 }
 
+fn can_close(peer: Peer) -> bool {
+    !peer.closed && (peer.terminating || peer.input_eof || peer.disconnected) &&
+        peer.input.is_empty() && peer.pending.is_none() && pending_output(peer) == 0
+}
+
+fn eof_has_processable_input(peer: Peer) -> bool {
+    peer.input_eof && !peer.input.is_empty() && !peer.closed && !peer.disconnected &&
+        !peer.terminating && peer.pending.is_none() &&
+        pending_output(peer) <= OUTPUT_LIMIT - MAX_REPLY_BYTES
+}
+
+fn mark_disconnected(mut peer: Peer, mut stats: Stats) {
+    if peer.closed || peer.disconnected { return }
+    if peer.pending.is_some() { stats.pending_disconnects += 1 }
+    peer.input.clear()
+    peer.output.clear()
+    peer.sent = 0
+    peer.pending = .None
+    peer.disconnected = true
+    stats.disconnect_count += 1
+}
+
 fn flush_pending(
     mut peer: Peer,
     mut stats: Stats,
@@ -371,12 +513,7 @@ fn flush_pending(
             .Eof => fail .NoSendProgress { token: peer.token },
             .Failed { error } => match error.kind {
                 .BrokenPipe => {
-                    peer.input.clear()
-                    peer.output.clear()
-                    peer.sent = 0
-                    peer.input_eof = true
-                    peer.terminating = true
-                    stats.disconnect_count += 1
+                    mark_disconnected(mut peer, mut stats)
                     return
                 },
                 _ => fail error,
@@ -391,16 +528,12 @@ fn read_ready(mut peer: Peer, event: std.sys.PollEvent, mut stats: Stats) needs 
     if !can_read(peer) || !(event.readable || event.hangup || event.error) { return }
     let room = INPUT_LIMIT - peer.input.len()
     let maximum = min_u64(room, READ_BUDGET)
-    if maximum == 0 && peer.dispatch_ticket != 0 {
+    if maximum == 0 && peer.pending.is_some() {
         let probe = std.bytes.Bytes.with_capacity(1)
         match receive_once(peer.fd, mut probe, 1) {
-            .Count { n: _ } => {
-                peer.input.clear()
-                peer.output.clear()
-                peer.sent = 0
-                peer.dispatch_ticket = 0
-                peer.terminating = true
+            .Count { n } => {
                 stats.pending_overflows += 1
+                guard_pending_input(peer, n)?
             },
             .Blocked => (),
             .Eof => {
@@ -423,10 +556,17 @@ fn read_ready(mut peer: Peer, event: std.sys.PollEvent, mut stats: Stats) needs 
     }
 }
 
-fn update_interest(mut poll: std.sys.Poller, peer: Peer) needs { std.sys.Poll } fails { std.sys.IoError, TransportError } {
-    if peer.closed { return }
+fn update_interest(mut poll: std.sys.Poller, mut peer: Peer) needs { std.sys.Poll } fails { std.sys.IoError, TransportError } {
+    if peer.closed || peer.disconnected { return }
     let readable = can_read(peer)
     let writable = pending_output(peer) > 0
+    if !readable && !writable && peer.pending.is_some() {
+        if peer.poll_registered {
+            std.sys.Poll.deregister(mut poll, peer.fd)?
+            peer.poll_registered = false
+        }
+        fail .NoInterest { token: peer.token }
+    }
     let interest = if readable {
         if writable {
             std.sys.Interest.of(.Readable).with(.Writable)
@@ -438,19 +578,23 @@ fn update_interest(mut poll: std.sys.Poller, peer: Peer) needs { std.sys.Poll } 
     } else {
         fail .NoInterest { token: peer.token }
     }
-    std.sys.Poll.modify(mut poll, peer.fd, std.sys.Token { raw: peer.token }, interest)?
+    if peer.poll_registered {
+        std.sys.Poll.modify(mut poll, peer.fd, std.sys.Token { raw: peer.token }, interest)?
+    } else {
+        std.sys.Poll.register(mut poll, peer.fd, std.sys.Token { raw: peer.token }, interest)?
+        peer.poll_registered = true
+    }
 }
 
 fn close_if_done(mut poll: std.sys.Poller, mut peer: Peer, mut stats: Stats) needs { std.sys.Net, std.sys.Poll } fails {
     std.sys.IoError,
 } {
-    if peer.closed || !(peer.terminating || peer.input_eof) || pending_output(peer) > 0 { return }
-    if peer.dispatch_ticket != 0 {
-        stats.pending_disconnects += 1
-        peer.dispatch_ticket = 0
-    }
+    if !can_close(peer) { return }
     peer.input.clear()
-    std.sys.Poll.deregister(mut poll, peer.fd)?
+    if peer.poll_registered {
+        std.sys.Poll.deregister(mut poll, peer.fd)?
+        peer.poll_registered = false
+    }
     std.sys.Net.close(std.os.from_raw(peer.fd))?
     peer.closed = true
     stats.closed_count += 1
@@ -476,7 +620,10 @@ fn serve(a_fd: i32, b_fd: i32) needs {
     let a = Peer.new(a_fd, 1)
     let b = Peer.new(b_fd, 2)
     std.sys.Poll.register(mut poll, a.fd, std.sys.Token { raw: a.token }, std.sys.Interest.of(.Readable))?
+    a.poll_registered = true
     std.sys.Poll.register(mut poll, b.fd, std.sys.Token { raw: b.token }, std.sys.Interest.of(.Readable))?
+    b.poll_registered = true
+    let tickets = TicketAllocator.new()
 
     let events = std.Vec.with_capacity<std.sys.PollEvent>(8)
     let stats = Stats {
@@ -497,17 +644,27 @@ fn serve(a_fd: i32, b_fd: i32) needs {
         let now = std.sys.Clock.now()
         if now >= deadline { fail .Deadline }
 
-        let a_more = if !a.closed { advance_protocol(mut a, mut stats)? } else { false }
-        let b_more = if !b.closed { advance_protocol(mut b, mut stats)? } else { false }
+        let a_more = if !a.closed { advance_protocol(mut a, mut tickets, mut stats)? } else { false }
+        let b_more = if !b.closed { advance_protocol(mut b, mut tickets, mut stats)? } else { false }
+        if !a.closed { queue_ready_pending(mut a)? }
+        if !b.closed { queue_ready_pending(mut b)? }
         if !a.closed { flush_pending(mut a, mut stats)? }
         if !b.closed { flush_pending(mut b, mut stats)? }
+        if !a.closed { queue_ready_pending(mut a)? }
+        if !b.closed { queue_ready_pending(mut b)? }
         if !a.closed { close_if_done(mut poll, mut a, mut stats)? }
         if !b.closed { close_if_done(mut poll, mut b, mut stats)? }
         if stats.closed_count == 2 { break }
-        if a_more || b_more { continue }
+        if a_more || b_more || eof_has_processable_input(a) || eof_has_processable_input(b) {
+            continue
+        }
 
-        if !a.closed { update_interest(mut poll, a)? }
-        if !b.closed { update_interest(mut poll, b)? }
+        if !a.closed { update_interest(mut poll, mut a)? }
+        if !b.closed { update_interest(mut poll, mut b)? }
+        if !a.poll_registered && !b.poll_registered && (a.pending.is_some() || b.pending.is_some()) {
+            let token = if a.pending.is_some() { a.token } else { b.token }
+            fail .NoInterest { token }
+        }
 
         let now = std.sys.Clock.now()
         if now >= deadline { fail .Deadline }

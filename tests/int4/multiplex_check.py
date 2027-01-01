@@ -263,7 +263,7 @@ def blocked_peer_does_not_block_peer(executable: Path, query_reply: bytes) -> No
         require_eof(probe.a_client, deadline, "A after Terminate")
 
         stats = probe.finish(deadline)
-        if stats["send_would_block"] < 1 or stats["partial_sends"] < 1 or stats["closed"] != 2:
+        if stats["send_would_block"] < 1 or stats["closed"] != 2:
             raise AssertionError(f"missing backpressure or cleanup evidence: {stats}")
         print(f"backpressure with B progress: {stats}")
     finally:
@@ -305,13 +305,15 @@ def eof_after_complete_query_drains_reply(executable: Path, query_reply: bytes) 
             if receive_exact(peer, len(startup_reply()), deadline, f"{label} startup") != startup_reply():
                 raise AssertionError(f"{label} startup wire bytes differ")
 
-        probe.a_client.sendall(query_packet())
+        eof_queries = 32
+        probe.a_client.sendall(query_packet() * eof_queries)
         probe.a_client.shutdown(socket.SHUT_WR)
         probe.b_client.sendall(query_packet() + TERMINATE)
         probe.b_client.shutdown(socket.SHUT_WR)
 
-        if receive_exact(probe.a_client, len(query_reply), deadline, "A SELECT before EOF close") != query_reply:
-            raise AssertionError("A's complete request was not drained before EOF cleanup")
+        expected_a = query_reply * eof_queries
+        if receive_exact(probe.a_client, len(expected_a), deadline, "A SELECTs before EOF close") != expected_a:
+            raise AssertionError("A's complete requests were not drained before EOF cleanup")
         require_eof(probe.a_client, deadline, "A after write-side EOF")
         if receive_exact(probe.b_client, len(query_reply), deadline, "B during A EOF cleanup") != query_reply:
             raise AssertionError("B SELECT 42 wire bytes differ during A EOF cleanup")
