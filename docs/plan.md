@@ -984,27 +984,56 @@ and reopen reconciliation required by the existing step 2 criteria. Step 2
 and M4 exit criteria are unchanged. These checks make no online-repair,
 production-recovery, or benchmark claim.
 
-A bounded step 3 read slice can proceed independently of step 2's startup and
-recovery gate: add equality lookup that returns all matching rows from one
-visible snapshot. The existing
-[`concurrent_binding`](../src/session/concurrent_binding.md) seed rejects
-duplicate first-column fixture keys and maps each accepted key to one
-scheduler-issued `RowId` (see the
-[seed source](../src/session/concurrent_binding.blood#L197-L246)). The existing
-[`concurrent_session`](../src/session/concurrent_session.md) executes
-`ReadOne` with `Scheduler.read` and `ScanOrderedTwo` with `Scheduler.scan`
-followed by projection
-([source paths](../src/session/concurrent_session.blood#L584-L639),
-[binding and execution](../src/session/concurrent_session.blood#L751-L897)).
-Those paths already bind and dispatch SQL through the shared scheduler; the
-missing slice is an all-matches equality lookup over the same visible
-snapshot, including duplicate values, rather than general owner dispatch.
-Use the pure [`int4_index`](../src/storage/int4_index.md) as the lookup
-contract: compare both-column results with the same-snapshot scan, preserve
-all matching rows and their order, and cover int4 extremes and updated or
-deleted snapshots. This can proceed without step 2's startup/recovery
-completion. Unique insert and conflicting-update races remain dependent on
-step 2 client evidence.
+### Historical #178 step 3 read proposal
+
+The [#178](https://github.com/ashutoshpw/blood-pg/pull/178) proposal to add an
+all-matches equality read over one visible scheduler snapshot is now
+historical. [#179](https://github.com/ashutoshpw/blood-pg/pull/179)
+added the bounded scheduler read; [#180](https://github.com/ashutoshpw/blood-pg/pull/180)
+connected the restricted second-column equality form to the in-memory SQL
+adapter. The reads preserve duplicate rows and use one scheduler snapshot.
+`ORDER BY` is refused for the new SQL form, and PostgreSQL does not guarantee
+row order for an equality query without `ORDER BY`. These changes do not add a
+durable or maintained index, uniqueness, general SQL support, or benchmark
+evidence. The M4 step 2 startup and recovery gate remains open.
+
+### Indexed equality read and SQL adapter evidence on 2027-01-02
+
+- **#179:** An earlier exact-head review found a stale scheduler-state test
+  gap. After the owner strengthened the comparison, a separate independent
+  review accepted exact head `26ad1637808dbf56d00dd152555bc8567b79b40d` in the
+  proposed merge tree with #178's merge
+  `f4a9884bcf720b3c744060fd26a34c1720c5721e`; reintroducing stale scheduler
+  state then failed in three cases. Merge
+  `a81b097b22360ac497e14eb36fcaf1a8f62f7053`
+  has parents `f4a9884bcf720b3c744060fd26a34c1720c5721e` and
+  `26ad1637808dbf56d00dd152555bc8567b79b40d`, and tree
+  `09104eb1af9fec149425453722695b38e3d7f5ad`. Hosted checks passed on the
+  [PR head](https://github.com/ashutoshpw/blood-pg/actions/runs/53267636578)
+  and merged main
+  [commit](https://github.com/ashutoshpw/blood-pg/actions/runs/53268415212).
+  The PostgreSQL 18.6 enabled local `scripts/check` passed on merged main;
+  normal and release builds each passed 395/395 Blood tests. Logs:
+  `/tmp/bpg-179-main.3ejqAnDR/check.log` and
+  `/tmp/bpg-179-main.3ejqAnDR/release.log`.
+- **#180:** A separate independent review of exact head
+  `69adedcca4687454b49dfd86071c3d39689d00a3` found no blockers. Merge
+  `1626a7ed91131abd4c319fba659a0260743c2fd6` has parents
+  `a81b097b22360ac497e14eb36fcaf1a8f62f7053` and
+  `69adedcca4687454b49dfd86071c3d39689d00a3`, and tree
+  `417fbb97cc5f06e5abb540dd9bb518c1905066d9`. Hosted checks passed on the
+  [PR head](https://github.com/ashutoshpw/blood-pg/actions/runs/53270562113)
+  and merged main
+  [commit](https://github.com/ashutoshpw/blood-pg/actions/runs/53271587590).
+  The PostgreSQL 18.6 enabled local log records release checks followed by
+  `scripts/check`; both runs passed 400/400 Blood tests:
+  `/tmp/bpg-180-main.CQNjCIIZ/check.log`.
+
+Four private fixed-query socket experiments under
+`/tmp/bpg-180-socket.WTVKOhfV/` matched PostgreSQL 18.6 staged results for
+empty, single-row, duplicate projected-value, and duplicate-id cases. These
+are supplemental temporary fixtures, not a repeatable suite or evidence about
+any pending socket branch.
 
 ### Dependent work and exit criteria
 
@@ -1029,12 +1058,15 @@ step 2 client evidence.
    Reconcile each client's acknowledgments with two clean reopens and
    verified file images. Require zero lost acknowledged commits, no aborted
    effects and only whole outcomes for ambiguous replies.
-3. **Indexes and uniqueness.** After step 1 and the index tests, integrate
-   indexed reads and explicit unique definitions. Preserve duplicates on
-   unconstrained heaps. Check scan equivalence and rollback. With step 2's
-   clients, race equal inserts and conflicting updates against commit and
-   abort. Verify waiting, recheck, `23505` where required, and heap/index
-   agreement after recovery.
+3. **Indexes and uniqueness.** The bounded read slice above compares equality
+   results with a same-snapshot scan and covers duplicate values, updates and
+   rollback. It rebuilds its lookup per statement and establishes no durable
+   or maintained index and no uniqueness constraint. Preserve duplicates on
+   unconstrained heaps. Step 3 remains open for explicit unique definitions,
+   persistent index maintenance, and heap/index agreement through rollback
+   and recovery. With step 2's clients, race equal inserts and conflicting
+   updates against commit and abort. Verify waiting, recheck, `23505` where
+   required, and heap/index agreement after recovery.
 4. **Vacuum.** After steps 2 and 3, pin an old snapshot through updates,
    deletes and cleanup. Retain every version needed by readers or recovery.
    Release the snapshot, reclaim eligible versions and index entries, then
