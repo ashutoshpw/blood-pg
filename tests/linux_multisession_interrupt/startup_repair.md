@@ -147,6 +147,10 @@ also completed its original two reopens on each publication root.
 
 The retained local manifests are `/tmp/bloodpg-multisession-interrupt-pv02v_q0/`
 for normal and `/tmp/bloodpg-multisession-interrupt-_xvz0yym/` for release.
-The runtime smoke runner was an inline local invocation using existing helpers;
-this phase added no controller or CI integration. The full gate does not yet
-run this interrupted-startup smoke automatically.
+The runtime smoke runner was an inline local invocation using existing helpers.
+At that pre-integration revision, the full gate did not yet run this interrupted
+startup smoke automatically. The integrated Linux gate now runs the focused
+controller through `tests/int4/multisession_startup_repair_check.py` for both
+boundaries, reusing its staged normal publication and recovery-only probes and
+building the startup-repair candidate with `--startup-candidate`. The current
+gate result is recorded in `docs/plan.md`.

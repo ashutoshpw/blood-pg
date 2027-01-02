@@ -34,6 +34,12 @@ The publication controller still performs both original #170 reopens on its
 own root. Startup-repair peer captures are stored under distinct labeled
 metadata and do not append to the publication peer buffers.
 
+The integrated Linux gate keeps those publication and #170 repair runs, then
+adds a separate startup-repair root for each boundary. It uses the normal
+publication probe for the final clean reopens, the recovery-only probe only for
+the existing #170 handoff, and a third probe built with
+`repair_build.py --startup-candidate` for the pending-startup repair stop.
+
 ## Local checks
 
 The controller source and offline controls can be checked without the
@@ -45,15 +51,16 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
 PG_BIN= BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check
 ```
 
-The live controller requires the separately owned
-`repair_build.py --startup-candidate` builder mode. That mode is not present at
-base `366563a01c5e0363eb7c5270708039d4d59f8e4b`; do not create an alternate
-staged Blood source or run a simulated probe in its place.
+The #176 controller originally depended on the #175
+`repair_build.py --startup-candidate` mode, which was absent at its earlier
+base `366563a01c5e0363eb7c5270708039d4d59f8e4b`. #175 is now in the base, so
+the normal Linux gate builds and runs the real staged entrypoint. It runs the
+focused ten-test discovery above and both startup-repair boundaries without
+`PG_BIN`.
 
-Once that builder mode is available, build one profile into new paths and run
-the focused controller. Each invocation runs both `after_marker_sync` and
-`post_reply` using the explicit publication, recovery-only, and startup-repair
-executables:
+For a standalone normal-profile run, build into new paths and run the focused
+controller. Each invocation runs both `after_marker_sync` and `post_reply` with
+the publication, recovery-only, and startup-repair executables:
 
 ```sh
 set -eu
@@ -67,6 +74,8 @@ BLOOD="$HOME/.blood/blood" PYTHONDONTWRITEBYTECODE=1 \
 BLOOD="$HOME/.blood/blood" PYTHONDONTWRITEBYTECODE=1 \
   python3 tests/linux_multisession_interrupt/repair_build.py \
   --startup-candidate "$build_dir/startup-repair-normal"
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s tests/int4 -p 'test_multisession_startup_repair_check.py' -v
 PYTHONDONTWRITEBYTECODE=1 python3 \
   tests/int4/multisession_startup_repair_check.py \
   "$build_dir/publication-normal" \
@@ -76,6 +85,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 \
 
 Repeat with `--release` on each builder invocation and separate `*-release`
 outputs. Do not mix normal and release executables in one runner invocation.
+The shared gate runs the normal profile only.
 
 ## Local verification on 2027-01-02
 
