@@ -11,8 +11,8 @@ pub const MAX_QUEUED_REQUESTS: u64 = 16
 /// Fields are private so every operation can reject tokens from another book.
 @derive(Copy, Eq)
 pub struct TxnRef {
-    book_id: bloodpg.session.visibility.BookId,
-    xid: bloodpg.session.visibility.RuntimeXid,
+    priv book_id: bloodpg.session.visibility.BookId,
+    priv xid: bloodpg.session.visibility.RuntimeXid,
 }
 
 pub fn TxnRef.new(
@@ -37,8 +37,8 @@ pub fn transaction_book_id(transaction: TxnRef) -> bloodpg.session.visibility.Bo
 /// A catalog relation identity scoped to one database/book lifetime.
 @derive(Copy, Eq)
 pub struct RelationId {
-    book_id: bloodpg.session.visibility.BookId,
-    oid: u32,
+    priv book_id: bloodpg.session.visibility.BookId,
+    priv oid: u32,
 }
 
 pub fn RelationId.new(
@@ -55,8 +55,8 @@ pub fn RelationId.new(
 /// still refer to it.
 @derive(Copy, Eq)
 pub struct StableRowId {
-    book_id: bloodpg.session.visibility.BookId,
-    value: u64,
+    priv book_id: bloodpg.session.visibility.BookId,
+    priv value: u64,
 }
 
 pub fn StableRowId.new(
@@ -83,7 +83,7 @@ enum LockIdentity {
 /// reservation constructor uses a separate private tag in this same type.
 @derive(Copy, Eq)
 pub struct RowKey {
-    identity: LockIdentity,
+    priv identity: LockIdentity,
 }
 
 pub fn RowKey.new(relation: RelationId, row: StableRowId) -> Result<RowKey, Error> {
@@ -100,9 +100,9 @@ pub fn RowKey.new(relation: RelationId, row: StableRowId) -> Result<RowKey, Erro
 /// the exact signed int4 value. It is not a row identity.
 @derive(Copy, Eq)
 pub struct UniqueInt4ReservationKey {
-    relation: RelationId,
-    column: storage.int4_heap.Column,
-    value: i32,
+    priv relation: RelationId,
+    priv column: storage.int4_heap.Column,
+    priv value: i32,
 }
 
 pub fn UniqueInt4ReservationKey.new(
@@ -609,6 +609,17 @@ fn validate_key_scope(book: Book, key: RowKey) -> Result<(), Error> {
             expected: book.book_id.value,
             found: relation.book_id.value,
         })
+    }
+    match key.identity {
+        .StableRow { row, .. } => {
+            if row.book_id.value != book.book_id.value {
+                return .Err(.ForeignBook {
+                    expected: book.book_id.value,
+                    found: row.book_id.value,
+                })
+            }
+        },
+        .UniqueInt4Reservation { .. } => (),
     }
     .Ok(())
 }
