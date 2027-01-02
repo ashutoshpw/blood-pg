@@ -651,6 +651,7 @@ def _validate_trace(trace_path: Path) -> UniqueConflictReference:
                     < recovery.completion_sequence
                 ):
                     _fail(f"{case_key}: commit conflict and failed-block recovery order is invalid")
+                b_transaction_end_sequence = recovery.completion_sequence
                 role_by_dispatch.update(
                     {
                         a_begin.dispatch_sequence: (case_key, f"{case_key}.a_begin"),
@@ -693,6 +694,7 @@ def _validate_trace(trace_path: Path) -> UniqueConflictReference:
                     < waiter_commit.completion_sequence
                 ):
                     _fail(f"{case_key}: rollback release and waiter commit order is invalid")
+                b_transaction_end_sequence = waiter_commit.completion_sequence
                 role_by_dispatch.update(
                     {
                         a_begin.dispatch_sequence: (case_key, f"{case_key}.a_begin"),
@@ -704,6 +706,13 @@ def _validate_trace(trace_path: Path) -> UniqueConflictReference:
                         waiter_commit.dispatch_sequence: (case_key, f"{case_key}.b_commit"),
                         final_pair.dispatch_sequence: (case_key, f"{case_key}.final_rows"),
                     }
+                )
+            if final_pair.dispatch_sequence <= max(
+                holder_release.completion_sequence,
+                b_transaction_end_sequence,
+            ):
+                _fail(
+                    f"{case_key}: final-row SELECT must be dispatched after A release and B transaction end"
                 )
             for poll_index, poll in enumerate(poll_pairs, 1):
                 role_by_dispatch[poll.dispatch_sequence] = (case_key, f"{case_key}.blocker_poll_{poll_index}")

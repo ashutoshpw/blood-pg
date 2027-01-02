@@ -82,9 +82,10 @@ For a rolled-back holder, B's waiting write must succeed with `INSERT 0 1` or
 The release query must be dispatched only after blocker evidence and the open
 holder sample. The holder release response and B's blocked-statement response
 must both follow that dispatch, but their completion order is unconstrained.
-The final observer rows must follow the required transaction recovery or
-commit operations. The exact four-case order and all per-case outcome events
-are checked.
+The final observer SELECT must be dispatched after both the completed A release
+and B's completed recovery rollback or commit. This does not impose an order
+between A's release response and B's blocked-statement response. The exact
+four-case order and all per-case outcome events are checked.
 
 ## Offline controls
 
@@ -93,8 +94,10 @@ it is not copied from a retained PostgreSQL trace or a third-party fixture.
 The tests reject altered fixture rows, summary-only duplicate evidence,
 changed waiter SQL, wrong blocker identity, a missing open holder, release
 before blocker proof, a frame/diagnostic mismatch, the wrong unique constraint,
-the wrong failed-block SQLSTATE, and the wrong ReadyForQuery status. One
-synthetic commit case deliberately puts B's error completion before A's
+the wrong failed-block SQLSTATE, and the wrong ReadyForQuery status. They also
+move the final observer SELECT before A's release dispatch, before B's
+failed-transaction rollback, and before B's commit after a holder rollback.
+One synthetic commit case deliberately puts B's error completion before A's
 release completion to keep the cross-session completion order unconstrained.
 
 ## Provenance and limits
@@ -125,9 +128,10 @@ to the extractor. These are PostgreSQL reference results only.
 
 With `PG_BIN=/tmp/bpg-ref/pg/bin`,
 `BLOOD=/home/ashutosh/.blood/blood`, and
-`BLOOD_NO_VERDICT_CACHE=1`, the focused suite passed all 12 tests, including a
+`BLOOD_NO_VERDICT_CACHE=1`, the focused suite passed all 15 tests, including a
 fresh private PostgreSQL run. The requested full `scripts/check` command also
 passed: Blood reported 449/449 checks, the live multi-session suite passed,
 and the five PostgreSQL schedules, deadlock, both holder-disconnect methods,
-and all four unique-conflict cases completed successfully. These checks do
-not add BloodPG uniqueness evidence.
+and all four unique-conflict cases completed successfully. The chronology
+mutation tests reject the reported early-final-SELECT trace shape. These
+checks do not add BloodPG uniqueness evidence.

@@ -362,6 +362,61 @@ def _write_trace(path: Path, events: list[dict[str, object]]) -> Path:
     return path
 
 
+def _move_final_select_before(
+    events: list[dict[str, object]],
+    *,
+    operation: str,
+    holder_release: str,
+    target_session: str,
+    target_sql: str,
+) -> list[dict[str, object]]:
+    changed = deepcopy(events)
+    sample_name = f"{operation}_{holder_release}_before_holder_release"
+    blocker = next(
+        event
+        for event in changed
+        if event.get("event") == "blocker_verified"
+        and event.get("details", {}).get("sample_name") == sample_name
+    )
+    outcome = next(
+        event
+        for event in changed
+        if event.get("event") == "unique_conflict_case_verified"
+        and event.get("details", {}).get("operation") == operation
+        and event.get("details", {}).get("holder_release") == holder_release
+    )
+    final_send = next(
+        event
+        for event in changed
+        if blocker["sequence"] < event["sequence"] < outcome["sequence"]
+        and event.get("event") == "query_sent"
+        and event.get("session") == "O"
+        and event.get("sql") == VERIFY_SQL
+    )
+    final_result = next(
+        event
+        for event in changed
+        if event.get("event") == "query_result"
+        and event.get("session") == "O"
+        and event.get("sql") == VERIFY_SQL
+        and event["sequence"] > final_send["sequence"]
+        and event["sequence"] < outcome["sequence"]
+    )
+    target = next(
+        event
+        for event in changed
+        if blocker["sequence"] < event["sequence"] < outcome["sequence"]
+        and event.get("event") == "query_sent"
+        and event.get("session") == target_session
+        and event.get("sql") == target_sql
+    )
+    changed.remove(final_send)
+    changed.remove(final_result)
+    insertion_index = changed.index(target)
+    changed[insertion_index:insertion_index] = [final_send, final_result]
+    return _renumber(changed)
+
+
 class UniqueConflictReferenceTests(unittest.TestCase):
     def extract(self, events: list[dict[str, object]]) -> unique_reference.UniqueConflictReference:
         with tempfile.TemporaryDirectory() as temporary:
@@ -427,6 +482,48 @@ class UniqueConflictReferenceTests(unittest.TestCase):
         events[blocker_index], events[release_send_index] = events[release_send_index], events[blocker_index]
         with self.assertRaisesRegex(unique_reference.UniqueConflictReferenceError, "blocker proof must precede"):
             self.extract(_renumber(events))
+
+    def test_rejects_final_select_before_holder_release_dispatch(self) -> None:
+        events = _move_final_select_before(
+            _synthetic_trace(),
+            operation="equal-insert",
+            holder_release="commit",
+            target_session="A",
+            target_sql="COMMIT",
+        )
+        with self.assertRaisesRegex(
+            unique_reference.UniqueConflictReferenceError,
+            "final-row SELECT must be dispatched after A release and B transaction end",
+        ):
+            self.extract(events)
+
+    def test_rejects_commit_final_select_before_waiter_rollback(self) -> None:
+        events = _move_final_select_before(
+            _synthetic_trace(),
+            operation="equal-insert",
+            holder_release="commit",
+            target_session="B",
+            target_sql="ROLLBACK",
+        )
+        with self.assertRaisesRegex(
+            unique_reference.UniqueConflictReferenceError,
+            "final-row SELECT must be dispatched after A release and B transaction end",
+        ):
+            self.extract(events)
+
+    def test_rejects_rollback_final_select_before_waiter_commit(self) -> None:
+        events = _move_final_select_before(
+            _synthetic_trace(),
+            operation="conflicting-update",
+            holder_release="rollback",
+            target_session="B",
+            target_sql="COMMIT",
+        )
+        with self.assertRaisesRegex(
+            unique_reference.UniqueConflictReferenceError,
+            "final-row SELECT must be dispatched after A release and B transaction end",
+        ):
+            self.extract(events)
 
     def test_rejects_changed_waiter_sql_even_when_send_and_result_match(self) -> None:
         events = _synthetic_trace()
