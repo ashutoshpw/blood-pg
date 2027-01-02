@@ -268,6 +268,7 @@ class UniqueConflictCandidateDriver:
         self._blocked_seen = False
         self._grant_sent = False
         self._event_frame_bytes_consumed = 0
+        self._raw_event_buffer = bytearray()
         self._received_bytes = {"A": 0, "B": 0, "events": 0}
         self._sent_bytes = {"A": 0, "B": 0, "events": 0}
         self._original_timeouts: dict[socket.socket, float | None] = {}
@@ -593,10 +594,19 @@ class UniqueConflictCandidateDriver:
                 break
             self._received_bytes["events"] += len(chunk)
             self._record("event_chunk_received", details={"byte_count": len(chunk)})
+            self._raw_event_buffer.extend(chunk)
             try:
                 decoded_events = self.decoder.feed(chunk)
                 for event in decoded_events:
-                    self._event_frame_bytes_consumed += len(events.encode_event(event))
+                    canonical_frame = events.encode_event(event)
+                    frame_length = len(canonical_frame)
+                    if len(self._raw_event_buffer) < frame_length:
+                        self._fail(f"{event.kind.name}: decoder consumed bytes outside the raw event buffer")
+                    raw_frame = bytes(self._raw_event_buffer[:frame_length])
+                    del self._raw_event_buffer[:frame_length]
+                    if raw_frame != canonical_frame:
+                        self._fail(f"{event.kind.name}: raw owner event frame does not round-trip canonically")
+                    self._event_frame_bytes_consumed += frame_length
                     self._accept_event(event)
                     self._reject_unconsumed_pregrant_event_bytes("event read")
             except events.EventError as error:

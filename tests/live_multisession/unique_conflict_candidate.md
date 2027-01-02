@@ -76,6 +76,11 @@ physical socket order. Their event chronology stays in the event sequence,
 and both SQL captures remain buffered under the two-response limit until the
 matching owner events arrive.
 
+Each complete raw event frame must also round-trip byte-for-byte through the
+local v3 encoder before the decoded event is accepted. This catches bytes that
+the current decoder may ignore, including a `RUN_END` header outcome that
+differs from its payload outcome.
+
 The commit branch requires A3 `COMMIT`/`I`, B2 SQLSTATE `23505`/`E` for
 `unique_items_value_key`, then B's identical SELECT SQL to fail with
 `25P02`/`E`, and B `ROLLBACK`/`I`. The rollback branch requires A3
@@ -98,9 +103,10 @@ before or after the remaining B SQL operations.
 The socketpair controls use a scripted owner and locally encoded protocol and
 event frames. They include both outcomes with both A3/B2 completion orders,
 fragmented writes, event EOF on either side of the final B SQL, a malformed
-event chronology, an incorrect `23505` response, early waiter bytes, an
-unsolicited A3 dispatch, a partial event prefix after `BLOCKED`, and injected
-short-write/EAGAIN races at both the A3 and `R` barriers.
+event chronology, an incorrect `23505` response, a mismatched `RUN_END` header
+outcome, early waiter bytes, an unsolicited A3 dispatch, a partial event prefix
+after `BLOCKED`, and injected short-write/EAGAIN races at both the A3 and `R`
+barriers.
 
 Run the focused controller suite:
 

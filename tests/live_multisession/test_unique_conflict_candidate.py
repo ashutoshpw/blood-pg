@@ -64,6 +64,7 @@ class FakeUniqueConflictOwner:
         close_events: str = "after_tail",
         bad_event_sequence: bool = False,
         bad_waiter_sqlstate: bool = False,
+        bad_run_end_header: bool = False,
     ) -> None:
         self.a_client, self.a_server = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self.b_client, self.b_server = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -78,6 +79,7 @@ class FakeUniqueConflictOwner:
         self.fragmented = fragmented
         self.close_events = close_events
         self.bad_waiter_sqlstate = bad_waiter_sqlstate
+        self.bad_run_end_header = bad_run_end_header
         self.trace = list(
             test_unique_conflict_events.build_trace(
                 events.ReleaseOutcome.COMMITTED if release == "commit" else events.ReleaseOutcome.ABORTED
@@ -199,7 +201,18 @@ class FakeUniqueConflictOwner:
 
     def _send_events(self, start: int, end: int) -> None:
         for event in self.trace[start:end]:
-            self._send(self.events_server, events.encode_event(event))
+            frame = bytearray(events.encode_event(event))
+            if self.bad_run_end_header and event.kind == events.Kind.RUN_END:
+                # The common-header value is byte 5 of the body after the
+                # four-byte prefix. The v3 decoder currently reconstructs the
+                # event outcome from the payload, so this mutation catches a
+                # header/payload mismatch that semantic validation alone misses.
+                frame[9] = (
+                    int(events.ReleaseOutcome.ABORTED)
+                    if event.value == int(events.ReleaseOutcome.COMMITTED)
+                    else int(events.ReleaseOutcome.COMMITTED)
+                )
+            self._send(self.events_server, bytes(frame))
 
     def _close_event_write(self) -> None:
         try:
@@ -359,6 +372,17 @@ class UniqueConflictCandidateTests(unittest.TestCase):
                 self.assertEqual(result.received_bytes["events"], events.EXPECTED_COMMIT_BYTES)
             finally:
                 owner.close()
+
+    def test_run_end_header_outcome_mismatch_is_rejected(self) -> None:
+        owner = FakeUniqueConflictOwner("commit", bad_run_end_header=True)
+        try:
+            with self.assertRaisesRegex(
+                controller.UniqueConflictCandidateError,
+                "RUN_END: raw owner event frame does not round-trip canonically",
+            ):
+                self._run_owner(owner)
+        finally:
+            owner.close()
 
     def test_invalid_event_sequence_is_terminal_and_sends_no_a3_or_grant(self) -> None:
         owner = FakeUniqueConflictOwner("rollback", bad_event_sequence=True)
