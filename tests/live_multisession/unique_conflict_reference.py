@@ -302,6 +302,8 @@ def _validate_trace(trace_path: Path) -> UniqueConflictReference:
     unexpected = sorted({str(event.get("event")) for event in events if event.get("event") not in allowed_events})
     if unexpected:
         _fail(f"trace contains unsupported event kinds: {unexpected!r}")
+    if len(events) < 2:
+        _fail("trace must contain server_process_spawned and server_ready events")
     if events[0].get("event") != "server_process_spawned" or events[1].get("event") != "server_ready":
         _fail("trace must begin with server_process_spawned and server_ready")
 

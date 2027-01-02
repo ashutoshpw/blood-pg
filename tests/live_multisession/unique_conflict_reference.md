@@ -91,7 +91,8 @@ four-case order and all per-case outcome events are checked.
 
 The synthetic trace is built locally from encoded PostgreSQL protocol frames;
 it is not copied from a retained PostgreSQL trace or a third-party fixture.
-The tests reject altered fixture rows, summary-only duplicate evidence,
+The tests reject a single startup event cleanly at both the Python API and CLI,
+altered fixture rows, summary-only duplicate evidence,
 changed waiter SQL, wrong blocker identity, a missing open holder, release
 before blocker proof, a frame/diagnostic mismatch, the wrong unique constraint,
 the wrong failed-block SQLSTATE, and the wrong ReadyForQuery status. They also
@@ -128,10 +129,12 @@ to the extractor. These are PostgreSQL reference results only.
 
 With `PG_BIN=/tmp/bpg-ref/pg/bin`,
 `BLOOD=/home/ashutosh/.blood/blood`, and
-`BLOOD_NO_VERDICT_CACHE=1`, the focused suite passed all 15 tests, including a
+`BLOOD_NO_VERDICT_CACHE=1`, the focused suite passed all 16 tests, including a
 fresh private PostgreSQL run. The requested full `scripts/check` command also
 passed: Blood reported 449/449 checks, the live multi-session suite passed,
 and the five PostgreSQL schedules, deadlock, both holder-disconnect methods,
 and all four unique-conflict cases completed successfully. The chronology
 mutation tests reject the reported early-final-SELECT trace shape. These
-checks do not add BloodPG uniqueness evidence.
+checks do not add BloodPG uniqueness evidence. The single-event mutation also
+returns the adapter's validation error without exposing an `IndexError` or
+traceback from the CLI.

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from typing import Any, Sequence
@@ -444,6 +445,31 @@ class UniqueConflictReferenceTests(unittest.TestCase):
         self.assertEqual(failed_block.capture["error"]["sqlstate"], "25P02")
         self.assertTrue(waiter.capture["raw_backend_frames"])
         json.dumps(result.as_dict())
+
+    def test_rejects_single_startup_event_without_cli_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            trace_path = _write_trace(Path(temporary) / "one-event.jsonl", _synthetic_trace()[:1])
+            with self.assertRaisesRegex(
+                unique_reference.UniqueConflictReferenceError,
+                "server_process_spawned and server_ready",
+            ):
+                unique_reference.extract_unique_conflict_reference(trace_path)
+
+            environment = os.environ.copy()
+            environment["PYTHONDONTWRITEBYTECODE"] = "1"
+            completed = subprocess.run(
+                [sys.executable, str(Path(unique_reference.__file__).resolve()), "--trace", str(trace_path)],
+                cwd=Path(__file__).resolve().parents[2],
+                env=environment,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+                timeout=10,
+            )
+        self.assertEqual(completed.returncode, 1, completed.stdout)
+        self.assertIn("unique-conflict reference validation failed", completed.stdout)
+        self.assertNotIn("Traceback", completed.stdout)
 
     def test_rejects_non_unique_setup_or_seed_rows(self) -> None:
         events = _synthetic_trace()
