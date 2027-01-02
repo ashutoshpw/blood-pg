@@ -21,6 +21,53 @@ fn descriptor() -> storage.int4_catalog.Relation {
     }
 }
 
+fn unique_descriptor() -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: "unique_items".clone(),
+        first_column: "id".clone(),
+        second_column: "value".clone(),
+        relation_oid: RELATION_OID + 1,
+        heap_page_id: HEAP_PAGE_ID + 1,
+    }
+}
+
+fn unique_constraint_config(
+    relation_name: str,
+    constraint_name: str,
+    column_name: str,
+) -> bloodpg.session.concurrent_binding.UniqueInt4ConstraintConfig {
+    bloodpg.session.concurrent_binding.UniqueInt4ConstraintConfig {
+        relation_name: relation_name.clone(),
+        constraint_name: constraint_name.clone(),
+        column_name: column_name.clone(),
+    }
+}
+
+fn new_unique_binding(
+    book_id: u64,
+    column_name: str,
+) -> bloodpg.session.concurrent_binding.Binding {
+    let constraint_name = if column_name == "value" {
+        "unique_items_value_key"
+    } else {
+        "unique_items_id_key"
+    }
+    match bloodpg.session.concurrent_binding.Binding.new_with_unique_int4_waits(
+        SCHEMA,
+        unique_descriptor(),
+        unique_constraint_config("unique_items", constraint_name, column_name),
+        bloodpg.session.visibility.BookId { value: book_id },
+        64,
+        lock_limits(),
+    ) {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            new_unique_binding(book_id + 1, column_name)
+        },
+    }
+}
+
 fn lock_limits() -> bloodpg.session.row_locks.Limits {
     bloodpg.session.row_locks.Limits {
         active_transactions: 8,
@@ -512,6 +559,334 @@ test "invalid configured schema names fail before any seed" {
         .Ok(_) => false,
         _ => false,
     }
+}
+
+test "named unique constraint config validates relation and descriptor column" {
+    let first = new_unique_binding(BOOK_ID + 40, "id")
+    assert match bloodpg.session.concurrent_binding.Binding.unique_int4_constraint(first) {
+        .Some(metadata) =>
+            bloodpg.session.concurrent_binding.UniqueInt4ConstraintMetadata.relation_name(metadata) ==
+                "unique_items" &&
+            bloodpg.session.concurrent_binding.UniqueInt4ConstraintMetadata.constraint_name(metadata) ==
+                "unique_items_id_key" &&
+            bloodpg.session.concurrent_binding.UniqueInt4ConstraintMetadata.column(metadata) ==
+                bloodpg.session.concurrent_binding.BoundColumn.First &&
+            bloodpg.session.concurrent_binding.UniqueInt4ConstraintMetadata.column_name(metadata) == "id",
+        .None => false,
+    }
+    let duplicate_first_key = bloodpg.session.concurrent_binding.Binding.seed(
+        first.clone(),
+        [row(1, 7), row(1, 8)],
+    )
+    assert match duplicate_first_key {
+        .Err(.DuplicateSeedKey { key }) => key == 1,
+        .Ok(_) => false,
+        _ => false,
+    }
+    let first_seeded = match bloodpg.session.concurrent_binding.Binding.seed(
+        first,
+        [row(1, 7), row(2, 7)],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; must_seed(BOOK_ID + 41, []) },
+    }
+    assert match bloodpg.session.concurrent_binding.SeededBinding.unique_int4_constraint(first_seeded) {
+        .Some(metadata) =>
+            bloodpg.session.concurrent_binding.UniqueInt4ConstraintMetadata.column(metadata) ==
+                bloodpg.session.concurrent_binding.BoundColumn.First,
+        .None => false,
+    }
+    let first_id = match bloodpg.session.concurrent_binding.SeededBinding.row_id_for_key(first_seeded, 1) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            bloodpg.session.shared_owner.RowId {
+                book_id: bloodpg.session.visibility.BookId { value: 0 },
+                value: 0,
+            }
+        },
+    }
+    let second_id = match bloodpg.session.concurrent_binding.SeededBinding.row_id_for_key(first_seeded, 2) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            bloodpg.session.shared_owner.RowId {
+                book_id: bloodpg.session.visibility.BookId { value: 0 },
+                value: 0,
+            }
+        },
+    }
+    let (first_scheduler, writer) = must_begin(
+        bloodpg.session.concurrent_binding.SeededBinding.scheduler(first_seeded),
+    )
+    let first_column_conflict = bloodpg.session.row_scheduler.Scheduler.update_where(
+        first_scheduler,
+        writer,
+        second_id,
+        bloodpg.session.row_scheduler.Predicate {
+            first_equals: .Some(2),
+            second_equals: .None,
+        },
+        bloodpg.session.row_scheduler.Assignment { column: .First, value: 1 },
+    )
+    assert match first_column_conflict.result {
+        .Err(.Owner { error: .UniqueViolation {
+            column: .First,
+            value: 1,
+            existing_row_id,
+            conflicting_row_id,
+        } }) => existing_row_id == first_id && conflicting_row_id == second_id,
+        _ => false,
+    }
+    assert bloodpg.session.row_scheduler.Scheduler.rollback(first_column_conflict.scheduler, writer)
+        .result.is_ok()
+
+    let second = new_unique_binding(BOOK_ID + 42, "value")
+    assert match bloodpg.session.concurrent_binding.Binding.unique_int4_constraint(second) {
+        .Some(metadata) =>
+            bloodpg.session.concurrent_binding.UniqueInt4ConstraintMetadata.relation_name(metadata) ==
+                "unique_items" &&
+            bloodpg.session.concurrent_binding.UniqueInt4ConstraintMetadata.constraint_name(metadata) ==
+                "unique_items_value_key" &&
+            bloodpg.session.concurrent_binding.UniqueInt4ConstraintMetadata.column(metadata) ==
+                bloodpg.session.concurrent_binding.BoundColumn.Second &&
+            bloodpg.session.concurrent_binding.UniqueInt4ConstraintMetadata.column_name(metadata) == "value",
+        .None => false,
+    }
+    assert match bloodpg.session.concurrent_binding.Binding.new_with_unique_int4_waits(
+        "BloodPG_MultiSession",
+        unique_descriptor(),
+        unique_constraint_config("UNIQUE_ITEMS", "UNIQUE_ITEMS_VALUE_KEY", "VALUE"),
+        bloodpg.session.visibility.BookId { value: BOOK_ID + 42 + 100 },
+        64,
+        lock_limits(),
+    ) {
+        .Ok(binding) => {
+            bloodpg.session.concurrent_binding.Binding.schema(binding) == SCHEMA &&
+                match bloodpg.session.concurrent_binding.Binding.unique_int4_constraint(binding) {
+                    .Some(metadata) =>
+                        bloodpg.session.concurrent_binding.UniqueInt4ConstraintMetadata.constraint_name(metadata) ==
+                            "unique_items_value_key" &&
+                        bloodpg.session.concurrent_binding.UniqueInt4ConstraintMetadata.column_name(metadata) ==
+                            "value",
+                    .None => false,
+                }
+        },
+        .Err(_) => false,
+    }
+
+    let invalid_name = bloodpg.session.concurrent_binding.Binding.new_with_unique_int4_waits(
+        SCHEMA,
+        unique_descriptor(),
+        unique_constraint_config("unique_items", "unique items key", "value"),
+        bloodpg.session.visibility.BookId { value: BOOK_ID + 43 },
+        64,
+        lock_limits(),
+    )
+    assert match invalid_name {
+        .Err(.InvalidConfiguration) => true,
+        .Ok(_) => false,
+        _ => false,
+    }
+    let oversized_name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert match bloodpg.session.concurrent_binding.Binding.new_with_unique_int4_waits(
+        SCHEMA,
+        unique_descriptor(),
+        unique_constraint_config("unique_items", oversized_name, "value"),
+        bloodpg.session.visibility.BookId { value: BOOK_ID + 44 },
+        64,
+        lock_limits(),
+    ) {
+        .Err(.InvalidConfiguration) => true,
+        .Ok(_) => false,
+        _ => false,
+    }
+    assert match bloodpg.session.concurrent_binding.Binding.new_with_unique_int4_waits(
+        SCHEMA,
+        unique_descriptor(),
+        unique_constraint_config("unique_items", "unique_items_value_key", "amount"),
+        bloodpg.session.visibility.BookId { value: BOOK_ID + 45 },
+        64,
+        lock_limits(),
+    ) {
+        .Err(.UnknownColumn { name }) => name == "amount",
+        .Ok(_) => false,
+        _ => false,
+    }
+    assert match bloodpg.session.concurrent_binding.Binding.new_with_unique_int4_waits(
+        SCHEMA,
+        unique_descriptor(),
+        unique_constraint_config("other_items", "unique_items_value_key", "value"),
+        bloodpg.session.visibility.BookId { value: BOOK_ID + 46 },
+        64,
+        lock_limits(),
+    ) {
+        .Err(.UniqueConstraintRelationMismatch { expected, found }) =>
+            expected == "unique_items" && found == "other_items",
+        .Ok(_) => false,
+        _ => false,
+    }
+
+    let unconstrained = bloodpg.session.concurrent_binding.Binding.new(
+        SCHEMA,
+        unique_descriptor(),
+        bloodpg.session.visibility.BookId { value: BOOK_ID + 47 },
+        64,
+        lock_limits(),
+    )
+    assert match unconstrained {
+        .Ok(binding) => {
+            bloodpg.session.concurrent_binding.Binding.unique_int4_constraint(binding).is_none() &&
+                match bloodpg.session.concurrent_binding.Binding.seed(
+                    binding,
+                    [row(1, 7), row(2, 7)],
+                ) {
+                    .Ok(seeded) =>
+                        bloodpg.session.concurrent_binding.SeededBinding.unique_int4_constraint(seeded).is_none(),
+                    .Err(_) => false,
+                }
+        },
+        .Err(_) => false,
+    }
+}
+
+test "named unique value seed rejection is atomic and permits a valid retry" {
+    let binding = new_unique_binding(BOOK_ID + 48, "value")
+    let rejected = bloodpg.session.concurrent_binding.Binding.seed(
+        binding.clone(),
+        [row(10, 7), row(11, 7)],
+    )
+    assert match rejected {
+        .Err(.Scheduler { error: .Owner { error: .UniqueViolation {
+            column: .Second,
+            value: 7,
+            existing_row_id,
+            conflicting_row_id,
+        } } }) => existing_row_id.value == 1 && conflicting_row_id.value == 2,
+        .Ok(_) => false,
+        _ => false,
+    }
+    let accepted = bloodpg.session.concurrent_binding.Binding.seed(
+        binding,
+        [row(10, 7), row(11, 8)],
+    )
+    assert match accepted {
+        .Ok(seeded) => {
+            let ids = bloodpg.session.row_scheduler.Scheduler.seeded_row_ids(
+                bloodpg.session.concurrent_binding.SeededBinding.scheduler(seeded),
+            )
+            ids.len() == 2 &&
+                bloodpg.session.concurrent_binding.SeededBinding.row_id_for_key(seeded, 10) == .Some(ids[0]) &&
+                bloodpg.session.concurrent_binding.SeededBinding.row_id_for_key(seeded, 11) == .Some(ids[1]) &&
+                match bloodpg.session.concurrent_binding.SeededBinding.unique_int4_constraint(seeded) {
+                    .Some(metadata) =>
+                        bloodpg.session.concurrent_binding.UniqueInt4ConstraintMetadata.constraint_name(metadata) ==
+                            "unique_items_value_key" &&
+                        bloodpg.session.concurrent_binding.UniqueInt4ConstraintMetadata.column(metadata) ==
+                            bloodpg.session.concurrent_binding.BoundColumn.Second,
+                    .None => false,
+                }
+        },
+        .Err(_) => false,
+    }
+}
+
+test "named unique bound update waits and rechecks after the holder commits" {
+    let seeded = match bloodpg.session.concurrent_binding.Binding.seed(
+        new_unique_binding(BOOK_ID + 49, "value"),
+        [row(1, 10), row(2, 20)],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; must_seed(BOOK_ID + 50, []) },
+    }
+    let first_id = match bloodpg.session.concurrent_binding.SeededBinding.row_id_for_key(seeded, 1) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            bloodpg.session.shared_owner.RowId {
+                book_id: bloodpg.session.visibility.BookId { value: 0 },
+                value: 0,
+            }
+        },
+    }
+    let second_id = match bloodpg.session.concurrent_binding.SeededBinding.row_id_for_key(seeded, 2) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            bloodpg.session.shared_owner.RowId {
+                book_id: bloodpg.session.visibility.BookId { value: 0 },
+                value: 0,
+            }
+        },
+    }
+    let holder_plan = must_plan(
+        seeded,
+        "UPDATE bloodpg_multisession.unique_items SET value = 99 WHERE id = 1",
+    )
+    let .UpdateOne { row_id: holder_id, predicate: holder_predicate, assignment: holder_assignment } =
+        holder_plan else { assert false }
+    assert holder_id == first_id
+    let waiter_plan = must_plan(
+        seeded,
+        "UPDATE bloodpg_multisession.unique_items SET value = 99 WHERE id = 2",
+    )
+    let .UpdateOne { row_id: waiter_id, predicate: waiter_predicate, assignment: waiter_assignment } =
+        waiter_plan else { assert false }
+    assert waiter_id == second_id
+
+    let (scheduler, holder) = must_begin(
+        bloodpg.session.concurrent_binding.SeededBinding.scheduler(seeded),
+    )
+    let (scheduler, waiter) = must_begin(scheduler)
+    let holder_update = bloodpg.session.row_scheduler.Scheduler.update_where(
+        scheduler,
+        holder,
+        holder_id,
+        holder_predicate,
+        holder_assignment,
+    )
+    let scheduler = holder_update.scheduler
+    assert holder_update.result is .Ok(.Staged { stage: .Staged, .. })
+    let waiter_update = bloodpg.session.row_scheduler.Scheduler.update_where(
+        scheduler,
+        waiter,
+        waiter_id,
+        waiter_predicate,
+        waiter_assignment,
+    )
+    let scheduler = waiter_update.scheduler
+    let .Ok(.Waiting { token, key, .. }) = waiter_update.result else { assert false }
+    let .Some(reservation) = bloodpg.session.row_locks.as_unique_int4_reservation(key) else { assert false }
+    assert bloodpg.session.row_locks.unique_int4_reservation_column(reservation) == .Second
+    assert bloodpg.session.row_locks.unique_int4_reservation_value(reservation) == 99
+    assert bloodpg.session.row_scheduler.Scheduler.observe(scheduler).waiting_sessions == 1
+
+    let committed = bloodpg.session.row_scheduler.Scheduler.commit(scheduler, holder)
+    let scheduler = committed.scheduler
+    let .Ok(.PublicationPending { token: publication }) = committed.result else { assert false }
+    let published = bloodpg.session.row_scheduler.Scheduler.resolve(scheduler, publication, .Committed)
+    assert published.result == .Ok(.Committed)
+    assert published.events.contains(.WakePendingRecheck {
+        token,
+        transaction: bloodpg.session.row_locks.wait_transaction(token),
+    })
+    let resumed = bloodpg.session.row_scheduler.Scheduler.resume(published.scheduler, waiter, token)
+    assert match resumed.result {
+        .Err(.Owner { error: .UniqueViolation {
+            column: .Second,
+            value: 99,
+            existing_row_id,
+            conflicting_row_id,
+        } }) => existing_row_id == first_id && conflicting_row_id == second_id,
+        _ => false,
+    }
+    assert resumed.events.contains(.RecheckRejected { token, row_id: second_id.value })
+    let rolled_back = bloodpg.session.row_scheduler.Scheduler.rollback(resumed.scheduler, waiter)
+    assert rolled_back.result.is_ok()
+    let final = bloodpg.session.row_scheduler.Scheduler.observe(rolled_back.scheduler)
+    assert final.active_transactions == 0
+    assert final.waiting_sessions == 0
+    assert final.queued_requests == 0
 }
 
 test "seed size is checked before bounded duplicate detection" {

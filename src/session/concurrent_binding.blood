@@ -22,6 +22,26 @@ pub struct ProjectedValues {
     pub second: i32,
 }
 
+/// Caller-supplied identity for one optional unique int4 constraint.
+///
+/// Names use the bounded SQL subset's unquoted identifier rules. The
+/// relation and column must resolve to the binding's fixed descriptor.
+@derive(Eq)
+pub struct UniqueInt4ConstraintConfig {
+    pub relation_name: str,
+    pub constraint_name: str,
+    pub column_name: str,
+}
+
+/// Validated, immutable metadata retained for later SQL error mapping.
+@derive(Eq)
+pub struct UniqueInt4ConstraintMetadata {
+    priv relation_name: str,
+    priv constraint_name: str,
+    priv column: BoundColumn,
+    priv column_name: str,
+}
+
 /// A call-ready plan for the bounded shared SQL adapter.
 ///
 /// Each plan maps to exactly one session execution path and scheduler
@@ -82,6 +102,7 @@ pub struct NoMatchTransition {
 pub struct Binding {
     priv schema: str,
     priv scheduler: bloodpg.session.row_scheduler.Scheduler,
+    priv unique_int4_constraint: Option<UniqueInt4ConstraintMetadata>,
 }
 
 /// The fixed scheduler and one private immutable SQL-key-to-RowId mapping.
@@ -90,6 +111,7 @@ pub struct SeededBinding {
     priv schema: str,
     priv scheduler: bloodpg.session.row_scheduler.Scheduler,
     priv key_to_row: Map<i32, bloodpg.session.shared_owner.RowId>,
+    priv unique_int4_constraint: Option<UniqueInt4ConstraintMetadata>,
 }
 
 /// Binding failures are explicit so a later SQL adapter can map them to
@@ -98,6 +120,7 @@ pub struct SeededBinding {
 pub enum Error {
     InvalidConfiguration,
     Scheduler { error: bloodpg.session.row_scheduler.Error },
+    UniqueConstraintRelationMismatch { expected: str, found: str },
     DuplicateSeedKey { key: i32 },
     SeedIdentityCount { input_rows: u64, returned_ids: u64 },
     SchemaMismatch { expected: str, found: str },
@@ -147,22 +170,113 @@ pub fn Binding.new(
     history_capacity: u64,
     lock_limits: bloodpg.session.row_locks.Limits,
 ) -> Result<Binding, Error> {
+    new_binding(schema, relation, book_id, history_capacity, lock_limits, .None)
+}
+
+/// Opt in to one named unique int4 constraint with scheduler reservation waits.
+///
+/// The configured relation and column must match the validated fixed catalog
+/// descriptor. `Binding.new` remains unconstrained.
+pub fn Binding.new_with_unique_int4_waits(
+    schema: str,
+    relation: storage.int4_catalog.Relation,
+    constraint: UniqueInt4ConstraintConfig,
+    book_id: bloodpg.session.visibility.BookId,
+    history_capacity: u64,
+    lock_limits: bloodpg.session.row_locks.Limits,
+) -> Result<Binding, Error> {
+    new_binding(
+        schema,
+        relation,
+        book_id,
+        history_capacity,
+        lock_limits,
+        .Some(constraint.clone()),
+    )
+}
+
+fn new_binding(
+    schema: str,
+    relation: storage.int4_catalog.Relation,
+    book_id: bloodpg.session.visibility.BookId,
+    history_capacity: u64,
+    lock_limits: bloodpg.session.row_locks.Limits,
+    requested_constraint: Option<UniqueInt4ConstraintConfig>,
+) -> Result<Binding, Error> {
     if schema.is_empty() || schema.trim() != schema ||
         schema.len() > storage.int4_catalog.MAX_NAME_BYTES {
         return .Err(.InvalidConfiguration)
     }
-    let scheduler = match bloodpg.session.row_scheduler.Scheduler.new(
-        book_id,
-        relation,
-        history_capacity,
-        lock_limits,
-    ) {
-        .Ok(value) => value,
-        .Err(error) => return .Err(.Scheduler { error }),
+
+    // Resolve the configured column before constructing the scheduler. Its
+    // validated descriptor is checked again below after scheduler creation.
+    let requested_metadata: Option<UniqueInt4ConstraintMetadata> = match requested_constraint.clone() {
+        .Some(config) => match resolve_unique_int4_constraint(schema, relation.clone(), config) {
+            .Ok(value) => .Some(value),
+            .Err(error) => return .Err(error),
+        },
+        .None => .None,
+    }
+    let scheduler = match requested_metadata.clone() {
+        .Some(metadata) => match bloodpg.session.row_scheduler.Scheduler.new_with_unique_int4_waits(
+            book_id,
+            relation,
+            history_capacity,
+            lock_limits,
+            storage_column(metadata.column),
+        ) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(.Scheduler { error }),
+        },
+        .None => match bloodpg.session.row_scheduler.Scheduler.new(
+            book_id,
+            relation,
+            history_capacity,
+            lock_limits,
+        ) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(.Scheduler { error }),
+        },
     }
     let fixed_relation = bloodpg.session.row_scheduler.Scheduler.relation(scheduler)
+    let schema = match validate_binding_schema(schema, fixed_relation) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    match bloodpg.session.row_scheduler.Scheduler.lookup_relation(
+        scheduler,
+        fixed_relation.name,
+    ) {
+        .Some(found) if found == fixed_relation => (),
+        _ => return .Err(.InvalidConfiguration),
+    }
+    let unique_int4_constraint: Option<UniqueInt4ConstraintMetadata> = match requested_constraint {
+        .Some(config) => {
+            let metadata = match resolve_unique_int4_constraint(
+                schema,
+                fixed_relation,
+                config,
+            ) {
+                .Ok(value) => value,
+                .Err(error) => return .Err(error),
+            }
+            match requested_metadata {
+                .Some(requested) if requested.column == metadata.column => (),
+                _ => return .Err(.InvalidConfiguration),
+            }
+            .Some(metadata)
+        },
+        .None => .None,
+    }
+    .Ok(Binding { schema, scheduler, unique_int4_constraint })
+}
+
+fn validate_binding_schema(
+    schema: str,
+    fixed_relation: storage.int4_catalog.Relation,
+) -> Result<str, Error> {
     let configured_names = "SELECT ${fixed_relation.first_column}, ${fixed_relation.second_column} FROM ${schema}.${fixed_relation.name} ORDER BY ${fixed_relation.first_column}"
-    let schema = match sql.parse_concurrent_statement(configured_names) {
+    match sql.parse_concurrent_statement(configured_names) {
         .Ok(sql.ConcurrentStatement.Select(selected)) => {
             let parsed_schema = match selected.relation.schema {
                 .Some(found) => found.name,
@@ -182,23 +296,89 @@ pub fn Binding.new(
             if !relation_matches || !columns_match || !order_matches {
                 return .Err(.InvalidConfiguration)
             }
-            parsed_schema
+            .Ok(parsed_schema)
+        },
+        _ => .Err(.InvalidConfiguration),
+    }
+}
+
+fn resolve_unique_int4_constraint(
+    schema: str,
+    fixed_relation: storage.int4_catalog.Relation,
+    config: UniqueInt4ConstraintConfig,
+) -> Result<UniqueInt4ConstraintMetadata, Error> {
+    if config.relation_name.is_empty() ||
+        config.relation_name.trim() != config.relation_name ||
+        config.relation_name.len() > storage.int4_catalog.MAX_NAME_BYTES ||
+        config.constraint_name.is_empty() ||
+        config.constraint_name.trim() != config.constraint_name ||
+        config.constraint_name.len() > storage.int4_catalog.MAX_NAME_BYTES ||
+        config.column_name.is_empty() ||
+        config.column_name.trim() != config.column_name ||
+        config.column_name.len() > storage.int4_catalog.MAX_NAME_BYTES {
+        return .Err(.InvalidConfiguration)
+    }
+    let configured_names = "SELECT ${config.constraint_name}, ${config.column_name} FROM ${schema}.${config.relation_name} ORDER BY ${fixed_relation.first_column}"
+    let (constraint_name, configured_column, configured_relation) = match
+        sql.parse_concurrent_statement(configured_names) {
+        .Ok(sql.ConcurrentStatement.Select(selected)) => {
+            if selected.relation.schema.is_none() {
+                return .Err(.InvalidConfiguration)
+            }
+            if selected.predicate.is_some() {
+                return .Err(.InvalidConfiguration)
+            }
+            let order_matches = match selected.order_by {
+                .Some(found) => found.name == fixed_relation.first_column,
+                .None => false,
+            }
+            if !order_matches { return .Err(.InvalidConfiguration) }
+            let (constraint_name, column_name) = match selected.projection {
+                .Two { first, second } => (first.name, second.name),
+                _ => return .Err(.InvalidConfiguration),
+            }
+            (constraint_name, column_name, selected.relation.name.name)
         },
         _ => return .Err(.InvalidConfiguration),
     }
-    match bloodpg.session.row_scheduler.Scheduler.lookup_relation(
-        scheduler,
-        fixed_relation.name,
-    ) {
-        .Some(found) if found == fixed_relation => (),
-        _ => return .Err(.InvalidConfiguration),
+    if configured_relation != fixed_relation.name {
+        return .Err(.UniqueConstraintRelationMismatch {
+            expected: fixed_relation.name.clone(),
+            found: configured_relation,
+        })
     }
-    .Ok(Binding { schema, scheduler })
+    let (column, column_name) = if configured_column == fixed_relation.first_column {
+        (BoundColumn.First, fixed_relation.first_column.clone())
+    } else if configured_column == fixed_relation.second_column {
+        (BoundColumn.Second, fixed_relation.second_column.clone())
+    } else {
+        return .Err(.UnknownColumn { name: configured_column })
+    }
+    .Ok(UniqueInt4ConstraintMetadata {
+        relation_name: fixed_relation.name.clone(),
+        constraint_name,
+        column,
+        column_name,
+    })
+}
+
+fn storage_column(column: BoundColumn) -> storage.int4_heap.Column {
+    match column {
+        .First => .First,
+        .Second => .Second,
+    }
 }
 
 /// Return the normalized configured schema without exposing catalog mutation.
 pub fn Binding.schema(binding: Binding) -> str {
     binding.schema.clone()
+}
+
+/// Return the optional validated constraint metadata without exposing mutation.
+pub fn Binding.unique_int4_constraint(
+    binding: Binding,
+) -> Option<UniqueInt4ConstraintMetadata> {
+    binding.unique_int4_constraint.clone()
 }
 
 /// Seed distinct first-column keys once. Duplicate validation happens before
@@ -250,12 +430,48 @@ pub fn Binding.seed(
         schema: binding.schema.clone(),
         scheduler,
         key_to_row,
+        unique_int4_constraint: binding.unique_int4_constraint.clone(),
     })
 }
 
 /// Return the configured schema without exposing catalog mutation.
 pub fn SeededBinding.schema(binding: SeededBinding) -> str {
     binding.schema.clone()
+}
+
+/// Return the optional validated constraint metadata retained through seeding.
+pub fn SeededBinding.unique_int4_constraint(
+    binding: SeededBinding,
+) -> Option<UniqueInt4ConstraintMetadata> {
+    binding.unique_int4_constraint.clone()
+}
+
+/// Read the fixed descriptor relation name for error mapping.
+pub fn UniqueInt4ConstraintMetadata.relation_name(
+    metadata: UniqueInt4ConstraintMetadata,
+) -> str {
+    metadata.relation_name.clone()
+}
+
+/// Read the configured unique constraint name for error mapping.
+pub fn UniqueInt4ConstraintMetadata.constraint_name(
+    metadata: UniqueInt4ConstraintMetadata,
+) -> str {
+    metadata.constraint_name.clone()
+}
+
+/// Read the validated descriptor column selected by this constraint.
+pub fn UniqueInt4ConstraintMetadata.column(
+    metadata: UniqueInt4ConstraintMetadata,
+) -> BoundColumn {
+    metadata.column
+}
+
+/// Read the exact fixed-descriptor column name selected by this constraint.
+pub fn UniqueInt4ConstraintMetadata.column_name(
+    metadata: UniqueInt4ConstraintMetadata,
+) -> str {
+    metadata.column_name.clone()
 }
 
 /// Return the scheduler's catalog-validated descriptor.
