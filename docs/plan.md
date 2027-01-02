@@ -1088,6 +1088,62 @@ path. Local PostgreSQL logs and the separately retained unique-conflict
 summary/trace are PostgreSQL 18.6 reference evidence only. They make no claim
 that BloodPG enforces uniqueness.
 
+### M4 unique-conflict reference and opt-in checks on 2027-01-02
+
+[#184](https://github.com/ashutoshpw/blood-pg/pull/184) wired four
+PostgreSQL 18.6 unique-conflict reference cases into `scripts/check`:
+equal-value insert and conflicting update, each with commit and rollback
+outcomes. Its head `55f7188383bb1a76331b41ed331ffc81f1f0815e` has parent
+`9affb1c7950d0e8f031569a748374148d05cc02f` and tree
+`032478b18e2a23e6d76d3a11907d8803ea6c61a8`. Merge
+`a6d7173593da6b40fa09783b2a7a7df1c036e34d` has parents
+`55f97cfba1a2a83cd9176a76022df5b0bf45ae73` and the PR head, and tree
+`032478b18e2a23e6d76d3a11907d8803ea6c61a8`.
+
+[#185](https://github.com/ashutoshpw/blood-pg/pull/185) added an opt-in
+owner-level prepare check for one fixed unique int4 column; the default owner
+remains unconstrained. Head `83d17375b791763611b25ab95d662d4ad984bb13` has
+parent `271971a70cf626263a2dc649b229a091a9203f45` and tree
+`2c0888816c2e12dd3c37edb53bafbe62cfddefe1`. Merge
+`d3033bfd42983bbcf86d041574b89dc5d44947ce` has parents
+`a6d7173593da6b40fa09783b2a7a7df1c036e34d` and the PR head, and tree
+`26dab49c9471cd2e03bcb5e252d2ad3c3ac66a81`.
+
+[#186](https://github.com/ashutoshpw/blood-pg/pull/186) added an opt-in
+scheduler constructor that delegates prepare-time uniqueness checks to that
+owner. Head `941b7e6bda5541806700360e9df98ae6018a21b4` has parent
+`d3033bfd42983bbcf86d041574b89dc5d44947ce` and tree
+`6f30d3da0b3f2824974bb679105e634ad2c4d8ce`. Merge
+`cbd4fb945c4cb1e546909004e6510d742b39d470` has parents
+`d3033bfd42983bbcf86d041574b89dc5d44947ce` and the PR head, and the same
+tree. The owner and scheduler checks are deterministic in-memory model
+transitions; the scheduler adds no unique-key lock or wait path and the option
+is not wired to SQL DDL or the SQL adapter.
+
+Hosted Linux `checks` passed on each PR head and merged main:
+[#184 head](https://github.com/ashutoshpw/blood-pg/actions/runs/53281101411),
+[#184 main](https://github.com/ashutoshpw/blood-pg/actions/runs/53282068305),
+[#185 head](https://github.com/ashutoshpw/blood-pg/actions/runs/53282096001),
+[#185 main](https://github.com/ashutoshpw/blood-pg/actions/runs/53283126982),
+[#186 head](https://github.com/ashutoshpw/blood-pg/actions/runs/53285001815),
+and [#186 main](https://github.com/ashutoshpw/blood-pg/actions/runs/53285741318).
+Those hosted jobs are offline and do not provide PostgreSQL reference evidence.
+
+With `PG_BIN=/tmp/bpg-ref/pg/bin`, `BLOOD=$HOME/.blood/blood`, and
+`BLOOD_NO_VERDICT_CACHE=1`, merged-main local checks passed the five existing
+PostgreSQL multi-session schedules and all four unique-conflict reference
+cases. The #184 `scripts/check` and separate release run each passed 400/400;
+#185 passed 407/407 in both normal and release builds; #186 passed 411/411 in
+both builds. Logs: `/tmp/bpg-184-main.82ECZmze/{check,release}.log`,
+`/tmp/bpg-185-main.PQmcN1vc/check.log`, and
+`/tmp/bpg-186-main.OsgdEFr4/check.log`.
+
+These records do not establish live BloodPG uniqueness, a unique-key wait and
+recheck, SQL constraint or SQLSTATE behavior, or interrupted publication and
+recovery with sessions active. SQL/catalog integration, live multi-client
+unique waits, and the concurrent recovery gate remain open below. No benchmark
+trial ran.
+
 ### Dependent work and exit criteria
 
 1. **Shared transactions and waits.** After visibility tests, add a bounded
