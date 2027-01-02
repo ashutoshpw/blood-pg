@@ -966,9 +966,7 @@ manifests are `/tmp/bloodpg-multisession-interrupt-ww7ezyzh/manifest.json`
 and `/tmp/bloodpg-multisession-interrupt-nyndn0be/manifest.json`. They record
 the `after_marker_sync` and `post_reply` boundaries, respectively; both stop
 after the 1,021-byte repair write, capture no peer bytes, and record two clean
-reopens at certified WAL end 12472 with rows `(1,10), (2,201)`. The preceding
-section is the historical pre-merge run at the #177 base; this section records
-the hosted checks and separate PG-enabled local run against the merged tree.
+reopens at certified WAL end 12472 with rows `(1,10), (2,201)`.
 
 ### Remaining M4 step 2 boundary
 
