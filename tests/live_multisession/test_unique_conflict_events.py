@@ -355,6 +355,84 @@ class UniqueConflictEventWireTests(unittest.TestCase):
         with self.assertRaisesRegex(EventError, "RUN_END reserved bytes"):
             decode_frame(bytes(run_end))
 
+    def test_run_end_header_and_payload_outcomes_must_match_and_be_valid(self) -> None:
+        header_value_offset = 4 + 5
+        for outcome in (ReleaseOutcome.COMMITTED, ReleaseOutcome.ABORTED):
+            other_outcome = (
+                ReleaseOutcome.ABORTED
+                if outcome == ReleaseOutcome.COMMITTED
+                else ReleaseOutcome.COMMITTED
+            )
+            frame = encode_event(build_trace(outcome)[-1])
+            with self.subTest(outcome=outcome.name, mutation="header only"):
+                changed_header = bytearray(frame)
+                changed_header[header_value_offset] = int(other_outcome)
+                with self.assertRaisesRegex(EventError, "common-header and payload.*differ"):
+                    decode_frame(bytes(changed_header))
+                with self.assertRaisesRegex(EventError, "common-header and payload.*differ"):
+                    validate_stream(encode_trace(build_trace(outcome)[:-1]) + bytes(changed_header))
+
+            with self.subTest(outcome=outcome.name, mutation="payload only"):
+                changed_payload = bytearray(frame)
+                changed_payload[-8] = int(other_outcome)
+                with self.assertRaisesRegex(EventError, "common-header and payload.*differ"):
+                    decode_frame(bytes(changed_payload))
+                with self.assertRaisesRegex(EventError, "common-header and payload.*differ"):
+                    validate_stream(encode_trace(build_trace(outcome)[:-1]) + bytes(changed_payload))
+
+            for invalid_code in (0, 3, 255):
+                with self.subTest(outcome=outcome.name, invalid_header=invalid_code):
+                    changed_header = bytearray(frame)
+                    changed_header[header_value_offset] = invalid_code
+                    with self.assertRaisesRegex(EventError, "unknown common-header release outcome"):
+                        decode_frame(bytes(changed_header))
+
+                with self.subTest(outcome=outcome.name, invalid_payload=invalid_code):
+                    changed_payload = bytearray(frame)
+                    changed_payload[-8] = invalid_code
+                    with self.assertRaisesRegex(EventError, "unknown payload release outcome"):
+                        decode_frame(bytes(changed_payload))
+
+    def test_consistent_run_end_mutation_must_match_prior_terminal(self) -> None:
+        header_value_offset = 4 + 5
+        for outcome in (ReleaseOutcome.COMMITTED, ReleaseOutcome.ABORTED):
+            other_outcome = (
+                ReleaseOutcome.ABORTED
+                if outcome == ReleaseOutcome.COMMITTED
+                else ReleaseOutcome.COMMITTED
+            )
+            events = build_trace(outcome)
+            changed_run_end = bytearray(encode_event(events[-1]))
+            changed_run_end[header_value_offset] = int(other_outcome)
+            changed_run_end[-8] = int(other_outcome)
+            self.assertEqual(decode_frame(bytes(changed_run_end)).value, int(other_outcome))
+
+            with self.subTest(outcome=outcome.name, changed_to=other_outcome.name):
+                with self.assertRaisesRegex(EventError, "RUN_END outcome differs from TXN_TERMINAL"):
+                    validate_stream(encode_trace(events[:-1]) + bytes(changed_run_end))
+
+    def test_fragmented_run_end_disagreement_fails_decoder_and_validator_closed(self) -> None:
+        events = build_trace(ReleaseOutcome.COMMITTED)
+        changed_run_end = bytearray(encode_event(events[-1]))
+        changed_run_end[4 + 5] = int(ReleaseOutcome.ABORTED)
+        encoded_prefix = encode_trace(events[:-1])
+        decoder = EventDecoder()
+        validator = EventValidator()
+        for event in decoder.feed(encoded_prefix):
+            validator.accept(event)
+
+        split = 17
+        self.assertEqual(tuple(decoder.feed(bytes(changed_run_end[:split]))), ())
+        with self.assertRaisesRegex(EventError, "common-header and payload.*differ"):
+            tuple(decoder.feed(bytes(changed_run_end[split:])))
+        with self.assertRaisesRegex(EventError, "decoder is failed"):
+            tuple(decoder.feed(b""))
+        self.assertFalse(validator.progress.complete)
+        with self.assertRaisesRegex(EventError, "incomplete or missing RUN_END"):
+            validator.finish()
+        with self.assertRaisesRegex(EventError, "validator is failed"):
+            _ = validator.progress
+
     def test_eof_truncation_and_trailing_data_fail_closed(self) -> None:
         encoded = encode_trace(build_trace(ReleaseOutcome.COMMITTED))
         decoder = EventDecoder()

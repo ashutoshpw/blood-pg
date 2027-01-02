@@ -602,11 +602,21 @@ def _decode_body(body: bytes) -> Event:
         records_before_end, raw_outcome, reserved_tail = _RUN_END.unpack(payload)
         if reserved_tail != bytes(7):
             raise EventError("RUN_END reserved bytes must be zero")
+        try:
+            header_outcome = ReleaseOutcome(value)
+        except ValueError as error:
+            raise EventError("RUN_END has an unknown common-header release outcome") from error
+        try:
+            payload_outcome = ReleaseOutcome(raw_outcome)
+        except ValueError as error:
+            raise EventError("RUN_END has an unknown payload release outcome") from error
+        if header_outcome != payload_outcome:
+            raise EventError("RUN_END common-header and payload release outcomes differ")
         event = Event(
             kind,
             actor,
             other,
-            raw_outcome,
+            int(header_outcome),
             sequence,
             actor_ordinal,
             other_ordinal,
