@@ -14,6 +14,13 @@ least storage.int4_catalog.MIN_RELATION_OID, and a visibility history
 capacity accepted by visibility.Book.new. Synthetic seed rows are inserted
 and committed through the same low-level API as later writes.
 
+Owner.new keeps the original unconstrained behavior, including duplicate
+values in either field. Callers may opt into one fixed int4 column with
+Owner.new_with_unique_int4_column and storage.int4_heap.Column.First or
+Second. This definition belongs to the owner lifetime and cannot be changed
+after construction. There is no multi-column or nullable-key behavior in this
+model.
+
 RowId and VersionId are separate checked monotone u64 counters scoped to the
 BookId lifetime. Both start at 1, reserve u64::MAX as the exhausted next-ID
 sentinel, and include BookId in their public values. Rollback may leave gaps;
@@ -88,7 +95,20 @@ Owner.prepare first checks the complete write set against current committed
 heads. Any stale base returns a typed WriteConflict before a candidate is
 installed. If every base matches, it applies the intents to a detached copy of
 the latest owner versions, preserving disjoint commits made after the session
-captured its snapshot.
+captured its snapshot. For an owner with a unique int4 definition, prepare
+then checks every live head in that complete merged candidate. It reads the
+candidate's current RowVersion records directly, so an old reader snapshot,
+seed-time lookup, or heap position cannot decide the result. Closed historical
+versions do not participate. The comparison walks at most
+storage.int4_heap.MAX_ROWS live rows after the existing version and row bounds
+have passed, with at most MAX_ROWS * (MAX_ROWS - 1) / 2 pair comparisons.
+
+A duplicate returns UniqueViolation with the column, int4 value, and both
+typed RowIds. The owner value is unchanged: no publication token or pending
+candidate is installed, and the publication order and generation do not
+advance. The transaction remains active and can roll back. This check is a
+prepare/publication safety invariant only; it does not wait, recheck after a
+scheduler wake, or establish SQL constraint timing or SQLSTATE behavior.
 
 A changed candidate enters pending state and returns a model
 PublicationToken bound to BookId, RuntimeXid, owner generation, and logical
@@ -133,8 +153,9 @@ SQL response eligibility.
   VersionCapacity is checked at 4,096 retained versions.
 - Lock queues, actual waits and wake scheduling, cancellation, disconnect,
   deadlock handling, SQL predicate evaluation and SQLSTATE mapping, catalog
-  changes, indexes, disk persistence, restart, and stable identity
-  reconstruction after reopen are deferred.
+  changes, durable index state, disk persistence, restart, and stable identity
+  reconstruction after reopen are deferred. The opt-in uniqueness check is
+  limited to this in-memory fixed-relation owner and does not close M4 step 3.
 
 ## Verification
 
@@ -163,27 +184,55 @@ retained-version, and counter-sentinel bounds. The generation boundary case
 checks committed, definitely-not-published, and uncertain resolution after
 retained readers are blocked from taking the generation reserved for resolve.
 Capacity failures are followed by reads and rollback checks that preserve
-prior state.
+prior state. New unique-owner cases cover each int4 column, duplicate inserts,
+signed extrema, default-constructor duplicate controls, overlapping distinct
+row updates whose peer commits or definitely does not publish, update and
+delete key reuse while historical versions remain, exact owner preservation
+after duplicate failure, rollback, publication-order reuse, and uncertain
+publication fencing.
 
 ## Provenance and evidence
 
 The owner and tests are original BloodPG code using the merged
 bloodpg.session.visibility and storage.int4_heap APIs plus the pinned Blood
 standard Vec, Option, and Result types. blood guide std and
-blood map --in src/session --sig --all were used to verify standard and
-package signatures. No PostgreSQL or pgrust code, fixtures, tests, generated
-translations, external data, or pending-branch imports were used.
+blood map were used to verify the standard signatures and owner API. No
+PostgreSQL or pgrust code, fixtures, tests, generated translations, external
+data, or pending-branch imports were used.
 
 Environment: Linux x86-64, Blood 0.0.26 (#9278c48e, store vintage #33f2e756).
 
 - blood check passed from the repository root.
-- The uncached focused normal and release runs each passed 22/22 public
+- At the pre-uniqueness owner revision, the uncached focused normal and release
+  runs each passed 22/22 public
   shared-owner tests, including 11 snapshot/recheck tests, and 2/2 internal
   counter and pending-generation tests.
-- blood map --in src/session --sig --all passed and included the shared-owner
+- The original session-owner `blood map --in src/session --sig --all` passed
+  and included the shared-owner
   API, including the additive isolation and recheck signatures; legacy public
   method signatures remain unchanged.
-- The uncached repository scripts/check passed 274 Blood tests, 44 offline
+- The unique int4 constructor is additive. `Owner.new` remains unconstrained;
+  the owner check reads the detached prepare candidate and reports typed
+  RowIds.
+- At this implementation revision, the focused normal and release commands
+  above each passed 30/30 tests, including the new unique-owner cases.
+  `blood check` passed, and
+  `blood map src/session/shared_owner.blood --sig --all` confirmed the
+  additive constructor and preserved legacy signature.
+- The following repository gate exited 0 with PostgreSQL reference checks
+  disabled:
+
+  ~~~sh
+  PG_BIN= BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 scripts/check
+  ~~~
+
+  It passed
+  406/406 Blood tests, 44 offline oracle checks, 30 multi-session checks, the
+  Linux socket, file, publication, repair, interruption, recovery, and
+  capacity controls, and 31 benchmark contract checks. These are local Linux
+  checks, not live PostgreSQL or durability evidence.
+- At the original shared-owner integration revision, the uncached repository
+  scripts/check passed 274 Blood tests, 44 offline
   oracle regressions, 19 PostgreSQL multi-session offline controls, 13
   transaction comparator checks, 31 benchmark contract tests, and the
   configured Linux lock, I/O, publication, repair, socket, interruption, and

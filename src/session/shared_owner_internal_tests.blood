@@ -131,3 +131,45 @@ test "pending retained readers cannot consume the generation reserved for resolu
     check_pending_generation_resolution(402, .DefinitelyNotPublished)
     check_pending_generation_resolution(403, .Uncertain)
 }
+
+test "unique preflight error preserves the complete owner and publication order" {
+    let created = Owner.new_with_unique_int4_column(
+        bloodpg.session.visibility.BookId { value: 404 },
+        TEST_RELATION_OID,
+        64,
+        .First,
+    )
+    let .Ok(owner) = created else { assert false }
+    let started = Owner.begin(owner)
+    let owner = started.owner
+    let .Ok(session) = started.result else { assert false }
+    let first = Owner.insert(owner, session, test_row(7, 70))
+    let .Ok(first_id) = first.result else { assert false }
+    let second = Owner.insert(first.owner, session, test_row(7, 71))
+    let .Ok(second_id) = second.result else { assert false }
+    let before_prepare = second.owner.clone()
+
+    let failed = Owner.prepare(second.owner, session)
+    assert match failed.result {
+        .Err(.UniqueViolation {
+            column: .First,
+            value: 7,
+            existing_row_id,
+            conflicting_row_id,
+        }) => existing_row_id == first_id && conflicting_row_id == second_id,
+        _ => false,
+    }
+    assert failed.owner == before_prepare
+    assert failed.owner.pending.is_none()
+    assert failed.owner.last_publication_order == 0
+
+    let rolled_back = Owner.rollback(failed.owner, session)
+    assert rolled_back.result.is_ok()
+    let started_again = Owner.begin(rolled_back.owner)
+    let owner = started_again.owner
+    let .Ok(next_session) = started_again.result else { assert false }
+    let inserted = Owner.insert(owner, next_session, test_row(8, 80))
+    let prepared = Owner.prepare(inserted.owner, next_session)
+    let .Ok(.Pending { token }) = prepared.result else { assert false }
+    assert PublicationToken.publication_order(token).value == 1
+}

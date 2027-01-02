@@ -27,6 +27,21 @@ fn owner(book_id: u64, history_capacity: u64) -> bloodpg.session.shared_owner.Ow
     }
 }
 
+fn unique_owner(
+    book_id: u64,
+    column: storage.int4_heap.Column,
+) -> bloodpg.session.shared_owner.Owner {
+    match bloodpg.session.shared_owner.Owner.new_with_unique_int4_column(
+        bloodpg.session.visibility.BookId { value: book_id },
+        TEST_RELATION_OID,
+        64,
+        column,
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; unique_owner(1, column) },
+    }
+}
+
 fn begin(move value: bloodpg.session.shared_owner.Owner) -> TestSession {
     let transition = bloodpg.session.shared_owner.Owner.begin(move value)
     let result = transition.result
@@ -155,6 +170,142 @@ fn seed(book_id: u64, rows: [storage.int4_heap.Row]) -> Seeded {
         ids.push(inserted.1)
     }
     Seeded { owner: must_commit(value, handle), ids }
+}
+
+fn seed_unique(
+    book_id: u64,
+    column: storage.int4_heap.Column,
+    rows: [storage.int4_heap.Row],
+) -> Seeded {
+    let session = begin(unique_owner(book_id, column))
+    let value = session.owner
+    let handle = session.handle
+    let ids: Vec<bloodpg.session.shared_owner.RowId> = []
+    for item in rows {
+        let inserted = insert(value, handle, item)
+        value = inserted.0
+        ids.push(inserted.1)
+    }
+    Seeded { owner: must_commit(value, handle), ids }
+}
+
+fn expect_duplicate_insert_rejected(
+    book_id: u64,
+    column: storage.int4_heap.Column,
+    initial_rows: [storage.int4_heap.Row],
+    duplicate: storage.int4_heap.Row,
+    duplicate_value: i32,
+) {
+    let seeded = seed_unique(book_id, column, initial_rows)
+    let writer = begin(seeded.owner)
+    let inserted = insert(writer.owner, writer.handle, duplicate)
+    let failed = bloodpg.session.shared_owner.Owner.prepare(inserted.0, writer.handle)
+    assert match failed.result {
+        .Err(.UniqueViolation {
+            column: found_column,
+            value,
+            existing_row_id,
+            conflicting_row_id,
+        }) => found_column == column &&
+            value == duplicate_value &&
+            existing_row_id != conflicting_row_id &&
+            conflicting_row_id == inserted.1,
+        _ => false,
+    }
+
+    let observer = begin(failed.owner)
+    let visible = match bloodpg.session.shared_owner.Owner.scan(observer.owner, observer.handle) {
+        .Ok(rows) => rows,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.VisibleRow>() },
+    }
+    assert visible.len() == initial_rows.len()
+    let value = must_rollback(observer.owner, writer.handle)
+    let value = must_rollback(value, observer.handle)
+    let check = begin(value)
+    let after_rollback = match bloodpg.session.shared_owner.Owner.scan(check.owner, check.handle) {
+        .Ok(rows) => rows,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.VisibleRow>() },
+    }
+    assert after_rollback.len() == initial_rows.len()
+}
+
+fn run_overlapping_unique_update(
+    book_id: u64,
+    column: storage.int4_heap.Column,
+    outcome: bloodpg.session.shared_owner.PublicationOutcome,
+) {
+    let seeded = seed_unique(book_id, column, [row(1, 10), row(2, 20)])
+    let first = begin(seeded.owner)
+    let second = begin(first.owner)
+    let first_row = must_read(second.owner, first.handle, seeded.ids[0])
+    let second_row = must_read(second.owner, second.handle, seeded.ids[1])
+    let first_replacement = match column {
+        .First => row(9, 10),
+        .Second => row(1, 9),
+    }
+    let second_replacement = match column {
+        .First => row(9, 20),
+        .Second => row(2, 9),
+    }
+    let value = must_update(second.owner, first.handle, first_row, first_replacement)
+    let value = must_update(value, second.handle, second_row, second_replacement)
+
+    let second_prepared = bloodpg.session.shared_owner.Owner.prepare(value, second.handle)
+    let second_result = second_prepared.result
+    let second_owner = second_prepared.owner
+    let .Ok(.Pending { token: second_token }) = second_result else { assert false }
+    let resolved = bloodpg.session.shared_owner.Owner.resolve(
+        second_owner,
+        second_token,
+        outcome,
+    )
+    match outcome {
+        .Committed => assert resolved.result == .Ok(.Committed),
+        .DefinitelyNotPublished => assert resolved.result == .Ok(.Aborted),
+        .Uncertain => assert false,
+    }
+
+    let first_prepared = bloodpg.session.shared_owner.Owner.prepare(resolved.owner, first.handle)
+    match outcome {
+        .Committed => {
+            assert match first_prepared.result {
+                .Err(.UniqueViolation {
+                    column: found_column,
+                    value,
+                    existing_row_id,
+                    conflicting_row_id,
+                }) => found_column == column && value == 9 &&
+                    existing_row_id != conflicting_row_id &&
+                    ((existing_row_id == seeded.ids[0] &&
+                        conflicting_row_id == seeded.ids[1]) ||
+                    (existing_row_id == seeded.ids[1] &&
+                        conflicting_row_id == seeded.ids[0])),
+                _ => false,
+            }
+            let value = must_rollback(first_prepared.owner, first.handle)
+            let observer = begin(value)
+            assert must_read(observer.owner, observer.handle, seeded.ids[0]).row == row(1, 10)
+            assert must_read(observer.owner, observer.handle, seeded.ids[1]).row == second_replacement
+        },
+        .DefinitelyNotPublished => {
+            let first_token = match first_prepared.result {
+                .Ok(.Pending { token }) => token,
+                _ => { assert false; second_token },
+            }
+            assert bloodpg.session.shared_owner.PublicationToken.publication_order(first_token) ==
+                bloodpg.session.shared_owner.PublicationToken.publication_order(second_token)
+            let committed = bloodpg.session.shared_owner.Owner.resolve(
+                first_prepared.owner,
+                first_token,
+                .Committed,
+            )
+            assert committed.result == .Ok(.Committed)
+            let observer = begin(committed.owner)
+            assert must_read(observer.owner, observer.handle, seeded.ids[0]).row == first_replacement
+            assert must_read(observer.owner, observer.handle, seeded.ids[1]).row == row(2, 20)
+        },
+        .Uncertain => assert false,
+    }
 }
 
 test "reverse commit order rebases disjoint writes onto the latest owner state" {
@@ -442,6 +593,153 @@ test "history and write-set bounds reject before changing owner state" {
     assert rejected.result == .Err(.WriteSetFull {
         capacity: bloodpg.session.shared_owner.MAX_WRITE_SET,
     })
+}
+
+test "explicit unique int4 definitions cover each column and keep legacy heaps unconstrained" {
+    let first = begin(unique_owner(114, .First))
+    let first_a = insert(first.owner, first.handle, row(7, 70))
+    let first_b = insert(first_a.0, first.handle, row(7, 71))
+    let failed_first = bloodpg.session.shared_owner.Owner.prepare(first_b.0, first.handle)
+    assert match failed_first.result {
+        .Err(.UniqueViolation {
+            column: .First,
+            value: 7,
+            existing_row_id,
+            conflicting_row_id,
+        }) => existing_row_id == first_a.1 && conflicting_row_id == first_b.1,
+        _ => false,
+    }
+    let rolled_back_first = must_rollback(failed_first.owner, first.handle)
+    let first_check = begin(rolled_back_first)
+    let first_rows = match bloodpg.session.shared_owner.Owner.scan(first_check.owner, first_check.handle) {
+        .Ok(rows) => rows,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.VisibleRow>() },
+    }
+    assert first_rows.is_empty()
+
+    let second = begin(unique_owner(115, .Second))
+    let second_a = insert(second.owner, second.handle, row(70, 7))
+    let second_b = insert(second_a.0, second.handle, row(71, 7))
+    let failed_second = bloodpg.session.shared_owner.Owner.prepare(second_b.0, second.handle)
+    assert match failed_second.result {
+        .Err(.UniqueViolation {
+            column: .Second,
+            value: 7,
+            existing_row_id,
+            conflicting_row_id,
+        }) => existing_row_id == second_a.1 && conflicting_row_id == second_b.1,
+        _ => false,
+    }
+    let rolled_back_second = must_rollback(failed_second.owner, second.handle)
+    let second_check = begin(rolled_back_second)
+    let second_rows = match bloodpg.session.shared_owner.Owner.scan(second_check.owner, second_check.handle) {
+        .Ok(rows) => rows,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.VisibleRow>() },
+    }
+    assert second_rows.is_empty()
+
+    let unconstrained = seed(116, [row(7, 70), row(7, 80), row(8, 70)])
+    let legacy_reader = begin(unconstrained.owner)
+    let duplicates = match bloodpg.session.shared_owner.Owner.scan(
+        legacy_reader.owner,
+        legacy_reader.handle,
+    ) {
+        .Ok(rows) => rows,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.VisibleRow>() },
+    }
+    assert duplicates.len() == 3
+    assert duplicates[0].row.first == duplicates[1].row.first
+    assert duplicates[0].row.second == duplicates[2].row.second
+}
+
+test "unique checks compare signed int4 extrema in either column" {
+    expect_duplicate_insert_rejected(
+        117,
+        .First,
+        [row(std.i32.MIN, 10), row(std.i32.MAX, 20)],
+        row(std.i32.MIN, 30),
+        std.i32.MIN,
+    )
+    expect_duplicate_insert_rejected(
+        118,
+        .First,
+        [row(std.i32.MIN, 10), row(std.i32.MAX, 20)],
+        row(std.i32.MAX, 30),
+        std.i32.MAX,
+    )
+    expect_duplicate_insert_rejected(
+        119,
+        .Second,
+        [row(10, std.i32.MIN), row(20, std.i32.MAX)],
+        row(30, std.i32.MIN),
+        std.i32.MIN,
+    )
+    expect_duplicate_insert_rejected(
+        120,
+        .Second,
+        [row(10, std.i32.MIN), row(20, std.i32.MAX)],
+        row(30, std.i32.MAX),
+        std.i32.MAX,
+    )
+}
+
+test "unique checks merge overlapping distinct-row updates after commit or nonpublication" {
+    run_overlapping_unique_update(121, .First, .Committed)
+    run_overlapping_unique_update(122, .First, .DefinitelyNotPublished)
+    run_overlapping_unique_update(123, .Second, .Committed)
+    run_overlapping_unique_update(124, .Second, .DefinitelyNotPublished)
+}
+
+test "delete and update release historical values for later reuse; rollback keeps heads" {
+    let seeded = seed_unique(125, .First, [row(1, 10), row(2, 20)])
+    let writer = begin(seeded.owner)
+    let first = must_read(writer.owner, writer.handle, seeded.ids[0])
+    let second = must_read(writer.owner, writer.handle, seeded.ids[1])
+    let value = must_update(writer.owner, writer.handle, first, row(3, 10))
+    let value = must_delete(value, writer.handle, second)
+    let reused_deleted = insert(value, writer.handle, row(2, 30))
+    let reused_historical = insert(reused_deleted.0, writer.handle, row(1, 40))
+    let value = must_commit(reused_historical.0, writer.handle)
+    let observer = begin(value)
+    let visible = match bloodpg.session.shared_owner.Owner.scan(observer.owner, observer.handle) {
+        .Ok(rows) => rows,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.VisibleRow>() },
+    }
+    assert visible.len() == 3
+    assert visible[0].row_id == seeded.ids[0] && visible[0].row == row(3, 10)
+    assert visible[1].row_id == reused_deleted.1 && visible[1].row == row(2, 30)
+    assert visible[2].row_id == reused_historical.1 && visible[2].row == row(1, 40)
+
+    let conflict = begin(observer.owner)
+    let current = must_read(conflict.owner, conflict.handle, seeded.ids[0])
+    let changed = must_update(conflict.owner, conflict.handle, current, row(2, 10))
+    let failed = bloodpg.session.shared_owner.Owner.prepare(changed, conflict.handle)
+    assert match failed.result {
+        .Err(.UniqueViolation { column: .First, value: 2, .. }) => true,
+        _ => false,
+    }
+    let rolled_back = must_rollback(failed.owner, conflict.handle)
+    let check = begin(rolled_back)
+    assert must_read(check.owner, check.handle, seeded.ids[0]).row == row(3, 10)
+    assert must_read(check.owner, check.handle, reused_deleted.1).row == row(2, 30)
+}
+
+test "uncertain unique publication fences the owner" {
+    let seeded = seed_unique(126, .First, [row(1, 10)])
+    let writer = begin(seeded.owner)
+    let current = must_read(writer.owner, writer.handle, seeded.ids[0])
+    let changed = must_update(writer.owner, writer.handle, current, row(2, 10))
+    let prepared = bloodpg.session.shared_owner.Owner.prepare(changed, writer.handle)
+    let .Ok(.Pending { token }) = prepared.result else { assert false }
+    let uncertain = bloodpg.session.shared_owner.Owner.resolve(prepared.owner, token, .Uncertain)
+    assert uncertain.result == .Err(.UncertainPublication)
+    let fenced_owner = uncertain.owner
+    assert bloodpg.session.shared_owner.Owner.begin(fenced_owner.clone()).result == .Err(.OwnerFenced)
+    assert bloodpg.session.shared_owner.Owner.resolve(
+        fenced_owner,
+        token,
+        .Committed,
+    ).result == .Err(.OwnerFenced)
 }
 
 test "the 507th live row fails preflight without publishing an overflow" {
