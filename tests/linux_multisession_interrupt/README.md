@@ -24,7 +24,11 @@ BLOOD="$HOME/.blood/blood" PYTHONDONTWRITEBYTECODE=1 \
 BLOOD="$HOME/.blood/blood" PYTHONDONTWRITEBYTECODE=1 \
   python3 tests/linux_multisession_interrupt/build.py --release "$build_dir/probe-release"
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
-  -s tests/linux_multisession_interrupt -p 'test_*.py' -v
+  -s tests/linux_multisession_interrupt -p 'test_build.py' -v
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s tests/linux_multisession_interrupt -p 'test_check.py' -v
+python3 tests/linux_multisession_interrupt/check.py "$build_dir/probe"
+python3 tests/linux_multisession_interrupt/check.py "$build_dir/probe-release"
 ```
 
 The output parent must already exist and each output path must be new and
@@ -191,7 +195,10 @@ never leaks into the reopened heap.
 On Linux 5.15.0-198-generic x86-64, ext4 (`rw,relatime`), Python 3.14.5, and
 pinned Blood 0.0.26:
 
-* The focused `test_build.py` suite passed 8/8 controls.
+* The 8/8 `test_build.py` result is historical for the initial builder commit
+  `0f452ad`. Follow-up `0d93e94`, merged in #166, added two uncertain-marker
+  controls. The #166 tree has 10 builder controls; the controller evidence below
+  records 38 `test_check.py` controls and 48 combined.
 * The staged normal and release binaries both built offline.
 * A disposable local socket controller exercised all four events in both
   profiles. All eight direct-child stops were confirmed as `SIGSTOP`; the

@@ -618,8 +618,9 @@ storage durability remain unverified. M4 concurrency work remains pending.
 
 ## M4 concurrent OLTP
 
-Starting point on 2026-12-31 is [green main at `19ac44e`](https://github.com/ashutoshpw/blood-pg/actions/runs/52895699712).
-No concurrent BloodPG execution has been demonstrated. Keep the
+At the M4 kickoff on 2026-12-31, [green main was `19ac44e`](https://github.com/ashutoshpw/blood-pg/actions/runs/52895699712).
+At that point no concurrent BloodPG execution had been demonstrated. Later
+sections record bounded multi-session evidence; M4 remains open. Keep the
 [bounded M3 checks](#bounded-m3-exit-on-2026-12-31) green through every step.
 
 ### Integration boundaries
@@ -728,10 +729,13 @@ now run offline in the standard suite. With PostgreSQL 18.6 configured,
 the suite also validates the trace from the same five reference schedules.
 The event checks use synthetic records.
 
-The [Linux checks](testing.md#m4-two-client-transport) now exercise one
-live rollback wait and predicate recheck on two BloodPG connections to an
-in-memory owner. A separate file probe checks four publication cases with
-two reopens each. The [candidate driver](../tests/live_multisession/candidate.md)
+The [Linux checks](testing.md#m4-two-client-transport) exercise one live
+rollback wait and predicate recheck on two BloodPG connections to an in-memory
+owner. The [publication-interruption check](testing.md#m4-linux-publication-interruption)
+runs a fixed two-client schedule to four process-stop boundaries with a real
+locked Linux publisher and two locked reopens per boundary. Its normal staged
+run is now part of `scripts/check` on Linux, independent of `PG_BIN`; release
+mode remains a separate local companion. The [candidate driver](../tests/live_multisession/candidate.md)
 has offline coverage with scripted replies.
 
 The [matched Linux run](testing.md#matched-linux-schedules) at
@@ -755,9 +759,13 @@ BloodPG locked storage snapshot and PostgreSQL observer both showed
 (1,10) and (2,200). B’s final SELECT matched the observer at (1,20) and
 (2,200). All four runs recovered WAL end 12472 twice with stable file images.
 
-Step 2 still needs interruptions during publication and repair with other
-sessions active.
-Clean reopens cannot establish those outcomes. Steps 3 through 6 remain open.
+The publication-interruption controller stops B while A remains active, then
+kills the owner before running two locked reopens. It does not establish the
+normal server startup path or prove that sessions remain blocked until repair
+finishes. Architecture requires startup recovery and repair to hold the
+exclusive database lock and complete before admitting sessions. Concurrent
+online repair remains unverified. M4 step 2 remains open for the startup-repair
+and session-admission evidence; steps 3 through 6 remain open.
 
 ### Dependent work and exit criteria
 

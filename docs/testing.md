@@ -88,6 +88,71 @@ services. Each guide includes standalone build and run commands.
   file images. These checks leave concurrent client recovery and power loss
   unverified.
 
+## M4 Linux publication interruption
+
+On Linux, `scripts/check` runs the focused controls and a staged probe for all
+four two-client publication boundaries, regardless of `PG_BIN`. The builder
+copies the relevant workspace members to a private temporary directory,
+instruments exact source anchors there, and builds offline with pinned Blood
+0.0.26. The shared gate uses the normal profile. It does not run the separate
+startup-repair builder or controller.
+
+The focused discovery names only the publication builder and controller tests.
+This keeps `test_repair_build.py` in the repair owner's separate scope. To
+repeat the normal gate alone from the repository root:
+
+```sh
+set -eu
+build_dir=$(mktemp -d /tmp/bloodpg-multisession-interrupt.XXXXXXXX)
+trap 'rm -rf "$build_dir"' EXIT
+export BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s tests/linux_multisession_interrupt -p 'test_build.py' -v
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s tests/linux_multisession_interrupt -p 'test_check.py' -v
+BLOOD="$HOME/.blood/blood" PYTHONDONTWRITEBYTECODE=1 \
+  python3 tests/linux_multisession_interrupt/build.py "$build_dir/probe"
+python3 tests/linux_multisession_interrupt/check.py "$build_dir/probe"
+```
+
+To repeat the release companion as a separate local check, add:
+
+```sh
+BLOOD="$HOME/.blood/blood" PYTHONDONTWRITEBYTECODE=1 \
+  python3 tests/linux_multisession_interrupt/build.py --release "$build_dir/probe-release"
+python3 tests/linux_multisession_interrupt/check.py "$build_dir/probe-release"
+```
+
+The controller defaults to one run at each boundary:
+
+| Event | B3 reply at stop | Allowed locked reopens |
+|---|---|---|
+| `before_marker_write` | None | End 8304, rows `(1,10), (2,200)` |
+| `after_marker_write` | None | End 8304 with baseline rows, or 12472 with `(1,10), (2,201)`; both reopens must agree |
+| `after_marker_sync` | None | End 12472, rows `(1,10), (2,201)` |
+| `post_reply` | Full COMMIT and ReadyForQuery `I` | End 12472, rows `(1,10), (2,201)` |
+
+Every outcome rejects A's uncommitted row `(1,11)`. Each run checks that a
+second opener is refused while the stopped owner holds the exclusive lock,
+then verifies two locked reopens and stable control, WAL, and repaired data
+images. The recorded local run observed end 12472 after marker write; both
+allowed outcomes remain in the contract.
+
+The controller captures private per-case evidence and prints its path. On a
+local failure it preserves the full run root and attempts a failure manifest.
+The shared script's exit trap removes its staged binary directory; controller
+evidence lives in separate temporary directories. The GitHub workflow does not
+upload those directories, so they are not retained after the hosted runner is
+removed.
+
+These are process interruptions with the Linux kernel and page cache running.
+They do not establish host-reset behavior, power-loss behavior, media
+durability, or failed-I/O handling. The controller kills the interrupted
+server and checks a separate locked reopener; it does not test the normal
+server startup path or session-admission gate. Startup recovery must complete
+under the exclusive database lock before sessions are admitted. Concurrent
+online repair remains unverified, and M4 step 2 remains open.
+
 ## Matched Linux schedules
 
 On Linux with PostgreSQL 18.6 configured through `PG_BIN`, `scripts/check`
