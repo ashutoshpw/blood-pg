@@ -80,19 +80,101 @@ def _wait_for_repair_marker(
         pipes.drain(min(remaining, 0.01))
 
 
-def _assert_event_quiet(peer: socket.socket, label: str) -> None:
+def _assert_event_quiet(
+    peer: socket.socket,
+    event_capture: bytearray,
+    label: str,
+) -> None:
     readable, _, _ = select.select([peer], [], [], 0)
     if not readable:
         return
     try:
-        pending = peer.recv(1, socket.MSG_PEEK)
+        pending = peer.recv(startup_check.MAX_EVENT_BYTES + 1)
     except BlockingIOError:
         return
     except OSError as error:
         fail(f"{label}: could not inspect stopped sideband: {error}")
     if not pending:
         fail(f"{label}: sideband closed while the startup child was stopped")
+    event_capture.extend(pending)
     fail(f"{label}: unexpected sideband bytes after P/p: {pending.hex()}")
+
+
+def _assert_no_peer_bytes_captured(
+    peers: tuple[tuple[str, socket.socket], tuple[str, socket.socket]],
+    received: dict[str, bytearray],
+    label: str,
+) -> None:
+    for peer_name, peer in peers:
+        readable, _, _ = select.select([peer], [], [], 0)
+        if not readable:
+            continue
+        try:
+            pending = peer.recv(check.MAX_PEER_CAPTURE_BYTES + 1)
+        except BlockingIOError:
+            continue
+        except ConnectionResetError as error:
+            fail(f"{label}: {peer_name} peer reset before admission completed: {error}")
+        except OSError as error:
+            fail(f"{label}: could not inspect {peer_name} peer: {error}")
+        if not pending:
+            fail(f"{label}: {peer_name} peer closed before admission completed")
+        received[peer_name].extend(pending)
+        fail(f"{label}: {peer_name} received bytes before R: {pending.hex()}")
+
+
+def _capture_available(
+    peer: socket.socket,
+    target: bytearray,
+    limit: int,
+    label: str,
+) -> tuple[str, ...]:
+    errors: list[str] = []
+    while True:
+        readable, _, _ = select.select([peer], [], [], 0)
+        if not readable:
+            return tuple(errors)
+        try:
+            data = peer.recv(min(4096, limit - len(target) + 1))
+        except BlockingIOError:
+            return tuple(errors)
+        except OSError as error:
+            errors.append(f"{label}: {type(error).__name__}: {error}")
+            return tuple(errors)
+        if not data:
+            return tuple(errors)
+        target.extend(data)
+        if len(target) > limit:
+            errors.append(f"{label}: capture exceeded {limit} bytes")
+            return tuple(errors)
+
+
+def _assert_peer_eof_without_bytes(
+    peer: socket.socket,
+    received: bytearray,
+    label: str,
+    timeout: float = startup_check.OUTPUT_TIMEOUT_SECONDS,
+) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            fail(f"{label}: peer did not reach EOF after the startup child was killed")
+        readable, _, _ = select.select([peer], [], [], remaining)
+        if not readable:
+            fail(f"{label}: peer did not reach EOF after the startup child was killed")
+        try:
+            data = peer.recv(check.MAX_PEER_CAPTURE_BYTES + 1)
+        except BlockingIOError:
+            continue
+        except ConnectionResetError:
+            return
+        except OSError as error:
+            fail(f"{label}: could not drain peer after child kill: {error}")
+        if not data:
+            return
+        received.extend(data)
+        fail(f"{label}: peer received bytes before R: {data.hex()}")
 
 
 def _assert_partial_repair_image(
@@ -180,7 +262,7 @@ def _assert_publication_capture_unchanged(
 
 
 def _run_two_clean_reopens(
-    recovery_probe: Path,
+    reopen_probe: Path,
     root: Path,
     reference: check_linux.FileSnapshot,
     partial: check_linux.FileSnapshot,
@@ -189,7 +271,7 @@ def _run_two_clean_reopens(
 ) -> tuple[int, ...]:
     observations: list[tuple[check.CommandCapture, check_linux.FileSnapshot]] = []
     for pass_number in (1, 2):
-        command = (str(recovery_probe), "reopen-interrupt", str(root))
+        command = (str(reopen_probe), "reopen-interrupt", str(root))
         capture = check._run_bounded_command(
             command,
             root,
@@ -223,7 +305,7 @@ def _record_run(
 
 def run_stopped_startup_repair(
     startup_repair_probe: Path,
-    recovery_probe: Path,
+    reopen_probe: Path,
     reference_root: Path,
     boundary: check.Boundary,
     trace: check.ControllerTrace,
@@ -241,7 +323,7 @@ def run_stopped_startup_repair(
     if trace.private_root is None:
         fail("startup repair handoff has no private publication run root")
     startup_executable = check._validate_binary_path(startup_repair_probe)
-    recovery_executable = check._validate_binary_path(recovery_probe)
+    reopen_executable = check._validate_binary_path(reopen_probe)
     label = f"startup-repair-{check.EVENT_FOR_BOUNDARY[boundary]}"
     root = trace.private_root / f"{label}-root"
     reference = check.check_linux.read_layout(reference_root)
@@ -319,7 +401,11 @@ def run_stopped_startup_repair(
         check.process_supervision.probe_exclusive_lock(
             root / check_linux.DATABASE_NAME / "lock"
         )
-        startup_check._assert_no_peer_bytes((peer_a, peer_b), f"{label} at P")
+        _assert_no_peer_bytes_captured(
+            (("A", peer_a), ("B", peer_b)),
+            peer_received,
+            f"{label} at P",
+        )
         startup_check._send_control(event_peer, startup_check.P_GRANT, f"{label} p grant")
 
         marker = _wait_for_repair_marker(process, pipes, label, wait_timeout)
@@ -337,15 +423,19 @@ def run_stopped_startup_repair(
             fail(f"{label}: stopped startup repair marker changed after SIGSTOP")
         if bytes(event_capture) != startup_check.P_MARKER:
             fail(f"{label}: sideband was not exactly P before repair stop: {bytes(event_capture)!r}")
-        startup_check._assert_no_peer_bytes((peer_a, peer_b), f"{label} at repair stop")
-        _assert_event_quiet(event_peer, f"{label} at repair stop")
+        _assert_no_peer_bytes_captured(
+            (("A", peer_a), ("B", peer_b)),
+            peer_received,
+            f"{label} at repair stop",
+        )
+        _assert_event_quiet(event_peer, event_capture, f"{label} at repair stop")
 
         lock_path = root / check_linux.DATABASE_NAME / "lock"
         check.process_supervision.probe_exclusive_lock(lock_path)
         refusal_capture_count = len(trace.reopen_captures)
         try:
             check._verify_held_lock_rejection(
-                recovery_executable,
+                reopen_executable,
                 root,
                 trace,
                 snapshot_prefix=f"{label}-lock",
@@ -357,9 +447,13 @@ def run_stopped_startup_repair(
         if len(trace.reopen_captures) != refusal_capture_count + 1:
             fail(f"{label}: held-lock refusal did not record exactly one clean opener")
         if trace.reopen_captures[-1].returncode == 0:
-            fail(f"{label}: recovery-only opener succeeded while startup held the lock")
-        _assert_event_quiet(event_peer, f"{label} after refused opener")
-        startup_check._assert_no_peer_bytes((peer_a, peer_b), f"{label} after refused opener")
+            fail(f"{label}: clean publication opener succeeded while startup held the lock")
+        _assert_event_quiet(event_peer, event_capture, f"{label} after refused opener")
+        _assert_no_peer_bytes_captured(
+            (("A", peer_a), ("B", peer_b)),
+            peer_received,
+            f"{label} after refused opener",
+        )
 
         returncode, killed = check._kill_and_reap(process, pipes, kill_timeout)
         process_reaped = True
@@ -376,8 +470,8 @@ def run_stopped_startup_repair(
             fail(f"{label}: sideband contains R or extra bytes: {bytes(event_capture)!r}")
         if bytes(peer_received["A"]) or bytes(peer_received["B"]):
             fail(f"{label}: startup or backend bytes reached a peer before R")
-        startup_check._assert_no_extra_bytes(peer_a, f"{label} A after kill", expect_eof=True)
-        startup_check._assert_no_extra_bytes(peer_b, f"{label} B after kill", expect_eof=True)
+        _assert_peer_eof_without_bytes(peer_a, peer_received["A"], f"{label} A after kill")
+        _assert_peer_eof_without_bytes(peer_b, peer_received["B"], f"{label} B after kill")
 
         partial = check.check_linux.read_layout(root)
         trace.snapshots[f"{label}-partial-after-kill"] = partial
@@ -396,7 +490,7 @@ def run_stopped_startup_repair(
         }
 
         recovered_ends = _run_two_clean_reopens(
-            recovery_executable,
+            reopen_executable,
             root,
             reference,
             partial,
@@ -445,6 +539,35 @@ def run_stopped_startup_repair(
         else:
             stdout = b""
             stderr = b""
+        capture_errors: list[str] = []
+        if peers:
+            for name, peer in (("A", peers[0]), ("B", peers[1])):
+                capture_errors.extend(
+                    _capture_available(
+                        peer,
+                        peer_received[name],
+                        check.MAX_PEER_CAPTURE_BYTES,
+                        f"{label} {name} peer final capture",
+                    )
+                )
+            if len(peers) == 3:
+                capture_errors.extend(
+                    _capture_available(
+                        peers[2],
+                        event_capture,
+                        startup_check.MAX_EVENT_BYTES,
+                        f"{label} sideband final capture",
+                    )
+                )
+        cleanup_errors.extend(capture_errors)
+        if primary_error is None and any(peer_received.values()):
+            primary_error = StartupRepairCheckError(
+                f"{label}: unexpected peer bytes were captured during final drain"
+            )
+        if primary_error is None and bytes(event_capture) != startup_check.P_MARKER:
+            primary_error = StartupRepairCheckError(
+                f"{label}: sideband was not exactly P after final drain: {bytes(event_capture)!r}"
+            )
         socket_errors = startup_check._close_candidate_sockets(peers)
         cleanup_errors.extend(socket_errors)
         metadata.update(
@@ -542,7 +665,7 @@ def run_boundary(
             )
             run_stopped_startup_repair(
                 startup_repair,
-                recovery,
+                publication,
                 reference_root,
                 selected_boundary,
                 trace,

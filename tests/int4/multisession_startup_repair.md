@@ -22,12 +22,13 @@ MSR_STOP=partial_repair_write offset=0 requested=1021 written=1021
 
 The controller requires a kernel-observed direct-child `SIGSTOP` after this
 marker and before `R`, either startup reply, or SQL. While stopped, an
-independent lock probe must observe contention and a recovery-only opener must
-refuse the lock without changing any file. The controller kills and reaps the
-child, drains its output and requires sideband and peer EOF without extra
+independent lock probe must observe contention and the clean publication probe
+must refuse the lock without changing any file. The controller kills and reaps
+the child, drains its output and requires sideband and peer EOF without extra
 bytes. It checks the exact partial image, reacquires the lock, then launches
-two separate clean locked reopens of this new root and compares each complete
-image with the clean reference.
+two separate clean locked reopens of this new root with the clean publication
+probe and compares each complete image with the clean reference. The
+recovery-only probe is reserved for the existing #170 repair handoff.
 
 The publication controller still performs both original #170 reopens on its
 own root. Startup-repair peer captures are stored under distinct labeled
@@ -76,13 +77,35 @@ PYTHONDONTWRITEBYTECODE=1 python3 \
 Repeat with `--release` on each builder invocation and separate `*-release`
 outputs. Do not mix normal and release executables in one runner invocation.
 
+## Local verification on 2027-01-02
+
+The live runs used a private archive of the #175 builder head
+`fc6216f38c7dfd142a9ad30b5e0272b648092e39` with only this controller, its
+offline tests, and this guide overlaid. The pinned Blood 0.0.26 compiler built
+separate publication, recovery-only, and startup-repair probes in normal and
+release profiles. The focused controller passed both boundaries once per
+profile:
+
+| Profile | Boundary | Recovered rows | Certified WAL end | Startup-repair reopens | Evidence |
+|---|---|---|---:|---:|---|
+| Normal | `after_marker_sync` | `((1, 10), (2, 201))` | 12472 | 2 | `/tmp/bloodpg-multisession-interrupt-balifhvu` |
+| Normal | `post_reply` | `((1, 10), (2, 201))` | 12472 | 2 | `/tmp/bloodpg-multisession-interrupt-s7_lvprm` |
+| Release | `after_marker_sync` | `((1, 10), (2, 201))` | 12472 | 2 | `/tmp/bloodpg-multisession-interrupt-sfyjsywm` |
+| Release | `post_reply` | `((1, 10), (2, 201))` | 12472 | 2 | `/tmp/bloodpg-multisession-interrupt-7j1si716` |
+
+Each run observed both complete startup packets before `P`, the exact
+1,021-byte repair marker, kernel `SIGSTOP`, no peer reply, sideband `P` only,
+held-lock refusal without file changes, child kill and reap, lock reacquisition,
+and two separate clean locked reopens matching the reference. The existing
+#170 handoff retained its two reopens in each run. `scripts/check` also passed
+with `PG_BIN=`; no live PostgreSQL checks ran.
+
 ## Evidence and limits
 
 The offline controls cover incomplete second startup, stop timeout, cleanup
 failure, exact 1,021-byte prefix validation, no-op and changed-tail images,
-wrong recovery markers or ends, and mismatched clean reopens. Live profile
-results belong here only after the actual startup-repair Blood binary passes
-both boundaries.
+wrong recovery markers or ends, mismatched clean reopens, wrong stop signals,
+premature peer replies, and premature sideband output.
 
 This is a fixed synthetic two-peer pending-startup test using private local
 files and Linux process/lock observations. It does not exercise SQL, listener
