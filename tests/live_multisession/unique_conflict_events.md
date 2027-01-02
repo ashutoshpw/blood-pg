@@ -87,6 +87,12 @@ Body lengths include the header and exclude the four-byte prefix.
 | `REPLY_READY` | 8 | 40 | Transport ticket `u64`, backend class byte, five SQLSTATE bytes, two zero bytes |
 | `RUN_END` | 9 | 40 | Prior record count `u64`, outcome byte, seven zero bytes |
 
+`RUN_END` repeats its outcome in the common-header value byte and the payload
+outcome byte. Both must be a known release outcome (`1` committed or `2`
+aborted), and they must be identical. In the 44-byte length-prefixed frame,
+the common-header value is byte offset 9 and the payload outcome is byte
+offset 36. A disagreement is a malformed frame and cannot produce an event.
+
 The 52-byte wait payload is:
 
 ```
@@ -115,6 +121,8 @@ preceding records.
 coalesced input. It checks the stream budget before copying, rejects malformed
 or oversized frames, and becomes failed after an invalid frame. It preserves
 already-yielded records when a later frame in the same chunk is invalid.
+The `RUN_END` parser independently validates the common-header and payload
+outcomes, then rejects disagreement before constructing an event.
 `EventDecoder.finish()` represents EOF and requires one complete `RUN_END`,
 without a truncated frame or trailing data.
 
@@ -139,9 +147,11 @@ validator.finish()
 
 The example only shows the validator gate. No controller is present in this
 slice. After an invalid event, `progress` raises instead of returning stale
-release, waiter-resume, or completion gates. Calling `validator.finish()` before
-`RUN_END` is terminal: it fails the validator, and later progress reads or
-accepts fail as well.
+release, waiter-resume, or completion gates. A `ValidationProgress` object
+already returned is an immutable historical snapshot and is not retroactively
+revoked by a later failure; callers must not use a saved snapshot as current
+state. Calling `validator.finish()` before `RUN_END` is terminal: it fails the
+validator, and later progress reads or accepts fail as well.
 
 ## Manual testing
 
@@ -166,13 +176,13 @@ the recorder.
 
 ## Verification results
 
-On 2027-01-02, the focused command above passed 18/18 tests. The requested
+On 2027-01-02, the focused command above passed 21/21 tests. The requested
 uncached `scripts/check` command exited 0 with Blood 0.0.26 and PostgreSQL
-18.6; the Blood suite reported 449/449 and the `tests/live_multisession` suite
-reported 271 passing tests. The gate also completed its PostgreSQL multi-session
+18.6; the Blood suite reported 458/458 and the `tests/live_multisession` suite
+reported 274 passing tests. The gate also completed its PostgreSQL multi-session
 reference schedules and four unique-conflict reference cases. `git diff --check`
-passed. The gate results are separate from the private raw-recorder-byte
-validation below.
+passed. The gate results are separate from the historical private raw-recorder
+snapshots described below.
 
 ## Evidence limits and provenance
 
@@ -180,7 +190,32 @@ The Python tests cover synthetic canonical commit and rollback streams,
 fragmentation, coalescing, exact byte and record bounds, malformed frames,
 truncation, trailing bytes, dispatch and transaction linkage, typed wait
 identity, ticket correlation, publication ordering, recheck outcome, SQLSTATE,
-Ready status, and run completion.
+Ready status, and run completion. Raw `RUN_END` mutations change the header
+outcome alone, the payload outcome alone, each side to invalid codes, and both
+sides together. Header/payload disagreement and unknown codes fail in the
+decoder; a well-formed pair changed away from the earlier terminal outcome
+fails full-stream validation. Fragmented delivery of a mismatched frame also
+leaves the decoder and validator unusable for completion.
+
+The #199 review supplied a reproduction using both historical combined
+recorder snapshots at
+`/tmp/bpg-199-combined.SD6nUxf/evidence/{commit,rollback}/events.v3.bin`.
+Changing only the common-header outcome byte at frame-relative `[-35]` from
+commit `1` to abort `2`, or abort `2` to commit `1`, left the payload outcome
+at `[-8]` unchanged; the #198 decoder still accepted each stream. These
+untracked snapshots are historical evidence and are not inputs to this test
+suite. The regression tests construct and mutate their own canonical frames.
+The earlier #198 split-point and strict-prefix EOF results show framing and
+EOF rejection only; they did not check that duplicated outcome bytes agreed.
+The new checks preserve that EOF contract: callers must still pass EOF to
+`EventDecoder.finish()` and `EventValidator.finish()` to establish a complete
+trace. EOF by itself does not validate recorder provenance or live behavior.
+
+The decoder review also compared each v3 payload branch with its decoded
+fields: common-header values and peers are retained or validated, payload
+fields are mapped or checked, and common/payload reserved bytes are rejected
+when nonzero. `RUN_END` was the only duplicated field where the parser had
+replaced one copy before comparing it with the other.
 
 The wire contract was read from the unmerged #197 reference at commit
 `ab7030034c917bec04682706a1688de671f2f530`:
