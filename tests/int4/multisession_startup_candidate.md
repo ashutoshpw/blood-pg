@@ -1,0 +1,114 @@
+# Locked two-peer startup candidate
+
+## Scope
+
+This test adapter reads one complete synthetic PostgreSQL 3.0 StartupMessage
+from each of two inherited Unix sockets while holding the existing database's
+exclusive Linux lock. It retains the exact startup replies without sending
+them, waits at the P gate, runs `recover_verified_locked`, and checks the
+certified end `12472`, decoded relation, and decoded rows `(1,10)` and `(2,201)`.
+After the R gate it creates one `Shared` owner from those decoded values, sends
+both retained startup replies, and runs each exact fixed SELECT through
+`Shared.step` only after receiving that peer's matching Query frame. The lock
+stays held through both SQL replies, the Q gate, and sideband EOF.
+
+P/p is before recovery. R/r is after verified recovery and before `Shared`
+construction or either startup reply. Q/q follows both exact SQL replies. The
+controller checks lock contention at P, R, and Q; the original partial file
+image at P; and the repaired data image against an independent clean reference
+at R and Q. Control and WAL bytes must remain unchanged at every point. Neither
+peer may receive backend bytes at P or R. After q and process exit, the
+controller requires peer EOF, sideband EOF, and independent lock reacquisition.
+
+## Focused checks
+
+Use the pinned Blood 0.0.26 executable and a new private build directory:
+
+```sh
+BLOOD="$HOME/.blood/blood"
+build_dir="$(mktemp -d /tmp/bloodpg-startup-candidate.XXXXXXXX)"
+
+BLOOD_NO_VERDICT_CACHE=1 "$BLOOD" test tests/int4/multisession_startup_candidate_tests.blood
+BLOOD_NO_VERDICT_CACHE=1 "$BLOOD" test --release tests/int4/multisession_startup_candidate_tests.blood
+
+BLOOD_NO_VERDICT_CACHE=1 "$BLOOD" build int4_probe.multisession_startup_candidate.main \
+  --offline -o "$build_dir/candidate-normal"
+BLOOD_NO_VERDICT_CACHE=1 "$BLOOD" build --release \
+  int4_probe.multisession_startup_candidate.main --offline \
+  -o "$build_dir/candidate-release"
+
+BLOOD="$BLOOD" PYTHONDONTWRITEBYTECODE=1 \
+  python3 tests/linux_multisession_interrupt/build.py \
+  "$build_dir/publication-normal"
+BLOOD="$BLOOD" PYTHONDONTWRITEBYTECODE=1 \
+  python3 tests/linux_multisession_interrupt/build.py --release \
+  "$build_dir/publication-release"
+BLOOD="$BLOOD" PYTHONDONTWRITEBYTECODE=1 \
+  python3 tests/linux_multisession_interrupt/repair_build.py \
+  "$build_dir/repair-normal"
+BLOOD="$BLOOD" PYTHONDONTWRITEBYTECODE=1 \
+  python3 tests/linux_multisession_interrupt/repair_build.py --release \
+  "$build_dir/repair-release"
+
+PYTHONDONTWRITEBYTECODE=1 python3 tests/int4/multisession_startup_candidate_check.py \
+  --publication-normal "$build_dir/publication-normal" \
+  --repair-normal "$build_dir/repair-normal" \
+  --candidate-normal "$build_dir/candidate-normal" \
+  --publication-release "$build_dir/publication-release" \
+  --repair-release "$build_dir/repair-release" \
+  --candidate-release "$build_dir/candidate-release"
+```
+
+The controller runs the positive `after_marker_sync` and `post_reply`
+publication boundaries in both build modes. Each hook composes
+`repair_check.run_post_kill_repair` inside `check.run_controller`, starts the
+startup candidate on a separate private byte-copy of the partial-repair root,
+and returns the independent clean reference. The original root still receives
+both clean reopens required by the #170 repair handoff.
+
+The normal `after_marker_sync` run also exercises malformed and incomplete
+startup packets; wrong, duplicate, and early grants; an unsupported query; a
+corrupted byte inside the published WAL prefix; and an extra final grant byte.
+Invalid startup and recovery fail before admission. An invalid query fails
+without an SQL reply or Q marker. The final gate requires exact sideband EOF.
+
+Run the complete local repository gate with live PostgreSQL checks disabled:
+
+```sh
+BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 PG_BIN= scripts/check
+```
+
+## Evidence on 2027-01-02
+
+Environment: Linux 5.15.0-198-generic x86-64, Python 3.14.5, Blood 0.0.26
+(`#9278c48e`, store vintage `#33f2e756`).
+
+- The five focused Blood tests passed in normal and release mode.
+- The candidate, publication, and recovery-only repair probes built in normal
+  and release mode. The existing staged repair builder required no change
+  outside the owned files.
+- The startup controller passed all four positive publication-boundary runs.
+  It retained the original pair of clean reopens for each run. Its eight
+  negative controls passed in the normal `after_marker_sync` run.
+- `BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 PG_BIN= scripts/check`
+  passed. The Blood workspace check and test suite reported 389/389; the local
+  Linux and offline integration checks completed successfully.
+- Controller manifests and file snapshots for the successful runs were
+  retained under `/tmp/bloodpg-multisession-interrupt-*` during this run and
+  were not added to the repository.
+
+## Limits and provenance
+
+This is a fixed int4 test adapter using preauthorized synthetic startup via
+`test_startup_step`, two inherited peer sockets, local temporary files, and the
+real Linux lock and repair adapters. It exercises no listener, authentication
+path, general database startup, production endpoint, or user data. Process
+termination and local file observations do not prove power-loss or storage
+device durability. No production recovery, online repair, or listener claim
+follows from these checks.
+
+The candidate is original BloodPG code using the pinned Blood 0.0.26 toolchain
+and merged BloodPG storage codecs. The controller uses Python standard-library
+socketpairs, local file locks, and private temporary copies. No foreign engine
+source, fixture, generated translation, real secret, paid service, or
+performance run is used.

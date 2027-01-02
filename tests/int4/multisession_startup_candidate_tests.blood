@@ -1,0 +1,204 @@
+namespace int4_probe.multisession_startup_candidate_tests
+
+const SCHEMA: str = "bloodpg_multisession"
+const RELATION_OID: u32 = 16_400
+const SQL_SELECT: str = "SELECT id, value FROM bloodpg_multisession.items ORDER BY id"
+
+fn relation() -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: "items".clone(),
+        first_column: "id".clone(),
+        second_column: "value".clone(),
+        relation_oid: RELATION_OID,
+        heap_page_id: 1,
+    }
+}
+
+fn expected_rows() -> Vec<storage.int4_heap.Row> {
+    let rows: Vec<storage.int4_heap.Row> = []
+    rows.push(storage.int4_heap.Row { first: 1, second: 10 })
+    rows.push(storage.int4_heap.Row { first: 2, second: 201 })
+    rows
+}
+
+fn push_pair(mut parameters: std.bytes.Bytes, name: [u8], value: [u8]) {
+    parameters.push_bytes(name)
+    parameters.push_byte(0)
+    parameters.push_bytes(value)
+    parameters.push_byte(0)
+}
+
+fn startup_packet(user: [u8]) -> Vec<u8> {
+    let parameters = std.bytes.Bytes.new()
+    push_pair(mut parameters, b"user", user)
+    push_pair(mut parameters, b"database", b"postgres")
+    push_pair(mut parameters, b"client_encoding", b"UTF8")
+    push_pair(mut parameters, b"options", b"-c TimeZone=UTC -c DateStyle=ISO,MDY")
+    let packet = std.bytes.Bytes.with_capacity(parameters.len() + 9)
+    packet.push_u32_be(0)
+    packet.push_u32_be(bloodpg.wire.PROTOCOL_3_0)
+    packet.push_bytes(parameters.view_of())
+    packet.push_byte(0)
+    packet.put_u32_be(0, packet.len().to_u32())
+    packet.into_vec()
+}
+
+fn expected_startup_response() -> Vec<u8> {
+    let expected = std.bytes.Bytes.new()
+    expected.push_bytes(b"\x52\x00\x00\x00\x08\x00\x00\x00\x00")
+    expected.push_bytes(b"\x53\x00\x00\x00\x18server_version\x0018.6\x00")
+    expected.push_bytes(b"\x53\x00\x00\x00\x19server_encoding\x00UTF8\x00")
+    expected.push_bytes(b"\x53\x00\x00\x00\x19client_encoding\x00UTF8\x00")
+    expected.push_bytes(b"\x53\x00\x00\x00\x17DateStyle\x00ISO, MDY\x00")
+    expected.push_bytes(b"\x53\x00\x00\x00\x11TimeZone\x00UTC\x00")
+    expected.push_bytes(b"\x5a\x00\x00\x00\x05\x49")
+    expected.into_vec()
+}
+
+fn query_frame(sql: [u8]) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(sql.len() + 1)
+    payload.push_bytes(sql)
+    payload.push_byte(0)
+    let frame = std.bytes.Bytes.with_capacity(payload.len() + 5)
+    frame.push_byte(81)
+    frame.push_u32_be((payload.len() + 4).to_u32())
+    frame.push_bytes(payload.view_of())
+    frame.into_vec()
+}
+
+fn expected_select_reply() -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    let .Ok(description) = bloodpg.wire.encode_int4_pair_row_description(
+        b"id",
+        b"value",
+        RELATION_OID,
+        1,
+        2,
+    ) else { assert false }
+    bytes.push_bytes(description.view_of())
+    bytes.push_bytes(bloodpg.wire.encode_int4_pair_data_row(1, 10).view_of())
+    bytes.push_bytes(bloodpg.wire.encode_int4_pair_data_row(2, 201).view_of())
+    bytes.push_bytes(bloodpg.wire.encode_command_complete(.Select { rows: 2 }).view_of())
+    bytes.push_bytes(bloodpg.wire.encode_ready_for_query(.Idle).view_of())
+    bytes.into_vec()
+}
+
+fn same_bytes(left: [u8], right: [u8]) -> bool {
+    std.bytes.cmp(left, right) == std.Ordering.Equal
+}
+
+test "pending startup retains the exact synthetic response and waits for fragments" {
+    let request = startup_packet(b"synthetic-user")
+    let split = 7
+    assert match int4_probe.multisession_startup_candidate.pending_startup(request[..split]) {
+        .Ok(.None) => true
+        _ => false,
+    }
+    assert match int4_probe.multisession_startup_candidate.pending_startup(request) {
+        .Ok(.Some(bytes)) => same_bytes(bytes.view_of(), expected_startup_response().view_of())
+        _ => false,
+    }
+}
+
+test "startup validation rejects wrong user, SSL, and pipelined bytes" {
+    let wrong_user = startup_packet(b"another-user")
+    assert match int4_probe.multisession_startup_candidate.pending_startup(wrong_user) {
+        .Err(.InvalidStartup) => true
+        _ => false,
+    }
+
+    let ssl_request: [u8; 8] = b"\x00\x00\x00\x08\x04\xd2\x16\x2f"
+    assert match int4_probe.multisession_startup_candidate.pending_startup(ssl_request) {
+        .Err(.UnsupportedSslRequest) => true
+        _ => false,
+    }
+
+    let request = startup_packet(b"synthetic-user")
+    let query = query_frame(std.bytes.of_str(SQL_SELECT))
+    let pipelined = std.bytes.Bytes.with_capacity(request.len() + query.len())
+    pipelined.push_bytes(request.view_of())
+    pipelined.push_bytes(query.view_of())
+    assert match int4_probe.multisession_startup_candidate.pending_startup(pipelined.view_of()) {
+        .Err(.TrailingStartup { .. }) => true
+        _ => false,
+    }
+}
+
+test "query decoder requires the exact complete SELECT frame and no trailing frame" {
+    let frame = query_frame(std.bytes.of_str(SQL_SELECT))
+    assert match int4_probe.multisession_startup_candidate.pending_query(frame[..4]) {
+        .Ok(.None) => true
+        _ => false,
+    }
+    assert match int4_probe.multisession_startup_candidate.pending_query(frame) {
+        .Ok(.Some(query)) => std.bytes.eq(query, std.bytes.of_str(SQL_SELECT))
+        _ => false,
+    }
+
+    let unsupported = query_frame(b"SELECT 42")
+    assert match int4_probe.multisession_startup_candidate.pending_query(unsupported) {
+        .Err(.UnsupportedQuery { .. }) => true
+        _ => false,
+    }
+
+    let joined = std.bytes.Bytes.with_capacity(frame.len() * 2)
+    joined.push_bytes(frame.view_of())
+    joined.push_bytes(frame.view_of())
+    assert match int4_probe.multisession_startup_candidate.pending_query(joined.view_of()) {
+        .Err(.TrailingQuery { .. }) => true
+        _ => false,
+    }
+}
+
+test "only the exact locked recovery fixture can seed Shared" {
+    let recovery = int4_probe.multisession_linux_publisher.VerifiedRecovery {
+        certified_end: 12_472,
+        relation: relation(),
+        rows: expected_rows(),
+    }
+    assert int4_probe.multisession_startup_candidate.valid_recovery(recovery)
+
+    let wrong_end = int4_probe.multisession_linux_publisher.VerifiedRecovery {
+        certified_end: 8_304,
+        relation: relation(),
+        rows: expected_rows(),
+    }
+    assert !int4_probe.multisession_startup_candidate.valid_recovery(wrong_end)
+
+    let wrong_relation = storage.int4_catalog.Relation {
+        name: "items".clone(),
+        first_column: "id".clone(),
+        second_column: "value".clone(),
+        relation_oid: RELATION_OID + 1,
+        heap_page_id: 1,
+    }
+    let wrong_catalog = int4_probe.multisession_linux_publisher.VerifiedRecovery {
+        certified_end: 12_472,
+        relation: wrong_relation,
+        rows: expected_rows(),
+    }
+    assert !int4_probe.multisession_startup_candidate.valid_recovery(wrong_catalog)
+
+    let wrong_rows: Vec<storage.int4_heap.Row> = []
+    wrong_rows.push(storage.int4_heap.Row { first: 1, second: 10 })
+    wrong_rows.push(storage.int4_heap.Row { first: 2, second: 200 })
+    let wrong_image = int4_probe.multisession_linux_publisher.VerifiedRecovery {
+        certified_end: 12_472,
+        relation: relation(),
+        rows: wrong_rows,
+    }
+    assert !int4_probe.multisession_startup_candidate.valid_recovery(wrong_image)
+}
+
+test "both real Shared SELECT steps return the decoded recovered rows" {
+    let expected = expected_select_reply()
+    assert match int4_probe.multisession_startup_candidate.select_replies(
+        relation(),
+        expected_rows(),
+    ) {
+        .Ok((first, second)) =>
+            same_bytes(first.view_of(), expected.view_of()) &&
+            same_bytes(second.view_of(), expected.view_of())
+        _ => false,
+    }
+}

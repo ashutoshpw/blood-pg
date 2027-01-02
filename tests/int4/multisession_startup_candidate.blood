@@ -1,0 +1,582 @@
+namespace int4_probe.multisession_startup_candidate
+
+const INPUT_LIMIT: u64 = 8192
+const OUTPUT_LIMIT: u64 = 8192
+const READ_BUDGET: u64 = 4096
+const WRITE_BUDGET: u64 = 4096
+const POLL_SLICE_NS: u64 = 50_000_000
+const RUN_LIMIT_NS: u64 = 30_000_000_000
+const EXPECTED_END: u64 = 12_472
+const FIXTURE_BOOK_ID: u64 = 45_325
+const FIXTURE_RELATION_OID: u32 = 16_400
+const SCHEMA: str = "bloodpg_multisession"
+const SQL_SELECT: str = "SELECT id, value FROM bloodpg_multisession.items ORDER BY id"
+
+@derive(Show)
+pub enum CandidateError {
+    Arguments { count: u64 }
+    InvalidDescriptor { fd: i32 }
+    DuplicateDescriptor
+    Deadline
+    InputLimit
+    OutputLimit
+    UnexpectedEof { peer: str }
+    TruncatedStartup { peer: str }
+    TruncatedQuery { peer: str }
+    InvalidStartup
+    UnsupportedSslRequest
+    TrailingStartup { consumed: u64, received: u64 }
+    InvalidFrontend { peer: str }
+    UnsupportedQuery { peer: str }
+    TrailingQuery { consumed: u64, received: u64 }
+    UnexpectedTerminate { peer: str }
+    EarlyGrant { received: u8 }
+    InvalidGrant { expected: u8, received: u8 }
+    UnexpectedEventEof
+    ExtraGrant { received: u8 }
+    RecoveryEndMismatch { expected: u64, found: u64 }
+    RecoveryRelationMismatch
+    RecoveryRowsMismatch
+    SharedSetup
+    UnexpectedStep { peer: str }
+    NoSendProgress
+    ExtraEventInput { received: u8 }
+}
+
+enum ReadStep {
+    Count { n: u64 }
+    Blocked
+    Eof
+    Failed { error: std.sys.IoError }
+}
+
+enum WriteStep {
+    Count { n: u64 }
+    Blocked
+    Failed { error: std.sys.IoError }
+}
+
+fn relation() -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: "items".clone(),
+        first_column: "id".clone(),
+        second_column: "value".clone(),
+        relation_oid: FIXTURE_RELATION_OID,
+        heap_page_id: 1,
+    }
+}
+
+fn expected_rows() -> Vec<storage.int4_heap.Row> {
+    let rows: Vec<storage.int4_heap.Row> = []
+    rows.push(storage.int4_heap.Row { first: 1, second: 10 })
+    rows.push(storage.int4_heap.Row { first: 2, second: 201 })
+    rows
+}
+
+fn limits() -> bloodpg.session.row_locks.Limits {
+    bloodpg.session.row_locks.Limits {
+        active_transactions: 8,
+        live_keys: 8,
+        queued_requests: 8,
+    }
+}
+
+/// Accept only one complete plain synthetic StartupMessage and retain its exact response bytes.
+pub fn pending_startup(input: [u8]) -> Result<Option<Vec<u8>>, CandidateError> {
+    match bloodpg.session.test_startup_step(
+        input,
+        b"synthetic-user",
+        true,
+        .Initial,
+    ) {
+        .Err(_) => .Err(.InvalidStartup),
+        .Ok(.NeedMore { .. }) => .Ok(.None),
+        .Ok(.SslRefused { .. }) => .Err(.UnsupportedSslRequest),
+        .Ok(.StartupComplete { consumed, bytes }) => {
+            if consumed != input.len() {
+                return .Err(.TrailingStartup { consumed, received: input.len() })
+            }
+            .Ok(.Some(bytes))
+        },
+    }
+}
+
+/// Accept one complete exact fixed SELECT Query frame and reject trailing frontend bytes.
+pub fn pending_query(input: [u8]) -> Result<Option<Vec<u8>>, CandidateError> {
+    match bloodpg.wire.decode_frontend(input) {
+        .NeedMore { .. } => .Ok(.None),
+        .Error { .. } => .Err(.InvalidFrontend { peer: "unknown" }),
+        .Message { consumed, message } => match message {
+            .Terminate => .Err(.UnexpectedTerminate { peer: "unknown" }),
+            .Query { query } => {
+                if consumed != input.len() {
+                    return .Err(.TrailingQuery { consumed, received: input.len() })
+                }
+                if !std.bytes.eq(query, std.bytes.of_str(SQL_SELECT)) {
+                    return .Err(.UnsupportedQuery { peer: "unknown" })
+                }
+                .Ok(.Some(query))
+            },
+        },
+    }
+}
+
+/// Check the exact fixture identity and decoded values before constructing a Shared owner.
+pub fn valid_recovery(
+    recovery: int4_probe.multisession_linux_publisher.VerifiedRecovery,
+) -> bool {
+    recovery.certified_end == EXPECTED_END &&
+        recovery.relation == relation() &&
+        recovery.rows == expected_rows()
+}
+
+/// Build one live Shared owner from the verified decoded readback.
+fn shared_from_readback(
+    recovered_relation: storage.int4_catalog.Relation,
+    recovered_rows: [storage.int4_heap.Row],
+) -> Result<bloodpg.session.concurrent_session.Shared, CandidateError> {
+    let shared = match bloodpg.session.concurrent_session.Shared.new(
+        SCHEMA,
+        recovered_relation,
+        bloodpg.session.visibility.BookId { value: FIXTURE_BOOK_ID },
+        64,
+        limits(),
+        recovered_rows,
+    ) {
+        .Ok(value) => value,
+        .Err(_) => return .Err(.SharedSetup),
+    }
+    .Ok(shared)
+}
+
+fn select_reply(
+    move shared: bloodpg.session.concurrent_session.Shared,
+    id: bloodpg.session.concurrent_session.SessionId,
+) -> Result<(bloodpg.session.concurrent_session.Shared, Vec<u8>), CandidateError> {
+    let transition = bloodpg.session.concurrent_session.Shared.step(
+        move shared,
+        id,
+        SQL_SELECT,
+    )
+    let state = transition.state
+    let peer = match id { .A => "A", .B => "B" }
+    let bytes = match transition.result {
+        .Ok(.Reply { bytes }) => bytes,
+        _ => return .Err(.UnexpectedStep { peer }),
+    }
+    .Ok((state, bytes))
+}
+
+/// Run both exact fixed SELECTs through one Shared state initialized from decoded readback.
+pub fn select_replies(
+    recovered_relation: storage.int4_catalog.Relation,
+    recovered_rows: [storage.int4_heap.Row],
+) -> Result<(Vec<u8>, Vec<u8>), CandidateError> {
+    let shared = shared_from_readback(recovered_relation, recovered_rows)?
+    let (shared, first_bytes) = select_reply(move shared, .A)?
+    let (_, second_bytes) = select_reply(move shared, .B)?
+    .Ok((first_bytes, second_bytes))
+}
+
+fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+fn receive_once(fd: i32, mut into: std.bytes.Bytes, maximum: u64) -> ReadStep needs { std.sys.Net } {
+    let socket = std.os.from_raw(fd)
+    let result: ReadStep = try {
+        let n = std.sys.Net.recv_upto(socket, mut into, maximum)?
+        if n == 0 { .Eof } else { .Count { n } }
+    } catch {
+        error => match error.kind {
+            .WouldBlock => .Blocked,
+            _ => .Failed { error },
+        },
+    }
+    let _ = std.os.into_raw(move socket)
+    result
+}
+
+fn send_once(fd: i32, bytes: [u8], from: u64, maximum: u64) -> WriteStep needs { std.sys.Net } {
+    let offered = min_u64(bytes.len() - from, maximum)
+    let tx = std.bytes.Bytes.with_capacity(offered)
+    tx.push_bytes(bytes[from..from + offered])
+    let socket = std.os.from_raw(fd)
+    let result: WriteStep = try {
+        .Count { n: std.sys.Net.send_from(socket, tx, 0)? }
+    } catch {
+        error => match error.kind {
+            .WouldBlock => .Blocked,
+            _ => .Failed { error },
+        },
+    }
+    let _ = std.os.into_raw(move socket)
+    result
+}
+
+fn wait_ready(fd: i32, writable: bool, deadline: u64) needs {
+    std.sys.Clock,
+    std.sys.Poll,
+} fails {
+    CandidateError,
+    std.sys.IoError,
+} {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll)?
+    let interest = if writable {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: 1 }, interest)?
+    let events = std.Vec.with_capacity<std.sys.PollEvent>(2)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail CandidateError.Deadline }
+        events.clear()
+        let timeout = min_u64(deadline - now, POLL_SLICE_NS)
+        let count = std.sys.Poll.wait(mut poll, mut events, .Some(timeout))?
+        for index in 0..count {
+            let event = events[index]
+            if event.token.raw != 1 { continue }
+            if writable {
+                if event.writable || event.hangup || event.error { return }
+            } else if event.readable || event.hangup || event.error {
+                return
+            }
+        }
+    }
+}
+
+fn set_nonblocking(fd: i32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = std.os.from_raw(fd)
+    let configured: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(socket, true)?
+        .Ok(())
+    } catch {
+        error => .Err(error),
+    }
+    let _ = std.os.into_raw(move socket)
+    configured?
+}
+
+fn read_startup(fd: i32, move peer: str, deadline: u64) -> Vec<u8> needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+} fails {
+    CandidateError,
+    std.sys.IoError,
+} {
+    let input = std.bytes.Bytes.with_capacity(INPUT_LIMIT)
+    loop {
+        match pending_startup(input.view_of())? {
+            .Some(bytes) => return bytes,
+            .None => (),
+        }
+        let room = INPUT_LIMIT - input.len()
+        if room == 0 { fail CandidateError.InputLimit }
+        match receive_once(fd, mut input, min_u64(room, READ_BUDGET)) {
+            .Count { n } => {
+                if n == 0 { fail CandidateError.NoSendProgress }
+            },
+            .Blocked => wait_ready(fd, false, deadline)?,
+            .Eof => fail CandidateError.TruncatedStartup { peer },
+            .Failed { error } => fail error,
+        }
+    }
+}
+
+fn reject_pending_peer_bytes(fd: i32, peer: str) needs { std.sys.Net } fails {
+    CandidateError,
+    std.sys.IoError,
+} {
+    let extra = std.bytes.Bytes.with_capacity(1)
+    match receive_once(fd, mut extra, 1) {
+        .Blocked => (),
+        .Eof => fail CandidateError.UnexpectedEof { peer: peer.clone() },
+        .Count { .. } => fail CandidateError.TrailingStartup { consumed: 0, received: 1 },
+        .Failed { error } => fail error,
+    }
+}
+
+fn read_query(fd: i32, move peer: str, deadline: u64) -> Vec<u8> needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+} fails {
+    CandidateError,
+    std.sys.IoError,
+} {
+    let input = std.bytes.Bytes.with_capacity(INPUT_LIMIT)
+    loop {
+        let _ = pending_query(input.view_of())?
+        let room = INPUT_LIMIT - input.len()
+        if room == 0 { fail CandidateError.InputLimit }
+        match receive_once(fd, mut input, min_u64(room, READ_BUDGET)) {
+            .Count { n } => {
+                if n == 0 { fail CandidateError.NoSendProgress }
+            },
+            .Blocked => wait_ready(fd, false, deadline)?,
+            .Eof => match pending_query(input.view_of())? {
+                .Some(query) => return query,
+                .None => fail CandidateError.TruncatedQuery { peer },
+            },
+            .Failed { error } => fail error,
+        }
+    }
+}
+
+fn write_all(fd: i32, bytes: [u8], deadline: u64) needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+} fails {
+    CandidateError,
+    std.sys.IoError,
+} {
+    if bytes.len() > OUTPUT_LIMIT { fail CandidateError.OutputLimit }
+    let offset = 0
+    loop {
+        if offset == bytes.len() { return }
+        match send_once(fd, bytes, offset, min_u64(WRITE_BUDGET, bytes.len() - offset)) {
+            .Count { n } => {
+                if n == 0 { fail CandidateError.NoSendProgress }
+                offset += n
+            },
+            .Blocked => wait_ready(fd, true, deadline)?,
+            .Failed { error } => fail error,
+        }
+    }
+}
+
+fn reject_pending_event(fd: i32) needs { std.sys.Net } fails {
+    CandidateError,
+    std.sys.IoError,
+} {
+    let incoming = std.bytes.Bytes.with_capacity(2)
+    match receive_once(fd, mut incoming, 2) {
+        .Blocked => (),
+        .Eof => fail CandidateError.UnexpectedEventEof,
+        .Count { .. } => fail CandidateError.EarlyGrant { received: incoming.byte(0) },
+        .Failed { error } => fail error,
+    }
+}
+
+fn read_grant(fd: i32, expected: u8, deadline: u64, final_gate: bool) needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+} fails {
+    CandidateError,
+    std.sys.IoError,
+} {
+    let incoming = std.bytes.Bytes.with_capacity(2)
+    loop {
+        match receive_once(fd, mut incoming, 2) {
+            .Count { n } => {
+                if n != 1 { fail CandidateError.ExtraGrant { received: incoming.byte(0) } }
+                if incoming.byte(0) != expected {
+                    fail CandidateError.InvalidGrant { expected, received: incoming.byte(0) }
+                }
+                if !final_gate { reject_pending_event(fd)? }
+                return
+            },
+            .Blocked => wait_ready(fd, false, deadline)?,
+            .Eof => fail CandidateError.UnexpectedEventEof,
+            .Failed { error } => fail error,
+        }
+    }
+}
+
+fn gated_event(
+    fd: i32,
+    marker: u8,
+    grant: u8,
+    final_gate: bool,
+    deadline: u64,
+) needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+} fails {
+    CandidateError,
+    std.sys.IoError,
+} {
+    reject_pending_event(fd)?
+    write_all(fd, [marker], deadline)?
+    read_grant(fd, grant, deadline, final_gate)?
+}
+
+fn require_event_eof(fd: i32, deadline: u64) needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+} fails {
+    CandidateError,
+    std.sys.IoError,
+} {
+    loop {
+        let incoming = std.bytes.Bytes.with_capacity(1)
+        match receive_once(fd, mut incoming, 1) {
+            .Eof => return,
+            .Count { .. } => fail CandidateError.ExtraEventInput { received: incoming.byte(0) },
+            .Blocked => wait_ready(fd, false, deadline)?,
+            .Failed { error } => fail error,
+        }
+    }
+}
+
+fn validate_root(root: str) needs { std.sys.Fs } fails {
+    CandidateError,
+    std.sys.IoError,
+    storage.linux_files.Error,
+} {
+    if !root.starts_with("/") { fail CandidateError.Arguments { count: 4 } }
+    storage.linux_files.validate_directory(root)?
+    storage.linux_files.validate_directory(std.path.join(root, storage.linux_files.DATABASE_DIR_NAME))?
+}
+
+fn execute(
+    a_fd: i32,
+    b_fd: i32,
+    event_fd: i32,
+    root: str,
+) -> u64 needs {
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+} fails {
+    CandidateError,
+    std.sys.IoError,
+    storage.linux_files.Error,
+    storage.redo_apply.Error,
+    storage.linux_repair.Error,
+    storage.page_codec.DecodeError,
+    storage.int4_catalog.DecodeError,
+    storage.int4_heap.Error,
+    int4_probe.multisession_linux_publisher.FixtureError,
+} {
+    if a_fd < 0 { fail CandidateError.InvalidDescriptor { fd: a_fd } }
+    if b_fd < 0 { fail CandidateError.InvalidDescriptor { fd: b_fd } }
+    if event_fd < 0 { fail CandidateError.InvalidDescriptor { fd: event_fd } }
+    if a_fd == b_fd || a_fd == event_fd || b_fd == event_fd {
+        fail CandidateError.DuplicateDescriptor
+    }
+    validate_root(root)?
+
+    let database = std.path.join(root, storage.linux_files.DATABASE_DIR_NAME)
+    let lock_fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(std.path.join(database, storage.linux_files.LOCK_FILE_NAME)),
+        .ReadWriteNoFollow,
+        0,
+    )?
+    defer std.sys.Fs.close(move lock_fd)?
+    storage.linux_files.validate_lock_fd(lock_fd)?
+    std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)?
+
+    let control_fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(std.path.join(database, storage.linux_files.CONTROL_FILE_NAME)),
+        .ReadWriteNoFollow,
+        0,
+    )?
+    defer std.sys.Fs.close(move control_fd)?
+    let wal_fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(std.path.join(database, storage.linux_files.WAL_FILE_NAME)),
+        .ReadWriteNoFollow,
+        0,
+    )?
+    defer std.sys.Fs.close(move wal_fd)?
+    let data_fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(std.path.join(database, storage.linux_files.DATA_FILE_NAME)),
+        .ReadWriteNoFollow,
+        0,
+    )?
+    defer std.sys.Fs.close(move data_fd)?
+
+    set_nonblocking(a_fd)?
+    set_nonblocking(b_fd)?
+    set_nonblocking(event_fd)?
+    let deadline = std.sys.Clock.now() + RUN_LIMIT_NS
+
+    // Both complete startup responses remain private until locked recovery succeeds.
+    let startup_a = read_startup(a_fd, "A", deadline)?
+    let startup_b = read_startup(b_fd, "B", deadline)?
+    reject_pending_peer_bytes(a_fd, "A")?
+    reject_pending_peer_bytes(b_fd, "B")?
+    gated_event(event_fd, 80, 112, false, deadline)?
+
+    let recovery = int4_probe.multisession_linux_publisher.recover_verified_locked(
+        database,
+        lock_fd,
+        control_fd,
+        wal_fd,
+        data_fd,
+        relation(),
+        expected_rows(),
+    )?
+    if recovery.certified_end != EXPECTED_END {
+        fail CandidateError.RecoveryEndMismatch {
+            expected: EXPECTED_END,
+            found: recovery.certified_end,
+        }
+    }
+    if recovery.relation != relation() { fail CandidateError.RecoveryRelationMismatch }
+    if recovery.rows != expected_rows() { fail CandidateError.RecoveryRowsMismatch }
+
+    // The R gate proves the repair is complete before Shared or client admission exists.
+    gated_event(event_fd, 82, 114, false, deadline)?
+    let shared = shared_from_readback(recovery.relation, recovery.rows)?
+
+    write_all(a_fd, startup_a.view_of(), deadline)?
+    write_all(b_fd, startup_b.view_of(), deadline)?
+    let query_a = read_query(a_fd, "A", deadline)?
+    let query_b = read_query(b_fd, "B", deadline)?
+    if !std.bytes.eq(query_a, std.bytes.of_str(SQL_SELECT)) {
+        fail CandidateError.UnsupportedQuery { peer: "A" }
+    }
+    if !std.bytes.eq(query_b, std.bytes.of_str(SQL_SELECT)) {
+        fail CandidateError.UnsupportedQuery { peer: "B" }
+    }
+    let (shared, reply_a) = select_reply(move shared, .A)?
+    let (_, reply_b) = select_reply(move shared, .B)?
+    write_all(a_fd, reply_a.view_of(), deadline)?
+    write_all(b_fd, reply_b.view_of(), deadline)?
+
+    gated_event(event_fd, 81, 113, true, deadline)?
+    require_event_eof(event_fd, deadline)?
+    std.sys.Net.close(std.os.from_raw(a_fd))?
+    std.sys.Net.close(std.os.from_raw(b_fd))?
+    std.sys.Net.close(std.os.from_raw(event_fd))?
+    EXPECTED_END
+}
+
+pub fn main() needs { std.os.Libc } fails {
+    CandidateError,
+    std.Malformed,
+    std.Overflow,
+    std.sys.IoError,
+    storage.linux_files.Error,
+    storage.redo_apply.Error,
+    storage.linux_repair.Error,
+    storage.page_codec.DecodeError,
+    storage.int4_catalog.DecodeError,
+    storage.int4_heap.Error,
+    int4_probe.multisession_linux_publisher.FixtureError,
+} {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 4 { fail CandidateError.Arguments { count: args.len() } }
+        let a_fd = std.num.parse_i32(args[0])?
+        let b_fd = std.num.parse_i32(args[1])?
+        let event_fd = std.num.parse_i32(args[2])?
+        let root = args[3].clone()
+        let end = execute(a_fd, b_fd, event_fd, root)?
+        let marker = "MSS_RECOVERED_END="
+        std.text.push_u64(mut marker, end)
+        marker.push("\n")
+        std.sys.Stdio.write_out(std.bytes.of_str(marker))?
+    }
+}
