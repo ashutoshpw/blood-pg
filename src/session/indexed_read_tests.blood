@@ -1,0 +1,359 @@
+namespace bloodpg.session.indexed_read
+
+const TEST_BOOK_ID: u64 = 640
+const TEST_RELATION_OID: u32 = 16_640
+
+fn row(first: i32, second: i32) -> storage.int4_heap.Row {
+    storage.int4_heap.Row { first, second }
+}
+
+fn descriptor() -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: "items",
+        first_column: "id",
+        second_column: "value",
+        relation_oid: TEST_RELATION_OID,
+        heap_page_id: 1,
+    }
+}
+
+fn new_scheduler() -> bloodpg.session.row_scheduler.Scheduler {
+    match bloodpg.session.row_scheduler.Scheduler.new(
+        bloodpg.session.visibility.BookId { value: TEST_BOOK_ID },
+        descriptor(),
+        128,
+        bloodpg.session.row_locks.Limits {
+            active_transactions: 8,
+            live_keys: 16,
+            queued_requests: 8,
+        },
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; new_scheduler() },
+    }
+}
+
+fn must_seed(
+    rows: [storage.int4_heap.Row],
+) -> (
+    bloodpg.session.row_scheduler.Scheduler,
+    Vec<bloodpg.session.shared_owner.RowId>,
+) {
+    let seeded = bloodpg.session.row_scheduler.Scheduler.seed(new_scheduler(), rows)
+    let scheduler = seeded.scheduler
+    let ids = match seeded.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.RowId>() },
+    }
+    (scheduler, ids)
+}
+
+fn must_begin(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    isolation: bloodpg.session.row_scheduler.Isolation,
+) -> (
+    bloodpg.session.row_scheduler.Scheduler,
+    bloodpg.session.shared_owner.SessionHandle,
+) {
+    let before = scheduler.clone()
+    let begun = bloodpg.session.row_scheduler.Scheduler.begin(scheduler, isolation)
+    let scheduler = begun.scheduler
+    let session = match begun.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; must_begin(before, isolation).1 },
+    }
+    (scheduler, session)
+}
+
+fn must_scan(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+) -> (
+    bloodpg.session.row_scheduler.Scheduler,
+    Vec<bloodpg.session.shared_owner.VisibleRow>,
+) {
+    let scanned = bloodpg.session.row_scheduler.Scheduler.scan(scheduler, session)
+    let scheduler = scanned.scheduler
+    let rows = match scanned.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.VisibleRow>() },
+    }
+    (scheduler, rows)
+}
+
+fn expected_rows(
+    visible: [bloodpg.session.shared_owner.VisibleRow],
+    column: storage.int4_heap.Column,
+    equals: i32,
+) -> Vec<storage.int4_heap.Row> {
+    let rows: Vec<storage.int4_heap.Row> = []
+    for item in visible {
+        let matches = match column {
+            .First => item.row.first == equals,
+            .Second => item.row.second == equals,
+        }
+        if matches { rows.push(item.row) }
+    }
+    rows
+}
+
+/// Obtain the expected result directly from a separate public scheduler scan.
+fn assert_equal_matches_scan(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+    column: storage.int4_heap.Column,
+    equals: i32,
+) -> (
+    bloodpg.session.row_scheduler.Scheduler,
+    Vec<storage.int4_heap.Row>,
+) {
+    let scan = bloodpg.session.row_scheduler.Scheduler.scan(scheduler.clone(), session)
+    let expected_scheduler = scan.scheduler
+    let expected_events = scan.events
+    let expected = match scan.result {
+        .Ok(rows) => expected_rows(rows, column, equals),
+        .Err(_) => { assert false; Vec.new<storage.int4_heap.Row>() },
+    }
+    let lookup = read_equal(scheduler, session, column, equals)
+    assert lookup.scheduler == expected_scheduler
+    assert lookup.events == expected_events
+    assert lookup.result == .Ok(expected.clone())
+    (lookup.scheduler, expected)
+}
+
+fn must_commit(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+) -> (
+    bloodpg.session.row_scheduler.Scheduler,
+    bloodpg.session.row_scheduler.CommitResult,
+) {
+    let committed = bloodpg.session.row_scheduler.Scheduler.commit(scheduler, session)
+    let scheduler = committed.scheduler
+    let result = match committed.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; bloodpg.session.row_scheduler.CommitResult.CommittedNoChange },
+    }
+    (scheduler, result)
+}
+
+fn must_resolve(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    token: bloodpg.session.shared_owner.PublicationToken,
+    outcome: bloodpg.session.shared_owner.PublicationOutcome,
+) -> bloodpg.session.row_scheduler.Scheduler {
+    let resolved = bloodpg.session.row_scheduler.Scheduler.resolve(scheduler, token, outcome)
+    assert resolved.result is .Ok(_)
+    resolved.scheduler
+}
+
+test "one-column equality index matches scan order and preserves duplicate values" {
+    let (scheduler, _) = must_seed([
+        row(7, 20),
+        row(2, 7),
+        row(7, 20),
+        row(i32.MIN, i32.MAX),
+        row(i32.MAX, i32.MIN),
+        row(4, 20),
+    ])
+    let (scheduler, session) = must_begin(scheduler, .ReadCommitted)
+    let (scheduler, first_duplicates) = assert_equal_matches_scan(scheduler, session, .First, 7)
+    assert first_duplicates == [row(7, 20), row(7, 20)]
+    let (scheduler, unconstrained_first) = assert_equal_matches_scan(scheduler, session, .Second, 20)
+    assert unconstrained_first == [row(7, 20), row(7, 20), row(4, 20)]
+    let (scheduler, minimum_first) = assert_equal_matches_scan(scheduler, session, .First, i32.MIN)
+    assert minimum_first == [row(i32.MIN, i32.MAX)]
+    let (scheduler, maximum_first) = assert_equal_matches_scan(scheduler, session, .First, i32.MAX)
+    assert maximum_first == [row(i32.MAX, i32.MIN)]
+    let (scheduler, minimum_second) = assert_equal_matches_scan(scheduler, session, .Second, i32.MIN)
+    assert minimum_second == [row(i32.MAX, i32.MIN)]
+    let (scheduler, maximum_second) = assert_equal_matches_scan(scheduler, session, .Second, i32.MAX)
+    assert maximum_second == [row(i32.MIN, i32.MAX)]
+    let (scheduler, missing) = assert_equal_matches_scan(scheduler, session, .Second, 99)
+    assert missing.is_empty()
+    let (scheduler, result) = must_commit(scheduler, session)
+    assert result == .CommittedNoChange
+    assert bloodpg.session.row_scheduler.Scheduler.observe(scheduler).tracked_sessions == 0
+}
+
+test "private updates appear in indexed reads and rollback removes the overlay" {
+    let (scheduler, ids) = must_seed([row(7, 20), row(7, 21), row(9, 20)])
+    let (scheduler, writer) = must_begin(scheduler, .ReadCommitted)
+    let update = bloodpg.session.row_scheduler.Scheduler.update_where(
+        scheduler,
+        writer,
+        ids[0],
+        bloodpg.session.row_scheduler.Predicate {
+            first_equals: .Some(7),
+            second_equals: .Some(20),
+        },
+        bloodpg.session.row_scheduler.Assignment { column: .Second, value: 22 },
+    )
+    assert update.result is .Ok(.Staged { .. })
+    let (scheduler, changed) = assert_equal_matches_scan(update.scheduler, writer, .Second, 22)
+    assert changed == [row(7, 22)]
+    let (scheduler, same_first) = assert_equal_matches_scan(scheduler, writer, .First, 7)
+    assert same_first == [row(7, 22), row(7, 21)]
+    let rolled_back = bloodpg.session.row_scheduler.Scheduler.rollback(scheduler, writer)
+    assert rolled_back.result == .Ok(())
+    let (scheduler, observer) = must_begin(rolled_back.scheduler, .ReadCommitted)
+    let (scheduler, absent_after_rollback) = assert_equal_matches_scan(scheduler, observer, .Second, 22)
+    assert absent_after_rollback.is_empty()
+    let (scheduler, restored) = assert_equal_matches_scan(scheduler, observer, .Second, 20)
+    assert restored == [row(7, 20), row(9, 20)]
+    let (scheduler, result) = must_commit(scheduler, observer)
+    assert result == .CommittedNoChange
+    assert bloodpg.session.row_scheduler.Scheduler.observe(scheduler).tracked_sessions == 0
+}
+
+test "read committed refreshes while repeatable read retains its pre-commit scan" {
+    let (scheduler, ids) = must_seed([row(1, 10), row(2, 10)])
+    let (scheduler, read_committed) = must_begin(scheduler, .ReadCommitted)
+    let (scheduler, repeatable_read) = must_begin(scheduler, .RepeatableRead)
+    let (scheduler, before_commit_rc) = assert_equal_matches_scan(scheduler, read_committed, .Second, 10)
+    assert before_commit_rc == [row(1, 10), row(2, 10)]
+    let (scheduler, first_rr_no_match) = assert_equal_matches_scan(scheduler, repeatable_read, .Second, 11)
+    assert first_rr_no_match.is_empty()
+
+    let (scheduler, writer) = must_begin(scheduler, .ReadCommitted)
+    let update = bloodpg.session.row_scheduler.Scheduler.update_where(
+        scheduler,
+        writer,
+        ids[0],
+        bloodpg.session.row_scheduler.Predicate {
+            first_equals: .Some(1),
+            second_equals: .Some(10),
+        },
+        bloodpg.session.row_scheduler.Assignment { column: .Second, value: 11 },
+    )
+    assert update.result is .Ok(.Staged { .. })
+    let (scheduler, committed) = must_commit(update.scheduler, writer)
+    let .PublicationPending { token } = committed else { assert false }
+    let scheduler = must_resolve(scheduler, token, .Committed)
+
+    let (scheduler, after_commit_rc_new) = assert_equal_matches_scan(scheduler, read_committed, .Second, 11)
+    assert after_commit_rc_new == [row(1, 11)]
+    let (scheduler, after_commit_rc_old) = assert_equal_matches_scan(scheduler, read_committed, .Second, 10)
+    assert after_commit_rc_old == [row(2, 10)]
+    let (scheduler, after_commit_rr_new) = assert_equal_matches_scan(scheduler, repeatable_read, .Second, 11)
+    assert after_commit_rr_new.is_empty()
+    let (scheduler, after_commit_rr_old) = assert_equal_matches_scan(scheduler, repeatable_read, .Second, 10)
+    assert after_commit_rr_old == [row(1, 10), row(2, 10)]
+    let (scheduler, result) = must_commit(scheduler, read_committed)
+    assert result == .CommittedNoChange
+    let (scheduler, result) = must_commit(scheduler, repeatable_read)
+    assert result == .CommittedNoChange
+    assert bloodpg.session.row_scheduler.Scheduler.observe(scheduler).tracked_sessions == 0
+}
+
+test "failed repeatable-read sessions return their scheduler failure state" {
+    let (scheduler, ids) = must_seed([row(1, 10)])
+    let (scheduler, repeatable_read) = must_begin(scheduler, .RepeatableRead)
+    let (scheduler, _) = must_scan(scheduler, repeatable_read)
+    let (scheduler, writer) = must_begin(scheduler, .ReadCommitted)
+    let update = bloodpg.session.row_scheduler.Scheduler.update_where(
+        scheduler,
+        writer,
+        ids[0],
+        bloodpg.session.row_scheduler.Predicate {
+            first_equals: .Some(1),
+            second_equals: .Some(10),
+        },
+        bloodpg.session.row_scheduler.Assignment { column: .Second, value: 11 },
+    )
+    assert update.result is .Ok(.Staged { .. })
+    let (scheduler, committed) = must_commit(update.scheduler, writer)
+    let .PublicationPending { token } = committed else { assert false }
+    let scheduler = must_resolve(scheduler, token, .Committed)
+
+    let conflict = bloodpg.session.row_scheduler.Scheduler.update_where(
+        scheduler,
+        repeatable_read,
+        ids[0],
+        bloodpg.session.row_scheduler.Predicate {
+            first_equals: .Some(1),
+            second_equals: .Some(10),
+        },
+        bloodpg.session.row_scheduler.Assignment { column: .Second, value: 12 },
+    )
+    assert conflict.result is .Err(.TransactionFailed { .. })
+    let before_lookup = conflict.scheduler.clone()
+    let lookup = read_equal(conflict.scheduler, repeatable_read, .Second, 10)
+    assert lookup.result is .Err(.Scheduler { error: .TransactionFailed { .. } })
+    assert lookup.scheduler == before_lookup
+    assert lookup.events.is_empty()
+    assert bloodpg.session.row_scheduler.Scheduler.observe(lookup.scheduler).failed_sessions == 1
+}
+
+test "fenced sessions return the fenced scheduler state" {
+    let (scheduler, ids) = must_seed([row(1, 10)])
+    let (scheduler, writer) = must_begin(scheduler, .ReadCommitted)
+    let update = bloodpg.session.row_scheduler.Scheduler.update_where(
+        scheduler,
+        writer,
+        ids[0],
+        bloodpg.session.row_scheduler.Predicate {
+            first_equals: .Some(1),
+            second_equals: .Some(10),
+        },
+        bloodpg.session.row_scheduler.Assignment { column: .Second, value: 11 },
+    )
+    assert update.result is .Ok(.Staged { .. })
+    let (scheduler, committed) = must_commit(update.scheduler, writer)
+    let .PublicationPending { token } = committed else { assert false }
+    let fenced = bloodpg.session.row_scheduler.Scheduler.resolve(
+        scheduler,
+        token,
+        .Uncertain,
+    )
+    assert fenced.result is .Err(_)
+    assert bloodpg.session.row_scheduler.Scheduler.observe(fenced.scheduler).fenced
+    let before_lookup = fenced.scheduler.clone()
+    let lookup = read_equal(fenced.scheduler, writer, .First, 1)
+    assert lookup.result == .Err(.Scheduler { error: .OwnerFenced })
+    assert lookup.scheduler == before_lookup
+    assert lookup.events.is_empty()
+}
+
+test "oversized scan reports capacity while retaining state and events" {
+    let (scheduler, _) = must_seed([row(1, 10)])
+    let (scheduler, session) = must_begin(scheduler, .ReadCommitted)
+    let scanned = bloodpg.session.row_scheduler.Scheduler.scan(scheduler, session)
+    let scheduler = scanned.scheduler
+    let rolled_back = bloodpg.session.row_scheduler.Scheduler.rollback(scheduler, session)
+    assert rolled_back.result == .Ok(())
+    let scheduler = rolled_back.scheduler
+    let events = rolled_back.events
+    let oversized: Vec<bloodpg.session.shared_owner.VisibleRow> =
+        Vec.with_capacity(storage.int4_heap.MAX_ROWS + 1)
+    let i = 0u64
+    while i <= storage.int4_heap.MAX_ROWS {
+        oversized.push(bloodpg.session.shared_owner.VisibleRow {
+            relation_oid: TEST_RELATION_OID,
+            row_id: bloodpg.session.shared_owner.RowId {
+                book_id: bloodpg.session.visibility.BookId { value: TEST_BOOK_ID },
+                value: i + 1,
+            },
+            version_id: bloodpg.session.shared_owner.VersionId {
+                book_id: bloodpg.session.visibility.BookId { value: TEST_BOOK_ID },
+                value: i + 1,
+            },
+            row: row(i.to_i32(), i.to_i32()),
+        })
+        i += 1
+    }
+    let fabricated_scan: bloodpg.session.row_scheduler.Transition<
+        Vec<bloodpg.session.shared_owner.VisibleRow>,
+    > = bloodpg.session.row_scheduler.Transition {
+        scheduler: scheduler.clone(),
+        result: .Ok(oversized),
+        events: events.clone(),
+    }
+    let lookup = finish_scan(fabricated_scan, .First, 1)
+    assert lookup.result == .Err(.ScanRowsTooLarge {
+        requested: storage.int4_heap.MAX_ROWS + 1,
+        maximum: storage.int4_heap.MAX_ROWS,
+    })
+    assert lookup.scheduler == scheduler
+    assert lookup.events == events
+}

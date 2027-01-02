@@ -1,0 +1,93 @@
+namespace bloodpg.session.indexed_read
+
+/// A read-only equality lookup derived from one scheduler statement scan.
+/// Results contain row values in scan order and keep duplicate multiplicity.
+@derive(Eq)
+pub struct Transition<T> {
+    pub scheduler: bloodpg.session.row_scheduler.Scheduler,
+    pub result: Result<T, Error>,
+    pub events: Vec<bloodpg.session.row_scheduler.Event>,
+}
+
+/// Errors retain the scheduler's typed transition and identify local snapshot
+/// conversion failures without inventing identities for returned row values.
+@derive(Eq)
+pub enum Error {
+    Scheduler { error: bloodpg.session.row_scheduler.Error },
+    ScanRowsTooLarge { requested: u64, maximum: u64 },
+    VisibleRelationMismatch { expected: u32, found: u32 },
+    Heap { error: storage.int4_heap.Error },
+}
+
+/// Take exactly one Scheduler.scan for this statement, derive a bounded heap
+/// from those exact visible rows, and query the existing snapshot-scoped index.
+pub fn read_equal(
+    move scheduler: bloodpg.session.row_scheduler.Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+    column: storage.int4_heap.Column,
+    equals: i32,
+) -> Transition<Vec<storage.int4_heap.Row>> {
+    let scan = bloodpg.session.row_scheduler.Scheduler.scan(scheduler, session)
+    finish_scan(scan, column, equals)
+}
+
+/// Keep the scheduler replacement and events from the one scan on success and
+/// every failure path, including an empty match set and local capacity errors.
+fn finish_scan(
+    move scan: bloodpg.session.row_scheduler.Transition<
+        Vec<bloodpg.session.shared_owner.VisibleRow>,
+    >,
+    column: storage.int4_heap.Column,
+    equals: i32,
+) -> Transition<Vec<storage.int4_heap.Row>> {
+    let scheduler = scan.scheduler
+    let events = scan.events
+    match scan.result {
+        .Err(error) => Transition {
+            scheduler,
+            result: .Err(.Scheduler { error }),
+            events,
+        },
+        .Ok(visible) => Transition {
+            scheduler,
+            result: index_visible_rows(scheduler, visible, column, equals),
+            events,
+        },
+    }
+}
+
+fn index_visible_rows(
+    scheduler: bloodpg.session.row_scheduler.Scheduler,
+    visible: [bloodpg.session.shared_owner.VisibleRow],
+    column: storage.int4_heap.Column,
+    equals: i32,
+) -> Result<Vec<storage.int4_heap.Row>, Error> {
+    if visible.len() > storage.int4_heap.MAX_ROWS {
+        return .Err(.ScanRowsTooLarge {
+            requested: visible.len(),
+            maximum: storage.int4_heap.MAX_ROWS,
+        })
+    }
+
+    let relation = bloodpg.session.row_scheduler.Scheduler.relation(scheduler)
+    let heap = match storage.int4_heap.new(relation.relation_oid) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(.Heap { error }),
+    }
+    for row in visible {
+        if row.relation_oid != relation.relation_oid {
+            return .Err(.VisibleRelationMismatch {
+                expected: relation.relation_oid,
+                found: row.relation_oid,
+            })
+        }
+        let next = match storage.int4_heap.insert(heap, row.row) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(.Heap { error }),
+        }
+        heap = next
+    }
+
+    let index = storage.int4_index.build(heap, column)
+    .Ok(storage.int4_index.read(index, equals))
+}
