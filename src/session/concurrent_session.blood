@@ -144,7 +144,30 @@ fn scheduler_status(
     .Unknown
 }
 
-/// Create one scheduler lifetime and seed the supplied rows exactly once.
+fn shared_from_binding(
+    binding: bloodpg.session.concurrent_binding.Binding,
+    rows: [storage.int4_heap.Row],
+) -> Result<Shared, Error> {
+    let seeded = match bloodpg.session.concurrent_binding.Binding.seed(binding, rows) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(.Binding { error }),
+    }
+    // This is the one handoff from the seed result to the live scheduler. No
+    // later operation reads a scheduler value back from `seeded`.
+    let scheduler = bloodpg.session.concurrent_binding.SeededBinding.scheduler(seeded)
+    let relation = bloodpg.session.concurrent_binding.SeededBinding.relation(seeded)
+    .Ok(Shared {
+        binding: seeded,
+        relation,
+        scheduler,
+        peer_a: Peer { connected: true, explicit: false, handle: .None, pending: .None },
+        peer_b: Peer { connected: true, explicit: false, handle: .None, pending: .None },
+        pending_publication: .None,
+    })
+}
+
+/// Create one unconstrained scheduler lifetime and seed the supplied rows once.
+/// Existing callers retain the default duplicate-value behavior.
 pub fn Shared.new(
     schema: str,
     relation: storage.int4_catalog.Relation,
@@ -163,22 +186,32 @@ pub fn Shared.new(
         .Ok(value) => value,
         .Err(error) => return .Err(.Binding { error }),
     }
-    let seeded = match bloodpg.session.concurrent_binding.Binding.seed(configured, rows) {
+    shared_from_binding(configured, rows)
+}
+
+/// Create one shared scheduler with a validated, named int4 uniqueness option.
+/// The ordinary `Shared.new` constructor remains unconstrained.
+pub fn Shared.new_with_unique_int4_waits(
+    schema: str,
+    relation: storage.int4_catalog.Relation,
+    constraint: bloodpg.session.concurrent_binding.UniqueInt4ConstraintConfig,
+    book_id: bloodpg.session.visibility.BookId,
+    history_capacity: u64,
+    lock_limits: bloodpg.session.row_locks.Limits,
+    rows: [storage.int4_heap.Row],
+) -> Result<Shared, Error> {
+    let configured = match bloodpg.session.concurrent_binding.Binding.new_with_unique_int4_waits(
+        schema,
+        relation,
+        constraint,
+        book_id,
+        history_capacity,
+        lock_limits,
+    ) {
         .Ok(value) => value,
         .Err(error) => return .Err(.Binding { error }),
     }
-    // This is the one handoff from the seed result to the live scheduler. No
-    // later operation reads a scheduler value back from `seeded`.
-    let scheduler = bloodpg.session.concurrent_binding.SeededBinding.scheduler(seeded)
-    let relation = bloodpg.session.concurrent_binding.SeededBinding.relation(seeded)
-    .Ok(Shared {
-        binding: seeded,
-        relation,
-        scheduler,
-        peer_a: Peer { connected: true, explicit: false, handle: .None, pending: .None },
-        peer_b: Peer { connected: true, explicit: false, handle: .None, pending: .None },
-        pending_publication: .None,
-    })
+    shared_from_binding(configured, rows)
 }
 
 /// Return the descriptor validated by the fixed scheduler catalog.
@@ -395,6 +428,54 @@ fn rollback_implicit_transaction(
     }
 }
 
+fn unique_violation_response(
+    state: Shared,
+    error: bloodpg.session.row_scheduler.Error,
+) -> Option<bloodpg.wire.ErrorResponse> {
+    let violation_column = match error {
+        .Owner { error: .UniqueViolation { column, .. } } => column,
+        _ => return .None,
+    }
+    let metadata = match bloodpg.session.concurrent_binding.SeededBinding.unique_int4_constraint(
+        state.binding,
+    ) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let configured_column = bloodpg.session.concurrent_binding.UniqueInt4ConstraintMetadata.column(
+        metadata,
+    )
+    let matches = match configured_column {
+        .First => violation_column == storage.int4_heap.Column.First,
+        .Second => violation_column == storage.int4_heap.Column.Second,
+    }
+    if !matches { return .None }
+    .Some(.UniqueViolation {
+        constraint_name: std.bytes.of_str(
+            bloodpg.session.concurrent_binding.UniqueInt4ConstraintMetadata.constraint_name(
+                metadata,
+            ),
+        ),
+    })
+}
+
+fn unique_statement_error(
+    move state: Shared,
+    id: SessionId,
+    implicit: bool,
+    error: bloodpg.wire.ErrorResponse,
+    move events: Vec<bloodpg.session.row_scheduler.Event>,
+) -> Transition<Step> {
+    if !implicit {
+        return error_reply(move state, error, .Failed, move events)
+    }
+    match rollback_implicit_transaction(move state, id, move events) {
+        .Ok((state, events)) => error_reply(move state, error, .Idle, events),
+        .Err((state, cleanup_error, events)) =>
+            error_result(move state, cleanup_error, events),
+    }
+}
+
 fn statement_error(
     move state: Shared,
     id: SessionId,
@@ -417,6 +498,11 @@ fn scheduler_error(
     move error: bloodpg.session.row_scheduler.Error,
     move events: Vec<bloodpg.session.row_scheduler.Event>,
 ) -> Transition<Step> {
+    match unique_violation_response(state, error.clone()) {
+        .Some(response) =>
+            return unique_statement_error(move state, id, implicit, response, move events),
+        .None => (),
+    }
     if implicit {
         let is_serialization_conflict = match error.clone() {
             .TransactionFailed { reason: .SerializationConflict { .. }, .. } if !was_failed => true,
@@ -984,8 +1070,18 @@ pub fn Shared.resume(
     state.scheduler = resumed.scheduler
     let events = resumed.events
     match resumed.result {
-        .Ok(.Waiting { token, ticket, .. }) =>
-            Transition { state, result: .Ok(.Waiting { token, ticket }), events },
+        .Ok(.Waiting { token, ticket, .. }) => {
+            set_peer(mut state, id, Peer {
+                connected: current.connected,
+                explicit: current.explicit,
+                handle: current.handle,
+                pending: .Some(PendingStatement {
+                    token,
+                    implicit: pending_implicit,
+                }),
+            })
+            Transition { state, result: .Ok(.Waiting { token, ticket }), events }
+        },
         .Ok(.NoMatch) => {
             let current = peer(state, id)
             current.pending = .None
@@ -999,11 +1095,11 @@ pub fn Shared.resume(
             finish_update(move state, id, 1, move events)
         },
         .Err(error) => {
-            let is_statement_failure = match error {
-                .TransactionFailed { .. } => true,
+            let is_terminal_failure = match scheduler_status(state.scheduler, handle) {
+                .Failed { .. } => true,
                 _ => false,
             }
-            if is_statement_failure {
+            if is_terminal_failure {
                 let current = peer(state, id)
                 current.pending = .None
                 set_peer(mut state, id, current)
@@ -1012,7 +1108,7 @@ pub fn Shared.resume(
                 move state,
                 id,
                 was_failed,
-                pending_implicit && is_statement_failure,
+                pending_implicit && is_terminal_failure,
                 error.clone(),
                 move events,
             )
