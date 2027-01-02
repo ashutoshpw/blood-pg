@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Build a private recovery-only probe with a capped repair stop."""
+"""Build private repair probes with a capped repair stop."""
 
 from __future__ import annotations
 
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,7 @@ import build as publication_build  # noqa: E402
 DATA_FILE_BYTES = 65_536
 DATA_WRITE_REQUEST_CAP = 1_021
 REPAIR_ENTRY = "int4_probe.multisession_candidate.main"
+STARTUP_CANDIDATE_ENTRY = "int4_probe.multisession_startup_candidate.main"
 REPAIR_STOP_PREFIX = b"MSR_STOP=partial_repair_write "
 
 
@@ -164,7 +166,7 @@ def patch_linux_repair(stage: Path) -> None:
         fail(f"cannot write staged Linux repair source: {error}")
 
 
-def _patch_recovery_capabilities(stage: Path) -> None:
+def _patch_publisher_recovery_capabilities(stage: Path) -> None:
     adapter = stage / "tests/int4/multisession_linux_publisher.blood"
     for marker in (
         "pub fn recover_verified_locked(",
@@ -178,6 +180,9 @@ def _patch_recovery_capabilities(stage: Path) -> None:
             f"staged repair capability in {marker}",
         )
 
+
+def _patch_recovery_capabilities(stage: Path) -> None:
+    _patch_publisher_recovery_capabilities(stage)
     candidate = stage / "tests/int4/multisession_candidate.blood"
     for marker in (
         "fn reopen_interrupted(",
@@ -196,6 +201,80 @@ def _patch_recovery_capabilities(stage: Path) -> None:
             ("std.sys.Process", "std.sys.Stdio"),
             f"staged repair capability in {marker}",
         )
+
+
+def _patch_startup_candidate_capabilities(stage: Path) -> None:
+    candidate = stage / "tests/int4/multisession_startup_candidate.blood"
+    label = "staged startup-candidate repair capability"
+    try:
+        source = candidate.read_text(encoding="utf-8")
+    except OSError as error:
+        fail(f"cannot read staged startup candidate source: {error}")
+    for marker in ("fn execute(", "pub fn main()"):
+        start, end = publication_build._declaration_bounds(source, marker, label)
+        needs_blocks = re.findall(r"needs\s*\{[^}]*\}", source[start:end])
+        if len(needs_blocks) != 1:
+            fail(
+                f"source drift at {label}: expected one needs block in {marker!r}, "
+                f"found {len(needs_blocks)}"
+            )
+
+    _patch_publisher_recovery_capabilities(stage)
+    for marker in ("fn execute(", "pub fn main()"):
+        publication_build.add_capabilities(
+            candidate,
+            marker,
+            ("std.sys.Process", "std.sys.Stdio"),
+            f"{label} in {marker}",
+        )
+
+
+def _validate_startup_candidate_flow(stage: Path) -> None:
+    candidate = stage / "tests/int4/multisession_startup_candidate.blood"
+    try:
+        source = candidate.read_text(encoding="utf-8")
+        body = publication_build.declaration_text(
+            source,
+            "fn execute(",
+            "staged startup-candidate recovery flow",
+        )
+    except OSError as error:
+        fail(f"cannot read staged startup candidate source: {error}")
+
+    anchors = (
+        "let lock_fd = std.sys.Fs.open_mode_os(",
+        "defer std.sys.Fs.close(move lock_fd)?",
+        "std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)?",
+        "let startup_a = read_startup(a_fd, \"A\", deadline)?",
+        "let startup_b = read_startup(b_fd, \"B\", deadline)?",
+        "gated_event(event_fd, 80, 112, false, deadline)?",
+        "recover_verified_locked(",
+        "if recovery.certified_end != EXPECTED_END {",
+        "if recovery.relation != relation() {",
+        "if recovery.rows != expected_rows() {",
+        "gated_event(event_fd, 82, 114, false, deadline)?",
+        "let shared = shared_from_readback(recovery.relation, recovery.rows)?",
+        "write_all(a_fd, startup_a.view_of(), deadline)?",
+        "write_all(b_fd, startup_b.view_of(), deadline)?",
+    )
+    positions: list[int] = []
+    for anchor in anchors:
+        count = body.count(anchor)
+        if count != 1:
+            fail(
+                "source drift at staged startup-candidate recovery flow: "
+                f"expected one exact anchor {anchor!r}, found {count}"
+            )
+        positions.append(body.index(anchor))
+    if positions != sorted(positions):
+        fail("source drift at staged startup-candidate recovery flow: admission order changed")
+    if (
+        body.count("std.sys.Fs.lock(") != 1
+        or "std.sys.Fs.unlock" in body
+        or "std.sys.Fs.close(lock_fd" in body
+        or "unlock" in body.lower()
+    ):
+        fail("source drift at staged startup-candidate recovery flow: lock lifetime changed")
 
 
 def _patch_verified_reopen(stage: Path) -> None:
@@ -291,12 +370,24 @@ def patch_repair_entrypoint(stage: Path) -> None:
     )
 
 
-def stage_workspace(destination: Path) -> None:
+def _stage_repair_instrumentation(destination: Path) -> None:
     publication_build.stage_workspace(destination)
     patch_linux_repair(destination)
+
+
+def stage_workspace(destination: Path) -> None:
+    _stage_repair_instrumentation(destination)
     _patch_verified_reopen(destination)
     _patch_recovery_capabilities(destination)
     patch_repair_entrypoint(destination)
+
+
+def stage_startup_candidate_workspace(destination: Path) -> None:
+    """Stage the actual two-peer startup entry with the capped repair stop."""
+
+    _stage_repair_instrumentation(destination)
+    _validate_startup_candidate_flow(destination)
+    _patch_startup_candidate_capabilities(destination)
 
 
 def parse_repair_stop(stderr: bytes) -> int:
@@ -378,19 +469,28 @@ def _validate_output(output_argument: Path) -> Path:
     return output
 
 
-def build(output_argument: Path, *, release: bool = False) -> Path:
+def build(
+    output_argument: Path,
+    *,
+    release: bool = False,
+    startup_candidate: bool = False,
+) -> Path:
     output = _validate_output(output_argument)
     stage = output.parent / f"{output.name}-stage"
     if stage.exists():
         fail(f"refusing to overwrite an existing staged workspace: {stage}")
     blood = publication_build.pinned_blood()
+    entry = STARTUP_CANDIDATE_ENTRY if startup_candidate else REPAIR_ENTRY
     try:
         stage.mkdir(mode=0o700)
-        stage_workspace(stage)
+        if startup_candidate:
+            stage_startup_candidate_workspace(stage)
+        else:
+            stage_workspace(stage)
         command = [str(blood), "build"]
         if release:
             command.append("--release")
-        command.extend((REPAIR_ENTRY, "--offline", "-o", str(output)))
+        command.extend((entry, "--offline", "-o", str(output)))
         environment = os.environ.copy()
         environment["BLOOD_NO_VERDICT_CACHE"] = "1"
         result = subprocess.run(
@@ -404,7 +504,7 @@ def build(output_argument: Path, *, release: bool = False) -> Path:
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         print(f"preserving failed staged workspace at {stage}", file=sys.stderr)
-        fail(f"could not build staged recovery-only repair probe: {error}")
+        fail(f"could not build staged repair probe: {error}")
     except publication_build.BuildError:
         print(f"preserving failed staged workspace at {stage}", file=sys.stderr)
         raise
@@ -414,8 +514,9 @@ def build(output_argument: Path, *, release: bool = False) -> Path:
 
     if result.returncode != 0:
         profile = "release" if release else "normal"
+        kind = "startup-candidate" if startup_candidate else "recovery-only"
         fail(
-            f"pinned offline staged {profile} repair build failed\n"
+            f"pinned offline staged {profile} {kind} repair build failed\n"
             f"stdout:\n{result.stdout}\n"
             f"stderr:\n{result.stderr}\n"
             f"staged source: {stage}"
@@ -432,11 +533,21 @@ def build(output_argument: Path, *, release: bool = False) -> Path:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release", action="store_true", help="build the optimized release profile")
+    parser.add_argument(
+        "--startup-candidate",
+        action="store_true",
+        help="build the two-peer startup entrypoint with the same staged repair stop",
+    )
     parser.add_argument("output", type=Path, help="new absolute executable path under an existing directory")
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
-    output = build(args.output.expanduser(), release=args.release)
+    output = build(
+        args.output.expanduser(),
+        release=args.release,
+        startup_candidate=args.startup_candidate,
+    )
     profile = "release" if args.release else "normal"
-    print(f"built private recovery-only {profile} repair probe at {output}")
+    kind = "startup-candidate" if args.startup_candidate else "recovery-only"
+    print(f"built private {kind} {profile} repair probe at {output}")
     return 0
 
 
@@ -444,5 +555,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except publication_build.BuildError as error:
-        print(f"multi-session repair build failed: {error}", file=sys.stderr)
+        print(f"multi-session staged repair build failed: {error}", file=sys.stderr)
         raise SystemExit(1) from error

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+import io
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -125,6 +129,7 @@ class StagingTests(unittest.TestCase):
             build.REPO_ROOT / "src/storage/linux_repair.blood",
             build.REPO_ROOT / "tests/int4/multisession_linux_publisher.blood",
             build.REPO_ROOT / "tests/int4/multisession_candidate.blood",
+            build.REPO_ROOT / "tests/int4/multisession_startup_candidate.blood",
             build.REPO_ROOT / "tests/int4/package.blood",
         )
         before = {path: path.read_bytes() for path in source_paths}
@@ -192,6 +197,172 @@ class StagingTests(unittest.TestCase):
             self.assertNotIn("interrupt(", repair_entry)
 
         self.assertEqual({path: path.read_bytes() for path in source_paths}, before)
+
+    def test_startup_candidate_stage_keeps_repair_under_the_pending_startup_gate(self) -> None:
+        source_paths = (
+            build.REPO_ROOT / "src/storage/linux_repair.blood",
+            build.REPO_ROOT / "tests/int4/multisession_linux_publisher.blood",
+            build.REPO_ROOT / "tests/int4/multisession_startup_candidate.blood",
+        )
+        before = {path: path.read_bytes() for path in source_paths}
+        with tempfile.TemporaryDirectory(
+            prefix="bloodpg-msi-startup-repair-stage-test-"
+        ) as temporary:
+            stage = Path(temporary)
+            repair_build.stage_startup_candidate_workspace(stage)
+            staged_repair = (stage / "src/storage/linux_repair.blood").read_text(
+                encoding="utf-8"
+            )
+            staged_adapter = (
+                stage / "tests/int4/multisession_linux_publisher.blood"
+            ).read_text(encoding="utf-8")
+            staged_candidate = (
+                stage / "tests/int4/multisession_startup_candidate.blood"
+            ).read_text(encoding="utf-8")
+
+            apply_body = build.declaration_text(
+                staged_repair,
+                "pub fn apply(",
+                "test staged startup repair apply",
+            )
+            execute = build.declaration_text(
+                staged_candidate,
+                "fn execute(",
+                "test staged startup candidate execute",
+            )
+            main = build.declaration_text(
+                staged_candidate,
+                "pub fn main()",
+                "test staged startup candidate entrypoint",
+            )
+            typed_recovery = build.declaration_text(
+                staged_adapter,
+                "pub fn recover_verified_locked(",
+                "test staged startup candidate recovery helper",
+            )
+
+            self.assertEqual(
+                repair_build.STARTUP_CANDIDATE_ENTRY,
+                "int4_probe.multisession_startup_candidate.main",
+            )
+            self.assertIn("const DATA_WRITE_REQUEST_CAP: u64 = 1021", staged_repair)
+            self.assertIn(
+                "stop_after_first_repair_write(write_offset, request_size, written)?",
+                apply_body,
+            )
+            self.assertLess(
+                apply_body.index("stop_after_first_repair_write("),
+                apply_body.index("let sync_result = try { std.os.Libc.fsync"),
+            )
+            self.assertIn(
+                "storage.linux_repair.apply(data_fd.borrow(), prepared)?",
+                typed_recovery,
+            )
+            for declaration in (typed_recovery, execute, main):
+                self.assertIn("std.sys.Process", declaration)
+                self.assertIn("std.sys.Stdio", declaration)
+
+            anchors = (
+                "let lock_fd = std.sys.Fs.open_mode_os(",
+                "let startup_a = read_startup(a_fd, \"A\", deadline)?",
+                "let startup_b = read_startup(b_fd, \"B\", deadline)?",
+                "gated_event(event_fd, 80, 112, false, deadline)?",
+                "recover_verified_locked(",
+                "gated_event(event_fd, 82, 114, false, deadline)?",
+                "let shared = shared_from_readback(recovery.relation, recovery.rows)?",
+                "write_all(a_fd, startup_a.view_of(), deadline)?",
+            )
+            for anchor in anchors:
+                self.assertEqual(execute.count(anchor), 1, anchor)
+            positions = [execute.index(anchor) for anchor in anchors]
+            self.assertEqual(positions, sorted(positions))
+            self.assertNotIn('mode != "reopen-interrupt"', main)
+
+        self.assertEqual({path: path.read_bytes() for path in source_paths}, before)
+
+    def test_startup_candidate_capability_patch_rejects_missing_or_ambiguous_entry_anchors(
+        self,
+    ) -> None:
+        cases = (
+            (
+                "missing execute",
+                lambda source: source.replace("fn execute(", "fn execute_missing(", 1),
+            ),
+            (
+                "ambiguous main",
+                lambda source: source + "\npub fn main() needs { std.os.Libc } { }\n",
+            ),
+        )
+        for label, alter in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory(
+                prefix="bloodpg-msi-startup-anchor-test-"
+            ) as temporary:
+                stage = Path(temporary)
+                build.stage_workspace(stage)
+                candidate = stage / "tests/int4/multisession_startup_candidate.blood"
+                source = candidate.read_text(encoding="utf-8")
+                drifted = alter(source)
+                self.assertNotEqual(drifted, source)
+                candidate.write_text(drifted, encoding="utf-8")
+                before = candidate.read_bytes()
+
+                with self.assertRaisesRegex(
+                    build.BuildError, "expected one top-level declaration"
+                ):
+                    repair_build._patch_startup_candidate_capabilities(stage)
+
+                self.assertEqual(candidate.read_bytes(), before)
+
+
+    def test_startup_candidate_flow_rejects_missing_or_duplicated_gates(self) -> None:
+        flow_anchor = "gated_event(event_fd, 82, 114, false, deadline)?"
+        cases = (
+            ("missing R gate", lambda source: source.replace(flow_anchor, "", 1)),
+            (
+                "duplicated R gate",
+                lambda source: source.replace(flow_anchor, f"{flow_anchor}\n    {flow_anchor}", 1),
+            ),
+        )
+        for label, alter in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory(
+                prefix="bloodpg-msi-startup-flow-test-"
+            ) as temporary:
+                stage = Path(temporary)
+                build.stage_workspace(stage)
+                candidate = stage / "tests/int4/multisession_startup_candidate.blood"
+                source = candidate.read_text(encoding="utf-8")
+                drifted = alter(source)
+                self.assertNotEqual(drifted, source)
+                candidate.write_text(drifted, encoding="utf-8")
+                before = candidate.read_bytes()
+
+                with self.assertRaisesRegex(
+                    build.BuildError, "expected one exact anchor"
+                ):
+                    repair_build._validate_startup_candidate_flow(stage)
+
+                self.assertEqual(candidate.read_bytes(), before)
+
+
+    def test_startup_candidate_flag_is_opt_in_and_default_stays_recovery_only(self) -> None:
+        output = Path("/tmp/bloodpg-startup-candidate-test")
+        with mock.patch.object(repair_build, "build", return_value=output) as build_probe:
+            with redirect_stdout(io.StringIO()):
+                repair_build.main([str(output)])
+            build_probe.assert_called_once_with(
+                output,
+                release=False,
+                startup_candidate=False,
+            )
+
+        with mock.patch.object(repair_build, "build", return_value=output) as build_probe:
+            with redirect_stdout(io.StringIO()):
+                repair_build.main(["--release", "--startup-candidate", str(output)])
+            build_probe.assert_called_once_with(
+                output,
+                release=True,
+                startup_candidate=True,
+            )
 
     def test_typed_recovery_source_returns_decoded_rows_and_keeps_wrapper_thin(self) -> None:
         source = (
@@ -299,6 +470,59 @@ class StagingTests(unittest.TestCase):
             staged = source_path.read_text(encoding="utf-8")
             self.assertTrue(staged.endswith(unrelated))
             self.assertIn("stop_after_first_repair_write(", staged)
+
+    def test_build_selects_startup_entry_only_for_explicit_mode(self) -> None:
+        cases = (
+            ("recovery", False, False, repair_build.REPAIR_ENTRY),
+            ("startup-release", True, True, repair_build.STARTUP_CANDIDATE_ENTRY),
+        )
+        with tempfile.TemporaryDirectory(prefix="bloodpg-msi-build-mode-test-") as temporary:
+            parent = Path(temporary)
+            fake_blood = parent / "fake-blood"
+            fake_blood.write_bytes(b"not executed by this unit test")
+            commands: list[list[str]] = []
+
+            def complete_fake_build(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                commands.append(command)
+                output = Path(command[command.index("-o") + 1])
+                output.write_bytes(b"test executable")
+                output.chmod(0o700)
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(
+                    repair_build.publication_build,
+                    "pinned_blood",
+                    return_value=fake_blood,
+                ),
+                mock.patch.object(repair_build, "stage_workspace") as default_stage,
+                mock.patch.object(
+                    repair_build,
+                    "stage_startup_candidate_workspace",
+                ) as startup_stage,
+                mock.patch.object(
+                    repair_build.subprocess,
+                    "run",
+                    side_effect=complete_fake_build,
+                ),
+            ):
+                for name, startup_candidate, release, expected_entry in cases:
+                    output = parent / name
+                    repair_build.build(
+                        output,
+                        release=release,
+                        startup_candidate=startup_candidate,
+                    )
+                    command = commands[-1]
+                    self.assertIn(expected_entry, command)
+                    self.assertEqual("--release" in command, release)
+                    self.assertEqual(
+                        output,
+                        Path(command[command.index("-o") + 1]),
+                    )
+
+            default_stage.assert_called_once()
+            startup_stage.assert_called_once()
 
 
 if __name__ == "__main__":
