@@ -902,6 +902,42 @@ does not establish general listener, authentication or database startup
 behavior, production recovery, online repair, host-reset behavior or power-loss
 durability. M4 remains open.
 
+### Linux pending-startup repair gate on 2027-01-02
+
+From merged main `9d977a3f2bec89f8a4fa720f8ab755747faecd23`, the normal Linux
+gate ran this exact command:
+
+```sh
+PG_BIN= BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 scripts/check
+```
+
+It exited 0 on Linux 5.15.0-198-generic x86-64 with Python 3.14.5 and pinned
+Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`). PostgreSQL checks were
+disabled. The full gate passed 389/389 Blood tests, the existing
+focused multi-session interruption discovery passed 75/75 tests, and the new
+startup-repair discovery passed 10/10 tests. The four publication-only cases,
+two publication-to-repair cases, and existing normal startup-admission check
+also passed. That admission check remains in place with its eight negative
+controls.
+
+The new normal startup-repair controller passed both `after_marker_sync` and
+`post_reply`. Each run started from its own private root, sent both complete
+StartupMessages, observed `P`, granted `p`, and stopped the candidate after
+exactly 1,021 repair bytes before `R` or a startup response. No peer bytes were
+captured before admission. Each stopped child was killed and reaped with
+complete pipe drains; lock refusal while stopped and reacquisition after kill
+passed. Both separate clean reopens used the normal publication probe and
+returned rows `(1,10), (2,201)` at certified WAL end 12472. Both manifests
+recorded `clean_reopen_count=2`, no cleanup errors, and no controller failure.
+
+The local evidence directories are
+`/tmp/bloodpg-multisession-interrupt-ceppb6dr/` for `after_marker_sync` and
+`/tmp/bloodpg-multisession-interrupt-l558zuo3/` for `post_reply`. These
+process-interruption observations ran with the Linux kernel and page cache
+active. They do not establish active-SQL repair, online repair, general
+listener or authentication behavior, host-reset behavior, power-loss behavior,
+media durability, production recovery, or performance. M4 remains open.
+
 ### Dependent work and exit criteria
 
 1. **Shared transactions and waits.** After visibility tests, add a bounded

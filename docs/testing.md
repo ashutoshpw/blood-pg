@@ -93,6 +93,8 @@ services. Each guide includes standalone build and run commands.
 On Linux, `scripts/check` runs all four publication-only boundaries and both
 publication-to-repair cases, regardless of `PG_BIN`. It also runs one focused
 discovery over `test_*.py`, so the publication and repair controls run once each.
+It separately discovers the ten focused startup-repair controller tests in
+`tests/int4/test_multisession_startup_repair_check.py`.
 The normal publication builder copies the relevant workspace members to a
 private temporary directory, instruments exact source anchors there, and builds
 offline with pinned Blood 0.0.26. A second recovery-only builder stages the
@@ -106,6 +108,17 @@ startup and gate negative controls. Before either boundary, the controller
 checks the candidate's single-lock source lifetime and injected cleanup failure
 paths. Its startup runs use private copies, leaving the original publication and
 repair cases intact.
+
+After startup admission, the gate builds another normal startup candidate with
+`repair_build.py --startup-candidate`. The startup-repair controller receives
+the existing publication probe, existing recovery-only probe, and this staged
+startup-repair probe in that order. It runs `after_marker_sync` and `post_reply`.
+The recovery-only probe stays in the existing publication-to-repair handoff;
+the new startup candidate performs repair while clients are pending Startup;
+the publication probe performs both clean reopens after the stopped startup
+child is killed. At the `P` marker the candidate waits for `p`, then stops after
+its first complete 1,021-byte data write and before `R` or either Startup
+response. These calls are in the Linux block and do not depend on `PG_BIN`.
 
 The four `check.py` cases reopen each post-publication root directly. The two
 `repair_check.py` cases use separate roots after `after_marker_sync` and
@@ -142,6 +155,16 @@ PYTHONDONTWRITEBYTECODE=1 python3 \
   --publication-normal "$build_dir/probe" \
   --repair-normal "$build_dir/repair-probe" \
   --candidate-normal "$build_dir/startup-candidate"
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s tests/int4 -p 'test_multisession_startup_repair_check.py' -v
+BLOOD="$HOME/.blood/blood" PYTHONDONTWRITEBYTECODE=1 \
+  python3 tests/linux_multisession_interrupt/repair_build.py \
+  --startup-candidate "$build_dir/startup-repair-candidate"
+echo 'Running two pending-startup repair interruption cases'
+PYTHONDONTWRITEBYTECODE=1 python3 \
+  tests/int4/multisession_startup_repair_check.py \
+  "$build_dir/probe" "$build_dir/repair-probe" \
+  "$build_dir/startup-repair-candidate"
 ```
 
 The first controller call retains the existing four publication-only cases. The
@@ -197,8 +220,9 @@ synthetic two-peer startup admission after verified recovery under the exclusive
 database lock. Its lock observations are finite samples at P, R, and Q; the
 source regression separately checks the one-descriptor lifetime through replies
 and sideband EOF. This does not establish a general listener or online repair
-contract. Concurrent online repair remains unverified, and M4 step 2 remains
-open.
+contract. The startup-repair stop occurs before either client is admitted, so
+it does not exercise active SQL sessions during repair. Concurrent online
+repair remains unverified, and M4 step 2 remains open.
 
 ## Matched Linux schedules
 

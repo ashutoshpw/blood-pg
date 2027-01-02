@@ -56,6 +56,8 @@ if [[ $(uname -s) == Linux ]]; then
   python3 tests/int4/multisession_linux_check.py "$tmp/shared-file-probe"
   PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
     -s tests/linux_multisession_interrupt -p 'test_*.py'
+  PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+    -s tests/int4 -p 'test_multisession_startup_repair_check.py' -v
   BLOOD="$blood" PYTHONDONTWRITEBYTECODE=1 \
     python3 tests/linux_multisession_interrupt/build.py "$tmp/multisession-interrupt-probe"
   echo 'Running four publication-only multi-session interruption cases'
@@ -73,6 +75,14 @@ if [[ $(uname -s) == Linux ]]; then
     --publication-normal "$tmp/multisession-interrupt-probe" \
     --repair-normal "$tmp/multisession-repair-probe" \
     --candidate-normal "$tmp/multisession-startup-candidate"
+  BLOOD="$blood" PYTHONDONTWRITEBYTECODE=1 \
+    python3 tests/linux_multisession_interrupt/repair_build.py --startup-candidate \
+    "$tmp/multisession-startup-repair-probe"
+  echo 'Running two pending-startup repair interruption cases'
+  python3 tests/int4/multisession_startup_repair_check.py \
+    "$tmp/multisession-interrupt-probe" \
+    "$tmp/multisession-repair-probe" \
+    "$tmp/multisession-startup-repair-probe"
   if [[ -n ${PG_BIN:-} ]]; then
     "$blood" build int4_probe.multisession_candidate.main --offline -o "$tmp/shared-candidate"
     python3 tests/int4/multisession_candidate_check.py "$tmp/shared-candidate" "$reference_dir/trace.jsonl"
