@@ -98,6 +98,15 @@ private temporary directory, instruments exact source anchors there, and builds
 offline with pinned Blood 0.0.26. A second recovery-only builder stages the
 repair probe with the same compiler and profile.
 
+After those six direct cases, the gate builds the locked startup candidate in
+the normal profile and runs its `after_marker_sync` and `post_reply` handoffs.
+It reuses the already staged normal publication and repair probes, and runs
+independently of `PG_BIN`. The `after_marker_sync` run also executes all eight
+startup and gate negative controls. Before either boundary, the controller
+checks the candidate's single-lock source lifetime and injected cleanup failure
+paths. Its startup runs use private copies, leaving the original publication and
+repair cases intact.
+
 The four `check.py` cases reopen each post-publication root directly. The two
 `repair_check.py` cases use separate roots after `after_marker_sync` and
 `post_reply`: they first create a clean reference, deliberately dirty the
@@ -125,6 +134,14 @@ BLOOD="$HOME/.blood/blood" PYTHONDONTWRITEBYTECODE=1 \
 echo 'Running two publication-to-repair multi-session interruption cases'
 python3 tests/linux_multisession_interrupt/repair_check.py \
   "$build_dir/probe" "$build_dir/repair-probe"
+"$BLOOD" build int4_probe.multisession_startup_candidate.main --offline \
+  -o "$build_dir/startup-candidate"
+PYTHONDONTWRITEBYTECODE=1 python3 \
+  tests/int4/multisession_startup_candidate_check.py \
+  --normal-only \
+  --publication-normal "$build_dir/probe" \
+  --repair-normal "$build_dir/repair-probe" \
+  --candidate-normal "$build_dir/startup-candidate"
 ```
 
 The first controller call retains the existing four publication-only cases. The
@@ -175,9 +192,13 @@ These are process interruptions with the Linux kernel and page cache running.
 They do not establish host-reset behavior, power-loss behavior, media
 durability, or failed-I/O handling. The controller kills the interrupted
 server and checks a separate locked reopener; it does not test the normal
-server startup path or session-admission gate. Startup recovery must complete
-under the exclusive database lock before sessions are admitted. Concurrent
-online repair remains unverified, and M4 step 2 remains open.
+general server startup path or authentication. The fixed candidate does exercise
+synthetic two-peer startup admission after verified recovery under the exclusive
+database lock. Its lock observations are finite samples at P, R, and Q; the
+source regression separately checks the one-descriptor lifetime through replies
+and sideband EOF. This does not establish a general listener or online repair
+contract. Concurrent online repair remains unverified, and M4 step 2 remains
+open.
 
 ## Matched Linux schedules
 

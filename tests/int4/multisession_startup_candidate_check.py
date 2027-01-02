@@ -1624,22 +1624,78 @@ def _require_linux() -> None:
         fail("startup candidate controller requires Linux local file locks and socketpairs")
 
 
+def _profile_configurations(
+    args: argparse.Namespace,
+) -> tuple[tuple[str, Path, Path, Path], ...]:
+    normal = (args.publication_normal, args.repair_normal, args.candidate_normal)
+    release = (args.publication_release, args.repair_release, args.candidate_release)
+    release_values = tuple(value is not None for value in release)
+
+    if args.normal_only:
+        if any(release_values):
+            fail("--normal-only cannot be combined with release binary inputs")
+        return (("normal", *normal),)
+
+    if not all(release_values):
+        if any(release_values):
+            missing = tuple(
+                option
+                for option, supplied in zip(
+                    ("--publication-release", "--repair-release", "--candidate-release"),
+                    release_values,
+                    strict=True,
+                )
+                if not supplied
+            )
+            fail(f"release inputs must be supplied together; missing {' '.join(missing)}")
+        fail("provide --normal-only or all three release binary inputs")
+
+    return (("normal", *normal), ("release", *release))
+
+
+def _validate_profile_binaries(
+    configurations: tuple[tuple[str, Path, Path, Path], ...],
+) -> tuple[tuple[str, Path, Path, Path], ...]:
+    validated: list[tuple[str, Path, Path, Path]] = []
+    for mode, publication, repair, candidate in configurations:
+        validated.append(
+            (
+                mode,
+                interrupt_check._validate_binary_path(publication),
+                interrupt_check._validate_binary_path(repair),
+                interrupt_check._validate_binary_path(candidate),
+            )
+        )
+
+    if len(validated) == 2:
+        normal_paths = set(validated[0][1:])
+        release_paths = set(validated[1][1:])
+        reused = normal_paths & release_paths
+        if reused:
+            names = ", ".join(str(path) for path in sorted(reused))
+            fail(f"normal and release profiles must use separate binaries; reused: {names}")
+    return tuple(validated)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--normal-only",
+        action="store_true",
+        help="run normal profile boundaries without release binaries",
+    )
     parser.add_argument("--publication-normal", type=Path, required=True)
     parser.add_argument("--repair-normal", type=Path, required=True)
     parser.add_argument("--candidate-normal", type=Path, required=True)
-    parser.add_argument("--publication-release", type=Path, required=True)
-    parser.add_argument("--repair-release", type=Path, required=True)
-    parser.add_argument("--candidate-release", type=Path, required=True)
+    parser.add_argument("--publication-release", type=Path)
+    parser.add_argument("--repair-release", type=Path)
+    parser.add_argument("--candidate-release", type=Path)
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+
+    configurations = _validate_profile_binaries(_profile_configurations(args))
     _require_linux()
     _verify_controller_self_checks()
 
-    configurations = (
-        ("normal", args.publication_normal, args.repair_normal, args.candidate_normal),
-        ("release", args.publication_release, args.repair_release, args.candidate_release),
-    )
     outcomes: list[interrupt_check.ControllerResult] = []
     for mode, publication, repair, candidate in configurations:
         for boundary in POSITIVE_BOUNDARIES:

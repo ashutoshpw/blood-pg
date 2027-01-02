@@ -864,10 +864,43 @@ does not upload controller evidence.
 
 These are process interruptions with the Linux kernel and page cache running.
 The 1,021-byte cap stages a caller request boundary and does not model
-spontaneous short writes. The recovery-only entry does not test the normal
-server startup path or establish session-admission behavior. Online repair,
-host reset, power loss and production storage durability remain unverified;
-M4 step 2 remains open for normal startup and session-admission evidence.
+spontaneous short writes. The direct publication and repair cases do not test
+the normal server startup path. The fixed synthetic startup-admission check and
+its limits are recorded below. Online repair, host reset, power loss and
+production storage durability remain unverified; M4 step 2 remains open.
+
+### Linux two-peer startup admission gate on 2027-01-02
+
+At the tested integration revision, the normal Linux gate
+`PG_BIN= BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check`
+exited 0 on Linux 5.15.0-198-generic x86-64 with Python 3.14.5 and pinned
+Blood 0.0.26. PostgreSQL checks were disabled. The gate kept the four direct
+publication cases and two direct publication-to-repair cases, then reused their
+normal staged publication and repair probes for the startup handoff.
+
+The fixed candidate passed both `after_marker_sync` and `post_reply`. Both
+recovered certified WAL end 12472 and rows `(1,10), (2,201)`. The first run's
+persisted manifest contained one positive and all eight negative controls:
+malformed and incomplete startup, wrong, duplicate and early grants, an
+unsupported query, invalid published WAL, and an extra final grant. The second
+run's manifest contained its one positive case. Positive candidate children
+were reaped with complete pipe drains, and the persisted per-peer captures were
+reconstructed by the controller.
+
+Both positive runs sampled lock contention at P, R and Q and reacquired the
+lock after candidate exit. The separate source regression checked that one lock
+descriptor remains deferred through both replies and sideband EOF. The
+controller's injected pipe-drain, child-wait-timeout and post-spawn launch
+failure cleanup checks also passed. The manual six-input both-profile command
+passed all four normal and release boundary runs.
+
+This is a fixed int4 adapter using synthetic preauthorized startup,
+two inherited sockets, local temporary copies, and the Linux lock and repair
+adapters. The finite P/R/Q samples do not prove uninterrupted runtime ownership
+between samples; the source regression is a separate source-level check. This
+does not establish general listener, authentication or database startup
+behavior, production recovery, online repair, host-reset behavior or power-loss
+durability. M4 remains open.
 
 ### Dependent work and exit criteria
 

@@ -65,6 +65,14 @@ if [[ $(uname -s) == Linux ]]; then
   echo 'Running two publication-to-repair multi-session interruption cases'
   python3 tests/linux_multisession_interrupt/repair_check.py \
     "$tmp/multisession-interrupt-probe" "$tmp/multisession-repair-probe"
+  "$blood" build int4_probe.multisession_startup_candidate.main --offline \
+    -o "$tmp/multisession-startup-candidate"
+  echo 'Running normal locked multi-session startup admission cases'
+  PYTHONDONTWRITEBYTECODE=1 python3 tests/int4/multisession_startup_candidate_check.py \
+    --normal-only \
+    --publication-normal "$tmp/multisession-interrupt-probe" \
+    --repair-normal "$tmp/multisession-repair-probe" \
+    --candidate-normal "$tmp/multisession-startup-candidate"
   if [[ -n ${PG_BIN:-} ]]; then
     "$blood" build int4_probe.multisession_candidate.main --offline -o "$tmp/shared-candidate"
     python3 tests/int4/multisession_candidate_check.py "$tmp/shared-candidate" "$reference_dir/trace.jsonl"

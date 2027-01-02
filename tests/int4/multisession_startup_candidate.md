@@ -67,6 +67,28 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/int4/multisession_startup_candidate_chec
   --candidate-release "$build_dir/candidate-release"
 ```
 
+The six-input invocation above remains the manual both-profile form. The shared
+Linux gate uses `--normal-only` and supplies only the normal publication, repair,
+and candidate binaries. Without `--normal-only`, all three release inputs are
+required. The controller rejects partial release input, release inputs combined
+with `--normal-only`, and reuse of a normal binary path for the release profile
+before it runs self-checks or starts a child.
+
+For a normal-only run using the normal publication and repair probes already
+built by the Linux interruption guide, build the candidate and pass only the
+normal inputs:
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 "$BLOOD" build \
+  int4_probe.multisession_startup_candidate.main --offline \
+  -o "$build_dir/candidate-normal"
+PYTHONDONTWRITEBYTECODE=1 python3 tests/int4/multisession_startup_candidate_check.py \
+  --normal-only \
+  --publication-normal "$build_dir/publication-normal" \
+  --repair-normal "$build_dir/repair-normal" \
+  --candidate-normal "$build_dir/candidate-normal"
+```
+
 The controller runs the positive `after_marker_sync` and `post_reply`
 publication boundaries in both build modes. Each hook composes
 `repair_check.run_post_kill_repair` inside `check.run_controller`, starts the
