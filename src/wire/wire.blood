@@ -142,6 +142,8 @@ pub enum ExtendedFrontendDecodeResult {
 
 /// PostgreSQL's maximum identifier length in a UTF-8 database, excluding its NUL terminator.
 pub const MAX_INT4_COLUMN_NAME_BYTES: u64 = 63
+/// The encoder accepts caller-supplied PostgreSQL constraint identifiers up to 63 UTF-8 bytes.
+pub const MAX_ERROR_CONSTRAINT_NAME_BYTES: u64 = 63
 /// The wire RowDescription attribute field is a signed Int16; positive catalog attributes fit this range.
 pub const MAX_INT4_ATTRIBUTE_NUMBER: u16 = 32_767
 /// The encoder accepts short syntax diagnostics only, keeping every frame explicitly bounded.
@@ -173,6 +175,7 @@ pub enum ErrorResponse {
     FailedTransaction
     ConcurrentUpdate
     DeadlockDetected
+    UniqueViolation { pub constraint_name: Vec<u8> }
 }
 
 /// Input for the SQLSTATE 42601 ErrorResponse subset used for syntax diagnostics.
@@ -195,6 +198,10 @@ pub enum EncodeError {
     RelationNameTooLong { length: u64 }
     RelationNameContainsNul
     InvalidRelationNameUtf8
+    EmptyConstraintName
+    ConstraintNameTooLong { length: u64 }
+    ConstraintNameContainsNul
+    InvalidConstraintNameUtf8
     EmptySyntaxMessage
     SyntaxMessageTooLong { length: u64 }
     SyntaxMessageContainsNul
@@ -537,8 +544,11 @@ pub fn encode_syntax_error(error: SyntaxError) -> Result<Vec<u8>, EncodeError> {
 /// message fields, while omitting PostgreSQL build-specific file, line, and routine fields (`F`,
 /// `L`, and `R`). ConcurrentUpdate uses SQLSTATE 40001 and PostgreSQL's concurrent-update message.
 /// DeadlockDetected uses SQLSTATE 40P01 and the fixed message `deadlock detected`; it does not
-/// synthesize PostgreSQL process IDs or blocked-query detail and hint fields. The caller owns
-/// ReadyForQuery ordering and transaction status.
+/// synthesize PostgreSQL process IDs or blocked-query detail and hint fields. UniqueViolation uses
+/// SQLSTATE 23505 and a caller-supplied, non-empty UTF-8 constraint identifier of at most 63 bytes,
+/// without NUL. It emits the stable unique-violation message and the `n` constraint-name field but
+/// no key detail or PostgreSQL-specific source fields. The caller owns ReadyForQuery ordering and
+/// transaction status.
 pub fn encode_error_response(error: ErrorResponse) -> Result<Vec<u8>, EncodeError> {
     match error {
         .MissingRelation { relation_name, position } => {
@@ -562,23 +572,51 @@ pub fn encode_error_response(error: ErrorResponse) -> Result<Vec<u8>, EncodeErro
             message.push_str("relation \"")
             message.push_bytes(relation_name)
             message.push_str("\" does not exist")
-            encode_error_fields("42P01", message.into_vec(), .Some(position))
+            encode_error_fields("42P01", message.into_vec(), .Some(position), .None)
         },
         .FailedTransaction => encode_error_fields(
             "25P02",
             std.bytes.of_str("current transaction is aborted, commands ignored until end of transaction block"),
+            .None,
             .None,
         ),
         .ConcurrentUpdate => encode_error_fields(
             "40001",
             std.bytes.of_str("could not serialize access due to concurrent update"),
             .None,
+            .None,
         ),
         .DeadlockDetected => encode_error_fields(
             "40P01",
             std.bytes.of_str("deadlock detected"),
             .None,
+            .None,
         ),
+        .UniqueViolation { constraint_name } => {
+            if constraint_name.is_empty() {
+                return .Err(.EmptyConstraintName)
+            }
+            if constraint_name.len() > MAX_ERROR_CONSTRAINT_NAME_BYTES {
+                return .Err(.ConstraintNameTooLong { length: constraint_name.len() })
+            }
+            if std.bytes.count_byte(constraint_name, 0) > 0 {
+                return .Err(.ConstraintNameContainsNul)
+            }
+            if !std.bytes.is_valid_utf8(constraint_name) {
+                return .Err(.InvalidConstraintNameUtf8)
+            }
+
+            let message = std.bytes.Bytes.with_capacity(constraint_name.len() + 49)
+            message.push_str("duplicate key value violates unique constraint \"")
+            message.push_bytes(constraint_name)
+            message.push_byte('"')
+            encode_error_fields(
+                "23505",
+                message.into_vec(),
+                .None,
+                .Some(constraint_name.view_of()),
+            )
+        },
     }
 }
 
@@ -586,12 +624,20 @@ fn encode_error_fields(
     sqlstate: [u8],
     message: [u8],
     position: Option<u32>,
+    constraint_name: Option<[u8]>,
 ) -> Result<Vec<u8>, EncodeError> {
     let position_capacity = match position {
         .Some(_) => 12,
         .None => 0,
     }
-    let frame = new_backend_frame('E', message.len() + position_capacity + 29)
+    let constraint_capacity = match constraint_name {
+        .Some(name) => name.len() + 2,
+        .None => 0,
+    }
+    let frame = new_backend_frame(
+        'E',
+        message.len() + position_capacity + constraint_capacity + 29,
+    )
     frame.push_byte('S')
     frame.push_str("ERROR")
     frame.push_byte(0)
@@ -604,6 +650,14 @@ fn encode_error_fields(
     frame.push_byte('M')
     frame.push_bytes(message)
     frame.push_byte(0)
+    match constraint_name {
+        .Some(name) => {
+            frame.push_byte('n')
+            frame.push_bytes(name)
+            frame.push_byte(0)
+        },
+        .None => {},
+    }
     match position {
         .Some(value) => {
             frame.push_byte('P')

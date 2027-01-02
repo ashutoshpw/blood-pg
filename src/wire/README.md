@@ -105,13 +105,16 @@ behavior:
   at most 1,024 bytes, and an optional one-based character position. A present position must be
   from 1 through 4,294,967,295. Embedded NUL, malformed UTF-8, empty values, and over-limit inputs
   return typed errors before a frame is built.
-- `encode_error_response` writes one of four typed forms: `MissingRelation` (`42P01`),
-  `FailedTransaction` (`25P02`), `ConcurrentUpdate` (`40001`), or `DeadlockDetected` (`40P01`).
+- `encode_error_response` writes five typed forms: `MissingRelation` (`42P01`),
+  `FailedTransaction` (`25P02`), `ConcurrentUpdate` (`40001`), `DeadlockDetected` (`40P01`), or
+  `UniqueViolation` (`23505`).
   A missing-relation response requires a 1-to-63-byte UTF-8, NUL-free name and a one-based character
   position from 1 through 4,294,967,295. `FailedTransaction` has a fixed message and no position.
   `ConcurrentUpdate` has the fixed message `could not serialize access due to concurrent update`
-  and no position. All forms include severity, nonlocalized severity, SQLSTATE, message, and the
-  final terminator, while omitting PostgreSQL-specific source fields `F`, `L`, and `R`.
+  and no position. `UniqueViolation` requires a caller-supplied constraint identifier of 1 to 63
+  valid UTF-8 bytes with no NUL; it emits the unique-violation message and the `n` constraint-name
+  field. All forms include severity, nonlocalized severity, SQLSTATE, message, and the final
+  terminator, while omitting PostgreSQL-specific source fields `F`, `L`, and `R`.
 
 Every backend frame writes its length from the finished bounded payload. Row descriptions and
 diagnostic messages use UTF-8 only; client encoding negotiation is outside this package. Error
@@ -481,3 +484,50 @@ Checked on 2026-12-31 with Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`)
 The API tests establish byte construction and agreement with these selected PostgreSQL 18.6
 metadata and error fields. They do not connect this encoder to concurrent BloodPG execution, prove
 lock waits or transaction recovery, or validate supplied metadata against a live BloodPG catalog.
+
+## M4 named unique-violation ErrorResponse
+
+`encode_error_response(.UniqueViolation { constraint_name })` writes one bounded ErrorResponse
+frame with severity `ERROR` in both `S` and `V`, SQLSTATE `23505` in `C`, PostgreSQL's stable
+message `duplicate key value violates unique constraint "<name>"` in `M`, and the caller's raw
+constraint-name bytes in `n`. The name must be non-empty valid UTF-8, contain no NUL, and be no
+longer than 63 bytes. Empty, over-limit, NUL-containing, and malformed UTF-8 inputs return distinct
+`EncodeError` variants before frame construction. The encoder uses the package's existing backend
+frame finalizer. It does not emit detail, hint, source fields (`F`, `L`, `R`), or `ReadyForQuery`;
+the caller owns response ordering and transaction status.
+
+The byte-vector test checks the complete frame, including its tag, declared length, field order,
+field terminators and final terminator. Boundary tests accept a 63-byte identifier containing a
+multi-byte UTF-8 character and reject a 64-byte identifier, empty name, embedded NUL, malformed
+continuation and truncated UTF-8 sequence. Existing byte-vector tests for the four prior error
+forms remain in place.
+
+### PostgreSQL provenance
+
+The stable message was checked against PostgreSQL 18.6's
+`src/backend/access/nbtree/nbtinsert.c`, which formats the name between double quotes. The `n`
+field assignment was checked in `src/backend/utils/cache/relcache.c`, the ErrorResponse field
+emission in `src/backend/utils/error/elog.c`, and the `ErrorResponse` field codes in
+`doc/src/sgml/protocol.sgml`. The local multi-session reference contract is
+`tests/pg_multisession/check.py::require_unique_violation`, which checks SQLSTATE `23505`, both
+severity fields, the named constraint, and failed transaction status. PostgreSQL is distributed
+under the PostgreSQL License. Source and harness behavior were consulted only as references; no
+PostgreSQL or pgrust code, fixtures, tests, or generated translations were copied. The BloodPG
+encoder and byte-vector tests are original.
+
+### Evidence and limits
+
+Checked with Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`):
+
+- From `src/wire`, uncached `blood check` passed.
+- From `src/wire`, uncached normal and release `blood test` each passed all 440 workspace tests.
+- From the repository root, uncached `scripts/check` passed with
+  `PG_BIN=/tmp/bpg-ref/pg/bin`; it passed 440 Blood tests, the five PostgreSQL 18.6 multi-session
+  schedules, and the separate four-case unique-conflict reference run. That run's private evidence
+  is `/tmp/tmp.VdgmVYxP6L/unique-conflicts/summary.json` and
+  `/tmp/tmp.VdgmVYxP6L/unique-conflicts/unique-conflicts-trace.jsonl`.
+
+This encoder constructs bytes only. It is not connected to SQL or the session scheduler, does not
+prove that BloodPG detects unique conflicts or waits and rechecks after release, and does not emit
+the key detail or PostgreSQL build-specific diagnostics present in live server errors. The local
+PostgreSQL schedules establish reference behavior only.
