@@ -2848,6 +2848,148 @@ test "mixed row and unique deadlock cleanup wakes the surviving update" {
     assert final.queued_requests == 0
 }
 
+test "insert deadlock victim releases its reservation and wakes the row waiter" {
+    let (state, ids) = must_seed_unique_wait(
+        598,
+        .First,
+        [row(1, 10), row(2, 20)],
+        lock_limits(4, 8, 4),
+    )
+    let (state, first) = must_begin(state, .ReadCommitted)
+    let (state, second) = must_begin(state, .ReadCommitted)
+    let first_update = bloodpg.session.row_scheduler.Scheduler.update_where(
+        state,
+        first,
+        ids[0],
+        predicate(.Some(1), .Some(10)),
+        assignment(.First, 99),
+    )
+    let state = first_update.scheduler
+    assert first_update.result is .Ok(.Staged { stage: .Staged, .. })
+    let second_update = bloodpg.session.row_scheduler.Scheduler.update_where(
+        state,
+        second,
+        ids[1],
+        predicate(.Some(2), .Some(20)),
+        assignment(.Second, 21),
+    )
+    let state = second_update.scheduler
+    assert second_update.result is .Ok(.Staged { stage: .Staged, .. })
+    let first_wait = bloodpg.session.row_scheduler.Scheduler.update_where(
+        state,
+        first,
+        ids[1],
+        predicate(.Some(2), .Some(20)),
+        assignment(.Second, 22),
+    )
+    let state = first_wait.scheduler
+    let .Ok(.Waiting { token: first_token, .. }) = first_wait.result else { assert false }
+    let first_transaction = match bloodpg.session.row_locks.TxnRef.new(
+        bloodpg.session.shared_owner.SessionHandle.book_id(first),
+        bloodpg.session.shared_owner.SessionHandle.xid(first),
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; bloodpg.session.row_locks.wait_transaction(first_token) },
+    }
+    let second_transaction = match bloodpg.session.row_locks.TxnRef.new(
+        bloodpg.session.shared_owner.SessionHandle.book_id(second),
+        bloodpg.session.shared_owner.SessionHandle.xid(second),
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; first_transaction },
+    }
+
+    let deadlock = bloodpg.session.row_scheduler.Scheduler.insert(
+        state,
+        second,
+        row(99, 30),
+    )
+    assert deadlock.result == .Err(.TransactionFailed {
+        xid: bloodpg.session.shared_owner.SessionHandle.xid(second).value,
+        reason: .DeadlockVictim,
+    })
+    assert deadlock.events.len() == 3
+    match deadlock.events[0] {
+        .Blocked {
+            waiter,
+            blocker,
+            key,
+            token,
+            ..
+        } => {
+            assert waiter == second_transaction
+            assert blocker == first_transaction
+            let .Some(reservation) = bloodpg.session.row_locks.as_unique_int4_reservation(key) else { assert false }
+            assert bloodpg.session.row_locks.unique_int4_reservation_column(reservation) == .First
+            assert bloodpg.session.row_locks.unique_int4_reservation_value(reservation) == 99
+            assert bloodpg.session.row_locks.wait_unique_int4_reservation(token) == .Some(reservation)
+        },
+        _ => assert false,
+    }
+    assert deadlock.events.contains(.WakePendingRecheck {
+        token: first_token,
+        transaction: first_transaction,
+    })
+    assert deadlock.events.contains(.DeadlockVictim { transaction: second_transaction })
+    let state = deadlock.scheduler
+    let after_deadlock = bloodpg.session.row_scheduler.Scheduler.observe(state)
+    assert after_deadlock.failed_sessions == 1
+    assert after_deadlock.pending_rechecks == 1
+    assert after_deadlock.waiting_sessions == 0
+    assert after_deadlock.queued_requests == 0
+    assert after_deadlock.wait_edges.is_empty()
+
+    let failed_block = bloodpg.session.row_scheduler.Scheduler.read(
+        state.clone(),
+        second,
+        ids[1],
+    )
+    assert failed_block.result == .Err(.TransactionFailed {
+        xid: bloodpg.session.shared_owner.SessionHandle.xid(second).value,
+        reason: .DeadlockVictim,
+    })
+    let rolled_back = bloodpg.session.row_scheduler.Scheduler.rollback(state, second)
+    assert rolled_back.result.is_ok()
+    let resumed = bloodpg.session.row_scheduler.Scheduler.resume(
+        rolled_back.scheduler,
+        first,
+        first_token,
+    )
+    let state = resumed.scheduler
+    assert resumed.result == .Ok(.Staged { row_id: ids[1], stage: .Staged })
+    assert resumed.events.contains(.RecheckAccepted {
+        token: first_token,
+        row_id: ids[1].value,
+    })
+    let committed = bloodpg.session.row_scheduler.Scheduler.commit(state, first)
+    let state = committed.scheduler
+    let .Ok(.PublicationPending { token: publication }) = committed.result else { assert false }
+    let published = bloodpg.session.row_scheduler.Scheduler.resolve(state, publication, .Committed)
+    assert published.result == .Ok(.Committed)
+
+    let (state, observer) = must_begin(published.scheduler, .ReadCommitted)
+    let scan = bloodpg.session.row_scheduler.Scheduler.scan(state, observer)
+    let state = scan.scheduler
+    let rows = match scan.result {
+        .Ok(value) => value,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.VisibleRow>() },
+    }
+    assert rows.len() == 2
+    assert rows[0].row_id == ids[0]
+    assert rows[0].row == row(99, 10)
+    assert rows[1].row_id == ids[1]
+    assert rows[1].row == row(2, 22)
+    let observer_commit = bloodpg.session.row_scheduler.Scheduler.commit(state, observer)
+    assert observer_commit.result == .Ok(.CommittedNoChange)
+    let final = bloodpg.session.row_scheduler.Scheduler.observe(observer_commit.scheduler)
+    assert final.tracked_sessions == 0
+    assert final.active_transactions == 0
+    assert final.live_keys == 0
+    assert final.queued_requests == 0
+    assert final.pending_rechecks == 0
+    assert final.wait_edges.is_empty()
+}
+
 test "uncertain unique wait publication fences without releasing reservations" {
     let (state, ids) = must_seed_unique_wait(
         576,

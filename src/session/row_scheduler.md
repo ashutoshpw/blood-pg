@@ -350,17 +350,22 @@ reservation, marks the session failed, and leaves no staged insert. Rollback,
 definite nonpublication, disconnect, cancellation, and deadlock cleanup clear
 reservations while never reusing issued IDs.
 
-The focused normal and release suites each passed 61/61 combined scheduler
+The focused normal and release suites each passed 62/62 combined scheduler
 and shared-owner tests. They cover the seed `(1,10),(2,20)`, equal insert
 values on either column, commit conflict with typed `UniqueViolation`, abort
 handoffs that stage and commit only the waiter, fresh scans, own-write and
 immediate conflicts, shared INSERT/UPDATE reservations, disjoint progress,
 typed token rejection, cancellation, queue-capacity atomicity, and uncertain
-publication fencing. `blood guide std`, `blood map --in src/session --sig
---all`, and `git diff --check` passed.
+publication fencing. A mixed deadlock trace has A reserve destination 99 and
+wait on row 2, while B holds row 2 and closes the cycle with an INSERT of 99.
+B is selected as victim, its staged row-2 update and reserved insert are
+aborted, and A is woken to recheck and commit. A fresh scan contains only A's
+updates, with no victim insert or victim write; the final lock, wait, and
+session counts are zero. `blood guide std`,
+`blood map --in src/session --sig --all`, and `git diff --check` passed.
 
 On Linux x86-64 with Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`)
-and PostgreSQL 18.6, the full command below exited 0. It passed 437/437 Blood
+and PostgreSQL 18.6, the full command below exited 0. It passed 438/438 Blood
 tests, all five PostgreSQL multi-session schedules, and all four PostgreSQL
 unique-conflict cases, along with the enabled offline, process, Linux, client,
 and benchmark-contract checks:
