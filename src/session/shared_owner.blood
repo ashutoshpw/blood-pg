@@ -175,6 +175,12 @@ pub enum Error {
         expected: Option<VersionId>,
         found: Option<VersionId>,
     },
+    UniqueViolation {
+        column: storage.int4_heap.Column,
+        value: i32,
+        existing_row_id: RowId,
+        conflicting_row_id: RowId,
+    },
     WriteAlreadyStaged { row_id: u64 },
     WriteSetFull { capacity: u64 },
     RowCapacity { capacity: u64 },
@@ -236,6 +242,7 @@ pub struct Owner {
     priv book: bloodpg.session.visibility.Book,
     priv transactions: Vec<TransactionRecord>,
     priv versions: Vec<RowVersion>,
+    priv unique_int4_column: Option<storage.int4_heap.Column>,
     priv next_row_id: u64,
     priv next_version_id: u64,
     priv last_publication_order: u64,
@@ -251,6 +258,27 @@ pub fn Owner.new(
     relation_oid: u32,
     history_capacity: u64,
 ) -> Result<Owner, Error> {
+    new_owner(book_id, relation_oid, history_capacity, .None)
+}
+
+/// Create an empty owner that checks one int4 column for uniqueness when a
+/// write set is prepared for publication. Inserts and updates remain staged
+/// normally; the check is against the merged candidate's live heads.
+pub fn Owner.new_with_unique_int4_column(
+    book_id: bloodpg.session.visibility.BookId,
+    relation_oid: u32,
+    history_capacity: u64,
+    column: storage.int4_heap.Column,
+) -> Result<Owner, Error> {
+    new_owner(book_id, relation_oid, history_capacity, .Some(column))
+}
+
+priv fn new_owner(
+    book_id: bloodpg.session.visibility.BookId,
+    relation_oid: u32,
+    history_capacity: u64,
+    unique_int4_column: Option<storage.int4_heap.Column>,
+) -> Result<Owner, Error> {
     if relation_oid < storage.int4_catalog.MIN_RELATION_OID {
         return .Err(.InvalidRelationOid { relation_oid })
     }
@@ -264,6 +292,7 @@ pub fn Owner.new(
         book,
         transactions: Vec.new<TransactionRecord>(),
         versions: Vec.new<RowVersion>(),
+        unique_int4_column,
         next_row_id: 1,
         next_version_id: 1,
         last_publication_order: 0,
@@ -938,6 +967,12 @@ pub fn Owner.prepare(move owner: Owner, session: SessionHandle) -> Transition<Pr
             result: .Err(.RowCapacity { capacity: storage.int4_heap.MAX_ROWS }),
         }
     }
+    if owner.unique_int4_column is .Some(column) {
+        match validate_unique_candidate(candidate.view_of(), column) {
+            .Ok(()) => (),
+            .Err(error) => return Transition { owner, result: .Err(error) },
+        }
+    }
     let token = PublicationToken {
         book_id: owner.book_id,
         xid: session.xid,
@@ -1337,6 +1372,39 @@ priv fn count_current(versions: [RowVersion]) -> u64 {
         if version.current { count += 1 }
     }
     count
+}
+
+priv fn int4_column_value(row: storage.int4_heap.Row, column: storage.int4_heap.Column) -> i32 {
+    match column {
+        .First => row.first,
+        .Second => row.second,
+    }
+}
+
+priv fn validate_unique_candidate(
+    versions: [RowVersion],
+    column: storage.int4_heap.Column,
+) -> Result<(), Error> {
+    let live = Vec.with_capacity<RowVersion>(storage.int4_heap.MAX_ROWS)
+    for version in versions {
+        if !version.current { continue }
+        let value = int4_column_value(version.row, column)
+        for existing in live.view_of() {
+            if existing.row_id == version.row_id {
+                return .Err(.InconsistentCurrentHeads { row_id: version.row_id.value })
+            }
+            if int4_column_value(existing.row, column) == value {
+                return .Err(.UniqueViolation {
+                    column,
+                    value,
+                    existing_row_id: existing.row_id,
+                    conflicting_row_id: version.row_id,
+                })
+            }
+        }
+        live.push(version)
+    }
+    .Ok(())
 }
 
 priv fn finish_record(mut transactions: Vec<TransactionRecord>, xid: bloodpg.session.visibility.RuntimeXid) {
