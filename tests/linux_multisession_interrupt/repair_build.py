@@ -167,6 +167,7 @@ def patch_linux_repair(stage: Path) -> None:
 def _patch_recovery_capabilities(stage: Path) -> None:
     adapter = stage / "tests/int4/multisession_linux_publisher.blood"
     for marker in (
+        "pub fn recover_verified_locked(",
         "pub fn seed_and_verify_locked(",
         "pub fn verify_recovery_locked(",
     ):
@@ -195,6 +196,52 @@ def _patch_recovery_capabilities(stage: Path) -> None:
             ("std.sys.Process", "std.sys.Stdio"),
             f"staged repair capability in {marker}",
         )
+
+
+def _patch_verified_reopen(stage: Path) -> None:
+    path = stage / "tests/int4/multisession_candidate.blood"
+    old = """    let recovered_end = int4_probe.multisession_linux_publisher.verify_recovery_locked(
+        database,
+        lock_fd,
+        control_fd,
+        wal_fd,
+        data_fd,
+        relation(),
+        expected_rows,
+    )?
+    if recovered_end != certified_end {
+        fail ProbeError.RecoveredBoundaryMismatch { expected: certified_end, found: recovered_end }
+    }
+    recovered_end
+"""
+    new = """    let recovery = int4_probe.multisession_linux_publisher.recover_verified_locked(
+        database,
+        lock_fd,
+        control_fd,
+        wal_fd,
+        data_fd,
+        relation(),
+        expected_rows,
+    )?
+    let recovered_end = recovery.certified_end
+    if recovered_end != certified_end {
+        fail ProbeError.RecoveredBoundaryMismatch { expected: certified_end, found: recovered_end }
+    }
+    if recovery.relation != relation() {
+        fail int4_probe.multisession_linux_publisher.FixtureError.RelationMismatch
+    }
+    if recovery.rows != expected_rows {
+        fail int4_probe.multisession_linux_publisher.FixtureError.RecoveredRowsMismatch
+    }
+    recovered_end
+"""
+    publication_build.replace_in_declaration(
+        path,
+        "fn reopen_interrupted(",
+        old,
+        new,
+        "staged typed locked recovery result",
+    )
 
 
 def _repair_main() -> str:
@@ -247,6 +294,7 @@ def patch_repair_entrypoint(stage: Path) -> None:
 def stage_workspace(destination: Path) -> None:
     publication_build.stage_workspace(destination)
     patch_linux_repair(destination)
+    _patch_verified_reopen(destination)
     _patch_recovery_capabilities(destination)
     patch_repair_entrypoint(destination)
 
