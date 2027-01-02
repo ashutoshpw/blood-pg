@@ -9,13 +9,21 @@ them, waits at the P gate, runs `recover_verified_locked`, and checks the
 certified end `12472`, decoded relation, and decoded rows `(1,10)` and `(2,201)`.
 After the R gate it creates one `Shared` owner from those decoded values, sends
 both retained startup replies, and runs each exact fixed SELECT through
-`Shared.step` only after receiving that peer's matching Query frame. The lock
-stays held through both SQL replies, the Q gate, and sideband EOF.
+`Shared.step` only after receiving that peer's matching Query frame. The source
+acquires one exclusive lock on one descriptor before startup parsing and defers
+its close to the end of `execute`; the source regression rejects an unlock,
+second acquisition, descriptor reassignment, or early close before both SQL
+replies and sideband EOF.
 
 P/p is before recovery. R/r is after verified recovery and before `Shared`
 construction or either startup reply. Q/q follows both exact SQL replies. The
-controller checks lock contention at P, R, and Q; the original partial file
-image at P; and the repaired data image against an independent clean reference
+controller samples lock contention at P, R, and Q, then samples lock
+reacquisition after process exit. Q is before q and before sideband EOF. These
+finite probes do not observe the intervals between P, R, Q, and process exit,
+and they do not prove runtime lock continuity through EOF. The source regression
+guards the candidate's one-descriptor, deferred-close lifetime separately from
+those runtime samples. The controller also checks the original partial file
+image at P and the repaired data image against an independent clean reference
 at R and Q. Control and WAL bytes must remain unchanged at every point. Neither
 peer may receive backend bytes at P or R. After q and process exit, the
 controller requires peer EOF, sideband EOF, and independent lock reacquisition.
@@ -75,6 +83,14 @@ negative candidate. It also reads the final manifest back, verifies every
 positive and negative run is present, and checks that the per-peer hex can be
 reconstructed exactly.
 
+Before the mode/boundary matrix, the controller executes a source regression
+for the single lock descriptor and a deterministic cleanup self-check. Injected
+pipe drain failure and child wait timeout cases verify that cleanup errors
+remain in the diagnostic and metadata, wait status stays null when unavailable,
+and already captured stdout and stderr bytes remain available after a drain
+error. The post-spawn launch failure case verifies the child receives bounded
+kill and reap attempts.
+
 The normal `after_marker_sync` run also exercises malformed and incomplete
 startup packets; wrong, duplicate, and early grants; an unsupported query; a
 corrupted byte inside the published WAL prefix; and an extra final grant byte.
@@ -102,9 +118,17 @@ Environment: Linux 5.15.0-198-generic x86-64, Python 3.14.5, Blood 0.0.26
 - Publication trace captures remained unchanged through the handoff, including
   every negative run. The persisted startup capture metadata separately
   reconstructed both peers' sent and received bytes for all candidate runs.
-- `BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 PG_BIN= scripts/check`
-  passed. The Blood workspace check and test suite reported 389/389; the local
-  Linux and offline integration checks completed successfully.
+- The controller's lock source regression and injected pipe-drain, wait-timeout,
+  and post-spawn launch-failure self-checks passed before the live matrix.
+- After cleanup hardening, focused Blood tests passed 5/5 in normal and release
+  mode. Candidate, publication, and repair probes built in both modes. The
+  controller passed all four positive boundary runs and all eight negative
+  controls. The normal `after_marker_sync` manifest retained nine candidate
+  runs, each with explicit wait, reap, and pipe-drain status plus separate
+  reconstructible peer captures.
+- The uncached `scripts/check` command passed after the cleanup changes. The
+  Blood workspace reported 389/389 and the local Linux and offline integration
+  checks completed successfully.
 - Controller manifests and file snapshots for the successful runs were
   retained under `/tmp/bloodpg-multisession-interrupt-*` during this run and
   were not added to the repository.
@@ -113,11 +137,13 @@ Environment: Linux 5.15.0-198-generic x86-64, Python 3.14.5, Blood 0.0.26
 
 This is a fixed int4 test adapter using preauthorized synthetic startup via
 `test_startup_step`, two inherited peer sockets, local temporary files, and the
-real Linux lock and repair adapters. It exercises no listener, authentication
-path, general database startup, production endpoint, or user data. Process
-termination and local file observations do not prove power-loss or storage
-device durability. No production recovery, online repair, or listener claim
-follows from these checks.
+real Linux lock and repair adapters. Runtime lock observations are finite and
+do not prove uninterrupted ownership between gates or through sideband EOF; the
+single-descriptor lifetime is guarded by a source-level regression. It
+exercises no listener, authentication path, general database startup,
+production endpoint, or user data. Process termination and local file
+observations do not prove power-loss or storage device durability. No production
+recovery, online repair, or listener claim follows from these checks.
 
 The candidate is original BloodPG code using the pinned Blood 0.0.26 toolchain
 and merged BloodPG storage codecs. The controller uses Python standard-library

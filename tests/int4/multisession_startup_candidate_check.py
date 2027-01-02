@@ -16,7 +16,9 @@ import struct
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from typing import Final
+from unittest import mock
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -52,10 +54,39 @@ Q_GRANT: Final = b"q"
 MAX_EVENT_BYTES: Final = 8
 CANDIDATE_TIMEOUT_SECONDS: Final = 15.0
 OUTPUT_TIMEOUT_SECONDS: Final = 5.0
+CLEANUP_TIMEOUT_SECONDS: Final = 1.0
 
 
 class CandidateCheckError(RuntimeError):
     """The candidate, lock gate, or retained process evidence violated its contract."""
+
+
+@dataclass(frozen=True)
+class _CleanupEvidence:
+    wait_returncode: int | None
+    reaped: bool
+    pipe_drain_status: str
+    kill_attempts: int
+    errors: tuple[str, ...]
+    stdout: bytes = b""
+    stderr: bytes = b""
+
+
+class _CandidateLaunchFailure(CandidateCheckError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        command: tuple[str, ...],
+        process: subprocess.Popen[bytes] | None,
+        pipes: interrupt_check._PipeCollector | None,
+        cleanup: _CleanupEvidence,
+    ) -> None:
+        super().__init__(message)
+        self.command = command
+        self.process = process
+        self.pipes = pipes
+        self.cleanup = cleanup
 
 
 def fail(message: str) -> None:
@@ -388,7 +419,7 @@ def _record_candidate(
     command: tuple[str, ...],
     stdout: bytes,
     stderr: bytes,
-    returncode: int,
+    returncode: int | None,
     metadata: dict[str, object],
 ) -> None:
     trace.post_kill_captures.append(
@@ -399,6 +430,210 @@ def _record_candidate(
     if not isinstance(runs, dict):
         fail("candidate trace metadata was replaced by a non-dictionary")
     runs[label] = metadata
+
+
+def _describe_error(error: BaseException) -> str:
+    return f"{type(error).__name__}: {error}"
+
+
+def _drain_unwrapped_process_pipes(
+    process: subprocess.Popen[bytes],
+    timeout: float,
+) -> tuple[str, bytes, bytes, tuple[str, ...]]:
+    captures = {"stdout": bytearray(), "stderr": bytearray()}
+    handles: dict[int, tuple[str, object]] = {}
+    errors: list[str] = []
+    present = False
+    for name, handle in (("stdout", process.stdout), ("stderr", process.stderr)):
+        if handle is None or getattr(handle, "closed", False):
+            continue
+        present = True
+        try:
+            descriptor = handle.fileno()
+            os.set_blocking(descriptor, False)
+            handles[descriptor] = (name, handle)
+        except Exception as error:
+            errors.append(f"set nonblocking {name}: {_describe_error(error)}")
+    if not present:
+        return "unavailable", b"", b"", tuple(errors)
+
+    deadline = time.monotonic() + timeout
+    status = "complete"
+    while handles:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            status = "incomplete"
+            errors.append(f"raw child pipe drain timed out after {timeout:g}s")
+            break
+        try:
+            ready, _, _ = select.select(list(handles), [], [], min(remaining, 0.05))
+        except Exception as error:
+            status = "failed"
+            errors.append(f"select raw child pipes: {_describe_error(error)}")
+            break
+        for descriptor in ready:
+            name, _handle = handles[descriptor]
+            target = captures[name]
+            try:
+                chunk = os.read(descriptor, 4096)
+            except BlockingIOError:
+                continue
+            except Exception as error:
+                status = "failed"
+                errors.append(f"read child {name}: {_describe_error(error)}")
+                del handles[descriptor]
+                continue
+            if not chunk:
+                del handles[descriptor]
+                continue
+            remaining_capacity = interrupt_check.MAX_CHILD_OUTPUT_BYTES - len(target)
+            if len(chunk) > remaining_capacity:
+                if remaining_capacity > 0:
+                    target.extend(chunk[:remaining_capacity])
+                status = "failed"
+                errors.append(
+                    f"child {name} exceeded {interrupt_check.MAX_CHILD_OUTPUT_BYTES} bytes"
+                )
+                del handles[descriptor]
+                continue
+            target.extend(chunk)
+    if errors and status == "complete":
+        status = "failed"
+    return status, bytes(captures["stdout"]), bytes(captures["stderr"]), tuple(errors)
+
+
+def _close_process_streams(
+    process: subprocess.Popen[bytes] | None,
+    pipes: interrupt_check._PipeCollector | None,
+) -> tuple[str, ...]:
+    errors: list[str] = []
+    handles: list[tuple[str, object]] = []
+    tracked = getattr(pipes, "_handles", None) if pipes is not None else None
+    if isinstance(tracked, dict):
+        handles.extend((name, handle) for name, handle in tracked.values())
+    if process is not None:
+        handles.extend((name, handle) for name, handle in (("stdout", process.stdout), ("stderr", process.stderr)) if handle is not None)
+    seen: set[int] = set()
+    for name, handle in handles:
+        identity = id(handle)
+        if identity in seen or getattr(handle, "closed", False):
+            continue
+        seen.add(identity)
+        try:
+            handle.close()
+        except Exception as error:
+            errors.append(f"close child {name}: {_describe_error(error)}")
+    if isinstance(tracked, dict):
+        tracked.clear()
+    return tuple(errors)
+
+
+def _cleanup_candidate_process(
+    process: subprocess.Popen[bytes] | None,
+    pipes: interrupt_check._PipeCollector | None,
+    *,
+    timeout: float = CLEANUP_TIMEOUT_SECONDS,
+) -> _CleanupEvidence:
+    errors: list[str] = []
+    wait_returncode: int | None = None
+    reaped = False
+    kill_attempts = 0
+    pipe_drain_status = "not-started" if process is None else "unavailable"
+    stdout = b""
+    stderr = b""
+
+    if process is not None:
+        try:
+            observed = process.poll()
+        except Exception as error:
+            observed = None
+            errors.append(f"poll child before cleanup: {_describe_error(error)}")
+        if observed is None:
+            kill_attempts += 1
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            except Exception as error:
+                errors.append(f"send SIGKILL to child: {_describe_error(error)}")
+
+        for attempt in range(2):
+            try:
+                result = process.wait(timeout=timeout)
+                if type(result) is int:
+                    wait_returncode = result
+                    reaped = True
+                else:
+                    errors.append(f"child wait returned no integer status: {result!r}")
+                break
+            except subprocess.TimeoutExpired as error:
+                errors.append(f"child wait attempt {attempt + 1} timed out after {timeout:g}s")
+                if attempt == 0:
+                    kill_attempts += 1
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                    except Exception as kill_error:
+                        errors.append(f"retry SIGKILL for child: {_describe_error(kill_error)}")
+            except Exception as error:
+                errors.append(f"wait for child: {_describe_error(error)}")
+                if attempt == 0:
+                    kill_attempts += 1
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                    except Exception as kill_error:
+                        errors.append(f"retry SIGKILL for child: {_describe_error(kill_error)}")
+                else:
+                    break
+
+        if not reaped:
+            try:
+                observed = process.poll()
+            except Exception as error:
+                errors.append(f"poll child after cleanup: {_describe_error(error)}")
+            else:
+                if type(observed) is int:
+                    reaped = True
+
+        if pipes is None:
+            pipe_drain_status, stdout, stderr, raw_errors = _drain_unwrapped_process_pipes(
+                process,
+                timeout,
+            )
+            errors.extend(raw_errors)
+        else:
+            try:
+                pipes.finish(timeout)
+                pipe_drain_status = "complete"
+            except Exception as error:
+                pipe_drain_status = "failed"
+                errors.append(f"drain child pipes: {_describe_error(error)}")
+            stdout = bytes(pipes.stdout)
+            stderr = bytes(pipes.stderr)
+        errors.extend(_close_process_streams(process, pipes))
+
+    return _CleanupEvidence(
+        wait_returncode=wait_returncode,
+        reaped=reaped,
+        pipe_drain_status=pipe_drain_status,
+        kill_attempts=kill_attempts,
+        errors=tuple(errors),
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+
+def _cleanup_metadata(cleanup: _CleanupEvidence) -> dict[str, object]:
+    return {
+        "wait_returncode": cleanup.wait_returncode,
+        "reaped": cleanup.reaped,
+        "pipe_drain_status": cleanup.pipe_drain_status,
+        "kill_attempts": cleanup.kill_attempts,
+        "cleanup_errors": list(cleanup.errors),
+    }
 
 
 def _launch_candidate(
@@ -419,37 +654,47 @@ def _launch_candidate(
     interrupt_check._PipeCollector,
     tuple[str, ...],
 ]:
-    peer_a, child_a = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-    peer_b, child_b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-    event_peer, child_event = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-    peer_a.setblocking(False)
-    peer_b.setblocking(False)
-    event_peer.setblocking(False)
-    interrupt_check._send_bytes(
-        peer_a,
-        startup_a,
-        CANDIDATE_TIMEOUT_SECONDS,
-        f"{label} A startup input",
-        capture=peer_sent["A"],
-    )
-    interrupt_check._send_bytes(
-        peer_b,
-        startup_b,
-        CANDIDATE_TIMEOUT_SECONDS,
-        f"{label} B startup input",
-        capture=peer_sent["B"],
-    )
-    if preloaded_event:
-        _send_control(event_peer, preloaded_event, f"{label} preloaded sideband")
-
-    command = (
-        str(executable),
-        str(child_a.fileno()),
-        str(child_b.fileno()),
-        str(child_event.fileno()),
-        str(root),
-    )
+    sockets: list[socket.socket] = []
+    peer_a: socket.socket | None = None
+    peer_b: socket.socket | None = None
+    event_peer: socket.socket | None = None
+    process: subprocess.Popen[bytes] | None = None
+    pipes: interrupt_check._PipeCollector | None = None
+    command: tuple[str, ...] = ()
     try:
+        peer_a, child_a = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        sockets.extend((peer_a, child_a))
+        peer_b, child_b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        sockets.extend((peer_b, child_b))
+        event_peer, child_event = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        sockets.extend((event_peer, child_event))
+        peer_a.setblocking(False)
+        peer_b.setblocking(False)
+        event_peer.setblocking(False)
+        interrupt_check._send_bytes(
+            peer_a,
+            startup_a,
+            CANDIDATE_TIMEOUT_SECONDS,
+            f"{label} A startup input",
+            capture=peer_sent["A"],
+        )
+        interrupt_check._send_bytes(
+            peer_b,
+            startup_b,
+            CANDIDATE_TIMEOUT_SECONDS,
+            f"{label} B startup input",
+            capture=peer_sent["B"],
+        )
+        if preloaded_event:
+            _send_control(event_peer, preloaded_event, f"{label} preloaded sideband")
+
+        command = (
+            str(executable),
+            str(child_a.fileno()),
+            str(child_b.fileno()),
+            str(child_event.fileno()),
+            str(root),
+        )
         process = subprocess.Popen(
             command,
             cwd=root.parent,
@@ -461,55 +706,125 @@ def _launch_candidate(
             bufsize=0,
             umask=0o077,
         )
-    except BaseException:
-        peer_a.close()
-        peer_b.close()
-        event_peer.close()
-        child_a.close()
-        child_b.close()
-        child_event.close()
-        raise
-    child_a.close()
-    child_b.close()
-    child_event.close()
-    pipes = interrupt_check._PipeCollector(process)
-    trace.post_kill_metadata.setdefault("startup_candidate_commands", {})
-    commands = trace.post_kill_metadata["startup_candidate_commands"]
-    if not isinstance(commands, dict):
-        fail("candidate command metadata was replaced by a non-dictionary")
-    commands[label] = list(command)
-    return peer_a, peer_b, event_peer, process, pipes, command
+        pipes = interrupt_check._PipeCollector(process)
+        close_errors = _close_candidate_sockets((child_a, child_b, child_event))
+        if close_errors:
+            fail(f"{label}: could not close inherited socket copies: {'; '.join(close_errors)}")
+        trace.post_kill_metadata.setdefault("startup_candidate_commands", {})
+        commands = trace.post_kill_metadata["startup_candidate_commands"]
+        if not isinstance(commands, dict):
+            fail("candidate command metadata was replaced by a non-dictionary")
+        commands[label] = list(command)
+        return peer_a, peer_b, event_peer, process, pipes, command
+    except BaseException as error:
+        cleanup = _cleanup_candidate_process(process, pipes)
+        socket_errors = _close_candidate_sockets(tuple(sockets))
+        all_errors = (*cleanup.errors, *socket_errors)
+        detail = (
+            f"{label}: launch failed: {_describe_error(error)}; "
+            f"wait_returncode={cleanup.wait_returncode!r}, reaped={cleanup.reaped}, "
+            f"pipe_drain_status={cleanup.pipe_drain_status}, "
+            f"cleanup_errors={list(all_errors)!r}"
+        )
+        raise _CandidateLaunchFailure(
+            detail,
+            command=command,
+            process=process,
+            pipes=pipes,
+            cleanup=cleanup,
+        ) from error
 
 
-def _terminate_if_needed(
-    process: subprocess.Popen[bytes] | None,
-    pipes: interrupt_check._PipeCollector | None,
-) -> int:
-    if process is None:
-        return -signal.SIGKILL
-    if process.poll() is None:
-        try:
-            os.kill(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    try:
-        code = process.wait(timeout=CANDIDATE_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
-        return -signal.SIGKILL
-    if pipes is not None:
-        try:
-            pipes.finish(CANDIDATE_TIMEOUT_SECONDS)
-        except interrupt_check.CheckError:
-            pass
-    return code
-
-
-def _close_candidate_sockets(peers: tuple[socket.socket, ...]) -> None:
+def _close_candidate_sockets(peers: tuple[socket.socket, ...]) -> tuple[str, ...]:
+    errors: list[str] = []
     for peer in peers:
         try:
             peer.close()
-        except OSError:
-            pass
+        except Exception as error:
+            errors.append(f"close candidate socket: {_describe_error(error)}")
+    return tuple(errors)
+
+
+def _finalize_candidate_run(
+    trace: interrupt_check.ControllerTrace,
+    label: str,
+    command: tuple[str, ...],
+    metadata: dict[str, object],
+    event_capture: bytearray,
+    peer_sent: dict[str, bytearray],
+    peer_received: dict[str, bytearray],
+    process: subprocess.Popen[bytes] | None,
+    pipes: interrupt_check._PipeCollector | None,
+    peers: tuple[socket.socket, ...],
+    primary_error: BaseException | None,
+    prior_cleanup: _CleanupEvidence | None = None,
+) -> None:
+    cleanup = _cleanup_candidate_process(process, pipes)
+    errors = [*(prior_cleanup.errors if prior_cleanup is not None else ()), *cleanup.errors]
+    errors.extend(_close_candidate_sockets(peers))
+    wait_returncode = cleanup.wait_returncode
+    reaped = cleanup.reaped
+    pipe_drain_status = cleanup.pipe_drain_status
+    stdout = cleanup.stdout
+    stderr = cleanup.stderr
+    kill_attempts = cleanup.kill_attempts
+    if prior_cleanup is not None:
+        if wait_returncode is None:
+            wait_returncode = prior_cleanup.wait_returncode
+        reaped = reaped or prior_cleanup.reaped
+        if pipe_drain_status in {"not-started", "unavailable"}:
+            pipe_drain_status = prior_cleanup.pipe_drain_status
+        stdout = stdout or prior_cleanup.stdout
+        stderr = stderr or prior_cleanup.stderr
+        kill_attempts += prior_cleanup.kill_attempts
+
+    try:
+        capture_metadata = _peer_capture_metadata(peer_sent, peer_received)
+    except BaseException as error:
+        capture_metadata = {}
+        errors.append(f"serialize partial peer captures: {_describe_error(error)}")
+    metadata.update(
+        {
+            "primary_error": _describe_error(primary_error) if primary_error is not None else None,
+            "returncode": wait_returncode,
+            "wait_returncode": wait_returncode,
+            "reaped": reaped,
+            "pipe_drain_status": pipe_drain_status,
+            "kill_attempts": kill_attempts,
+            "cleanup_errors": errors,
+            "stdout_hex": stdout.hex(),
+            "stderr_hex": stderr.hex(),
+            "events_hex": bytes(event_capture).hex(),
+            **capture_metadata,
+        }
+    )
+
+    record_error: BaseException | None = None
+    try:
+        _record_candidate(trace, label, command, stdout, stderr, wait_returncode, metadata)
+    except BaseException as error:
+        record_error = error
+        errors.append(f"record candidate evidence: {_describe_error(error)}")
+        metadata["cleanup_errors"] = errors
+
+    if primary_error is not None:
+        detail = (
+            f"{label}: candidate failed: {_describe_error(primary_error)}; "
+            f"wait_returncode={wait_returncode!r}, reaped={reaped}, "
+            f"pipe_drain_status={pipe_drain_status}, cleanup_errors={errors!r}"
+        )
+        raise CandidateCheckError(detail) from primary_error
+    if record_error is not None:
+        raise CandidateCheckError(
+            f"{label}: candidate evidence recording failed: {_describe_error(record_error)}; "
+            f"cleanup_errors={errors!r}"
+        ) from record_error
+    if process is not None and (not reaped or pipe_drain_status != "complete" or errors):
+        fail(
+            f"{label}: candidate cleanup incomplete; wait_returncode={wait_returncode!r}, "
+            f"reaped={reaped}, pipe_drain_status={pipe_drain_status}, "
+            f"cleanup_errors={errors!r}"
+        )
 
 
 def run_positive_candidate(
@@ -533,8 +848,8 @@ def run_positive_candidate(
     pipes: interrupt_check._PipeCollector | None = None
     peers: tuple[socket.socket, ...] = ()
     command: tuple[str, ...] = ()
-    returncode = -signal.SIGKILL
-    recorded = False
+    primary_error: BaseException | None = None
+    prior_cleanup: _CleanupEvidence | None = None
     run_metadata: dict[str, object] = {"kind": "positive", "root": str(root)}
     try:
         peer_a, peer_b, event_peer, process, pipes, command = _launch_candidate(
@@ -640,48 +955,36 @@ def run_positive_candidate(
         trace.snapshots[f"{label}-startup-after-exit"] = after
         run_metadata.update(
             {
-                "returncode": returncode,
-                "stdout_hex": bytes(pipes.stdout).hex(),
-                "stderr_hex": bytes(pipes.stderr).hex(),
-                "events_hex": bytes(event_capture).hex(),
+                "candidate_returncode": returncode,
                 "startup_A_hex": startup_a.hex(),
                 "startup_B_hex": startup_b.hex(),
                 "select_A_hex": reply_a.hex(),
                 "select_B_hex": reply_b.hex(),
                 "lock_probes": ["P:contended", "R:contended", "Q:contended", "post-exit:acquired"],
-                **_peer_capture_metadata(peer_sent, peer_received),
             }
         )
-        _record_candidate(
+    except BaseException as error:
+        primary_error = error
+        if isinstance(error, _CandidateLaunchFailure):
+            command = error.command
+            process = error.process
+            pipes = error.pipes
+            prior_cleanup = error.cleanup
+    finally:
+        _finalize_candidate_run(
             trace,
             label,
             command,
-            bytes(pipes.stdout),
-            bytes(pipes.stderr),
-            returncode,
             run_metadata,
+            event_capture,
+            peer_sent,
+            peer_received,
+            process,
+            pipes,
+            peers,
+            primary_error,
+            prior_cleanup,
         )
-        recorded = True
-    finally:
-        if process is not None and pipes is not None and not recorded:
-            returncode = _terminate_if_needed(process, pipes)
-            _record_candidate(
-                trace,
-                label,
-                command,
-                bytes(pipes.stdout),
-                bytes(pipes.stderr),
-                returncode,
-                {
-                    **run_metadata,
-                    "failure_returncode": returncode,
-                    "events_hex": bytes(event_capture).hex(),
-                    **_peer_capture_metadata(peer_sent, peer_received),
-                },
-            )
-        if pipes is not None:
-            pipes.close()
-        _close_candidate_sockets(peers)
 
 
 def _run_failure_candidate(
@@ -706,8 +1009,8 @@ def _run_failure_candidate(
     pipes: interrupt_check._PipeCollector | None = None
     peers: tuple[socket.socket, ...] = ()
     command: tuple[str, ...] = ()
-    returncode = -signal.SIGKILL
-    recorded = False
+    primary_error: BaseException | None = None
+    prior_cleanup: _CleanupEvidence | None = None
     metadata: dict[str, object] = {"kind": "negative", "root": str(root), "gate_action": gate_action}
     try:
         if corrupt_wal:
@@ -921,36 +1224,32 @@ def _run_failure_candidate(
         trace.snapshots[f"{label}-startup-after-exit"] = after
         metadata.update(
             {
-                "returncode": returncode,
-                "stdout_hex": bytes(pipes.stdout).hex(),
-                "stderr_hex": bytes(pipes.stderr).hex(),
-                "events_hex": bytes(event_capture).hex(),
+                "candidate_returncode": returncode,
                 "post_exit_lock": "acquired",
-                **_peer_capture_metadata(peer_sent, peer_received),
             }
         )
-        _record_candidate(trace, label, command, bytes(pipes.stdout), bytes(pipes.stderr), returncode, metadata)
-        recorded = True
+    except BaseException as error:
+        primary_error = error
+        if isinstance(error, _CandidateLaunchFailure):
+            command = error.command
+            process = error.process
+            pipes = error.pipes
+            prior_cleanup = error.cleanup
     finally:
-        if process is not None and pipes is not None and not recorded:
-            returncode = _terminate_if_needed(process, pipes)
-            _record_candidate(
-                trace,
-                label,
-                command,
-                bytes(pipes.stdout),
-                bytes(pipes.stderr),
-                returncode,
-                {
-                    **metadata,
-                    "failure_returncode": returncode,
-                    "events_hex": bytes(event_capture).hex(),
-                    **_peer_capture_metadata(peer_sent, peer_received),
-                },
-            )
-        if pipes is not None:
-            pipes.close()
-        _close_candidate_sockets(peers)
+        _finalize_candidate_run(
+            trace,
+            label,
+            command,
+            metadata,
+            event_capture,
+            peer_sent,
+            peer_received,
+            process,
+            pipes,
+            peers,
+            primary_error,
+            prior_cleanup,
+        )
 
 
 def _copy_candidate_root(
@@ -1082,6 +1381,244 @@ def run_case(
     return result
 
 
+def _verify_lock_lifetime_source() -> None:
+    source_path = INT4_DIR / "multisession_startup_candidate.blood"
+    try:
+        source = source_path.read_text(encoding="utf-8")
+    except OSError as error:
+        fail(f"cannot read candidate lock-lifetime source: {error}")
+    try:
+        start = source.index("fn execute(")
+        end = source.index("\npub fn main", start)
+    except ValueError as error:
+        fail(f"cannot find candidate execute scope for lock-lifetime check: {error}")
+    body = source[start:end]
+    required = (
+        "let lock_fd = std.sys.Fs.open_mode_os(",
+        "defer std.sys.Fs.close(move lock_fd)?",
+        "std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)?",
+        "let startup_a = read_startup(a_fd, \"A\", deadline)?",
+        "let startup_b = read_startup(b_fd, \"B\", deadline)?",
+        "gated_event(event_fd, 80, 112, false, deadline)?",
+        "recover_verified_locked(",
+        "gated_event(event_fd, 82, 114, false, deadline)?",
+        "let shared = shared_from_readback(recovery.relation, recovery.rows)?",
+        "write_all(a_fd, startup_a.view_of(), deadline)?",
+        "write_all(b_fd, startup_b.view_of(), deadline)?",
+        "write_all(a_fd, reply_a.view_of(), deadline)?",
+        "write_all(b_fd, reply_b.view_of(), deadline)?",
+        "gated_event(event_fd, 81, 113, true, deadline)?",
+        "require_event_eof(event_fd, deadline)?",
+        "std.sys.Net.close(std.os.from_raw(a_fd))?",
+        "\n    EXPECTED_END\n}",
+    )
+    positions: list[int] = []
+    for token in required:
+        found = body.find(token)
+        if found < 0:
+            fail(f"candidate lock-lifetime source is missing {token!r}")
+        positions.append(found)
+    if positions != sorted(positions):
+        fail("candidate lock-lifetime source no longer holds the lock through replies and sideband EOF")
+    if body.count("let lock_fd = std.sys.Fs.open_mode_os(") != 1:
+        fail("candidate lock descriptor is not opened exactly once in execute")
+    if body.count("defer std.sys.Fs.close(move lock_fd)?") != 1:
+        fail("candidate lock descriptor does not have exactly one deferred close")
+    if body.count("std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)?") != 1:
+        fail("candidate lock is not acquired exactly once in execute")
+    if body.count("std.sys.Fs.lock(") != 1:
+        fail("candidate execute contains an additional lock acquisition")
+    if "std.sys.Fs.unlock" in body or "std.sys.Fs.close(lock_fd" in body:
+        fail("candidate source releases the lock before its deferred execute-scope close")
+    if "unlock" in body.lower():
+        fail("candidate source contains an explicit lock release")
+    if "lock_fd =" in body.replace("let lock_fd =", ""):
+        fail("candidate source reassigns the held lock descriptor")
+
+
+class _CleanupTestProcess:
+    def __init__(
+        self,
+        *,
+        returncode: int | None = None,
+        exit_on_kill: bool = True,
+        wait_times_out: bool = False,
+    ) -> None:
+        self.returncode = returncode
+        self.exit_on_kill = exit_on_kill
+        self.wait_times_out = wait_times_out
+        self.kill_calls = 0
+        self.wait_calls = 0
+        self.stdout = None
+        self.stderr = None
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def kill(self) -> None:
+        self.kill_calls += 1
+        if self.exit_on_kill:
+            self.returncode = -signal.SIGKILL
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.wait_calls += 1
+        if self.wait_times_out:
+            raise subprocess.TimeoutExpired("injected-child", timeout)
+        if self.returncode is None:
+            raise subprocess.TimeoutExpired("injected-child", timeout)
+        return self.returncode
+
+
+class _CleanupTestPipes:
+    def __init__(self, *, drain_error: Exception | None = None) -> None:
+        self.stdout = bytearray(b"partial-out")
+        self.stderr = bytearray(b"partial-err")
+        self._handles: dict[int, tuple[str, object]] = {}
+        self.drain_error = drain_error
+
+    def finish(self, timeout: float) -> None:
+        if self.drain_error is not None:
+            raise self.drain_error
+
+
+def _verify_cleanup_failure_cases() -> None:
+    drain_process = _CleanupTestProcess(returncode=7)
+    drain_pipes = _CleanupTestPipes(
+        drain_error=interrupt_check.CheckError("injected pipe drain failure")
+    )
+    drain = _cleanup_candidate_process(drain_process, drain_pipes, timeout=0.01)  # type: ignore[arg-type]
+    if (
+        drain.wait_returncode != 7
+        or not drain.reaped
+        or drain.pipe_drain_status != "failed"
+        or not any("injected pipe drain failure" in item for item in drain.errors)
+        or drain.stdout != b"partial-out"
+        or drain.stderr != b"partial-err"
+    ):
+        fail("injected pipe drain failure did not preserve status, diagnostics, and partial captures")
+
+    drain_trace = type("DrainTrace", (), {"post_kill_metadata": {}, "post_kill_captures": []})()
+    drain_run: dict[str, object] = {"kind": "injected-drain"}
+    drain_diagnostic = ""
+    try:
+        _finalize_candidate_run(
+            drain_trace,
+            "injected-drain",
+            ("fake",),
+            drain_run,
+            bytearray(b"events"),
+            _new_peer_capture(),
+            _new_peer_capture(),
+            _CleanupTestProcess(returncode=7),  # type: ignore[arg-type]
+            _CleanupTestPipes(
+                drain_error=interrupt_check.CheckError("injected pipe drain failure")
+            ),  # type: ignore[arg-type]
+            (),
+            RuntimeError("primary injected candidate failure"),
+        )
+    except CandidateCheckError as error:
+        drain_diagnostic = str(error)
+    else:
+        fail("injected primary candidate failure was silently accepted")
+    persisted_drain = drain_trace.post_kill_metadata.get("startup_candidate_runs", {}).get(
+        "injected-drain"
+    )
+    if (
+        not isinstance(persisted_drain, dict)
+        or persisted_drain.get("wait_returncode") != 7
+        or persisted_drain.get("reaped") is not True
+        or persisted_drain.get("pipe_drain_status") != "failed"
+        or persisted_drain.get("primary_error") != "RuntimeError: primary injected candidate failure"
+        or persisted_drain.get("stdout_hex") != b"partial-out".hex()
+        or not any("injected pipe drain failure" in item for item in persisted_drain["cleanup_errors"])
+        or "primary injected candidate failure" not in drain_diagnostic
+        or "injected pipe drain failure" not in drain_diagnostic
+    ):
+        fail("finalized drain failure lost its primary error, cleanup error, or partial captures")
+
+    timeout_process = _CleanupTestProcess(exit_on_kill=False, wait_times_out=True)
+    timeout_pipes = _CleanupTestPipes()
+    timed_out = _cleanup_candidate_process(timeout_process, timeout_pipes, timeout=0.001)  # type: ignore[arg-type]
+    if (
+        timed_out.wait_returncode is not None
+        or timed_out.reaped
+        or timed_out.kill_attempts != 2
+        or sum("timed out" in item for item in timed_out.errors) != 2
+    ):
+        fail("injected child wait timeout invented a return code or lost bounded cleanup failures")
+
+    timeout_trace = type("TimeoutTrace", (), {"post_kill_metadata": {}, "post_kill_captures": []})()
+    timeout_run: dict[str, object] = {"kind": "injected-timeout"}
+    timeout_diagnostic = ""
+    try:
+        _finalize_candidate_run(
+            timeout_trace,
+            "injected-timeout",
+            ("fake",),
+            timeout_run,
+            bytearray(),
+            _new_peer_capture(),
+            _new_peer_capture(),
+            _CleanupTestProcess(exit_on_kill=False, wait_times_out=True),  # type: ignore[arg-type]
+            _CleanupTestPipes(),  # type: ignore[arg-type]
+            (),
+            RuntimeError("primary injected timeout failure"),
+        )
+    except CandidateCheckError as error:
+        timeout_diagnostic = str(error)
+    else:
+        fail("injected child wait timeout was silently accepted")
+    persisted_timeout = timeout_trace.post_kill_metadata.get("startup_candidate_runs", {}).get(
+        "injected-timeout"
+    )
+    if (
+        not isinstance(persisted_timeout, dict)
+        or persisted_timeout.get("wait_returncode") is not None
+        or persisted_timeout.get("returncode") is not None
+        or persisted_timeout.get("reaped") is not False
+        or persisted_timeout.get("primary_error") != "RuntimeError: primary injected timeout failure"
+        or sum("timed out" in item for item in persisted_timeout["cleanup_errors"]) != 2
+        or "wait_returncode=None" not in timeout_diagnostic
+        or "primary injected timeout failure" not in timeout_diagnostic
+    ):
+        fail("finalized wait timeout invented a return code or hid cleanup failures")
+
+    launch_process = _CleanupTestProcess()
+    trace = type("LaunchTrace", (), {"post_kill_metadata": {}})()
+    with mock.patch.object(subprocess, "Popen", return_value=launch_process), mock.patch.object(
+        interrupt_check,
+        "_PipeCollector",
+        side_effect=RuntimeError("injected pipe collector setup failure"),
+    ):
+        try:
+            _launch_candidate(
+                Path("/injected/candidate"),
+                Path("/tmp/injected-candidate-root"),
+                trace,
+                "injected-launch-cleanup",
+                peer_sent=_new_peer_capture(),
+                startup_a=b"A-startup",
+                startup_b=b"B-startup",
+            )
+        except _CandidateLaunchFailure as error:
+            if (
+                error.process is not launch_process
+                or not error.cleanup.reaped
+                or error.cleanup.wait_returncode != -signal.SIGKILL
+                or not launch_process.kill_calls
+                or not launch_process.wait_calls
+                or "injected pipe collector setup failure" not in str(error)
+            ):
+                fail("post-spawn launch failure did not reap the child or preserve its diagnostic")
+        else:
+            fail("injected post-spawn launch failure unexpectedly returned a candidate")
+
+
+def _verify_controller_self_checks() -> None:
+    _verify_lock_lifetime_source()
+    _verify_cleanup_failure_cases()
+
+
 def _require_linux() -> None:
     if platform.system() != "Linux":
         fail("startup candidate controller requires Linux local file locks and socketpairs")
@@ -1097,6 +1634,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--candidate-release", type=Path, required=True)
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
     _require_linux()
+    _verify_controller_self_checks()
 
     configurations = (
         ("normal", args.publication_normal, args.repair_normal, args.candidate_normal),
