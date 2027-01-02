@@ -18,17 +18,27 @@ parser's folded form for unquoted identifiers. An explicitly qualified AST
 must name the configured schema. An unqualified relation name resolves only
 within this one-relation binding.
 
+`Binding.new_with_unique_int4_waits` is a separate opt-in constructor. It
+accepts one named constraint configuration, resolves its relation and column
+against the scheduler's fixed descriptor, and calls
+`Scheduler.new_with_unique_int4_waits` for the validated column. It does not
+change the default `Binding.new` behavior.
+
 ## API
 
 ```text
 Binding.new(schema, relation, book_id, history_capacity, lock_limits)
     -> Result<Binding, Error>
+Binding.new_with_unique_int4_waits(schema, relation, constraint, book_id,
+    history_capacity, lock_limits) -> Result<Binding, Error>
 Binding.seed(binding, rows) -> Result<SeededBinding, Error>
 bind_statement(seeded, ConcurrentStatement) -> Result<Plan, Error>
 Binding.schema(binding) -> str
+Binding.unique_int4_constraint(binding) -> Option<UniqueInt4ConstraintMetadata>
 SeededBinding.scheduler(seeded) -> Scheduler
 SeededBinding.relation(seeded) -> Relation
 SeededBinding.row_id_for_key(seeded, key) -> Option<RowId>
+SeededBinding.unique_int4_constraint(seeded) -> Option<UniqueInt4ConstraintMetadata>
 admit_no_match(move scheduler, session, missing_key_plan) -> NoMatchTransition
 project_sorted_scan(seeded, projection, one_scan_result)
     -> Result<Vec<ProjectedValues>, Error>
@@ -45,6 +55,22 @@ fixture key with the `RowId` at the same insertion index in the exact vector
 returned by `Scheduler.seed`. The map is populated once in that order and is
 never changed. SQL keys, fixture ordinals, and heap positions are not used to
 construct row identities.
+
+The named configuration contains a relation name, constraint name, and column
+name. Relation and column names are resolved with the same bounded unquoted
+identifier parser used by the binder. The configured relation must match the
+fixed catalog descriptor, and the column must exactly resolve to its first or
+second descriptor column. A valid configuration is checked against the
+scheduler-returned descriptor before it is retained. The immutable metadata is
+available from both `Binding` and `SeededBinding` through read-only accessors;
+it carries the normalized relation and constraint names plus the exact column
+identity and name for a later SQL error mapper.
+
+For example, the reference fixture uses
+`bloodpg_multisession.unique_items(id, value)` and names its value constraint
+`unique_items_value_key`. The config only opts this in for the binding's
+in-memory scheduler. It does not look up a durable constraint catalog or prove
+that a PostgreSQL constraint with that name exists.
 
 ## Plans and supported shapes
 
@@ -109,7 +135,8 @@ transaction-status frame.
 ## Invariants and limits
 
 - The scheduler owns the one validated relation catalog. This module stores
-  only the configured schema, that scheduler value, and the private seed map.
+  only the configured schema, that scheduler value, the private seed map, and
+  optional validated unique-constraint metadata.
 - The key map is immutable after seeding. A later API for insert, delete, or
   key updates would need a separate reviewed mapping lifecycle.
 - Configured schema names are limited to the catalog's 63-byte identifier
@@ -122,15 +149,20 @@ transaction-status frame.
   and uses one provided scheduler transition.
 - The new second-column equality plan is a scan-derived in-memory lookup over
   one scheduler statement snapshot. It does not add a persistent index or a
-  uniqueness constraint; duplicate projected values remain duplicate rows.
+  durable uniqueness constraint. Duplicate projected values remain duplicate
+  rows when no second-column uniqueness was explicitly configured.
+- The named opt-in can select one of the two int4 descriptor columns for the
+  scheduler's in-memory uniqueness and reservation-wait behavior. The supplied
+  constraint name is metadata for later error mapping, not a catalog lookup.
+  No catalog serialization, DDL, parser, session, or wire behavior is added.
 - The scheduler still owns transaction snapshots, row versions, wait queues,
   predicates, and publication fencing. This binder does not claim PostgreSQL
   execution or multi-connection behavior.
 - Only a fixed two-int4 relation and a bounded seed are supported. The
-  binding layer does not define indexes, uniqueness constraints, DDL, inserts,
-  deletes, or catalog changes. Duplicate first-column keys are refused for
-  this keyed fixture even though the general heap and scheduler can represent
-  duplicate row values.
+  binding layer has no persistent index or durable constraint catalog and does
+  not add DDL, inserts, deletes, or catalog changes. Duplicate first-column
+  seed keys remain refused for the existing key-to-`RowId` identity map even
+  when the optional scheduler constraint names that column.
 
 ## Focused checks
 
@@ -163,15 +195,24 @@ private updates and rollback, Read Committed refresh, and a Repeatable Read
 snapshot established by an initial no-match. Exact backend bytes include the
 sourced descriptor, row count, and `ReadyForQuery` status.
 
+The named unique-wait cases validate bad constraint names, unknown configured
+columns, and relation mismatch; check metadata for both `id` and `value`; keep
+duplicate second values legal under `Binding.new`; reject duplicate `value`
+seed rows atomically and allow a valid retry; and bind two SQL updates that
+reserve the same destination. The second update returns `Waiting`, then
+rechecks after the first commit is published and reports the unique violation.
+These are in-memory scheduler checks, not SQLSTATE or wire mapping checks.
+
 ## Provenance
 
 This is original BloodPG code using Blood 0.0.26 `Map`, `Vec`, `Option`, and
 `Result`, the merged `sql.ConcurrentStatement` AST, the merged
 `int4_catalog.Relation`, public `row_scheduler.Scheduler` calls, and the
-merged `indexed_read.read_equal` helper. Standard library signatures were
-checked with `blood guide std`; scheduler, descriptor, and indexed-read
-signatures were checked with `blood map --sig`. The accepted SQL shapes and
-test strings follow the local `tests/pg_multisession/check.py` reference
+merged `indexed_read.read_equal` helper. The unique config uses the parser's
+identifier normalization and the scheduler's existing wait API. Standard
+library signatures were checked with `blood guide std`; scheduler, descriptor,
+and indexed-read signatures were checked with `blood map --sig`. The named
+constraint fixture comes from the local `tests/pg_multisession/check.py`
 workload. PostgreSQL 18.6 remains the behavior reference; these focused Blood
 tests do not run that live SQL or establish live transport concurrency. No
 pgrust source, fixtures, translations, external services, production data, or
@@ -209,3 +250,33 @@ the command and environment.
 This remains a fixed-relation, in-memory adapter test. The result does not
 establish persistent-index maintenance, general SQL planning, a live socket
 path, PostgreSQL comparison for this new form, or performance.
+
+## Named unique-int4 binding on 2027-01-02
+
+The optional `Binding.new_with_unique_int4_waits` path carries validated
+constraint metadata into `SeededBinding`, without changing `Binding.new`, the
+first-column seed key map, SQL plans, or the catalog payload. The scheduler
+continues to own uniqueness checks, reservations, blocking, publication wake,
+and predicate recheck. The focused tests use the reference fixture names
+`bloodpg_multisession.unique_items(id, value)` and
+`unique_items_value_key`; the module itself accepts configuration and does not
+hardcode that fixture.
+
+The next dependency is a separately scoped SQL error mapper that consumes the
+seeded metadata to report a constraint name. This change does not expand
+runtime SQL error mapping or wire responses.
+
+## Local results on 2027-01-02
+
+With Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`), the focused binding
+suite passed 16/16 tests in normal and release mode. `blood check`, the
+`blood map --in src/session/concurrent_binding.blood --sig --all` signature
+inventory, `git diff --check`, and the uncached `scripts/check` gate passed.
+The full gate ran 441 Blood tests, 12 offline oracle fixtures, 3 extended
+exchanges, 20 transaction response checks, 44 protocol regressions, and the
+local Linux, process, interruption, recovery, transport, and baseline checks.
+
+`PG_BIN` was unset, so live PostgreSQL 18.6 oracle schedules were not run.
+The new unique-wait tests prove behavior through the in-memory scheduler only;
+they do not verify a PostgreSQL-backed relation constraint, SQLSTATE mapping,
+or wire error response.
