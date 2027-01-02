@@ -110,6 +110,18 @@ advance. The transaction remains active and can roll back. This check is a
 prepare/publication safety invariant only; it does not wait, recheck after a
 scheduler wake, or establish SQL constraint timing or SQLSTATE behavior.
 
+`Owner.validate_unique_update_candidate` is a read-only check for the
+separate scheduler wait path. It requires the owner's configured unique
+column and an owner-issued `RecheckedRow`, verifies that target is still the
+current head, validates this transaction's other write bases, and checks the
+proposed replacement against latest committed heads merged with the
+transaction's existing writes. It returns a typed `UniqueViolation` without
+staging the replacement or changing owner counters, versions, snapshots, or
+publication order. `Owner.update_rechecked` still stages the write, and
+`Owner.prepare` still checks the complete candidate. The owner method does not
+acquire a lock or wait for another transaction; the scheduler owns that
+ordering. An unconstrained owner returns `UniqueConstraintNotConfigured`.
+
 A changed candidate enters pending state and returns a model
 PublicationToken bound to BookId, RuntimeXid, owner generation, and logical
 PublicationOrder. No row or visibility status changes until
@@ -193,6 +205,9 @@ commit, definite nonpublication, and explicit rollback. They check exact
 column/value/RowId errors, full owner preservation after duplicate failure,
 fresh-observer winner rows, rollback, publication-order reuse, update and
 delete key reuse while historical versions remain, and uncertain fencing.
+The read-only candidate-validation case stages a private update, observes a
+later peer commit through the current owner heads, and detects both that new
+committed value and the session's own staged value without mutating the owner.
 
 ## Provenance and evidence
 

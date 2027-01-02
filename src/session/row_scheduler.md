@@ -3,9 +3,10 @@
 `row_scheduler.blood` joins the merged `shared_owner` and `row_locks` state
 machines for one catalog-validated two-int4 relation. `Scheduler` is the one
 state value threaded through each transition. The shared owner holds all row,
-version, snapshot, and write-set state; the lock book holds only row locks and
-wait requests. Session records retain an in-flight statement's original row,
-statement context, predicate, assignment, and exact wait token.
+version, snapshot, and write-set state; the lock book holds stable-row locks,
+optional unique-int4 reservations, and wait requests. Session records retain an
+in-flight statement's original row, statement context, predicate, assignment,
+wait kind, and exact wait token.
 
 This is a deterministic model integration. It does not execute SQL, start
 threads, model client sockets, publish WAL, perform file I/O, or establish
@@ -14,8 +15,10 @@ durability or real concurrent-connection behavior.
 ## Fixed descriptor and seed
 
 `Scheduler.new` creates an unconstrained owner. The opt-in
-`Scheduler.new_with_unique_int4_column` selects one of the descriptor's int4
-columns for prepare-time uniqueness. Both constructors share catalog
+`Scheduler.new_with_unique_int4_column` enables the owner's prepare-time
+uniqueness backstop only. The separate
+`Scheduler.new_with_unique_int4_waits` selects one int4 column for both that
+backstop and pre-stage value-reservation waits. All constructors share catalog
 validation and lock-book construction, and retrieve the fixed descriptor from
 a one-entry `int4_catalog.Catalog` before creating either runtime book. The
 descriptor cannot be replaced and there is no DDL API. `Scheduler.seed`
@@ -41,16 +44,27 @@ lock key. Values, ordinals, and heap positions are never lock identities.
   private write set.
 - `update_where` accepts one optional equality for each int4 field and one
   column-specific assignment. It checks the original statement-visible row
-  before requesting its row lock. An immediate grant and a woken grant both
-  call `Owner.recheck_after_wait` with the original statement context and row.
-  The owner rechecks only that stable target. A matching update applies its
-  assignment to the latest target value, preserving the other field.
-- A blocked update returns the exact wait token, blocker, key, and ticket, and
-  emits `Event.Blocked`. Once a lock is handed off,
+  before requesting its stable-row lock. An immediate grant and every woken
+  grant call `Owner.recheck_after_wait` with the original statement context
+  and row. The owner rechecks only that stable target. A matching update
+  applies its assignment to the latest target value, preserving the other
+  field. In unique-wait mode it then reserves the exact destination int4 value
+  before staging. A value conflict can follow an earlier row wait; the row
+  lock stays held while the statement waits on the reservation.
+- A stable-row wait returns the exact token, blocker, tagged lock key, and
+  ticket, and emits `Event.Blocked`. In unique-wait mode the existing
+  `UpdateResult.Waiting` and `Event.Blocked` carry the lock book's tagged
+  `RowKey`; `row_locks.as_unique_int4_reservation` identifies a value key and
+  returns its typed column and value. Once a lock is handed off,
   `Event.WakePendingRecheck` makes the wake observable. `resume` and
-  `cancel_wait` require the same session and exact token. A wake is not
-  accepted until `resume` rechecks the original target and predicate. A
-  Repeatable Read version conflict rejects the handoff, emits
+  `cancel_wait` require the same session and exact current token. A row wake
+  rechecks the original target and predicate before it can request a value
+  reservation. A value wake rechecks the target and predicate, then validates
+  the proposed replacement against current committed heads plus that
+  transaction's own writes before staging. Duplicate values return the
+  typed owner `UniqueViolation` from `resume`; a failed transaction retains
+  its stable-row lock until rollback or disconnect. A Repeatable Read version
+  conflict rejects the handoff, emits
   `Event.RecheckConflict`, passes the key to the next FIFO waiter, and leaves
   the conflicting session failed until rollback or disconnect.
 - `commit` prepares the write set. No-change commits clean up immediately. A
@@ -61,7 +75,9 @@ lock key. Values, ordinals, and heap positions are never lock identities.
   a scheduler constructed with a unique int4 column, the owner checks the
   merged live candidate during prepare. A duplicate returns the full typed
   owner `UniqueViolation`, fails that transaction, and creates no publication
-  token. Its row locks remain held until rollback or disconnect.
+  token. Its locks remain held until rollback or disconnect. The prepare-time
+  check remains the final uniqueness backstop after any successful wait and
+  staging.
 - `pending_candidate` returns a detached candidate and committed baseline only
   for the scheduler's exact pending token. It does not consume the token,
   change locks, or wake waiters. Wrong, stale, absent, and fenced requests
@@ -82,10 +98,11 @@ after cleanup, while terminal outcomes are returned and emitted as events.
 
 ## State and failure rules
 
-Owner-issued xids are registered in increasing order. Lock identities bind the
-same `BookId`, fixed relation OID, and stable `RowId`. The lock book provides
-FIFO queues, a deterministic greatest-xid cycle victim, and one pending
-recheck per waiter. Disjoint row writes stay in separate owner write sets;
+Owner-issued xids are registered in increasing order. Stable-row identities
+bind the `BookId`, fixed relation OID, and stable `RowId`; unique reservations
+bind that same book and relation, the constrained column, and exact signed
+int4 value. The lock book provides FIFO queues, a deterministic greatest-xid
+cycle victim, and one pending recheck per waiter. Disjoint row writes stay in separate owner write sets;
 prepare applies each write set to the current committed versions so a later
 disjoint commit does not replace another transaction's change.
 
@@ -120,10 +137,11 @@ events. It does not re-enter owner resolution for any requested outcome.
 ## Limits and exclusions
 
 - One fixed relation, seeded once with at most 64 rows. `Scheduler.new` keeps
-  duplicate values. The explicit unique constructor can constrain one int4
-  column. There is no runtime insert, delete, DDL, index, second unique column,
-  or catalog-mutation operation. Uniqueness is checked at in-memory prepare
-  time; the scheduler adds no unique-key lock or wait path.
+  duplicate values. The prepare-only constructor checks the merged candidate
+  at prepare time. The wait constructor reserves the exact destination value
+  after the stable-row lock and before staging, then retains the owner's
+  prepare check. There is no runtime insert, delete, DDL, index, second unique
+  column, or catalog-mutation operation.
 - The merged row-lock book caps live transactions at 16, live keys at 512,
   and queued requests at 16. Callers may configure smaller limits. Owner
   snapshot-history, row-version, and write-set bounds remain in force.
@@ -138,6 +156,12 @@ events. It does not re-enter owner resolution for any requested outcome.
 - The unique-column option is not wired to SQL DDL or the SQL adapter. It makes
   no SQLSTATE, PostgreSQL conformance, WAL publication, crash recovery,
   durability, performance, or production database claim.
+- Unique value reservations cover proposed destination values. An update does
+  not reserve its old value while moving away from it. A concurrent update
+  that tries to reuse that old value can therefore fail against the currently
+  committed head before the first update commits, even when the first update
+  later releases the value. Old-value release waits and their PostgreSQL
+  timing are outside this slice.
 
 ## Focused checks
 
@@ -145,17 +169,21 @@ Run with the pinned Blood 0.0.26 toolchain:
 
 ```sh
 /home/ashutosh/.blood/blood test src/session/row_scheduler_tests.blood --show-output
-/home/ashutosh/.blood/blood test --release src/session/row_scheduler_tests.blood --show-output
+BLOOD_NO_VERDICT_CACHE=1 /home/ashutosh/.blood/blood test src/session/row_scheduler_tests.blood src/session/shared_owner_tests.blood --show-output
+BLOOD_NO_VERDICT_CACHE=1 /home/ashutosh/.blood/blood test --release src/session/row_scheduler_tests.blood src/session/shared_owner_tests.blood --show-output
 /home/ashutosh/.blood/blood check
-/home/ashutosh/.blood/blood map --in src/session --sig --all
+/home/ashutosh/.blood/blood map --in src/session/row_scheduler.blood --sig --all
+/home/ashutosh/.blood/blood map --in src/session/shared_owner.blood --sig --all
 PG_BIN= BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 scripts/check
 git diff --check
 ```
 
-The focused suite checks descriptor and seed validation; both opt-in unique
-columns and default duplicate preservation; atomic duplicate-seed rejection
-and valid retry; overlapping equal unique updates with commit, rollback, and
-definite nonpublication outcomes; full owner violation fields;
+The focused suite checks descriptor and seed validation; prepare-only and
+wait-enabled unique modes for both columns; default duplicate preservation;
+atomic duplicate-seed rejection and valid retry; destination reservation
+waits, immediate violations, commit, rollback, definite nonpublication, and
+disconnect outcomes; latest-target recheck, including a row wait that becomes
+a value wait; disjoint progress; full owner violation fields;
 failed-transaction state; no conflict publication token/order consumption;
 lock retention until rollback or disconnect; waiter wake and predicate
 recheck; and the uncertain publication fence. It also checks unsupported
@@ -164,8 +192,9 @@ Read Uncommitted aliasing; disjoint commits; field preservation; no dirty
 reads; exact blocker, key, ticket, and wake tokens; commit and rollback
 predicate rechecks; Repeatable Read conflict failure; failed-state blocking;
 FIFO handoff after a Repeatable Read conflict; repeat-write failure and atomic
-rollback; deadlock victim cleanup; queued and pending cancellation and
-disconnect; stale and cross-session tokens; queue and active-session capacity;
+rollback; deadlock victim cleanup in mixed row/value cycles; queued and pending
+cancellation and disconnect; stale and cross-session tokens; lock and wait
+queue capacity atomicity; active-session capacity;
 no-match lock avoidance; terminal cleanup; and fencing on uncertain or
 mismatched publication outcomes. `tests/pg_multisession` remains a separate
 PostgreSQL reference and is not evidence that this model implements SQL.
@@ -221,8 +250,59 @@ publication, or durability.
 
 **Next dependency:** connect a reviewed SQL/catalog unique definition to this
 opt-in owner setting, then use the M4 concurrent clients to test equal inserts
-and conflicting updates against commit and abort outcomes. This slice does
-not establish SQL error mapping, unique-key waits, timing, indexes, or recovery.
+and conflicting updates against commit and abort outcomes. The wait constructor
+is still a deterministic state transition and does not provide a runtime wait
+or PostgreSQL SQLSTATE behavior. Old-value release waits, SQL error mapping,
+indexes, and active-session storage recovery remain separate work.
+
+### Destination unique-value wait mode on 2027-01-02
+
+This slice starts from verified main `49c099f95e422a0303d6111a00b64c342b05297a`
+on branch `feat/unique-update-waits`. `Scheduler.new` remains unconstrained;
+`Scheduler.new_with_unique_int4_column` retains its prepare-only behavior. The
+new `Scheduler.new_with_unique_int4_waits` opts into both the existing owner
+prepare backstop and exact destination-value reservation in the shared lock
+book. Existing `UpdateResult` and `Event` enum shapes remain unchanged: the
+shared book's tagged `RowKey` and `as_unique_int4_reservation` accessor expose
+the wait target.
+
+The focused normal and release runs each passed 51/51 row-scheduler and
+shared-owner tests. The tests cover value waits on both columns; a committed
+holder followed by typed `UniqueViolation` at resume; rollback,
+DefinitelyNotPublished, and disconnect handoff with only the waiter change
+visible; immediate conflicts; disjoint values progressing while a holder is
+open; row-to-value wait transition and latest-target recheck; stale and
+cancelled tokens; live-key and wait-queue capacity atomicity; a mixed row/value
+deadlock; uncertain-publication fencing; and lock cleanup. The shared-owner
+check reads latest committed heads merged with the transaction's existing
+writes and does not stage the replacement.
+
+On Linux x86-64 with Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`),
+these commands passed:
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 /home/ashutosh/.blood/blood test src/session/row_scheduler_tests.blood src/session/shared_owner_tests.blood --show-output
+BLOOD_NO_VERDICT_CACHE=1 /home/ashutosh/.blood/blood test --release src/session/row_scheduler_tests.blood src/session/shared_owner_tests.blood --show-output
+BLOOD_NO_VERDICT_CACHE=1 /home/ashutosh/.blood/blood check
+/home/ashutosh/.blood/blood map --in src/session/row_scheduler.blood --sig --all
+/home/ashutosh/.blood/blood map --in src/session/shared_owner.blood --sig --all
+PG_BIN= BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 scripts/check
+git diff --check
+```
+
+The repository check passed 427/427 Blood tests, 44 offline oracle checks,
+30 offline multi-session checks, enabled Linux storage, process and recovery
+controls, and 31 benchmark contract checks. `PG_BIN` was empty, so this run
+did not execute live PostgreSQL schedules. The benchmark checks validated
+contracts only; no performance trial ran. These results establish neither
+live BloodPG connections nor SQL constraint timing, SQLSTATE mapping, storage
+publication, crash recovery with active sessions, or durability.
+
+**Next dependency:** connect a reviewed catalog constraint to this opt-in
+constructor and add two-client BloodPG/reference schedules. A transaction
+reserves its destination value, but does not reserve the old value that its
+update releases; the resulting old-value reuse race and its timing remain
+outside this slice.
 
 ## Provenance
 

@@ -181,6 +181,7 @@ pub enum Error {
         existing_row_id: RowId,
         conflicting_row_id: RowId,
     },
+    UniqueConstraintNotConfigured,
     WriteAlreadyStaged { row_id: u64 },
     WriteSetFull { capacity: u64 },
     RowCapacity { capacity: u64 },
@@ -777,6 +778,53 @@ pub fn Owner.recheck_after_wait(
             found: match found { .Some(value) => .Some(value.version_id), .None => .None },
         }),
     }
+}
+
+/// Check a proposed rechecked update against latest committed heads merged
+/// with this session's existing writes. This is read-only; update_rechecked
+/// remains the operation that records the write intent.
+pub fn Owner.validate_unique_update_candidate(
+    owner: Owner,
+    session: SessionHandle,
+    statement: StatementContext,
+    observed: RecheckedRow,
+    replacement: storage.int4_heap.Row,
+) -> Result<(), Error> {
+    if owner.fenced { return .Err(.OwnerFenced) }
+    if owner.pending.is_some() { return .Err(.PublicationPending) }
+    let column = match owner.unique_int4_column {
+        .Some(value) => value,
+        .None => return .Err(.UniqueConstraintNotConfigured),
+    }
+    let index = validate_rechecked_row(owner, session, statement, observed)?
+    let record = owner.transactions[index].clone()
+    let row_id = observed.visible.row_id
+    if has_write(record.writes, row_id) {
+        return .Err(.WriteAlreadyStaged { row_id: row_id.value })
+    }
+    match current_head(owner.relation_oid, owner.versions.view_of(), row_id)? {
+        .Some(current) if current == observed.visible => (),
+        found => return .Err(.WriteConflict {
+            row_id: row_id.value,
+            expected: .Some(observed.visible.version_id),
+            found: match found { .Some(value) => .Some(value.version_id), .None => .None },
+        }),
+    }
+    let _ = validate_write_set(owner, record.clone())?
+    let candidate = apply_write_set(owner, record)?
+    let value = int4_column_value(replacement, column)
+    for version in candidate {
+        if !version.current || version.row_id == row_id { continue }
+        if int4_column_value(version.row, column) == value {
+            return .Err(.UniqueViolation {
+                column,
+                value,
+                existing_row_id: version.row_id,
+                conflicting_row_id: row_id,
+            })
+        }
+    }
+    .Ok(())
 }
 
 /// Stage an update using a row returned by recheck_after_wait. The owner

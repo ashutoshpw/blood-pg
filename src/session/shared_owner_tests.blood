@@ -690,6 +690,108 @@ test "unique checks merge overlapping distinct-row updates after commit or nonpu
     run_overlapping_unique_update(124, .Second, .DefinitelyNotPublished)
 }
 
+test "read-only unique update validation uses latest committed heads and own writes" {
+    let seeded = seed_unique(127, .Second, [row(1, 10), row(2, 20), row(3, 30)])
+    let candidate = begin(seeded.owner)
+    let first_statement = bloodpg.session.shared_owner.Owner.begin_statement(
+        candidate.owner,
+        candidate.handle,
+    )
+    let candidate_owner = first_statement.owner
+    let .Ok(first_context) = first_statement.result else { assert false }
+    let own_row = match bloodpg.session.shared_owner.Owner.read(
+        candidate_owner,
+        candidate.handle,
+        seeded.ids[2],
+    ) {
+        .Ok(.Some(value)) => value,
+        _ => { assert false; must_read(candidate_owner, candidate.handle, seeded.ids[2]) },
+    }
+    let own_update = bloodpg.session.shared_owner.Owner.update(
+        candidate_owner,
+        candidate.handle,
+        own_row,
+        row(3, 88),
+    )
+    let candidate_owner = own_update.owner
+    assert own_update.result == .Ok(.Staged)
+
+    let second_statement = bloodpg.session.shared_owner.Owner.begin_statement(
+        candidate_owner,
+        candidate.handle,
+    )
+    let candidate_owner = second_statement.owner
+    let .Ok(second_context) = second_statement.result else { assert false }
+    let observed = match bloodpg.session.shared_owner.Owner.read(
+        candidate_owner,
+        candidate.handle,
+        seeded.ids[1],
+    ) {
+        .Ok(.Some(value)) => value,
+        _ => { assert false; must_read(candidate_owner, candidate.handle, seeded.ids[1]) },
+    }
+
+    let writer = begin(candidate_owner)
+    let writer_statement = bloodpg.session.shared_owner.Owner.begin_statement(
+        writer.owner,
+        writer.handle,
+    )
+    let writer_owner = writer_statement.owner
+    let .Ok(writer_context) = writer_statement.result else { assert false }
+    let writer_row = match bloodpg.session.shared_owner.Owner.read(
+        writer_owner,
+        writer.handle,
+        seeded.ids[0],
+    ) {
+        .Ok(.Some(value)) => value,
+        _ => { assert false; must_read(writer_owner, writer.handle, seeded.ids[0]) },
+    }
+    let writer_update = bloodpg.session.shared_owner.Owner.update(
+        writer_owner,
+        writer.handle,
+        writer_row,
+        row(1, 99),
+    )
+    let latest = must_commit(writer_update.owner, writer.handle)
+
+    let rechecked = match bloodpg.session.shared_owner.Owner.recheck_after_wait(
+        latest,
+        candidate.handle,
+        second_context,
+        observed,
+    ) {
+        .Ok(.Some(value)) => value,
+        _ => { assert false; must_read(latest, candidate.handle, seeded.ids[1]) },
+    }
+    assert bloodpg.session.shared_owner.RecheckedRow.visible(rechecked).row == row(2, 20)
+    assert bloodpg.session.shared_owner.Owner.validate_unique_update_candidate(
+        latest,
+        candidate.handle,
+        second_context,
+        rechecked,
+        row(2, 99),
+    ) == .Err(.UniqueViolation {
+        column: .Second,
+        value: 99,
+        existing_row_id: seeded.ids[0],
+        conflicting_row_id: seeded.ids[1],
+    })
+    assert bloodpg.session.shared_owner.Owner.validate_unique_update_candidate(
+        latest,
+        candidate.handle,
+        second_context,
+        rechecked,
+        row(2, 88),
+    ) == .Err(.UniqueViolation {
+        column: .Second,
+        value: 88,
+        existing_row_id: seeded.ids[2],
+        conflicting_row_id: seeded.ids[1],
+    })
+    assert first_context.serial < second_context.serial
+    assert writer_context.serial == 1
+}
+
 test "delete and update release historical values for later reuse; rollback keeps heads" {
     let seeded = seed_unique(125, .First, [row(1, 10), row(2, 20)])
     let writer = begin(seeded.owner)
