@@ -49,6 +49,9 @@ PG_CTL_STATUS_TIMEOUT_SECONDS = 1.5
 MAX_MESSAGE_SIZE = 64 * 1024 * 1024
 SCHEMA = "bloodpg_multisession"
 TABLE = f"{SCHEMA}.items"
+UNIQUE_TABLE = f"{SCHEMA}.unique_items"
+UNCONSTRAINED_TABLE = f"{SCHEMA}.unconstrained_items"
+UNIQUE_CONSTRAINT = "unique_items_value_key"
 DEADLOCK_SQL_A = f"UPDATE {TABLE} SET value = 111 WHERE id = 2"
 DEADLOCK_SQL_B = f"UPDATE {TABLE} SET value = 222 WHERE id = 1"
 TERMINATE_FRAME = b"X\0\0\0\4"
@@ -606,7 +609,32 @@ def observe_blocked_update(
     sample_name: str | None = None,
     include_raw_response: bool = False,
 ) -> list[str | None]:
-    deadline = _deadline(timeout, "blocked UPDATE observation")
+    return observe_blocked_query(
+        observer,
+        worker,
+        holder_pid=holder_pid,
+        waiter_pid=waiter_pid,
+        expected_sql=expected_sql,
+        timeout=timeout,
+        sample_name=sample_name,
+        include_raw_response=include_raw_response,
+        statement_name="UPDATE",
+    )
+
+
+def observe_blocked_query(
+    observer: Session,
+    worker: QueryWorker,
+    *,
+    holder_pid: int,
+    waiter_pid: int,
+    expected_sql: str,
+    timeout: float = BLOCK_WAIT_TIMEOUT_SECONDS,
+    sample_name: str | None = None,
+    include_raw_response: bool = False,
+    statement_name: str = "statement",
+) -> list[str | None]:
+    deadline = _deadline(timeout, f"blocked {statement_name} observation")
     activity_sql = (
         "SELECT pid::text, state, COALESCE(wait_event_type, ''), COALESCE(wait_event, ''), "
         f"query, pg_blocking_pids(pid)::text FROM pg_stat_activity WHERE pid = {waiter_pid}"
@@ -853,6 +881,19 @@ def require_failed_block_error(result: dict[str, Any], context: str) -> dict[str
     return error
 
 
+def require_unique_violation(result: dict[str, Any], context: str) -> dict[str, str]:
+    require_error(result, context, "23505", "E")
+    error = _validate_raw_error_response(result, context)
+    if error.get("severity_nonlocalized") != "ERROR":
+        fail(f"{context}: nonlocalized severity {error.get('severity_nonlocalized')!r}, expected 'ERROR'")
+    if error.get("constraint_name") != UNIQUE_CONSTRAINT:
+        fail(
+            f"{context}: constraint {error.get('constraint_name')!r}, "
+            f"expected {UNIQUE_CONSTRAINT!r}"
+        )
+    return error
+
+
 def classify_deadlock_outcome(
     result_a: dict[str, Any],
     result_b: dict[str, Any],
@@ -993,6 +1034,199 @@ def run_read_committed_recheck(
                 require_command(session_b.query("ROLLBACK"), f"RC {release} B cleanup rollback", "ROLLBACK", "I")
             except BaseException as error:
                 observer.trace.record("cleanup_error", session=session_b.name, error=f"{type(error).__name__}: {error}")
+
+
+def reset_unique_rows(observer: Session, context: str) -> None:
+    require_command(
+        observer.query(f"TRUNCATE TABLE {UNIQUE_TABLE}"),
+        f"{context} reset",
+        "TRUNCATE TABLE",
+        "I",
+    )
+    require_command(
+        observer.query(f"INSERT INTO {UNIQUE_TABLE} (id, value) VALUES (1, 10), (2, 20)"),
+        f"{context} seed",
+        "INSERT 0 2",
+        "I",
+    )
+    verify_unique_rows(observer, [["1", "10"], ["2", "20"]], f"{context} baseline")
+
+
+def verify_unique_rows(observer: Session, expected: list[list[str]], context: str) -> None:
+    sql = f"SELECT id, value FROM {UNIQUE_TABLE} ORDER BY id"
+    result = observer.query(sql)
+    require_select(result, context, expected, "I", ["id", "value"])
+
+
+def run_unconstrained_duplicate_control(observer: Session) -> dict[str, Any]:
+    insert = observer.query(
+        f"INSERT INTO {UNCONSTRAINED_TABLE} (id, value) VALUES (3, 99), (4, 99)"
+    )
+    require_command(insert, "unconstrained duplicate insert", "INSERT 0 2", "I")
+    sql = f"SELECT id, value FROM {UNCONSTRAINED_TABLE} ORDER BY id"
+    result = observer.query(sql)
+    expected_rows = [["3", "99"], ["4", "99"]]
+    require_select(result, "unconstrained duplicate control", expected_rows, "I", ["id", "value"])
+    outcome = {"command": insert["command"], "rows": expected_rows, "value": "99"}
+    observer.trace.record(
+        "unconstrained_duplicate_control_verified",
+        session=observer.name,
+        pid=observer.backend_pid,
+        sql=sql,
+        response=result,
+        details=outcome,
+    )
+    return outcome
+
+
+def run_unique_conflict_case(
+    observer: Session,
+    session_a: Session,
+    session_b: Session,
+    *,
+    operation: str,
+    release: str,
+) -> dict[str, Any]:
+    if operation == "equal-insert":
+        holder_sql = f"INSERT INTO {UNIQUE_TABLE} (id, value) VALUES (3, 99)"
+        waiter_sql = f"INSERT INTO {UNIQUE_TABLE} (id, value) VALUES (4, 99)"
+        holder_tag = waiter_tag = "INSERT 0 1"
+        expected_commit_rows = [["1", "10"], ["2", "20"], ["3", "99"]]
+        expected_rollback_rows = [["1", "10"], ["2", "20"], ["4", "99"]]
+    elif operation == "conflicting-update":
+        holder_sql = f"UPDATE {UNIQUE_TABLE} SET value = 99 WHERE id = 1"
+        waiter_sql = f"UPDATE {UNIQUE_TABLE} SET value = 99 WHERE id = 2"
+        holder_tag = waiter_tag = "UPDATE 1"
+        expected_commit_rows = [["1", "99"], ["2", "20"]]
+        expected_rollback_rows = [["1", "10"], ["2", "99"]]
+    else:
+        fail(f"unknown unique-conflict operation {operation!r}")
+    if release not in {"commit", "rollback"}:
+        fail(f"unknown unique-conflict holder release {release!r}")
+
+    context = f"{operation} holder {release}"
+    reset_unique_rows(observer, context)
+    require_command(
+        session_a.query("BEGIN ISOLATION LEVEL READ COMMITTED"),
+        f"{context} A begin",
+        "BEGIN",
+        "T",
+    )
+    require_command(session_a.query(holder_sql), f"{context} A conflicting write", holder_tag, "T")
+    require_command(
+        session_b.query("BEGIN ISOLATION LEVEL READ COMMITTED"),
+        f"{context} B begin",
+        "BEGIN",
+        "T",
+    )
+    worker = QueryWorker(session_b, waiter_sql)
+    try:
+        worker.start()
+        observe_blocked_query(
+            observer,
+            worker,
+            holder_pid=session_a.backend_pid or 0,
+            waiter_pid=session_b.backend_pid or 0,
+            expected_sql=waiter_sql,
+            sample_name=f"{operation}_{release}_before_holder_release",
+            include_raw_response=True,
+            statement_name="unique-conflict waiter",
+        )
+        verify_holder_open(observer, session_a.backend_pid or 0, f"{context} holder remains open before release")
+
+        if release == "commit":
+            holder_result = session_a.query("COMMIT")
+            require_command(holder_result, f"{context} A commit release", "COMMIT", "I")
+            waiter_result = worker.wait(QUERY_TIMEOUT_SECONDS)
+            unique_error = require_unique_violation(waiter_result, f"{context} waiter unique violation")
+            failed_block_result = session_b.query(f"SELECT id, value FROM {UNIQUE_TABLE} ORDER BY id")
+            failed_block_error = require_failed_block_error(
+                failed_block_result,
+                f"{context} waiter failed-block recovery check",
+            )
+            recovery_result = session_b.query("ROLLBACK")
+            require_command(recovery_result, f"{context} B failed-block rollback", "ROLLBACK", "I")
+            expected_rows = expected_commit_rows
+            outcome = {
+                "operation": operation,
+                "holder_release": release,
+                "holder_command": holder_result["command"],
+                "holder_ready_status": holder_result["protocol"]["ready_status"],
+                "waiter_sqlstate": unique_error["sqlstate"],
+                "waiter_ready_status": waiter_result["protocol"]["ready_status"],
+                "constraint_name": unique_error["constraint_name"],
+                "failed_block_sqlstate": failed_block_error["sqlstate"],
+                "failed_block_ready_status": failed_block_result["protocol"]["ready_status"],
+                "recovery_command": recovery_result["command"],
+                "recovery_ready_status": recovery_result["protocol"]["ready_status"],
+            }
+        else:
+            holder_result = session_a.query("ROLLBACK")
+            require_command(holder_result, f"{context} A rollback release", "ROLLBACK", "I")
+            waiter_result = worker.wait(QUERY_TIMEOUT_SECONDS)
+            require_command(waiter_result, f"{context} B write after rollback", waiter_tag, "T")
+            commit_result = session_b.query("COMMIT")
+            require_command(commit_result, f"{context} B commit after rollback", "COMMIT", "I")
+            expected_rows = expected_rollback_rows
+            outcome = {
+                "operation": operation,
+                "holder_release": release,
+                "holder_command": holder_result["command"],
+                "holder_ready_status": holder_result["protocol"]["ready_status"],
+                "waiter_command": waiter_result["command"],
+                "waiter_ready_status": waiter_result["protocol"]["ready_status"],
+                "waiter_commit_command": commit_result["command"],
+                "waiter_commit_ready_status": commit_result["protocol"]["ready_status"],
+            }
+
+        verify_unique_rows(observer, expected_rows, f"{context} final rows")
+        outcome["final_rows"] = expected_rows
+        observer.trace.record(
+            "unique_conflict_case_verified",
+            session=observer.name,
+            pid=observer.backend_pid,
+            sql=waiter_sql,
+            details=outcome,
+        )
+        return outcome
+    finally:
+        if session_a.ready_status != "I" and not session_a.closed:
+            try:
+                require_command(session_a.query("ROLLBACK"), f"{context} A cleanup rollback", "ROLLBACK", "I")
+            except BaseException as error:
+                observer.trace.record("cleanup_error", session=session_a.name, error=f"{type(error).__name__}: {error}")
+        if worker.thread.is_alive():
+            worker.thread.join(QUERY_TIMEOUT_SECONDS + 1.0)
+        if (
+            not worker.thread.is_alive()
+            and session_b.ready_status != "I"
+            and not session_b.closed
+            and session_b.active_worker is None
+        ):
+            try:
+                require_command(session_b.query("ROLLBACK"), f"{context} B cleanup rollback", "ROLLBACK", "I")
+            except BaseException as error:
+                observer.trace.record("cleanup_error", session=session_b.name, error=f"{type(error).__name__}: {error}")
+
+
+def run_unique_conflicts(
+    observer: Session,
+    session_a: Session,
+    session_b: Session,
+) -> dict[str, Any]:
+    duplicate_control = run_unconstrained_duplicate_control(observer)
+    cases: dict[str, dict[str, dict[str, Any]]] = {}
+    for operation in ("equal-insert", "conflicting-update"):
+        cases[operation] = {}
+        for release in ("commit", "rollback"):
+            cases[operation][release] = run_unique_conflict_case(
+                observer,
+                session_a,
+                session_b,
+                operation=operation,
+                release=release,
+            )
+    return {"unconstrained_duplicate_control": duplicate_control, "cases": cases}
 
 
 def run_holder_disconnect(
@@ -1558,7 +1792,7 @@ def run_live(
     schedule_set: str = "five",
     holder_disconnect: str | None = None,
 ) -> dict[str, Any]:
-    if schedule_set not in {"five", "deadlock", "holder-disconnect"}:
+    if schedule_set not in {"five", "deadlock", "holder-disconnect", "unique-conflicts"}:
         fail(f"unknown PostgreSQL reference schedule set {schedule_set!r}")
     if schedule_set == "holder-disconnect" and holder_disconnect not in {"terminate", "socket-close"}:
         fail(f"holder-disconnect mode requires terminate or socket-close, got {holder_disconnect!r}")
@@ -1609,7 +1843,10 @@ def run_live(
     server_launch_attempted = False
     server_process: subprocess.Popen[bytes] | None = None
     server_log_handle: BinaryIO | None = None
-    trace = Trace(evidence_dir / "trace.jsonl")
+    trace_path = evidence_dir / (
+        "unique-conflicts-trace.jsonl" if schedule_set == "unique-conflicts" else "trace.jsonl"
+    )
+    trace = Trace(trace_path)
     observer: Session | None = None
     session_a: Session | None = None
     session_b: Session | None = None
@@ -1647,6 +1884,26 @@ def run_live(
         )
         verify_rows(observer, [["1", "10"], ["2", "200"]], "initial rows")
 
+        if schedule_set == "unique-conflicts":
+            require_command(
+                observer.query(
+                    f"CREATE TABLE {UNIQUE_TABLE} ("
+                    "id int4 PRIMARY KEY, value int4 NOT NULL, "
+                    f"CONSTRAINT {UNIQUE_CONSTRAINT} UNIQUE (value))"
+                ),
+                "create explicit unique int4 relation",
+                "CREATE TABLE",
+                "I",
+            )
+            require_command(
+                observer.query(
+                    f"CREATE TABLE {UNCONSTRAINED_TABLE} (id int4 PRIMARY KEY, value int4 NOT NULL)"
+                ),
+                "create unconstrained duplicate control relation",
+                "CREATE TABLE",
+                "I",
+            )
+
         if schedule_set == "five":
             run_disjoint_row_control(observer, session_a, session_b)
             run_read_committed_recheck(observer, session_a, session_b, release="commit")
@@ -1666,7 +1923,7 @@ def run_live(
                 "actual_blocked_update_proof": "pg_blocking_pids exact set, active query text, Lock wait event",
                 "repeatable_read_conflict_sqlstate": "40001",
                 "tcp_listener": False,
-                "trace": str(evidence_dir / "trace.jsonl"),
+                "trace": str(trace_path),
             }
         elif schedule_set == "deadlock":
             deadlock = run_two_row_deadlock(observer, session_a, session_b)
@@ -1685,7 +1942,27 @@ def run_live(
                 "deadlock_cycle_observation_timeout_seconds": DEADLOCK_CYCLE_OBSERVE_TIMEOUT_SECONDS,
                 "server_statement_timeout_ms": SERVER_STATEMENT_TIMEOUT_MS,
                 "tcp_listener": False,
-                "trace": str(evidence_dir / "trace.jsonl"),
+                "trace": str(trace_path),
+            }
+        elif schedule_set == "unique-conflicts":
+            unique_conflicts = run_unique_conflicts(observer, session_a, session_b)
+            report = {
+                "postgres_version": EXPECTED_VERSION,
+                "server_version_num": EXPECTED_SERVER_VERSION_NUM,
+                "reference_mode": "unique-conflicts-only",
+                "unique_conflict_case_count": 4,
+                "unique_constraint": UNIQUE_CONSTRAINT,
+                "unique_conflicts": unique_conflicts,
+                "sessions": {
+                    "observer_pid": observer.backend_pid,
+                    "writer_a_pid": session_a.backend_pid,
+                    "writer_b_pid": session_b.backend_pid,
+                },
+                "block_wait_timeout_seconds": BLOCK_WAIT_TIMEOUT_SECONDS,
+                "query_timeout_seconds": QUERY_TIMEOUT_SECONDS,
+                "server_statement_timeout_ms": SERVER_STATEMENT_TIMEOUT_MS,
+                "tcp_listener": False,
+                "trace": str(trace_path),
             }
         else:
             assert holder_disconnect is not None
@@ -1706,7 +1983,7 @@ def run_live(
                 "block_wait_timeout_seconds": BLOCK_WAIT_TIMEOUT_SECONDS,
                 "disconnect_observe_timeout_seconds": DISCONNECT_OBSERVE_TIMEOUT_SECONDS,
                 "tcp_listener": False,
-                "trace": str(evidence_dir / "trace.jsonl"),
+                "trace": str(trace_path),
             }
     finally:
         original_error = sys.exc_info()[1]
@@ -1791,9 +2068,9 @@ def write_failure(evidence_dir: Path, error: BaseException) -> None:
     )
 
 
-def make_evidence_dir(requested: str | None) -> Path:
+def make_evidence_dir(requested: str | None, *, prefix: str = "bloodpg-multisession-") -> Path:
     if requested is None:
-        path = Path(tempfile.mkdtemp(prefix="bloodpg-multisession-"))
+        path = Path(tempfile.mkdtemp(prefix=prefix))
     else:
         path = Path(requested).expanduser().resolve()
         path.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -1826,6 +2103,11 @@ def main() -> int:
         metavar="METHOD",
         help="run the holder-disconnect reference with a Terminate frame or protocol socket close",
     )
+    modes.add_argument(
+        "--unique-conflicts",
+        action="store_true",
+        help="run the separate PostgreSQL 18.6 unique-conflict and rollback reference schedules",
+    )
     parser.add_argument("--evidence-dir", help="new private directory to retain successful and failed evidence")
     args = parser.parse_args()
     if args.offline:
@@ -1840,7 +2122,10 @@ def main() -> int:
         print(f"multi-session check failed: PG_BIN is not a directory: {pg_bin}", file=sys.stderr)
         return 1
     try:
-        evidence_dir = make_evidence_dir(args.evidence_dir)
+        evidence_dir = make_evidence_dir(
+            args.evidence_dir,
+            prefix="bloodpg-unique-conflicts-" if args.unique_conflicts else "bloodpg-multisession-",
+        )
     except OSError as error:
         print(f"multi-session check failed: cannot create evidence directory: {error}", file=sys.stderr)
         return 1
@@ -1858,6 +2143,10 @@ def main() -> int:
     if args.holder_disconnect is not None:
         manifest["mode"] = "holder-disconnect-only"
         manifest["holder_disconnect_method"] = args.holder_disconnect
+    elif args.unique_conflicts:
+        manifest["mode"] = "unique-conflicts-only"
+        manifest["unique_constraint"] = UNIQUE_CONSTRAINT
+        manifest["trace_file"] = "unique-conflicts-trace.jsonl"
     write_json(evidence_dir / "manifest.json", manifest)
     try:
         report = run_live(
@@ -1868,6 +2157,8 @@ def main() -> int:
                 if args.deadlock
                 else "holder-disconnect"
                 if args.holder_disconnect is not None
+                else "unique-conflicts"
+                if args.unique_conflicts
                 else "five"
             ),
             holder_disconnect=args.holder_disconnect,
@@ -1894,6 +2185,16 @@ def main() -> int:
             f"holder_pid={case['holder_pid']} waiter_pid={case['waiter_pid']} "
             f"waiter_update={case['waiter_update']['command']} "
             f"final_rows={case['final_rows']}"
+        )
+    elif args.unique_conflicts:
+        cases = report["unique_conflicts"]["cases"]
+        print(
+            "multi-session PostgreSQL unique-conflict reference passed: "
+            f"version={report['postgres_version']} cases={report['unique_conflict_case_count']} "
+            f"equal_insert_commit={cases['equal-insert']['commit']['waiter_sqlstate']} "
+            f"equal_insert_rollback={cases['equal-insert']['rollback']['waiter_command']} "
+            f"conflicting_update_commit={cases['conflicting-update']['commit']['waiter_sqlstate']} "
+            f"conflicting_update_rollback={cases['conflicting-update']['rollback']['waiter_command']}"
         )
     else:
         print(

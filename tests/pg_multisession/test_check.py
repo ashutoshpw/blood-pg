@@ -65,6 +65,27 @@ class BlockerValidationTests(unittest.TestCase):
             {41},
         )
 
+    def test_accepts_exact_blocked_unique_insert_and_rejects_changed_query(self) -> None:
+        sql = "INSERT INTO bloodpg_multisession.unique_items (id, value) VALUES (4, 99)"
+        row = ["73", "active", "Lock", "transactionid", sql, "{41}"]
+        self.assertEqual(
+            check.validate_blocked_activity(
+                row,
+                holder_pid=41,
+                waiter_pid=73,
+                expected_sql=sql,
+            ),
+            {41},
+        )
+        row[4] = "INSERT INTO bloodpg_multisession.unique_items (id, value) VALUES (4, 100)"
+        with self.assertRaises(check.HarnessError):
+            check.validate_blocked_activity(
+                row,
+                holder_pid=41,
+                waiter_pid=73,
+                expected_sql=sql,
+            )
+
     def test_rejects_wrong_pid_state_wait_query_or_blocker_set(self) -> None:
         valid = ["73", "active", "Lock", "transactionid", "UPDATE items SET value = 2", "{41}"]
         mutations = (
@@ -293,6 +314,55 @@ class DeadlockValidationTests(unittest.TestCase):
                 self.error_result(fields, status="I"),
                 "failed-block status mutation",
             )
+
+
+class UniqueConflictValidationTests(unittest.TestCase):
+    @staticmethod
+    def error_result(
+        *,
+        sqlstate: str = "23505",
+        status: str = "E",
+        constraint_name: str = check.UNIQUE_CONSTRAINT,
+    ) -> dict[str, object]:
+        fields = {
+            "severity": "ERROR",
+            "severity_nonlocalized": "ERROR",
+            "sqlstate": sqlstate,
+            "message": 'duplicate key value violates unique constraint "unique_items_value_key"',
+            "constraint_name": constraint_name,
+        }
+        messages = [
+            check.oracle.backend_message(b"E", check.oracle.error_response_payload(fields)),
+            check.oracle.backend_message(b"Z", status.encode("ascii")),
+        ]
+        return check.oracle.parse_simple_query_response(messages)
+
+    def test_unique_violation_requires_raw_23505_and_failed_transaction(self) -> None:
+        good = self.error_result()
+        self.assertEqual(
+            check.require_unique_violation(good, "unique conflict"),
+            {
+                "severity": "ERROR",
+                "severity_nonlocalized": "ERROR",
+                "sqlstate": "23505",
+                "message": 'duplicate key value violates unique constraint "unique_items_value_key"',
+                "constraint_name": check.UNIQUE_CONSTRAINT,
+            },
+        )
+        mutations = (
+            self.error_result(sqlstate="40001"),
+            self.error_result(status="T"),
+            self.error_result(constraint_name="other_constraint"),
+        )
+        for changed in mutations:
+            with self.subTest(error=changed.get("error"), protocol=changed.get("protocol")):
+                with self.assertRaises(check.HarnessError):
+                    check.require_unique_violation(changed, "unique conflict mutation")
+
+        broken_raw = dict(good)
+        broken_raw["raw_backend_frames"] = ["4500000000", good["raw_backend_frames"][1]]
+        with self.assertRaises(check.HarnessError):
+            check.require_unique_violation(broken_raw, "unique conflict raw-frame mutation")
 
 
 class EvidenceDisconnectTests(unittest.TestCase):

@@ -38,6 +38,16 @@ PG_BIN=/tmp/bpg-ref/pg/bin PYTHONDONTWRITEBYTECODE=1 \
   python3 tests/pg_multisession/check.py --holder-disconnect socket-close
 ```
 
+Run the separate unique-conflict reference mode. It creates a private cluster
+and a uniquely named evidence directory and writes
+`unique-conflicts-trace.jsonl`, separate from the default, deadlock, and
+holder-disconnect traces:
+
+```sh
+PG_BIN=/tmp/bpg-ref/pg/bin PYTHONDONTWRITEBYTECODE=1 \
+  python3 tests/pg_multisession/check.py --unique-conflicts
+```
+
 The harness requires `PG_BIN` to identify `postgres`, `initdb`, `pg_ctl`, and
 `pg_config` reporting PostgreSQL 18.6. It filters inherited `PG*` variables,
 uses a disposable `initdb` cluster with local trust authentication and rejected
@@ -218,6 +228,45 @@ Offline negative controls cover malformed or non-reciprocal waiter observations,
 incorrect victim diagnostics, altered raw frames, wrong ErrorResponse order or
 status, and an incorrect failed-block SQLSTATE or message.
 
+## Separate unique-conflict reference
+
+The opt-in `--unique-conflicts` mode writes only its own
+`unique-conflicts-trace.jsonl` and summary in a fresh private evidence
+directory. It uses two writer sessions and the observer on the same pinned
+PostgreSQL 18.6 private Unix socket as the other modes. It does not append to
+the default five-schedule, deadlock, or holder-disconnect traces.
+
+The fixture has a relation with a named unique int4 constraint and a separate
+unconstrained int4 control relation. The control inserts two rows with distinct
+primary keys and the same value `99`, then verifies both rows and values. The
+four bounded Read Committed cases are:
+
+1. A inserts `(id=3, value=99)` and B inserts `(id=4, value=99)`. With A's
+   transaction open, the observer requires B's exact active INSERT text, a
+   `Lock` wait, and `pg_blocking_pids(B) = {A_pid}`. On A commit, B must receive
+   SQLSTATE `23505` with the named unique constraint and ReadyForQuery `E`.
+   B's next SELECT must return `25P02`/`E`; B then rolls back to `I`. Final rows
+   retain only A's insert.
+2. The same equal inserts run with A rollback. B must resume with `INSERT 0 1`
+   and status `T`, commit to `I`, and become the only row with value `99`.
+3. A updates row 1 and B updates row 2 to value `99`. The observer proves B's
+   exact active UPDATE, `Lock` wait, and exact A blocker before release. On A
+   commit, B must receive `23505`/`E`; failed-block SELECT must receive
+   `25P02`/`E`; B rolls back to `I`. Final rows retain A's update only.
+4. The same distinct-row updates run with A rollback. B must resume with
+   `UPDATE 1`/`T`, commit to `I`, and become the only row with value `99`.
+
+The observer samples the actual PostgreSQL lock state before each holder
+release; elapsed time alone is not used as evidence. Query, blocker observation,
+server statement, and process cleanup deadlines remain enabled. The retained
+trace includes the SQL requests, raw response frames, blocker sample, releases,
+failed-block recovery, final rows, and cleanup record.
+
+Offline mutation controls cover the exact blocked INSERT text, direct holder
+identity, SQLSTATE `23505`, unique-constraint name, raw error frame, and failed
+transaction ReadyForQuery state. These checks validate the reference harness;
+they do not exercise BloodPG.
+
 ## Manual testing guide
 
 From the repository root, run the offline mutation controls and the independent
@@ -242,6 +291,8 @@ PG_BIN=/tmp/bpg-ref/pg/bin PYTHONDONTWRITEBYTECODE=1 \
   python3 tests/pg_multisession/check.py --holder-disconnect terminate
 PG_BIN=/tmp/bpg-ref/pg/bin PYTHONDONTWRITEBYTECODE=1 \
   python3 tests/pg_multisession/check.py --holder-disconnect socket-close
+PG_BIN=/tmp/bpg-ref/pg/bin PYTHONDONTWRITEBYTECODE=1 \
+  python3 tests/pg_multisession/check.py --unique-conflicts
 ~~~
 
 Then run the full repository check. Its existing live adapter input remains the
@@ -268,13 +319,13 @@ session transport, schedules and assertions. No PostgreSQL implementation
 code, fixtures, pgrust code, generated translations, third-party packages,
 production data or secrets are used.
 
-The five default schedules, separate deadlock case and holder-disconnect cases
-are PostgreSQL reference evidence only. They do not test BloodPG, general
-isolation conformance, uniqueness races, waiter cancellation or disconnect,
-crashes, durability, randomized interleavings, vacuum, throughput or pgbench
-correctness. They do not exercise disconnect during WAL publication. Successful
-private evidence remains in the printed
-`/tmp/bloodpg-multisession-*` directory for review.
+The five default schedules, separate deadlock case, holder-disconnect cases,
+and unique-conflict cases are PostgreSQL reference evidence only. They do not
+test BloodPG, general isolation conformance, waiter cancellation, crashes,
+durability, randomized interleavings, vacuum, throughput or pgbench correctness.
+They do not exercise disconnect during WAL publication. Successful private
+evidence remains in the printed `/tmp/bloodpg-multisession-*` or
+`/tmp/bloodpg-unique-conflicts-*` directory for review.
 
 ## Recorded validation
 
@@ -378,6 +429,42 @@ PY
 
 This live run passed all five schedules against PostgreSQL 18.6; evidence is
 retained at `/tmp/bloodpg-ms-startup-57p03-2fhpjv20`.
+
+### Unique-conflict reference slice on 2027-01-02
+
+The focused offline checker passed 30 tests. Full unittest discovery passed
+35 tests with PostgreSQL configured, including the deadlock, both
+holder-disconnect variants, and all three private-server lifecycle controls.
+The standalone unique-conflict command passed four Read Committed cases on
+PostgreSQL 18.6: equal inserts and conflicting distinct-row updates, each with
+holder commit and rollback. Commit cases returned `23505` and then `25P02`
+until rollback; rollback cases let the waiter commit. The unconstrained
+duplicate control returned two rows with value `99`.
+
+Successful evidence is retained at `/tmp/bloodpg-unique-conflicts-jhbeevo_/`.
+Its mode-0700 directory contains the mode-0600 manifest, summary, unique
+trace, PostgreSQL log, and stopped private cluster. The summary records three
+distinct backend PIDs, all four final row sets, exact constraint name, command
+tags, transaction statuses, timeouts, and zero cleanup errors. The trace has
+four direct blocker observations with the exact waiter SQL and
+`pg_blocking_pids(B) = {A_pid}` before holder release. `postmaster.pid` is
+absent after shutdown.
+
+The first live bring-up exposed an expected-tag mismatch for `TRUNCATE TABLE`;
+its failure record remains at `/tmp/bloodpg-unique-conflicts-q9ukb6tw/`. The
+checker was corrected and the successful run above repeated the full mode.
+The uncached repository command below then passed with 400/400 Blood checks,
+the existing five-schedule reference, deadlock and both disconnect cases, and
+the remaining repository suites:
+
+```sh
+PG_BIN=/tmp/bpg-ref/pg/bin BLOOD=$HOME/.blood/blood \
+  BLOOD_NO_VERDICT_CACHE=1 scripts/check
+```
+
+This remains PostgreSQL reference evidence. It does not show uniqueness or
+concurrent execution in BloodPG. The next dependency is parent review and
+integration with the M4 shared transaction owner and indexed equality work.
 
 The uncached repository check exited 0 with 222/222 Blood checks and the
 repository's PostgreSQL, Linux, process, and benchmark-contract checks passing.
