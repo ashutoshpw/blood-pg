@@ -74,14 +74,14 @@ enum ProbeError {
     NoSendProgress
 }
 
-enum ReadStep {
+pub enum ReadStep {
     Count { n: u64 }
     Blocked
     Eof
     Failed { error: std.sys.IoError }
 }
 
-enum WriteStep {
+pub enum WriteStep {
     Count { n: u64 }
     Blocked
     Failed { error: std.sys.IoError }
@@ -297,7 +297,7 @@ fn pending_events(probe: Probe) -> u64 {
     probe.event_output.len() - probe.event_sent
 }
 
-fn min_u64(a: u64, b: u64) -> u64 {
+pub fn min_u64(a: u64, b: u64) -> u64 {
     if a < b { a } else { b }
 }
 
@@ -1003,7 +1003,7 @@ fn process_peer_input(
     }
 }
 
-fn receive_once(fd: i32, mut into: std.bytes.Bytes, maximum: u64) -> ReadStep needs { std.sys.Net } {
+pub fn receive_once(fd: i32, mut into: std.bytes.Bytes, maximum: u64) -> ReadStep needs { std.sys.Net } {
     let socket = std.os.from_raw(fd)
     let result: ReadStep = try {
         let n = std.sys.Net.recv_upto(socket, mut into, maximum)?
@@ -1018,7 +1018,7 @@ fn receive_once(fd: i32, mut into: std.bytes.Bytes, maximum: u64) -> ReadStep ne
     result
 }
 
-fn send_once(fd: i32, bytes: std.bytes.Bytes, from: u64, maximum: u64) -> WriteStep needs { std.sys.Net } {
+pub fn send_once(fd: i32, bytes: std.bytes.Bytes, from: u64, maximum: u64) -> WriteStep needs { std.sys.Net } {
     let offered = min_u64(bytes.len() - from, maximum)
     let tx = std.bytes.Bytes.with_capacity(offered)
     tx.push_bytes(bytes.view_range(from, from + offered))
@@ -1108,7 +1108,7 @@ fn read_grant(move probe: Probe) -> Probe needs { std.sys.Net } fails { ProbeErr
     }
 }
 
-fn sync_interest(
+pub fn sync_interest(
     mut poll: std.sys.Poller,
     fd: i32,
     token: u64,

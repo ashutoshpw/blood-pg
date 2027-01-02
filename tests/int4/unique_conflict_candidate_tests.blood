@@ -1,0 +1,55 @@
+namespace int4_probe.unique_conflict_candidate_tests
+
+test "the unique wait release requires drained BLOCKED, reverse R, and full holder Query" {
+    assert !int4_probe.multisession_candidate.release_gate_ready(false, false, false)
+    assert !int4_probe.multisession_candidate.release_gate_ready(false, true, true)
+    assert !int4_probe.multisession_candidate.release_gate_ready(true, false, true)
+    assert !int4_probe.multisession_candidate.release_gate_ready(true, true, false)
+    assert int4_probe.multisession_candidate.release_gate_ready(true, true, true)
+}
+
+test "RUN_END output must drain before the event descriptor closes" {
+    assert !int4_probe.unique_conflict_candidate.event_close_ready(false, 0)
+    assert !int4_probe.unique_conflict_candidate.event_close_ready(true, 1)
+    assert int4_probe.unique_conflict_candidate.event_close_ready(true, 0)
+}
+
+test "the Linux candidate fixture binds the #197 unique relation" {
+    let rows = [
+        storage.int4_heap.Row { first: 1, second: 10 },
+        storage.int4_heap.Row { first: 2, second: 20 },
+    ]
+    let config = bloodpg.session.concurrent_binding.UniqueInt4ConstraintConfig {
+        relation_name: "unique_items".clone(),
+        constraint_name: "unique_items_value_key".clone(),
+        column_name: "value".clone(),
+    }
+    let relation = storage.int4_catalog.Relation {
+        name: "unique_items".clone(),
+        first_column: "id".clone(),
+        second_column: "value".clone(),
+        relation_oid: 16_401,
+        heap_page_id: 1,
+    }
+    let created = bloodpg.session.concurrent_session.Shared.new_with_unique_int4_waits(
+        "bloodpg_multisession",
+        relation,
+        config,
+        bloodpg.session.visibility.BookId { value: 45_329 },
+        64,
+        bloodpg.session.row_locks.Limits {
+            active_transactions: 8,
+            live_keys: 8,
+            queued_requests: 8,
+        },
+        rows,
+    )
+    assert match created {
+        .Ok(state) => {
+            bloodpg.session.concurrent_session.Shared.relation(state).relation_oid == 16_401 &&
+            bloodpg.session.concurrent_session.Shared.session_status(state, .A) == .Idle &&
+            bloodpg.session.concurrent_session.Shared.session_status(state, .B) == .Idle
+        },
+        .Err(_) => false,
+    }
+}
