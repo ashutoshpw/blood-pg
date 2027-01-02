@@ -39,15 +39,17 @@ kernel `SIGSTOP`, probes the held exclusive file lock, then sends `SIGKILL`
 and verifies the direct child was reaped with that signal. For `post_reply`,
 it receives B3 completely before issuing the same kernel stop and kill check.
 
-The self-stop prefix ends before B3 dispatch and has eight records: seven
-ordered query dispatches and the A/B transaction begins. After the B3 reply,
-`post_reply` waits for the ninth record, B3's dispatch, before it stops the
-child. The shared v1 decoder and semantic validator check framing, sequence,
-dispatch order, transport tickets, shared book identity, and transaction
-identities A xid 4 and B xid 5. This is a prefix check, so the full-stream
-`finish()` method is not called and no `RUN_END` is expected. A remains active
-through B3. Before B3's complete reply, B's captured ReadyForQuery status
-remains `T`; the acknowledged case requires the full B3 reply with status `I`.
+The captured self-stop prefix has eight records: six ordered
+`QUERY_DISPATCH` records for A1-A4 and B1-B2, plus the A and B
+`TXN_BEGIN` records. For `post_reply`, the controller waits for the ninth
+record, B3's `QUERY_DISPATCH`, before it stops the child. These counts describe
+captured sideband records and do not assert when B3 was internally dispatched.
+The shared v1 decoder and semantic validator check framing, sequence, dispatch
+order, transport tickets, shared book identity, and transaction identities A
+xid 4 and B xid 5. This is a prefix check, so the full-stream `finish()` method
+is not called and no `RUN_END` is expected. A remains active through B3. Before
+B3's complete reply, B's captured ReadyForQuery status remains `T`; the
+acknowledged case requires the full B3 reply with status `I`.
 
 ## Fixed schedule ledger
 
