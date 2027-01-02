@@ -378,7 +378,9 @@ class UniqueConflictCandidateTests(unittest.TestCase):
         try:
             with self.assertRaisesRegex(
                 controller.UniqueConflictCandidateError,
-                "RUN_END: raw owner event frame does not round-trip canonically",
+                "(?:RUN_END: raw owner event frame does not round-trip canonically|"
+                "invalid unique-conflict owner event stream: RUN_END common-header "
+                "and payload release outcomes differ)",
             ):
                 self._run_owner(owner)
         finally:

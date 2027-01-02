@@ -7,11 +7,14 @@ its private root, the initial fixture, socket creation and closure, process
 reaping, and writing the returned evidence. The controller starts no process,
 does not create PostgreSQL state, and does not consult the PostgreSQL trace.
 
-Run the commit and rollback outcomes in separate fresh owner roots. Each root
-must contain relation OID `16401` for
-`bloodpg_multisession.unique_items`, a primary-key `id int4`, a `value int4`
-column with the named `unique_items_value_key` unique constraint, and exactly
-the seed rows `(1,10)` and `(2,20)`. No setup Query is sent through A or B.
+Run the commit and rollback outcomes against separate fresh, empty owner roots.
+The separate owner setup must create relation OID `16401` for
+`bloodpg_multisession.unique_items`, then seed exactly `(1,10)` and `(2,20)`
+before handing its streams to this controller. The current #199 owner setup
+creates an in-memory relation with `id int4` and `value int4`; only `value` has
+the named `unique_items_value_key` unique-int4 reservation. It does not enforce
+a primary key on `id` or build a durable index. No setup Query is sent through A
+or B by this controller.
 
 ## Controller API
 
@@ -142,8 +145,9 @@ The fixed conflicting-update SQL, named constraint, seeded rows, and permitted
 commit/rollback results follow the private PostgreSQL 18.6 workload in
 `tests/pg_multisession/check.py` and its checked-in `unique_conflict_reference`
 adapter (the #196 reference slice). The five tickets and typed unique wait
-events come from the #197 `unique_conflict_events.py` contract. The incremental
-release and completion gates come from the #198 `EventValidator`. The
+events follow the #197 Blood recorder contract. The in-tree Python decoder and
+incremental release/completion gates come from #198
+`unique_conflict_events.py` and its `EventValidator`. The
 controller uses Python standard-library sockets and the repository-local
 bounded startup/backend-frame helpers in `candidate.py`. It copies no engine
 implementation, fixture, generated translation, third-party package,
