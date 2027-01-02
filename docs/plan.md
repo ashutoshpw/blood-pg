@@ -1144,6 +1144,61 @@ recovery with sessions active. SQL/catalog integration, live multi-client
 unique waits, and the concurrent recovery gate remain open below. No benchmark
 trial ran.
 
+### M4 step 3 unique-int4 reservation evidence on 2027-01-02
+
+These six slices passed internal independent review and add bounded shared
+reservations and opt-in unique-int4 wait behavior. The final reviewed heads,
+main merge commits and trees below are verified from Git. GitHub's formal
+review list has no submitted reviews for these PRs; internal independent
+review is recorded separately from GitHub approvals.
+
+| PR | Scope | Reviewed head | Main merge / tree | Hosted offline checks, PR / main |
+|---|---|---|---|---|
+| [#188](https://github.com/ashutoshpw/blood-pg/pull/188) | Shared unique-int4 reservations | [`0b853ed`](https://github.com/ashutoshpw/blood-pg/commit/0b853edc2f739cd7334590057f4d75f673f2c480) | [`13e0b35`](https://github.com/ashutoshpw/blood-pg/commit/13e0b3576ad4e3d48cf1213bc2f921779e076aad) / `c89fed25fa373b7755d3861ab79caa3e1052cd84` | [53287898768](https://github.com/ashutoshpw/blood-pg/actions/runs/53287898768) / [53289231387](https://github.com/ashutoshpw/blood-pg/actions/runs/53289231387) |
+| [#189](https://github.com/ashutoshpw/blood-pg/pull/189) | Reject mixed-book row keys exposed by #188 | [`7e42d8d`](https://github.com/ashutoshpw/blood-pg/commit/7e42d8dce0b2da5328149aa86c6f0072fd8e092f) | [`49c099f`](https://github.com/ashutoshpw/blood-pg/commit/49c099f95e422a0303d6111a00b64c342b05297a) / `47d0f4029166e2ec6201f32ccf06f6b10e57f5a8` | [53290753612](https://github.com/ashutoshpw/blood-pg/actions/runs/53290753612) / [53291998956](https://github.com/ashutoshpw/blood-pg/actions/runs/53291998956) |
+| [#190](https://github.com/ashutoshpw/blood-pg/pull/190) | UPDATE destination-value waits and recheck | [`e91da6e`](https://github.com/ashutoshpw/blood-pg/commit/e91da6eb579d8aa8a1066d426860db1939b1c750) | [`db680a3`](https://github.com/ashutoshpw/blood-pg/commit/db680a3ffee407763a6d834379b2368a2e9f4c65) / `19e4b4df2c49ea4244b535645dc9556a2a24c2f4` | [53296875146](https://github.com/ashutoshpw/blood-pg/actions/runs/53296875146) / [53298602137](https://github.com/ashutoshpw/blood-pg/actions/runs/53298602137) |
+| [#191](https://github.com/ashutoshpw/blood-pg/pull/191) | INSERT waits, including deadlock-victim cleanup | [`55e88bd`](https://github.com/ashutoshpw/blood-pg/commit/55e88bd7fff99e08534c19442ecc3a817b675046) | [`5ca4daf`](https://github.com/ashutoshpw/blood-pg/commit/5ca4daf0866e6d78e26cc240bfbaf4b98a93a41c) / `4fe0c42afee8fd96cd2df544f4f2dff232bfe8ad` | [53305571948](https://github.com/ashutoshpw/blood-pg/actions/runs/53305571948) / [53306912251](https://github.com/ashutoshpw/blood-pg/actions/runs/53306912251) |
+| [#192](https://github.com/ashutoshpw/blood-pg/pull/192) | Named unique-violation `23505` wire subset | [`03b6400`](https://github.com/ashutoshpw/blood-pg/commit/03b640041e30a64830a7a44b4317cfa9cb3f0e36) | [`c07388a`](https://github.com/ashutoshpw/blood-pg/commit/c07388a0175bf9b3c8a0fff9dfc6791d3301a51f) / `44b2a18b5f2d63bd61ea5c9961c1a8bb6534aa2c` | [53308695671](https://github.com/ashutoshpw/blood-pg/actions/runs/53308695671) / [53310212113](https://github.com/ashutoshpw/blood-pg/actions/runs/53310212113) |
+| [#193](https://github.com/ashutoshpw/blood-pg/pull/193) | Opt-in named unique-int4 binding | [`479e422`](https://github.com/ashutoshpw/blood-pg/commit/479e42203f8f9e0645ffe06ca09f5d201637bcb0) | [`02d47d6`](https://github.com/ashutoshpw/blood-pg/commit/02d47d6a568fc9b73327115df14c017d3ab540f6) / `a149c4414ccb22e17691b7066733d99c67b0707d` | [53309568491](https://github.com/ashutoshpw/blood-pg/actions/runs/53309568491) / [53310770151](https://github.com/ashutoshpw/blood-pg/actions/runs/53310770151) |
+
+All hosted Linux offline `checks` runs passed. From each merged main root, the
+local checks ran in this order:
+
+```sh
+export BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 PG_BIN=/tmp/bpg-ref/pg/bin
+"$BLOOD" test --release
+scripts/check
+```
+
+Both outputs were appended to that tree's `check.log` after its Git metadata
+line. Line 1 records the merge commit, first parent, reviewed head and merged
+tree SHAs. Lines 2 through 5 record the full release result, Blood version,
+`ok: check`, and the normal `scripts/check` result, respectively.
+
+| PR | Release tests | Normal `scripts/check` tests | Log |
+|---|---:|---:|---|
+| #188 | 416/416 | 416/416 | `/tmp/bpg-188-main.UZ6em3rB/check.log` |
+| #189 | 417/417 | 417/417 | `/tmp/bpg-189-main.ljUd7DAM/check.log` |
+| #190 | 427/427 | 427/427 | `/tmp/bpg-190-main.ZVis0GUG/check.log` |
+| #191 | 438/438 | 438/438 | `/tmp/bpg-191-main.UYNGZn3L/check.log` |
+| #192 | 440/440 | 440/440 | `/tmp/bpg-192-main.dkPD5aK8/check.log` |
+| #193 | 443/443 | 443/443 | `/tmp/bpg-193-main.NTG0MXBA/check.log` |
+
+Each normal `scripts/check` run also passed five PostgreSQL 18.6 multi-session
+reference schedules and four PostgreSQL 18.6 unique-conflict reference cases.
+Those PostgreSQL runs establish reference behavior only. They do not execute
+the BloodPG scheduler through live SQL.
+
+Through #193, the reservation and wait tests covered deterministic in-memory
+owner and scheduler transitions. #193 opted a named fixed int4 binding into
+that mode. The #192 encoder had constructed a bounded `23505` frame but was
+still unconnected to the SQL session path at #193. #195 subsequently connected
+named `23505` replies to the in-memory `Shared` UPDATE adapter and added
+replacement wait-token handling. Live socket behavior remains unverified.
+This evidence does not establish live SQL uniqueness, durable unique-index
+behavior, reuse of an UPDATE's old value, concurrent recovery with sessions
+active, or performance. The M4 gates and exit criteria remain unchanged.
+
 ### Dependent work and exit criteria
 
 1. **Shared transactions and waits.** After visibility tests, add a bounded
