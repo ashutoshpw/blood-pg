@@ -1,0 +1,1024 @@
+namespace int4_probe.unique_conflict_events_tests
+
+const BOOK_ID: u64 = 45_329
+const RELATION_OID: u32 = 16_401
+const SCHEMA: str = "bloodpg_multisession"
+const CONSTRAINT_NAME: str = "unique_items_value_key"
+
+struct WaitFixture {
+    state: bloodpg.session.concurrent_session.Shared,
+    recorder: int4_probe.unique_conflict_events.Recorder,
+    recorder_before_block: int4_probe.unique_conflict_events.Recorder,
+    stream: Vec<u8>,
+    event: bloodpg.session.row_scheduler.Event,
+    waiter_context: int4_probe.multisession_events.QueryContext,
+    holder_context: int4_probe.multisession_events.QueryContext,
+    token: bloodpg.session.row_locks.WaitToken,
+    ticket: u64,
+    holder_xid: u64,
+    waiter_xid: u64,
+}
+
+struct ScheduleRun {
+    state: bloodpg.session.concurrent_session.Shared,
+    recorder: int4_probe.unique_conflict_events.Recorder,
+    stream: Vec<u8>,
+    outcome: int4_probe.unique_conflict_events.ReleaseOutcome,
+    holder_xid: u64,
+    waiter_xid: u64,
+    wait_ticket: u64,
+    receipt: Option<storage.linux_publish.Receipt>,
+}
+
+fn row(first: i32, second: i32) -> storage.int4_heap.Row {
+    storage.int4_heap.Row { first, second }
+}
+
+fn descriptor() -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: "unique_items".clone(),
+        first_column: "id".clone(),
+        second_column: "value".clone(),
+        relation_oid: RELATION_OID,
+        heap_page_id: 1,
+    }
+}
+
+fn limits() -> bloodpg.session.row_locks.Limits {
+    bloodpg.session.row_locks.Limits {
+        active_transactions: 8,
+        live_keys: 8,
+        queued_requests: 8,
+    }
+}
+
+fn new_unique_shared(book_id: u64) -> bloodpg.session.concurrent_session.Shared {
+    match bloodpg.session.concurrent_session.Shared.new_with_unique_int4_waits(
+        SCHEMA,
+        descriptor(),
+        bloodpg.session.concurrent_binding.UniqueInt4ConstraintConfig {
+            relation_name: "unique_items".clone(),
+            constraint_name: CONSTRAINT_NAME.clone(),
+            column_name: "value".clone(),
+        },
+        bloodpg.session.visibility.BookId { value: book_id },
+        64,
+        limits(),
+        [row(1, 10), row(2, 20)],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; new_unique_shared(book_id + 1) },
+    }
+}
+
+fn query_context(
+    actor: int4_probe.multisession_events.Actor,
+    ordinal: u32,
+    ticket: u64,
+) -> int4_probe.multisession_events.QueryContext {
+    int4_probe.multisession_events.QueryContext {
+        actor,
+        query_ordinal: ordinal,
+        transport_ticket: ticket,
+    }
+}
+
+fn take_record(
+    move transition: int4_probe.unique_conflict_events.Transition<Vec<u8>>,
+) -> (int4_probe.unique_conflict_events.Recorder, Vec<u8>) {
+    let recorder = transition.recorder
+    match transition.result {
+        .Ok(bytes) => (recorder, bytes),
+        .Err(_) => {
+            assert false
+            (recorder, [])
+        },
+    }
+}
+
+fn append_frame(stream: Vec<u8>, frame: [u8]) -> Vec<u8> {
+    let output = std.bytes.Bytes.with_capacity(stream.len() + frame.len())
+    output.push_bytes(stream)
+    output.push_bytes(frame)
+    output.into_vec()
+}
+
+fn dispatch(
+    move recorder: int4_probe.unique_conflict_events.Recorder,
+    stream: Vec<u8>,
+    context: int4_probe.multisession_events.QueryContext,
+) -> (int4_probe.unique_conflict_events.Recorder, Vec<u8>) {
+    let (recorder, frame) = take_record(
+        int4_probe.unique_conflict_events.Recorder.record_dispatch(recorder, context),
+    )
+    (recorder, append_frame(stream, frame))
+}
+
+fn begin_record(
+    move recorder: int4_probe.unique_conflict_events.Recorder,
+    stream: Vec<u8>,
+    context: int4_probe.multisession_events.QueryContext,
+    book_id: u64,
+    xid: u64,
+) -> (int4_probe.unique_conflict_events.Recorder, Vec<u8>) {
+    let (recorder, frame) = take_record(
+        int4_probe.unique_conflict_events.Recorder.record_begin(
+            recorder,
+            context,
+            book_id,
+            xid,
+        ),
+    )
+    (recorder, append_frame(stream, frame))
+}
+
+fn reply_record(
+    move recorder: int4_probe.unique_conflict_events.Recorder,
+    stream: Vec<u8>,
+    context: int4_probe.multisession_events.QueryContext,
+    bytes: [u8],
+) -> (int4_probe.unique_conflict_events.Recorder, Vec<u8>) {
+    let (recorder, frame) = take_record(
+        int4_probe.unique_conflict_events.Recorder.record_reply(recorder, context, bytes),
+    )
+    (recorder, append_frame(stream, frame))
+}
+
+fn value_update(value: i32, row_id: i32) -> str {
+    "UPDATE ${SCHEMA}.unique_items SET value = ${value} WHERE id = ${row_id}"
+}
+
+fn take_reply(
+    move transition: bloodpg.session.concurrent_session.Transition<
+        bloodpg.session.concurrent_session.Step,
+    >,
+) -> (
+    bloodpg.session.concurrent_session.Shared,
+    Vec<u8>,
+    Vec<bloodpg.session.row_scheduler.Event>,
+) {
+    let state = transition.state
+    let events = transition.events
+    match transition.result {
+        .Ok(.Reply { bytes }) => (state, bytes, events),
+        _ => { assert false; (state, [], events) },
+    }
+}
+
+fn command_bytes(
+    command: bloodpg.wire.CommandComplete,
+    status: bloodpg.wire.TransactionStatus,
+) -> Vec<u8> {
+    let output = std.bytes.Bytes.new()
+    output.push_bytes(bloodpg.wire.encode_command_complete(command))
+    output.push_bytes(bloodpg.wire.encode_ready_for_query(status))
+    output.into_vec()
+}
+
+fn unique_error_bytes(status: bloodpg.wire.TransactionStatus) -> Vec<u8> {
+    let output = std.bytes.Bytes.new()
+    let .Ok(error) = bloodpg.wire.encode_error_response(
+        .UniqueViolation { constraint_name: std.bytes.of_str(CONSTRAINT_NAME) },
+    ) else { assert false }
+    output.push_bytes(error)
+    output.push_bytes(bloodpg.wire.encode_ready_for_query(status))
+    output.into_vec()
+}
+
+fn xid(
+    state: bloodpg.session.concurrent_session.Shared,
+    actor: bloodpg.session.concurrent_session.SessionId,
+) -> u64 {
+    match bloodpg.session.concurrent_session.Shared.session_xid(state, actor) {
+        .Some(value) => value,
+        .None => { assert false; 0 },
+    }
+}
+
+fn take_wait(
+    move transition: bloodpg.session.concurrent_session.Transition<
+        bloodpg.session.concurrent_session.Step,
+    >,
+) -> (
+    bloodpg.session.concurrent_session.Shared,
+    Option<bloodpg.session.row_locks.WaitToken>,
+    u64,
+    Vec<bloodpg.session.row_scheduler.Event>,
+) {
+    let state = transition.state
+    let events = transition.events
+    match transition.result {
+        .Ok(.Waiting { token, ticket }) => (state, .Some(token), ticket, events),
+        _ => (state, .None, 0, events),
+    }
+}
+
+fn blocked_fixture_for(book_id: u64, value: i32) -> Option<WaitFixture> {
+    let state = new_unique_shared(book_id)
+    let recorder = int4_probe.unique_conflict_events.Recorder.new()
+    let stream: Vec<u8> = []
+
+    let a_begin = query_context(.A, 1, 1)
+    let (recorder, stream) = dispatch(recorder, stream, a_begin)
+    let (state, bytes, events) = take_reply(
+        bloodpg.session.concurrent_session.Shared.step(
+            state,
+            .A,
+            "BEGIN ISOLATION LEVEL READ COMMITTED",
+        ),
+    )
+    assert events.is_empty()
+    assert bytes == command_bytes(.Begin, .InTransaction)
+    let (recorder, stream) = begin_record(recorder, stream, a_begin, book_id, xid(state, .A))
+    let (recorder, stream) = reply_record(recorder, stream, a_begin, bytes)
+
+    let a_update = query_context(.A, 2, 2)
+    let (recorder, stream) = dispatch(recorder, stream, a_update)
+    let (state, bytes, events) = take_reply(
+        bloodpg.session.concurrent_session.Shared.step(state, .A, value_update(value, 1)),
+    )
+    assert events.is_empty()
+    assert bytes == command_bytes(.Update { rows: 1 }, .InTransaction)
+    let (recorder, stream) = reply_record(recorder, stream, a_update, bytes)
+
+    let b_begin = query_context(.B, 1, 3)
+    let (recorder, stream) = dispatch(recorder, stream, b_begin)
+    let (state, bytes, events) = take_reply(
+        bloodpg.session.concurrent_session.Shared.step(
+            state,
+            .B,
+            "BEGIN ISOLATION LEVEL READ COMMITTED",
+        ),
+    )
+    assert events.is_empty()
+    assert bytes == command_bytes(.Begin, .InTransaction)
+    let (recorder, stream) = begin_record(recorder, stream, b_begin, book_id, xid(state, .B))
+    let (recorder, stream) = reply_record(recorder, stream, b_begin, bytes)
+
+    let b_update = query_context(.B, 2, 4)
+    let (recorder, stream) = dispatch(recorder, stream, b_update)
+    let blocked = bloodpg.session.concurrent_session.Shared.step(state, .B, value_update(value, 2))
+    let (state, maybe_token, ticket, events) = take_wait(blocked)
+    let token = match maybe_token {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    assert events.len() == 1
+    assert ticket == bloodpg.session.row_locks.wait_ticket(token)
+    let event = events[0]
+    let .Blocked { token: observed_token, waiter, blocker, key, ticket: observed_ticket } = event else {
+        return .None
+    }
+    assert observed_token == token
+    assert waiter == bloodpg.session.row_locks.wait_transaction(token)
+    assert blocker != waiter
+    assert observed_ticket == ticket
+    assert ticket == bloodpg.session.row_locks.wait_ticket(token)
+    assert int4_probe.unique_conflict_events.Recorder.record_count(recorder) == 9
+    assert bloodpg.session.row_locks.transaction_book_id(waiter) ==
+        bloodpg.session.visibility.BookId { value: book_id }
+    assert bloodpg.session.row_locks.transaction_book_id(blocker) ==
+        bloodpg.session.visibility.BookId { value: book_id }
+    assert bloodpg.session.row_locks.runtime_xid(waiter).value == xid(state, .B)
+    assert bloodpg.session.row_locks.runtime_xid(blocker).value == xid(state, .A)
+    let .Some(reservation) = bloodpg.session.row_locks.as_unique_int4_reservation(key) else {
+        return .None
+    }
+    assert bloodpg.session.row_locks.wait_unique_int4_reservation(token) == .Some(reservation)
+    assert bloodpg.session.row_locks.unique_int4_reservation_relation(reservation) == relation_id(book_id)
+    assert bloodpg.session.row_locks.unique_int4_reservation_column(reservation) == storage.int4_heap.Column.Second
+    assert bloodpg.session.row_locks.unique_int4_reservation_value(reservation) == value
+    let holder_context = a_update
+    .Some(WaitFixture {
+        state,
+        recorder_before_block: recorder.clone(),
+        recorder,
+        stream,
+        event,
+        waiter_context: b_update,
+        holder_context,
+        token,
+        ticket,
+        holder_xid: xid(state, .A),
+        waiter_xid: xid(state, .B),
+    })
+}
+
+fn record_blocked_fixture(move fixture: WaitFixture) -> Option<WaitFixture> {
+    let transition = int4_probe.unique_conflict_events.Recorder.record_blocked(
+        move fixture.recorder,
+        fixture.event,
+        fixture.waiter_context,
+        fixture.holder_context,
+    )
+    let recorder = transition.recorder
+    let frame = match transition.result {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    .Some(WaitFixture {
+        state: fixture.state,
+        recorder,
+        recorder_before_block: fixture.recorder_before_block,
+        stream: append_frame(fixture.stream, frame),
+        event: fixture.event,
+        waiter_context: fixture.waiter_context,
+        holder_context: fixture.holder_context,
+        token: fixture.token,
+        ticket: fixture.ticket,
+        holder_xid: fixture.holder_xid,
+        waiter_xid: fixture.waiter_xid,
+    })
+}
+
+fn seeded_simulator() -> storage.wal_publish.Simulator {
+    let .Ok(simulator) = storage.wal_publish.Simulator.new() else { assert false }
+    let .Ok(snapshot) = simulator.stable_snapshot() else { assert false }
+    let .Ok(catalog) = storage.int4_catalog.create(storage.int4_catalog.empty(), descriptor()) else { assert false }
+    let .Ok(heap) = storage.int4_heap.new(RELATION_OID) else { assert false }
+    let .Ok(heap) = storage.int4_heap.insert(heap, row(1, 10)) else { assert false }
+    let .Ok(heap) = storage.int4_heap.insert(heap, row(2, 20)) else { assert false }
+    let .Ok(.Changed { transaction_bytes, .. }) = storage.int4_delta.build(
+        snapshot.control,
+        snapshot.wal,
+        catalog,
+        [heap],
+    ) else { assert false }
+    let .Ok(.CommitEligible { .. }) = simulator.publish(
+        transaction_bytes,
+        storage.wal_publish.FaultHooks.clean(),
+    ) else { assert false }
+    simulator
+}
+
+fn stable_snapshot(simulator: storage.wal_publish.Simulator) -> storage.wal_publish.Snapshot {
+    let .Ok(snapshot) = simulator.stable_snapshot() else { assert false }
+    snapshot
+}
+
+fn certified_end(snapshot: storage.wal_publish.Snapshot) -> u64 {
+    match storage.wal_control.validate(snapshot.control, snapshot.wal) {
+        .Ok(value) => value.certified_end,
+        .Err(_) => { assert false; 0 },
+    }
+}
+
+fn run_schedule(
+    release: int4_probe.unique_conflict_events.ReleaseOutcome,
+) -> Option<ScheduleRun> {
+    let fixture = match blocked_fixture_for(BOOK_ID, 99) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let fixture = match record_blocked_fixture(move fixture) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let state = fixture.state
+    let recorder = fixture.recorder
+    let stream = fixture.stream
+    let q_release = query_context(.A, 3, 5)
+    let (recorder, stream) = dispatch(recorder, stream, q_release)
+    let receipt: Option<storage.linux_publish.Receipt> = .None
+
+    match release {
+        .Committed => {
+            let commit = bloodpg.session.concurrent_session.Shared.step(state, .A, "COMMIT")
+            let state = commit.state
+            let pending_token = match commit.result {
+                .Ok(.PendingPublication { token }) => token,
+                _ => return .None,
+            }
+            let (recorder, no_frame) = take_record(
+                int4_probe.unique_conflict_events.Recorder.record_release_events(
+                    recorder,
+                    commit.events,
+                    q_release,
+                ),
+            )
+            assert no_frame.is_empty()
+
+            let early = bloodpg.session.concurrent_session.Shared.resume(state, .B, fixture.token)
+            assert early.events.is_empty()
+            assert match early.result {
+                .Err(.Scheduler { error: .PublicationPending }) => true,
+                _ => false,
+            }
+
+            let simulator = seeded_simulator()
+            let snapshot = stable_snapshot(simulator)
+            let prepared_result = bloodpg.session.concurrent_session.Shared.prepare_publication(
+                early.state,
+                pending_token,
+                certified_end(snapshot.clone()),
+                snapshot.control,
+                snapshot.wal,
+            )
+            let state = prepared_result.state
+            let prepared = match prepared_result.result {
+                .Ok(value) => value,
+                .Err(_) => return .None,
+            }
+            let submitted_bytes = bloodpg.session.concurrent_publication.Prepared.transaction_bytes(prepared.clone())
+            let (transaction_id, terminal_lsn, wal_end) = match simulator.publish(
+                submitted_bytes.clone(),
+                storage.wal_publish.FaultHooks.clean(),
+            ) {
+                .Ok(.CommitEligible { transaction_id, terminal_lsn, wal_end }) =>
+                    (transaction_id, terminal_lsn, wal_end),
+                _ => return .None,
+            }
+            let receipt = storage.linux_publish.Receipt { transaction_id, terminal_lsn, wal_end }
+            let resolved = bloodpg.session.concurrent_session.Shared.resolve_publication(
+                state,
+                prepared.clone(),
+                .Completed {
+                    submitted_bytes,
+                    outcome: .Committed { receipt },
+                },
+            )
+            let state = resolved.state
+            let (recorder, resolution_frames) = take_record(
+                int4_probe.unique_conflict_events.Recorder.record_publication_committed(
+                    recorder,
+                    prepared,
+                    receipt,
+                    q_release,
+                    resolved.result,
+                    resolved.events,
+                ),
+            )
+            let stream = append_frame(stream, resolution_frames)
+
+            let resumed = bloodpg.session.concurrent_session.Shared.resume(state, .B, fixture.token)
+            assert resumed.events.len() == 1
+            let recheck_event = resumed.events[0]
+            let .RecheckRejected { token, row_id } = recheck_event else { assert false }
+            assert token == fixture.token
+            assert row_id == 2
+            let (recorder, recheck_frame) = take_record(
+                int4_probe.unique_conflict_events.Recorder.record_recheck(
+                    recorder,
+                    recheck_event,
+                    fixture.waiter_context,
+                ),
+            )
+            let stream = append_frame(stream, recheck_frame)
+            let (state, waiter_bytes, events) = take_reply(resumed)
+            assert events.len() == 1
+            assert waiter_bytes == unique_error_bytes(.Failed)
+            let (recorder, stream) = reply_record(recorder, stream, fixture.waiter_context, waiter_bytes)
+            assert bloodpg.session.concurrent_session.Shared.session_status(state, .A) == .Idle
+            assert bloodpg.session.concurrent_session.Shared.session_status(state, .B) ==
+                .Failed { reason: .StatementError }
+            .Some(ScheduleRun {
+                state,
+                recorder,
+                stream,
+                outcome: release,
+                holder_xid: fixture.holder_xid,
+                waiter_xid: fixture.waiter_xid,
+                wait_ticket: fixture.ticket,
+                receipt: .Some(receipt),
+            })
+        },
+        .Aborted => {
+            let rollback = bloodpg.session.concurrent_session.Shared.step(state, .A, "ROLLBACK")
+            let (state, holder_bytes, events) = take_reply(rollback)
+            assert events.len() == 2
+            let (recorder, event_frames) = take_record(
+                int4_probe.unique_conflict_events.Recorder.record_release_events(
+                    recorder,
+                    events,
+                    q_release,
+                ),
+            )
+            let stream = append_frame(stream, event_frames)
+            assert holder_bytes == command_bytes(.Rollback, .Idle)
+            let (recorder, stream) = reply_record(recorder, stream, q_release, holder_bytes)
+
+            let resumed = bloodpg.session.concurrent_session.Shared.resume(state, .B, fixture.token)
+            assert resumed.events.len() == 1
+            let recheck_event = resumed.events[0]
+            let .RecheckAccepted { token, row_id } = recheck_event else { assert false }
+            assert token == fixture.token
+            assert row_id == 2
+            let (recorder, recheck_frame) = take_record(
+                int4_probe.unique_conflict_events.Recorder.record_recheck(
+                    recorder,
+                    recheck_event,
+                    fixture.waiter_context,
+                ),
+            )
+            let stream = append_frame(stream, recheck_frame)
+            let (state, waiter_bytes, events) = take_reply(resumed)
+            assert events.len() == 1
+            assert waiter_bytes == command_bytes(.Update { rows: 1 }, .InTransaction)
+            let (recorder, stream) = reply_record(recorder, stream, fixture.waiter_context, waiter_bytes)
+            assert bloodpg.session.concurrent_session.Shared.session_status(state, .A) == .Idle
+            assert bloodpg.session.concurrent_session.Shared.session_status(state, .B) == .Active
+            .Some(ScheduleRun {
+                state,
+                recorder,
+                stream,
+                outcome: release,
+                holder_xid: fixture.holder_xid,
+                waiter_xid: fixture.waiter_xid,
+                wait_ticket: fixture.ticket,
+                receipt,
+            })
+        },
+    }
+}
+
+fn read_u16_be(bytes: [u8], position: u64) -> u64 {
+    bytes[position].to_u64() * 256 + bytes[position + 1].to_u64()
+}
+
+fn read_u32_be(bytes: [u8], position: u64) -> u64 {
+    bytes[position].to_u64() * 16_777_216 +
+        bytes[position + 1].to_u64() * 65_536 +
+        bytes[position + 2].to_u64() * 256 +
+        bytes[position + 3].to_u64()
+}
+
+fn read_u64_be(bytes: [u8], position: u64) -> u64 {
+    read_u32_be(bytes, position) * 4_294_967_296 + read_u32_be(bytes, position + 4)
+}
+
+fn frame_offset(bytes: [u8], wanted: u64) -> u64 {
+    let offset = 0u64
+    let index = 1u64
+    while index < wanted {
+        offset += 4 + read_u32_be(bytes, offset)
+        index += 1
+    }
+    offset
+}
+
+fn assert_header(
+    bytes: [u8],
+    index: u64,
+    body_length: u64,
+    kind: u8,
+    actor: u8,
+    other: u8,
+    value: u8,
+    actor_ordinal: u32,
+    other_ordinal: u32,
+) {
+    let offset = frame_offset(bytes, index)
+    let header = offset + 4
+    assert read_u32_be(bytes, offset) == body_length
+    assert read_u16_be(bytes, header) == int4_probe.unique_conflict_events.EVENT_VERSION.to_u64()
+    assert bytes[header + 2] == kind
+    assert bytes[header + 3] == actor
+    assert bytes[header + 4] == other
+    assert bytes[header + 5] == value
+    assert read_u16_be(bytes, header + 6) == 0
+    assert read_u64_be(bytes, header + 8) == index
+    assert read_u32_be(bytes, header + 16) == actor_ordinal.to_u64()
+    assert read_u32_be(bytes, header + 20) == other_ordinal.to_u64()
+}
+
+fn payload_offset(bytes: [u8], index: u64) -> u64 {
+    frame_offset(bytes, index) + 4 + 24
+}
+
+fn assert_reply_payload(
+    bytes: [u8],
+    index: u64,
+    ticket: u64,
+    first_class: u8,
+    sqlstate: [u8],
+) {
+    let payload = payload_offset(bytes, index)
+    assert read_u64_be(bytes, payload) == ticket
+    assert bytes[payload + 8] == first_class
+    assert bytes[payload + 9..payload + 14] == sqlstate
+    assert bytes[payload + 14] == 0
+    assert bytes[payload + 15] == 0
+}
+
+fn assert_stream(bytes: [u8], run: ScheduleRun) {
+    assert bytes.len() <= int4_probe.unique_conflict_events.MAX_STREAM_BYTES
+    assert bytes.len() == match run.outcome {
+        .Committed => 944,
+        .Aborted => 876,
+    }
+    let expected_kinds: [u8] = match run.outcome {
+        .Committed => [1, 2, 8, 1, 8, 1, 2, 8, 1, 3, 1, 4, 5, 6, 8, 7, 8, 9],
+        .Aborted => [1, 2, 8, 1, 8, 1, 2, 8, 1, 3, 1, 5, 6, 8, 7, 8, 9, 0],
+    }
+    let expected_count = match run.outcome {
+        .Committed => 18u64,
+        .Aborted => 17u64,
+    }
+    let offset = 0u64
+    let sequence = 1u64
+    while sequence <= expected_count {
+        assert read_u32_be(bytes, offset) == match (run.outcome, sequence) {
+            (_, 1) | (_, 4) | (_, 6) | (_, 9) | (_, 11) => 32,
+            (_, 2) | (_, 7) => 48,
+            (_, 3) | (_, 5) | (_, 8) | (_, 15) if run.outcome == .Committed => 40,
+            (_, 3) | (_, 5) | (_, 8) | (_, 14) if run.outcome == .Aborted => 40,
+            (_, 10) | (_, 13) | (_, 14) if run.outcome == .Committed => 76,
+            (_, 10) | (_, 12) | (_, 13) if run.outcome == .Aborted => 76,
+            (.Committed, 12) => 64,
+            (.Committed, 16) => 84,
+            (.Aborted, 15) => 84,
+            (.Committed, 17) | (.Aborted, 16) => 40,
+            (.Committed, 18) | (.Aborted, 17) => 40,
+            _ => 0,
+        }
+        assert read_u16_be(bytes, offset + 4) == 3
+        assert bytes[offset + 6] == expected_kinds[sequence - 1]
+        assert read_u64_be(bytes, offset + 12) == sequence
+        offset += 4 + read_u32_be(bytes, offset)
+        sequence += 1
+    }
+    assert offset == bytes.len()
+
+    assert_header(bytes, 1, 32, 1, 1, 0, 0, 1, 0)
+    assert read_u64_be(bytes, payload_offset(bytes, 1)) == 1
+    assert_header(bytes, 2, 48, 2, 1, 0, 0, 1, 0)
+    assert read_u64_be(bytes, payload_offset(bytes, 2)) == BOOK_ID
+    assert read_u64_be(bytes, payload_offset(bytes, 2) + 8) == run.holder_xid
+    assert read_u64_be(bytes, payload_offset(bytes, 2) + 16) == 1
+    assert_header(bytes, 3, 40, 8, 1, 0, 2, 1, 0)
+    assert_reply_payload(bytes, 3, 1, 'C', [0, 0, 0, 0, 0])
+    assert_header(bytes, 4, 32, 1, 1, 0, 0, 2, 0)
+    assert read_u64_be(bytes, payload_offset(bytes, 4)) == 2
+    assert_header(bytes, 5, 40, 8, 1, 0, 2, 2, 0)
+    assert_reply_payload(bytes, 5, 2, 'C', [0, 0, 0, 0, 0])
+    assert_header(bytes, 6, 32, 1, 2, 0, 0, 1, 0)
+    assert read_u64_be(bytes, payload_offset(bytes, 6)) == 3
+    assert_header(bytes, 7, 48, 2, 2, 0, 0, 1, 0)
+    assert read_u64_be(bytes, payload_offset(bytes, 7)) == BOOK_ID
+    assert read_u64_be(bytes, payload_offset(bytes, 7) + 8) == run.waiter_xid
+    assert read_u64_be(bytes, payload_offset(bytes, 7) + 16) == 3
+    assert_header(bytes, 8, 40, 8, 2, 0, 2, 1, 0)
+    assert_reply_payload(bytes, 8, 3, 'C', [0, 0, 0, 0, 0])
+    assert_header(bytes, 9, 32, 1, 2, 0, 0, 2, 0)
+    assert read_u64_be(bytes, payload_offset(bytes, 9)) == 4
+    assert_header(bytes, 10, 76, 3, 2, 1, 0, 2, 2)
+    let blocked = payload_offset(bytes, 10)
+    assert read_u64_be(bytes, blocked) == BOOK_ID
+    assert read_u64_be(bytes, blocked + 8) == run.waiter_xid
+    assert read_u64_be(bytes, blocked + 16) == BOOK_ID
+    assert read_u64_be(bytes, blocked + 24) == run.holder_xid
+    assert read_u32_be(bytes, blocked + 32) == RELATION_OID.to_u64()
+    assert bytes[blocked + 36] == 2
+    assert bytes[blocked + 37] == 0 && bytes[blocked + 38] == 0 && bytes[blocked + 39] == 0
+    assert read_u32_be(bytes, blocked + 40) == std.i32.cast_unsigned(99).to_u64()
+    assert read_u64_be(bytes, blocked + 44) == run.wait_ticket
+    assert_header(bytes, 11, 32, 1, 1, 0, 0, 3, 0)
+    assert read_u64_be(bytes, payload_offset(bytes, 11)) == 5
+
+    match run.outcome {
+        .Committed => {
+            let .Some(receipt) = run.receipt else { assert false }
+            assert_header(bytes, 12, 64, 4, 1, 2, 0, 3, 2)
+            let publication = payload_offset(bytes, 12)
+            assert read_u64_be(bytes, publication) == BOOK_ID
+            assert read_u64_be(bytes, publication + 8) == run.holder_xid
+            assert read_u64_be(bytes, publication + 16) == receipt.transaction_id
+            assert read_u64_be(bytes, publication + 24) == receipt.terminal_lsn
+            assert read_u64_be(bytes, publication + 32) == receipt.wal_end
+            assert_header(bytes, 13, 76, 5, 1, 2, 1, 3, 2)
+            assert_header(bytes, 14, 76, 6, 1, 2, 0, 3, 2)
+            assert_header(bytes, 15, 40, 8, 1, 2, 1, 3, 2)
+            assert_reply_payload(bytes, 15, 5, 'C', [0, 0, 0, 0, 0])
+            assert_header(bytes, 16, 84, 7, 2, 1, 2, 2, 3)
+            assert read_u64_be(bytes, payload_offset(bytes, 16) + 52) == 2
+            assert_header(bytes, 17, 40, 8, 2, 1, 3, 2, 3)
+            assert_reply_payload(bytes, 17, 4, 'E', b"23505")
+            assert_header(bytes, 18, 40, 9, 0, 0, 1, 0, 0)
+            assert read_u64_be(bytes, payload_offset(bytes, 18)) == 17
+        },
+        .Aborted => {
+            assert run.receipt.is_none()
+            assert_header(bytes, 12, 76, 5, 1, 2, 2, 3, 2)
+            assert_header(bytes, 13, 76, 6, 1, 2, 0, 3, 2)
+            assert_header(bytes, 14, 40, 8, 1, 2, 1, 3, 2)
+            assert_reply_payload(bytes, 14, 5, 'C', [0, 0, 0, 0, 0])
+            assert_header(bytes, 15, 84, 7, 2, 1, 1, 2, 3)
+            assert read_u64_be(bytes, payload_offset(bytes, 15) + 52) == 2
+            assert_header(bytes, 16, 40, 8, 2, 1, 2, 2, 3)
+            assert_reply_payload(bytes, 16, 4, 'C', [0, 0, 0, 0, 0])
+            assert_header(bytes, 17, 40, 9, 0, 0, 2, 0, 0)
+            assert read_u64_be(bytes, payload_offset(bytes, 17)) == 16
+        },
+    }
+}
+
+fn complete_run(run: ScheduleRun) {
+    assert int4_probe.unique_conflict_events.Recorder.record_count(run.recorder) ==
+        if run.outcome == .Committed { 17 } else { 16 }
+    let finished = int4_probe.unique_conflict_events.Recorder.finish(run.recorder.clone(), run.outcome)
+    let .Ok(end_frame) = finished.result else { assert false }
+    let bytes = append_frame(run.stream, end_frame)
+    assert int4_probe.unique_conflict_events.Recorder.stream_bytes(finished.recorder) == bytes.len()
+    assert_stream(bytes, run)
+}
+
+fn relation_id(book_id: u64) -> bloodpg.session.row_locks.RelationId {
+    match bloodpg.session.row_locks.RelationId.new(
+        bloodpg.session.visibility.BookId { value: book_id },
+        RELATION_OID,
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; relation_id(book_id) },
+    }
+}
+
+fn stable_row_id(book_id: u64, value: u64) -> bloodpg.session.row_locks.StableRowId {
+    match bloodpg.session.row_locks.StableRowId.new(
+        bloodpg.session.visibility.BookId { value: book_id },
+        value,
+    ) {
+        .Ok(result) => result,
+        .Err(_) => { assert false; stable_row_id(book_id, value) },
+    }
+}
+
+fn row_key(
+    relation: bloodpg.session.row_locks.RelationId,
+    row: bloodpg.session.row_locks.StableRowId,
+) -> bloodpg.session.row_locks.RowKey {
+    match bloodpg.session.row_locks.RowKey.new(relation, row) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; row_key(relation, row) },
+    }
+}
+
+test "real Shared unique UPDATE commit publishes before rejected waiter reply" {
+    let maybe_run = run_schedule(.Committed)
+    assert maybe_run.is_some()
+    let .Some(run) = maybe_run else { return }
+    assert bloodpg.session.concurrent_session.Shared.session_status(run.state, .A) == .Idle
+    assert bloodpg.session.concurrent_session.Shared.session_status(run.state, .B) ==
+        .Failed { reason: .StatementError }
+    complete_run(run)
+}
+
+test "real Shared unique UPDATE rollback wakes accepted waiter with UPDATE 1" {
+    let maybe_run = run_schedule(.Aborted)
+    assert maybe_run.is_some()
+    let .Some(run) = maybe_run else { return }
+    assert bloodpg.session.concurrent_session.Shared.session_status(run.state, .A) == .Idle
+    assert bloodpg.session.concurrent_session.Shared.session_status(run.state, .B) == .Active
+    complete_run(run)
+}
+
+test "blocked evidence rejects stale peers, wrong ticket and row-only keys atomically" {
+    let maybe_first = blocked_fixture_for(BOOK_ID + 10, 99)
+    assert maybe_first.is_some()
+    let .Some(first) = maybe_first else { return }
+    let maybe_foreign = blocked_fixture_for(BOOK_ID + 11, 99)
+    assert maybe_foreign.is_some()
+    let .Some(foreign) = maybe_foreign else { return }
+    let stale = int4_probe.unique_conflict_events.Recorder.record_blocked(
+        first.recorder_before_block.clone(),
+        foreign.event,
+        first.waiter_context,
+        first.holder_context,
+    )
+    assert stale.result == .Err(.WrongTransaction)
+    assert stale.recorder == first.recorder_before_block
+
+    let .Blocked { token, waiter, blocker, key, ticket } = first.event else { assert false }
+    let wrong_peer_event = bloodpg.session.row_scheduler.Event.Blocked {
+        token,
+        waiter,
+        blocker: waiter,
+        key,
+        ticket,
+    }
+    let wrong_peer = int4_probe.unique_conflict_events.Recorder.record_blocked(
+        first.recorder_before_block.clone(),
+        wrong_peer_event,
+        first.waiter_context,
+        first.holder_context,
+    )
+    assert wrong_peer.result == .Err(.WrongTransaction)
+    assert wrong_peer.recorder == first.recorder_before_block
+
+    let wrong_ticket_event = bloodpg.session.row_scheduler.Event.Blocked {
+        token,
+        waiter,
+        blocker,
+        key,
+        ticket: ticket + 1,
+    }
+    let wrong_ticket = int4_probe.unique_conflict_events.Recorder.record_blocked(
+        first.recorder_before_block.clone(),
+        wrong_ticket_event,
+        first.waiter_context,
+        first.holder_context,
+    )
+    assert wrong_ticket.result == .Err(.WrongWaitTicket {
+        expected: ticket,
+        found: ticket + 1,
+    })
+    assert wrong_ticket.recorder == first.recorder_before_block
+
+    let relation = relation_id(BOOK_ID + 10)
+    let stable_id = stable_row_id(BOOK_ID + 10, 2)
+    let row_key = row_key(relation, stable_id)
+    let row_only_event = bloodpg.session.row_scheduler.Event.Blocked {
+        token,
+        waiter,
+        blocker,
+        key: row_key,
+        ticket,
+    }
+    let row_only = int4_probe.unique_conflict_events.Recorder.record_blocked(
+        first.recorder_before_block.clone(),
+        row_only_event,
+        first.waiter_context,
+        first.holder_context,
+    )
+    assert row_only.result == .Err(.RowOnlyKey)
+    assert row_only.recorder == first.recorder_before_block
+
+    let maybe_wrong_reservation_fixture = blocked_fixture_for(BOOK_ID + 10, 100)
+    assert maybe_wrong_reservation_fixture.is_some()
+    let .Some(wrong_reservation_fixture) = maybe_wrong_reservation_fixture else { return }
+    let wrong_reservation = int4_probe.unique_conflict_events.Recorder.record_blocked(
+        first.recorder_before_block.clone(),
+        wrong_reservation_fixture.event,
+        first.waiter_context,
+        first.holder_context,
+    )
+    assert wrong_reservation.result == .Err(.WrongUniqueReservation)
+    assert wrong_reservation.recorder == first.recorder_before_block
+}
+
+test "reordered or missing terminal, wake, recheck and publication cannot finish" {
+    let maybe_raw_fixture = blocked_fixture_for(BOOK_ID + 20, 99)
+    assert maybe_raw_fixture.is_some()
+    let .Some(raw_fixture) = maybe_raw_fixture else { return }
+    let maybe_fixture = record_blocked_fixture(move raw_fixture)
+    assert maybe_fixture.is_some()
+    let .Some(fixture) = maybe_fixture else { return }
+    let (recorder_with_release_dispatch, _) = dispatch(
+        fixture.recorder.clone(),
+        [],
+        query_context(.A, 3, 5),
+    )
+    let premature_wake = bloodpg.session.row_scheduler.Event.WakePendingRecheck {
+        token: fixture.token,
+        transaction: match fixture.event {
+            .Blocked { waiter, .. } => waiter,
+            _ => { assert false; bloodpg.session.row_locks.wait_transaction(fixture.token) },
+        },
+    }
+    let reordered = int4_probe.unique_conflict_events.Recorder.record_release_events(
+        recorder_with_release_dispatch.clone(),
+        [premature_wake],
+        query_context(.A, 3, 5),
+    )
+    assert reordered.result == .Err(.WrongOrder)
+    assert reordered.recorder == recorder_with_release_dispatch
+
+    let early_recheck = int4_probe.unique_conflict_events.Recorder.record_recheck(
+        recorder_with_release_dispatch.clone(),
+        bloodpg.session.row_scheduler.Event.RecheckAccepted {
+            token: fixture.token,
+            row_id: 2,
+        },
+        fixture.waiter_context,
+    )
+    assert early_recheck.result == .Err(.WrongOrder)
+    assert early_recheck.recorder == recorder_with_release_dispatch
+
+    let incomplete = int4_probe.unique_conflict_events.Recorder.finish(
+        recorder_with_release_dispatch.clone(),
+        .Aborted,
+    )
+    assert incomplete.result == .Err(.IncompleteRun)
+    assert incomplete.recorder == recorder_with_release_dispatch
+
+    let maybe_stale_fixture = blocked_fixture_for(BOOK_ID + 21, 99)
+    assert maybe_stale_fixture.is_some()
+    let .Some(stale_fixture) = maybe_stale_fixture else { return }
+    let stale_resume = bloodpg.session.concurrent_session.Shared.resume(
+        fixture.state,
+        .B,
+        stale_fixture.token,
+    )
+    assert stale_resume.events.is_empty()
+    assert match stale_resume.result {
+        .Err(.PendingTokenMismatch { session: .B }) => true,
+        _ => false,
+    }
+    assert bloodpg.session.concurrent_session.Shared.session_status(stale_resume.state, .B) ==
+        .Waiting { token: fixture.token }
+}
+
+test "omitting the actual wake after a terminal blocks recheck and run end" {
+    let maybe_raw_fixture = blocked_fixture_for(BOOK_ID + 30, 99)
+    assert maybe_raw_fixture.is_some()
+    let .Some(raw_fixture) = maybe_raw_fixture else { return }
+    let maybe_fixture = record_blocked_fixture(move raw_fixture)
+    assert maybe_fixture.is_some()
+    let .Some(fixture) = maybe_fixture else { return }
+    let release_context = query_context(.A, 3, 5)
+    let (recorder, _) = dispatch(fixture.recorder.clone(), [], release_context)
+    let rollback = bloodpg.session.concurrent_session.Shared.step(fixture.state, .A, "ROLLBACK")
+    assert match rollback.result {
+        .Ok(.Reply { .. }) => true,
+        _ => false,
+    }
+    assert rollback.events.len() == 2
+    let terminal_only = int4_probe.unique_conflict_events.Recorder.record_release_events(
+        recorder.clone(),
+        [rollback.events[0]],
+        release_context,
+    )
+    let terminal_recorder = terminal_only.recorder
+    assert match terminal_only.result {
+        .Ok(bytes) => !bytes.is_empty(),
+        .Err(_) => false,
+    }
+    let resumed = bloodpg.session.concurrent_session.Shared.resume(
+        rollback.state,
+        .B,
+        fixture.token,
+    )
+    assert resumed.events.len() == 1
+    let missing_wake = int4_probe.unique_conflict_events.Recorder.record_recheck(
+        terminal_recorder.clone(),
+        resumed.events[0],
+        fixture.waiter_context,
+    )
+    assert missing_wake.result == .Err(.WrongOrder)
+    assert missing_wake.recorder == terminal_recorder
+    let incomplete = int4_probe.unique_conflict_events.Recorder.finish(
+        terminal_recorder.clone(),
+        .Aborted,
+    )
+    assert incomplete.result == .Err(.IncompleteRun)
+    assert incomplete.recorder == terminal_recorder
+}
+
+test "pending publication cannot authorize terminal or waiter success" {
+    let maybe_raw_fixture = blocked_fixture_for(BOOK_ID + 31, 99)
+    assert maybe_raw_fixture.is_some()
+    let .Some(raw_fixture) = maybe_raw_fixture else { return }
+    let maybe_fixture = record_blocked_fixture(move raw_fixture)
+    assert maybe_fixture.is_some()
+    let .Some(fixture) = maybe_fixture else { return }
+    let release_context = query_context(.A, 3, 5)
+    let (recorder, _) = dispatch(fixture.recorder.clone(), [], release_context)
+    let commit = bloodpg.session.concurrent_session.Shared.step(fixture.state, .A, "COMMIT")
+    assert match commit.result {
+        .Ok(.PendingPublication { .. }) => true,
+        _ => false,
+    }
+    let pending = int4_probe.unique_conflict_events.Recorder.record_release_events(
+        recorder,
+        commit.events,
+        release_context,
+    )
+    assert pending.result == .Ok([])
+    let early_resume = bloodpg.session.concurrent_session.Shared.resume(
+        commit.state,
+        .B,
+        fixture.token,
+    )
+    assert early_resume.events.is_empty()
+    assert match early_resume.result {
+        .Err(.Scheduler { error: .PublicationPending }) => true,
+        _ => false,
+    }
+    let incomplete = int4_probe.unique_conflict_events.Recorder.finish(
+        pending.recorder.clone(),
+        .Committed,
+    )
+    assert incomplete.result == .Err(.IncompleteRun)
+    assert incomplete.recorder == pending.recorder
+}
+
+test "dispatch and byte capacity fail closed without changing recorder state" {
+    let too_small = int4_probe.unique_conflict_events.Recorder.new_with_capacity(35)
+    let overflow = int4_probe.unique_conflict_events.Recorder.record_dispatch(
+        too_small.clone(),
+        query_context(.A, 1, 1),
+    )
+    assert overflow.result == .Err(.StreamLimit { capacity: 35 })
+    assert overflow.recorder == too_small
+
+    let maybe_completed = run_schedule(.Aborted)
+    assert maybe_completed.is_some()
+    let .Some(completed) = maybe_completed else { return }
+    let extra = int4_probe.unique_conflict_events.Recorder.record_dispatch(
+        completed.recorder.clone(),
+        query_context(.B, 3, 6),
+    )
+    assert extra.result == .Err(.DispatchLimit {
+        capacity: int4_probe.unique_conflict_events.MAX_DISPATCHES,
+    })
+    assert extra.recorder == completed.recorder
+}

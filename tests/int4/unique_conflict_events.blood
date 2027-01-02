@@ -1,0 +1,1173 @@
+namespace int4_probe.unique_conflict_events
+
+pub const EVENT_VERSION: u16 = 3
+pub const MAX_DISPATCHES: u64 = 5
+pub const MAX_EXPLICIT_BEGINS: u64 = 2
+pub const MAX_WAIT_CHAINS: u64 = 1
+pub const MAX_EVENT_BODY_BYTES: u64 = 84
+pub const MAX_STREAM_BYTES: u64 = 1_024
+pub const MAX_RECORDS: u64 = 18
+
+const HEADER_BYTES: u64 = 24
+const MAX_TRANSITION_BYTES: u64 = 4 * (MAX_EVENT_BODY_BYTES + 4)
+const RELATION_OID: u32 = 16_401
+const RESERVATION_VALUE: i32 = 99
+const KIND_DISPATCH: u8 = 1
+const KIND_BEGIN: u8 = 2
+const KIND_BLOCKED: u8 = 3
+const KIND_PUBLICATION_COMMITTED: u8 = 4
+const KIND_TERMINAL: u8 = 5
+const KIND_WAKE: u8 = 6
+const KIND_RECHECK: u8 = 7
+const KIND_REPLY_READY: u8 = 8
+const KIND_RUN_END: u8 = 9
+
+@derive(Copy, Eq)
+pub enum ReleaseOutcome {
+    Committed,
+    Aborted,
+}
+
+@derive(Copy, Eq)
+struct TransactionIdentity {
+    book_id: u64,
+    xid: u64,
+}
+
+@derive(Copy, Eq)
+struct DispatchProof {
+    context: int4_probe.multisession_events.QueryContext,
+}
+
+@derive(Copy, Eq)
+struct WaitChain {
+    token: bloodpg.session.row_locks.WaitToken,
+    reservation: bloodpg.session.row_locks.UniqueInt4ReservationKey,
+    waiter: TransactionIdentity,
+    holder: TransactionIdentity,
+    waiter_context: int4_probe.multisession_events.QueryContext,
+    holder_context: int4_probe.multisession_events.QueryContext,
+    release_context: Option<int4_probe.multisession_events.QueryContext>,
+    publication_token: Option<bloodpg.session.shared_owner.PublicationToken>,
+    publication_seen: bool,
+    terminal: Option<ReleaseOutcome>,
+    wake_seen: bool,
+    recheck_seen: bool,
+    recheck_row_id: u64,
+    release_reply_seen: bool,
+    waiter_reply_seen: bool,
+}
+
+struct ReplyInfo {
+    status: int4_probe.multisession_events.ReadyStatus,
+    first_class: u8,
+    sqlstate: Vec<u8>,
+    command_tag: Vec<u8>,
+}
+
+/// A bounded v3 stream for one actual two-peer unique-reservation wait.
+@derive(Eq)
+pub struct Recorder {
+    priv next_event_sequence: u64,
+    priv prior_record_count: u64,
+    priv stream_bytes: u64,
+    priv stream_capacity: u64,
+    priv dispatches: Vec<DispatchProof>,
+    priv pending_begin_dispatch: Option<int4_probe.multisession_events.QueryContext>,
+    priv transaction_a: Option<TransactionIdentity>,
+    priv transaction_b: Option<TransactionIdentity>,
+    priv explicit_begins: u64,
+    priv reply_tickets: Vec<u64>,
+    priv chain: Option<WaitChain>,
+    priv finished: bool,
+}
+
+@derive(Show, Eq)
+pub enum Error {
+    Finished,
+    RecordLimit { capacity: u64 },
+    StreamLimit { capacity: u64 },
+    TransitionOutputLimit { capacity: u64 },
+    DispatchLimit { capacity: u64 },
+    BeginLimit { capacity: u64 },
+    WaitChainLimit { capacity: u64 },
+    EventSequenceExhausted,
+    InvalidTicket { value: u64 },
+    WrongDispatchOrder,
+    UnknownDispatch { ticket: u64 },
+    DispatchMismatch { ticket: u64 },
+    WrongBegin,
+    InvalidTransaction,
+    ReusedXid { value: u64 },
+    WrongTransaction,
+    WrongActorPair,
+    WrongToken,
+    WrongWaitTicket { expected: u64, found: u64 },
+    RowOnlyKey,
+    WrongUniqueReservation,
+    WrongEvent,
+    WrongOrder,
+    MissingWaitChain,
+    MalformedReply,
+    WrongReply,
+    WrongReplyStatus,
+    WrongPublication,
+    UnsupportedTerminal,
+    IncompleteRun,
+}
+
+/// State and exact bytes from one recorder operation.
+pub struct Transition<T> {
+    pub recorder: Recorder,
+    pub result: Result<T, Error>,
+}
+
+pub fn Recorder.new() -> Recorder {
+    Recorder.new_with_capacity(MAX_STREAM_BYTES)
+}
+
+/// Allow a smaller limit in negative tests while preserving the contract cap.
+pub fn Recorder.new_with_capacity(capacity: u64) -> Recorder {
+    Recorder {
+        next_event_sequence: 1,
+        prior_record_count: 0,
+        stream_bytes: 0,
+        stream_capacity: std.num.min(capacity, MAX_STREAM_BYTES),
+        dispatches: Vec.with_capacity<DispatchProof>(MAX_DISPATCHES),
+        pending_begin_dispatch: .None,
+        transaction_a: .None,
+        transaction_b: .None,
+        explicit_begins: 0,
+        reply_tickets: Vec.with_capacity<u64>(MAX_DISPATCHES),
+        chain: .None,
+        finished: false,
+    }
+}
+
+/// Record the fixed SQL dispatch order. Transport tickets are independent of
+/// lock wait tickets and increase globally across the two named peers.
+pub fn Recorder.record_dispatch(
+    move recorder: Recorder,
+    context: int4_probe.multisession_events.QueryContext,
+) -> Transition<Vec<u8>> {
+    if recorder.finished {
+        return Transition { recorder, result: .Err(.Finished) }
+    }
+    if recorder.pending_begin_dispatch.is_some() {
+        return Transition { recorder, result: .Err(.WrongOrder) }
+    }
+    if recorder.dispatches.len() >= MAX_DISPATCHES {
+        return Transition { recorder, result: .Err(.DispatchLimit { capacity: MAX_DISPATCHES }) }
+    }
+    let ticket = recorder.dispatches.len() + 1
+    let (actor, ordinal) = expected_dispatch(ticket)
+    if context.transport_ticket == 0 || context.transport_ticket != ticket {
+        return Transition { recorder, result: .Err(.InvalidTicket { value: context.transport_ticket }) }
+    }
+    if context.actor != actor || context.query_ordinal != ordinal ||
+        !dispatch_prerequisites(recorder, ticket) {
+        return Transition { recorder, result: .Err(.WrongDispatchOrder) }
+    }
+
+    let payload = std.bytes.Bytes.with_capacity(8)
+    payload.push_u64_be(context.transport_ticket)
+    let written = write_record(
+        recorder,
+        KIND_DISPATCH,
+        actor_value(context.actor),
+        0,
+        0,
+        context.query_ordinal,
+        0,
+        payload.view_of(),
+    )
+    match written.result {
+        .Err(error) => Transition { recorder: written.recorder, result: .Err(error) },
+        .Ok(bytes) => {
+            let recorder = written.recorder
+            recorder.dispatches.push(DispatchProof { context })
+            if is_begin_dispatch(ticket) {
+                recorder.pending_begin_dispatch = .Some(context)
+            }
+            Transition { recorder, result: .Ok(bytes) }
+        },
+    }
+}
+
+/// Tie a successful explicit BEGIN to its immediately preceding dispatch and
+/// actual session book/XID identity.
+pub fn Recorder.record_begin(
+    move recorder: Recorder,
+    context: int4_probe.multisession_events.QueryContext,
+    book_id: u64,
+    xid: u64,
+) -> Transition<Vec<u8>> {
+    if recorder.finished {
+        return Transition { recorder, result: .Err(.Finished) }
+    }
+    if book_id == 0 || xid == 0 {
+        return Transition { recorder, result: .Err(.InvalidTransaction) }
+    }
+    match lookup_dispatch(recorder, context) {
+        .Err(error) => return Transition { recorder, result: .Err(error) },
+        .Ok(()) => (),
+    }
+    if recorder.pending_begin_dispatch != .Some(context) || !is_begin_dispatch(context.transport_ticket) {
+        return Transition { recorder, result: .Err(.WrongBegin) }
+    }
+    if recorder.explicit_begins >= MAX_EXPLICIT_BEGINS {
+        return Transition { recorder, result: .Err(.BeginLimit { capacity: MAX_EXPLICIT_BEGINS }) }
+    }
+    if book_for(recorder, context.actor).is_some() {
+        return Transition { recorder, result: .Err(.WrongTransaction) }
+    }
+    match (recorder.transaction_a, recorder.transaction_b) {
+        (.Some(existing), _) if existing.book_id != book_id =>
+            return Transition { recorder, result: .Err(.WrongTransaction) },
+        (_, .Some(existing)) if existing.book_id != book_id =>
+            return Transition { recorder, result: .Err(.WrongTransaction) },
+        (.Some(existing), _) if existing.xid == xid =>
+            return Transition { recorder, result: .Err(.ReusedXid { value: xid }) },
+        (_, .Some(existing)) if existing.xid == xid =>
+            return Transition { recorder, result: .Err(.ReusedXid { value: xid }) },
+        _ => (),
+    }
+
+    let payload = std.bytes.Bytes.with_capacity(24)
+    payload.push_u64_be(book_id)
+    payload.push_u64_be(xid)
+    payload.push_u64_be(context.transport_ticket)
+    let written = write_record(
+        recorder,
+        KIND_BEGIN,
+        actor_value(context.actor),
+        0,
+        0,
+        context.query_ordinal,
+        0,
+        payload.view_of(),
+    )
+    match written.result {
+        .Err(error) => Transition { recorder: written.recorder, result: .Err(error) },
+        .Ok(bytes) => {
+            let recorder = written.recorder
+            set_book(mut recorder, context.actor, .Some(TransactionIdentity { book_id, xid }))
+            recorder.pending_begin_dispatch = .None
+            recorder.explicit_begins += 1
+            Transition { recorder, result: .Ok(bytes) }
+        },
+    }
+}
+
+/// Consume the actual Shared Blocked event. The key must carry a typed unique
+/// int4 reservation in both the event and the WaitToken; a stable row key is
+/// explicitly rejected.
+pub fn Recorder.record_blocked(
+    move recorder: Recorder,
+    event: bloodpg.session.row_scheduler.Event,
+    waiter_context: int4_probe.multisession_events.QueryContext,
+    holder_context: int4_probe.multisession_events.QueryContext,
+) -> Transition<Vec<u8>> {
+    if recorder.finished {
+        return Transition { recorder, result: .Err(.Finished) }
+    }
+    if recorder.chain.is_some() {
+        return Transition { recorder, result: .Err(.WaitChainLimit { capacity: MAX_WAIT_CHAINS }) }
+    }
+    if recorder.dispatches.len() != 4 || recorder.explicit_begins != 2 ||
+        recorder.pending_begin_dispatch.is_some() || !recorder.reply_tickets.contains(1) ||
+        !recorder.reply_tickets.contains(2) || !recorder.reply_tickets.contains(3) {
+        return Transition { recorder, result: .Err(.WrongOrder) }
+    }
+    match (lookup_dispatch(recorder, waiter_context), lookup_dispatch(recorder, holder_context)) {
+        (.Err(error), _) => return Transition { recorder, result: .Err(error) },
+        (_, .Err(error)) => return Transition { recorder, result: .Err(error) },
+        _ => (),
+    }
+    if waiter_context != expected_context(.B, 2, 4) || holder_context != expected_context(.A, 2, 2) {
+        return Transition { recorder, result: .Err(.WrongActorPair) }
+    }
+    let (token, waiter, blocker, event_key, ticket) = match event {
+        .Blocked { token, waiter, blocker, key, ticket } => (token, waiter, blocker, key, ticket),
+        _ => return Transition { recorder, result: .Err(.WrongEvent) },
+    }
+    let waiter_identity = identity(waiter)
+    let holder_identity = identity(blocker)
+    if transaction_for(recorder, .B) != .Some(waiter_identity) ||
+        transaction_for(recorder, .A) != .Some(holder_identity) ||
+        bloodpg.session.row_locks.wait_transaction(token) != waiter {
+        return Transition { recorder, result: .Err(.WrongTransaction) }
+    }
+    let event_reservation = match bloodpg.session.row_locks.as_unique_int4_reservation(event_key) {
+        .Some(value) => value,
+        .None => return Transition { recorder, result: .Err(.RowOnlyKey) },
+    }
+    let token_reservation = match bloodpg.session.row_locks.wait_unique_int4_reservation(token) {
+        .Some(value) => value,
+        .None => return Transition { recorder, result: .Err(.RowOnlyKey) },
+    }
+    if token_reservation != event_reservation {
+        return Transition { recorder, result: .Err(.WrongToken) }
+    }
+    if ticket == 0 || ticket != bloodpg.session.row_locks.wait_ticket(token) {
+        return Transition {
+            recorder,
+            result: .Err(.WrongWaitTicket {
+                expected: bloodpg.session.row_locks.wait_ticket(token),
+                found: ticket,
+            }),
+        }
+    }
+    if waiter_identity.book_id != holder_identity.book_id ||
+        !expected_reservation(waiter_identity.book_id, event_reservation) {
+        return Transition { recorder, result: .Err(.WrongUniqueReservation) }
+    }
+    if wait_ticket_seen(recorder, ticket) {
+        return Transition { recorder, result: .Err(.WrongWaitTicket { expected: 0, found: ticket }) }
+    }
+
+    let chain = WaitChain {
+        token,
+        reservation: event_reservation,
+        waiter: waiter_identity,
+        holder: holder_identity,
+        waiter_context,
+        holder_context,
+        release_context: .None,
+        publication_token: .None,
+        publication_seen: false,
+        terminal: .None,
+        wake_seen: false,
+        recheck_seen: false,
+        recheck_row_id: 0,
+        release_reply_seen: false,
+        waiter_reply_seen: false,
+    }
+    let payload = unique_payload(chain, .None)
+    let written = write_record(
+        recorder,
+        KIND_BLOCKED,
+        actor_value(waiter_context.actor),
+        actor_value(holder_context.actor),
+        0,
+        waiter_context.query_ordinal,
+        holder_context.query_ordinal,
+        payload.view_of(),
+    )
+    match written.result {
+        .Err(error) => Transition { recorder: written.recorder, result: .Err(error) },
+        .Ok(bytes) => {
+            let recorder = written.recorder
+            recorder.chain = .Some(chain)
+            Transition { recorder, result: .Ok(bytes) }
+        },
+    }
+}
+
+/// Consume actual release events from `Shared.step` or the committed
+/// `Shared.resolve_publication` result. PublicationPending is retained as a
+/// typed token gate but does not produce a success record.
+pub fn Recorder.record_release_events(
+    move recorder: Recorder,
+    events: [bloodpg.session.row_scheduler.Event],
+    release_context: int4_probe.multisession_events.QueryContext,
+) -> Transition<Vec<u8>> {
+    if recorder.finished {
+        return Transition { recorder, result: .Err(.Finished) }
+    }
+    let original = recorder.clone()
+    let output = std.bytes.Bytes.with_capacity(MAX_TRANSITION_BYTES)
+    match lookup_dispatch(recorder, release_context) {
+        .Err(error) => return Transition { recorder, result: .Err(error) },
+        .Ok(()) => (),
+    }
+    if release_context != expected_context(.A, 3, 5) {
+        return Transition { recorder, result: .Err(.WrongActorPair) }
+    }
+    let recorder = recorder
+    for event in events {
+        match event {
+            .PublicationPending { token } => {
+                let chain = match recorder.chain {
+                    .Some(value) => value,
+                    .None => return Transition { recorder: original, result: .Err(.MissingWaitChain) },
+                }
+                let token_identity = TransactionIdentity {
+                    book_id: bloodpg.session.shared_owner.PublicationToken.book_id(token).value,
+                    xid: bloodpg.session.shared_owner.PublicationToken.xid(token).value,
+                }
+                if chain.publication_token.is_some() || chain.terminal.is_some() ||
+                    token_identity != chain.holder {
+                    return Transition { recorder: original, result: .Err(.WrongPublication) }
+                }
+                let next = recorder
+                let next_chain = chain
+                next_chain.publication_token = .Some(token)
+                next.chain = .Some(next_chain)
+                recorder = next
+            },
+            .TransactionTerminal { transaction, outcome } => {
+                let handled = record_terminal(recorder, transaction, outcome, release_context)
+                recorder = handled.recorder
+                match handled.result {
+                    .Ok(bytes) => output.push_bytes(bytes.view_of()),
+                    .Err(error) => return Transition { recorder: original, result: .Err(error) },
+                }
+            },
+            .WakePendingRecheck { token, transaction } => {
+                let handled = record_wake(recorder, token, transaction, release_context)
+                recorder = handled.recorder
+                match handled.result {
+                    .Ok(bytes) => output.push_bytes(bytes.view_of()),
+                    .Err(error) => return Transition { recorder: original, result: .Err(error) },
+                }
+            },
+            .PublicationFenced { .. } =>
+                return Transition { recorder: original, result: .Err(.WrongPublication) },
+            .Blocked { .. } | .RecheckAccepted { .. } | .RecheckRejected { .. } |
+            .RecheckConflict { .. } | .WaitCancelled { .. } | .DeadlockVictim { .. } =>
+                return Transition { recorder: original, result: .Err(.WrongEvent) },
+        }
+        if output.len() > MAX_TRANSITION_BYTES {
+            return Transition {
+                recorder: original,
+                result: .Err(.TransitionOutputLimit { capacity: MAX_TRANSITION_BYTES }),
+            }
+        }
+    }
+    Transition { recorder, result: .Ok(output.into_vec()) }
+}
+
+/// Accept only the exact prepared token and its validated publication receipt.
+pub fn Recorder.record_publication_committed(
+    move recorder: Recorder,
+    prepared: bloodpg.session.concurrent_publication.Prepared,
+    receipt: storage.linux_publish.Receipt,
+    release_context: int4_probe.multisession_events.QueryContext,
+    resolution: Result<
+        bloodpg.session.concurrent_session.Step,
+        bloodpg.session.concurrent_session.PublicationError,
+    >,
+    events: [bloodpg.session.row_scheduler.Event],
+) -> Transition<Vec<u8>> {
+    if recorder.finished {
+        return Transition { recorder, result: .Err(.Finished) }
+    }
+    let chain = match recorder.chain {
+        .Some(value) => value,
+        .None => return Transition { recorder, result: .Err(.MissingWaitChain) },
+    }
+    let token = bloodpg.session.concurrent_publication.Prepared.token(prepared)
+    let pending = match chain.publication_token {
+        .Some(value) => value,
+        .None => return Transition { recorder, result: .Err(.WrongPublication) },
+    }
+    let prepared_relation = bloodpg.session.concurrent_publication.Prepared.relation(prepared)
+    let transaction_id = bloodpg.session.concurrent_publication.Prepared.wal_transaction_id(prepared)
+    let terminal_lsn = bloodpg.session.concurrent_publication.Prepared.terminal_lsn(prepared)
+    let wal_end = bloodpg.session.concurrent_publication.Prepared.wal_end(prepared)
+    let certified_end = bloodpg.session.concurrent_publication.Prepared.certified_end(prepared)
+    if chain.publication_seen || chain.terminal.is_some() || token != pending ||
+        release_context != expected_context(.A, 3, 5) ||
+        bloodpg.session.shared_owner.PublicationToken.book_id(token).value != chain.holder.book_id ||
+        bloodpg.session.shared_owner.PublicationToken.xid(token).value != chain.holder.xid ||
+        prepared_relation.relation_oid != RELATION_OID ||
+        bloodpg.session.concurrent_publication.Prepared.runtime_xid(prepared).value != chain.holder.xid ||
+        receipt.transaction_id != transaction_id || receipt.terminal_lsn != terminal_lsn ||
+        receipt.wal_end != wal_end || receipt.wal_end <= certified_end {
+        return Transition { recorder, result: .Err(.WrongPublication) }
+    }
+    let holder_reply = match resolution {
+        .Ok(.Reply { bytes }) => bytes,
+        _ => return Transition { recorder, result: .Err(.WrongPublication) },
+    }
+    let payload = std.bytes.Bytes.with_capacity(40)
+    payload.push_u64_be(chain.holder.book_id)
+    payload.push_u64_be(chain.holder.xid)
+    payload.push_u64_be(receipt.transaction_id)
+    payload.push_u64_be(receipt.terminal_lsn)
+    payload.push_u64_be(receipt.wal_end)
+    let original = recorder.clone()
+    let written = write_record(
+        recorder,
+        KIND_PUBLICATION_COMMITTED,
+        actor_value(release_context.actor),
+        actor_value(chain.waiter_context.actor),
+        0,
+        release_context.query_ordinal,
+        chain.waiter_context.query_ordinal,
+        payload.view_of(),
+    )
+    match written.result {
+        .Err(error) => Transition { recorder: written.recorder, result: .Err(error) },
+        .Ok(bytes) => {
+            let output = std.bytes.Bytes.with_capacity(MAX_TRANSITION_BYTES)
+            output.push_bytes(bytes.view_of())
+            let recorder = written.recorder
+            let next_chain = chain
+            next_chain.publication_seen = true
+            recorder.chain = .Some(next_chain)
+            let released = Recorder.record_release_events(
+                recorder,
+                events,
+                release_context,
+            )
+            let recorder = released.recorder
+            match released.result {
+                .Ok(event_bytes) => output.push_bytes(event_bytes.view_of()),
+                .Err(error) => return Transition { recorder: original, result: .Err(error) },
+            }
+            let replied = Recorder.record_reply(recorder, release_context, holder_reply.view_of())
+            let recorder = replied.recorder
+            match replied.result {
+                .Ok(reply_bytes) => output.push_bytes(reply_bytes.view_of()),
+                .Err(error) => return Transition { recorder: original, result: .Err(error) },
+            }
+            if output.len() > MAX_TRANSITION_BYTES {
+                return Transition {
+                    recorder: original,
+                    result: .Err(.TransitionOutputLimit { capacity: MAX_TRANSITION_BYTES }),
+                }
+            }
+            Transition { recorder, result: .Ok(output.into_vec()) }
+        },
+    }
+}
+
+/// Record the actual predicate recheck after the holder terminal and wake.
+pub fn Recorder.record_recheck(
+    move recorder: Recorder,
+    event: bloodpg.session.row_scheduler.Event,
+    waiter_context: int4_probe.multisession_events.QueryContext,
+) -> Transition<Vec<u8>> {
+    if recorder.finished {
+        return Transition { recorder, result: .Err(.Finished) }
+    }
+    let chain = match recorder.chain {
+        .Some(value) => value,
+        .None => return Transition { recorder, result: .Err(.MissingWaitChain) },
+    }
+    if !chain.terminal.is_some() || !chain.wake_seen || chain.recheck_seen ||
+        !chain.release_reply_seen || waiter_context != chain.waiter_context {
+        return Transition { recorder, result: .Err(.WrongOrder) }
+    }
+    let (token, row_id, accepted) = match event {
+        .RecheckAccepted { token, row_id } => (token, row_id, true),
+        .RecheckRejected { token, row_id } => (token, row_id, false),
+        _ => return Transition { recorder, result: .Err(.WrongEvent) },
+    }
+    if token != chain.token {
+        return Transition { recorder, result: .Err(.WrongToken) }
+    }
+    if row_id != 2 {
+        return Transition { recorder, result: .Err(.WrongUniqueReservation) }
+    }
+    let terminal = match chain.terminal {
+        .Some(value) => value,
+        .None => return Transition { recorder, result: .Err(.WrongOrder) },
+    }
+    match (terminal, accepted) {
+        (.Committed, false) | (.Aborted, true) => (),
+        _ => return Transition { recorder, result: .Err(.WrongOrder) },
+    }
+    if terminal == .Committed && !chain.publication_seen {
+        return Transition { recorder, result: .Err(.WrongPublication) }
+    }
+    let release_context = match chain.release_context {
+        .Some(value) => value,
+        .None => return Transition { recorder, result: .Err(.WrongOrder) },
+    }
+    let payload = unique_payload(chain, .Some(row_id))
+    let written = write_record(
+        recorder,
+        KIND_RECHECK,
+        actor_value(waiter_context.actor),
+        actor_value(release_context.actor),
+        if accepted { 1 } else { 2 },
+        waiter_context.query_ordinal,
+        release_context.query_ordinal,
+        payload.view_of(),
+    )
+    match written.result {
+        .Err(error) => Transition { recorder: written.recorder, result: .Err(error) },
+        .Ok(bytes) => {
+            let recorder = written.recorder
+            let next_chain = chain
+            next_chain.recheck_seen = true
+            next_chain.recheck_row_id = row_id
+            recorder.chain = .Some(next_chain)
+            Transition { recorder, result: .Ok(bytes) }
+        },
+    }
+}
+
+/// Parse the real adapter reply and enforce holder publication, waiter recheck,
+/// SQLSTATE and ReadyForQuery ordering before encoding it.
+pub fn Recorder.record_reply(
+    move recorder: Recorder,
+    context: int4_probe.multisession_events.QueryContext,
+    bytes: [u8],
+) -> Transition<Vec<u8>> {
+    if recorder.finished {
+        return Transition { recorder, result: .Err(.Finished) }
+    }
+    match lookup_dispatch(recorder, context) {
+        .Err(error) => return Transition { recorder, result: .Err(error) },
+        .Ok(()) => (),
+    }
+    if recorder.reply_tickets.contains(context.transport_ticket) {
+        return Transition { recorder, result: .Err(.WrongReply) }
+    }
+    let info = match decode_reply(bytes) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { recorder, result: .Err(error) },
+    }
+    let other = match context.transport_ticket {
+        5 => int4_probe.multisession_events.Actor.B,
+        4 => int4_probe.multisession_events.Actor.A,
+        _ => int4_probe.multisession_events.Actor.A,
+    }
+    let other_context = match context.transport_ticket {
+        5 => expected_context(.B, 2, 4),
+        4 => expected_context(.A, 3, 5),
+        _ => context,
+    }
+    if !reply_matches(recorder, context, info) {
+        return Transition { recorder, result: .Err(.WrongReplyStatus) }
+    }
+    let payload = reply_payload(context.transport_ticket, info)
+    let use_other = context.transport_ticket == 4 || context.transport_ticket == 5
+    let written = write_record(
+        recorder,
+        KIND_REPLY_READY,
+        actor_value(context.actor),
+        if use_other { actor_value(other) } else { 0 },
+        ready_status_value(info.status),
+        context.query_ordinal,
+        if use_other { other_context.query_ordinal } else { 0 },
+        payload.view_of(),
+    )
+    match written.result {
+        .Err(error) => Transition { recorder: written.recorder, result: .Err(error) },
+        .Ok(frame) => {
+            let recorder = written.recorder
+            recorder.reply_tickets.push(context.transport_ticket)
+            match context.transport_ticket {
+                5 => {
+                    let chain = match recorder.chain {
+                        .Some(value) => value,
+                        .None => return Transition { recorder, result: .Err(.MissingWaitChain) },
+                    }
+                    chain.release_reply_seen = true
+                    recorder.chain = .Some(chain)
+                },
+                4 => {
+                    let chain = match recorder.chain {
+                        .Some(value) => value,
+                        .None => return Transition { recorder, result: .Err(.MissingWaitChain) },
+                    }
+                    chain.waiter_reply_seen = true
+                    recorder.chain = .Some(chain)
+                },
+                _ => (),
+            }
+            Transition { recorder, result: .Ok(frame) }
+        },
+    }
+}
+
+/// Finish after one complete unique wait chain. The release outcome is read
+/// from the actual terminal event and must match this explicit assertion.
+pub fn Recorder.finish(
+    move recorder: Recorder,
+    expected: ReleaseOutcome,
+) -> Transition<Vec<u8>> {
+    if recorder.finished {
+        return Transition { recorder, result: .Err(.Finished) }
+    }
+    let chain = match recorder.chain {
+        .Some(value) => value,
+        .None => return Transition { recorder, result: .Err(.MissingWaitChain) },
+    }
+    if recorder.dispatches.len() != MAX_DISPATCHES ||
+        recorder.explicit_begins != MAX_EXPLICIT_BEGINS ||
+        recorder.reply_tickets.len() != MAX_DISPATCHES ||
+        recorder.pending_begin_dispatch.is_some() || !chain.wake_seen ||
+        !chain.recheck_seen || !chain.release_reply_seen || !chain.waiter_reply_seen ||
+        recorder.prior_record_count != expected_prior_records(expected) ||
+        chain.terminal != .Some(expected) ||
+        chain.publication_seen != (expected == .Committed) ||
+        (expected == .Committed && chain.publication_token.is_none()) {
+        return Transition { recorder, result: .Err(.IncompleteRun) }
+    }
+    let payload = std.bytes.Bytes.with_capacity(16)
+    payload.push_u64_be(recorder.prior_record_count)
+    payload.push_byte(outcome_value(expected))
+    for _ in 0..7 { payload.push_byte(0) }
+    let written = write_record(
+        recorder,
+        KIND_RUN_END,
+        0,
+        0,
+        outcome_value(expected),
+        0,
+        0,
+        payload.view_of(),
+    )
+    match written.result {
+        .Err(error) => Transition { recorder: written.recorder, result: .Err(error) },
+        .Ok(bytes) => {
+            let recorder = written.recorder
+            recorder.finished = true
+            Transition { recorder, result: .Ok(bytes) }
+        },
+    }
+}
+
+pub fn Recorder.stream_bytes(recorder: Recorder) -> u64 { recorder.stream_bytes }
+pub fn Recorder.record_count(recorder: Recorder) -> u64 { recorder.prior_record_count }
+
+fn record_terminal(
+    move recorder: Recorder,
+    transaction: bloodpg.session.row_locks.TxnRef,
+    outcome: bloodpg.session.row_scheduler.TerminalOutcome,
+    release_context: int4_probe.multisession_events.QueryContext,
+) -> Transition<Vec<u8>> {
+    let chain = match recorder.chain {
+        .Some(value) => value,
+        .None => return Transition { recorder, result: .Err(.MissingWaitChain) },
+    }
+    if chain.terminal.is_some() || chain.wake_seen ||
+        transaction_for(recorder, .A) != .Some(identity(transaction)) ||
+        release_context != expected_context(.A, 3, 5) {
+        return Transition { recorder, result: .Err(.WrongOrder) }
+    }
+    let result_outcome = match outcome {
+        .Committed => ReleaseOutcome.Committed,
+        .Aborted => ReleaseOutcome.Aborted,
+        .Disconnected => return Transition { recorder, result: .Err(.UnsupportedTerminal) },
+    }
+    if result_outcome == .Committed && !chain.publication_seen {
+        return Transition { recorder, result: .Err(.WrongPublication) }
+    }
+    if result_outcome == .Aborted && chain.publication_seen {
+        return Transition { recorder, result: .Err(.WrongPublication) }
+    }
+    if result_outcome == .Aborted && chain.publication_token.is_some() {
+        return Transition { recorder, result: .Err(.WrongPublication) }
+    }
+    let payload = unique_payload(chain, .None)
+    let written = write_record(
+        recorder,
+        KIND_TERMINAL,
+        actor_value(release_context.actor),
+        actor_value(chain.waiter_context.actor),
+        outcome_value(result_outcome),
+        release_context.query_ordinal,
+        chain.waiter_context.query_ordinal,
+        payload.view_of(),
+    )
+    match written.result {
+        .Err(error) => Transition { recorder: written.recorder, result: .Err(error) },
+        .Ok(bytes) => {
+            let recorder = written.recorder
+            let next_chain = chain
+            next_chain.terminal = .Some(result_outcome)
+            next_chain.release_context = .Some(release_context)
+            recorder.chain = .Some(next_chain)
+            Transition { recorder, result: .Ok(bytes) }
+        },
+    }
+}
+
+fn record_wake(
+    move recorder: Recorder,
+    token: bloodpg.session.row_locks.WaitToken,
+    transaction: bloodpg.session.row_locks.TxnRef,
+    release_context: int4_probe.multisession_events.QueryContext,
+) -> Transition<Vec<u8>> {
+    let chain = match recorder.chain {
+        .Some(value) => value,
+        .None => return Transition { recorder, result: .Err(.MissingWaitChain) },
+    }
+    if !chain.terminal.is_some() || chain.wake_seen || chain.token != token ||
+        transaction_for(recorder, .B) != .Some(identity(transaction)) ||
+        chain.release_context != .Some(release_context) {
+        return Transition { recorder, result: .Err(.WrongOrder) }
+    }
+    let payload = unique_payload(chain, .None)
+    let written = write_record(
+        recorder,
+        KIND_WAKE,
+        actor_value(release_context.actor),
+        actor_value(chain.waiter_context.actor),
+        0,
+        release_context.query_ordinal,
+        chain.waiter_context.query_ordinal,
+        payload.view_of(),
+    )
+    match written.result {
+        .Err(error) => Transition { recorder: written.recorder, result: .Err(error) },
+        .Ok(bytes) => {
+            let recorder = written.recorder
+            let next_chain = chain
+            next_chain.wake_seen = true
+            recorder.chain = .Some(next_chain)
+            Transition { recorder, result: .Ok(bytes) }
+        },
+    }
+}
+
+fn reply_matches(
+    recorder: Recorder,
+    context: int4_probe.multisession_events.QueryContext,
+    info: ReplyInfo,
+) -> bool {
+    match context.transport_ticket {
+        1 | 3 => info.status == .InTransaction && info.first_class == 'C' &&
+            info.command_tag == std.bytes.of_str("BEGIN") && sqlstate_is_zero(info.sqlstate.view_of()),
+        2 => info.status == .InTransaction && info.first_class == 'C' &&
+            info.command_tag == std.bytes.of_str("UPDATE 1") && sqlstate_is_zero(info.sqlstate.view_of()),
+        5 => {
+            let chain = match recorder.chain {
+                .Some(value) => value,
+                .None => return false,
+            }
+            if !chain.terminal.is_some() || !chain.wake_seen || chain.release_reply_seen ||
+                context != expected_context(.A, 3, 5) {
+                return false
+            }
+            match chain.terminal {
+                .Some(.Committed) => info.status == .Idle && info.first_class == 'C' &&
+                    info.command_tag == std.bytes.of_str("COMMIT") &&
+                    sqlstate_is_zero(info.sqlstate.view_of()) && chain.publication_seen,
+                .Some(.Aborted) => info.status == .Idle && info.first_class == 'C' &&
+                    info.command_tag == std.bytes.of_str("ROLLBACK") &&
+                    sqlstate_is_zero(info.sqlstate.view_of()) && !chain.publication_seen,
+                .None => false,
+            }
+        },
+        4 => {
+            let chain = match recorder.chain {
+                .Some(value) => value,
+                .None => return false,
+            }
+            if !chain.recheck_seen || !chain.release_reply_seen || chain.waiter_reply_seen ||
+                context != chain.waiter_context {
+                return false
+            }
+            match chain.terminal {
+                .Some(.Committed) => info.status == .Failed && info.first_class == 'E' &&
+                    info.sqlstate == std.bytes.of_str("23505") && chain.publication_seen,
+                .Some(.Aborted) => info.status == .InTransaction && info.first_class == 'C' &&
+                    info.command_tag == std.bytes.of_str("UPDATE 1") &&
+                    sqlstate_is_zero(info.sqlstate.view_of()),
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+fn decode_reply(bytes: [u8]) -> Result<ReplyInfo, Error> {
+    if bytes.len() < 6 { return .Err(.MalformedReply) }
+    let first_class = bytes[0]
+    if first_class != 'C' && first_class != 'E' { return .Err(.MalformedReply) }
+    let sqlstate = std.bytes.Bytes.zeroed(5).into_vec()
+    let command_tag: Vec<u8> = []
+    let position = 0u64
+    while position < bytes.len() {
+        if bytes.len() - position < 5 { return .Err(.MalformedReply) }
+        let length = read_u32_be(bytes, position + 1)
+        if length < 4 || length > bytes.len() - position - 1 {
+            return .Err(.MalformedReply)
+        }
+        let end = position + 1 + length
+        let class = bytes[position]
+        if class == 'E' {
+            let found = match error_sqlstate(bytes, position + 5, end) {
+                .Ok(value) => value,
+                .Err(error) => return .Err(error),
+            }
+            if !sqlstate_is_zero(sqlstate.view_of()) {
+                return .Err(.MalformedReply)
+            }
+            sqlstate = found
+        }
+        if class == 'C' {
+            if !command_tag.is_empty() || end <= position + 5 || bytes[end - 1] != 0 {
+                return .Err(.MalformedReply)
+            }
+            let tag = std.bytes.Bytes.with_capacity(end - position - 6)
+            tag.push_bytes(bytes[position + 5..end - 1])
+            command_tag = tag.into_vec()
+        }
+        if class == 'Z' {
+            if length != 5 || end != bytes.len() ||
+                (first_class == 'C' && command_tag.is_empty()) ||
+                (first_class == 'E' && !command_tag.is_empty()) {
+                return .Err(.MalformedReply)
+            }
+            let status = match bytes[position + 5] {
+                'I' => int4_probe.multisession_events.ReadyStatus.Idle,
+                'T' => int4_probe.multisession_events.ReadyStatus.InTransaction,
+                'E' => int4_probe.multisession_events.ReadyStatus.Failed,
+                _ => return .Err(.MalformedReply),
+            }
+            return .Ok(ReplyInfo { status, first_class, sqlstate, command_tag })
+        }
+        position += 1 + length
+    }
+    .Err(.MalformedReply)
+}
+
+fn error_sqlstate(bytes: [u8], initial_position: u64, end: u64) -> Result<Vec<u8>, Error> {
+    let position = initial_position
+    let found: Option<Vec<u8>> = .None
+    while position < end {
+        let field = bytes[position]
+        if field == 0 {
+            if position + 1 != end { return .Err(.MalformedReply) }
+            return match found {
+                .Some(value) => .Ok(value),
+                .None => .Err(.MalformedReply),
+            }
+        }
+        position += 1
+        let start = position
+        while position < end && bytes[position] != 0 { position += 1 }
+        if position >= end { return .Err(.MalformedReply) }
+        if field == 'C' {
+            if position - start != 5 || found.is_some() { return .Err(.MalformedReply) }
+            let code = std.bytes.Bytes.with_capacity(5)
+            code.push_bytes(bytes[start..position])
+            found = .Some(code.into_vec())
+        }
+        position += 1
+    }
+    .Err(.MalformedReply)
+}
+
+fn unique_payload(chain: WaitChain, row_id: Option<u64>) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(if row_id.is_some() { 60 } else { 52 })
+    payload.push_u64_be(chain.waiter.book_id)
+    payload.push_u64_be(chain.waiter.xid)
+    payload.push_u64_be(chain.holder.book_id)
+    payload.push_u64_be(chain.holder.xid)
+    payload.push_u32_be(RELATION_OID)
+    payload.push_byte(column_value(
+        bloodpg.session.row_locks.unique_int4_reservation_column(chain.reservation),
+    ))
+    for _ in 0..3 { payload.push_byte(0) }
+    payload.push_u32_be(std.i32.cast_unsigned(
+        bloodpg.session.row_locks.unique_int4_reservation_value(chain.reservation),
+    ))
+    payload.push_u64_be(bloodpg.session.row_locks.wait_ticket(chain.token))
+    match row_id {
+        .Some(value) => payload.push_u64_be(value),
+        .None => (),
+    }
+    payload.into_vec()
+}
+
+fn reply_payload(ticket: u64, info: ReplyInfo) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(16)
+    payload.push_u64_be(ticket)
+    payload.push_byte(info.first_class)
+    payload.push_bytes(info.sqlstate.view_of())
+    payload.push_byte(0)
+    payload.push_byte(0)
+    payload.into_vec()
+}
+
+fn write_record(
+    move recorder: Recorder,
+    kind: u8,
+    actor: u8,
+    other: u8,
+    value: u8,
+    actor_ordinal: u32,
+    other_ordinal: u32,
+    payload: [u8],
+) -> Transition<Vec<u8>> {
+    if recorder.prior_record_count >= MAX_RECORDS {
+        return Transition { recorder, result: .Err(.RecordLimit { capacity: MAX_RECORDS }) }
+    }
+    if recorder.next_event_sequence == std.u64.MAX {
+        return Transition { recorder, result: .Err(.EventSequenceExhausted) }
+    }
+    let body_bytes = HEADER_BYTES + payload.len()
+    if body_bytes > MAX_EVENT_BODY_BYTES {
+        return Transition {
+            recorder,
+            result: .Err(.TransitionOutputLimit { capacity: MAX_EVENT_BODY_BYTES }),
+        }
+    }
+    let frame_bytes = body_bytes + 4
+    if frame_bytes > recorder.stream_capacity - std.num.min(recorder.stream_bytes, recorder.stream_capacity) {
+        return Transition {
+            recorder,
+            result: .Err(.StreamLimit { capacity: recorder.stream_capacity }),
+        }
+    }
+    let frame = std.bytes.Bytes.with_capacity(frame_bytes)
+    frame.push_u32_be(body_bytes.to_u32())
+    frame.push_u16_be(EVENT_VERSION)
+    frame.push_byte(kind)
+    frame.push_byte(actor)
+    frame.push_byte(other)
+    frame.push_byte(value)
+    frame.push_u16_be(0)
+    frame.push_u64_be(recorder.next_event_sequence)
+    frame.push_u32_be(actor_ordinal)
+    frame.push_u32_be(other_ordinal)
+    frame.push_bytes(payload)
+    if frame.len() != frame_bytes {
+        return Transition { recorder, result: .Err(.TransitionOutputLimit { capacity: frame_bytes }) }
+    }
+    let bytes = frame.into_vec()
+    recorder.next_event_sequence += 1
+    recorder.prior_record_count += 1
+    recorder.stream_bytes += frame_bytes
+    Transition { recorder, result: .Ok(bytes) }
+}
+
+fn dispatch_prerequisites(recorder: Recorder, ticket: u64) -> bool {
+    match ticket {
+        1 => recorder.dispatches.is_empty(),
+        2 => recorder.reply_tickets.contains(1),
+        3 => recorder.reply_tickets.contains(2),
+        4 => recorder.reply_tickets.contains(3),
+        5 => recorder.chain.is_some(),
+        _ => false,
+    }
+}
+
+fn expected_dispatch(ticket: u64) -> (int4_probe.multisession_events.Actor, u32) {
+    match ticket {
+        1 => (.A, 1),
+        2 => (.A, 2),
+        3 => (.B, 1),
+        4 => (.B, 2),
+        _ => (.A, 3),
+    }
+}
+
+fn expected_context(
+    actor: int4_probe.multisession_events.Actor,
+    ordinal: u32,
+    ticket: u64,
+) -> int4_probe.multisession_events.QueryContext {
+    int4_probe.multisession_events.QueryContext { actor, query_ordinal: ordinal, transport_ticket: ticket }
+}
+
+fn is_begin_dispatch(ticket: u64) -> bool { ticket == 1 || ticket == 3 }
+
+fn lookup_dispatch(
+    recorder: Recorder,
+    context: int4_probe.multisession_events.QueryContext,
+) -> Result<(), Error> {
+    for proof in recorder.dispatches.view_of() {
+        if proof.context.transport_ticket == context.transport_ticket {
+            if proof.context == context { return .Ok(()) }
+            return .Err(.DispatchMismatch { ticket: context.transport_ticket })
+        }
+    }
+    .Err(.UnknownDispatch { ticket: context.transport_ticket })
+}
+
+fn identity(transaction: bloodpg.session.row_locks.TxnRef) -> TransactionIdentity {
+    TransactionIdentity {
+        book_id: bloodpg.session.row_locks.transaction_book_id(transaction).value,
+        xid: bloodpg.session.row_locks.runtime_xid(transaction).value,
+    }
+}
+
+fn transaction_for(
+    recorder: Recorder,
+    actor: int4_probe.multisession_events.Actor,
+) -> Option<TransactionIdentity> {
+    match actor {
+        .A => recorder.transaction_a,
+        .B => recorder.transaction_b,
+    }
+}
+
+fn book_for(
+    recorder: Recorder,
+    actor: int4_probe.multisession_events.Actor,
+) -> Option<u64> {
+    match transaction_for(recorder, actor) {
+        .Some(value) => .Some(value.book_id),
+        .None => .None,
+    }
+}
+
+fn set_book(
+    mut recorder: Recorder,
+    actor: int4_probe.multisession_events.Actor,
+    value: Option<TransactionIdentity>,
+) {
+    match actor {
+        .A => recorder.transaction_a = value,
+        .B => recorder.transaction_b = value,
+    }
+}
+
+fn expected_reservation(
+    book_id: u64,
+    actual: bloodpg.session.row_locks.UniqueInt4ReservationKey,
+) -> bool {
+    let relation = match bloodpg.session.row_locks.RelationId.new(
+        bloodpg.session.visibility.BookId { value: book_id },
+        RELATION_OID,
+    ) {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    let expected = bloodpg.session.row_locks.UniqueInt4ReservationKey.new(
+        relation,
+        storage.int4_heap.Column.Second,
+        RESERVATION_VALUE,
+    )
+    actual == expected
+}
+
+fn wait_ticket_seen(recorder: Recorder, ticket: u64) -> bool {
+    match recorder.chain {
+        .Some(chain) => bloodpg.session.row_locks.wait_ticket(chain.token) == ticket,
+        .None => false,
+    }
+}
+
+fn actor_value(actor: int4_probe.multisession_events.Actor) -> u8 {
+    match actor { .A => 1, .B => 2 }
+}
+
+fn column_value(column: storage.int4_heap.Column) -> u8 {
+    match column { .First => 1, .Second => 2 }
+}
+
+fn outcome_value(outcome: ReleaseOutcome) -> u8 {
+    match outcome { .Committed => 1, .Aborted => 2 }
+}
+
+fn ready_status_value(status: int4_probe.multisession_events.ReadyStatus) -> u8 {
+    match status { .Idle => 1, .InTransaction => 2, .Failed => 3 }
+}
+
+fn expected_prior_records(outcome: ReleaseOutcome) -> u64 {
+    match outcome { .Committed => 17, .Aborted => 16 }
+}
+
+fn read_u32_be(bytes: [u8], position: u64) -> u64 {
+    bytes[position].to_u64() * 16_777_216 +
+        bytes[position + 1].to_u64() * 65_536 +
+        bytes[position + 2].to_u64() * 256 +
+        bytes[position + 3].to_u64()
+}
+
+fn sqlstate_is_zero(bytes: [u8]) -> bool {
+    bytes.len() == 5 && bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0 &&
+        bytes[3] == 0 && bytes[4] == 0
+}
