@@ -127,6 +127,7 @@ pub struct Scheduler {
     priv relation: storage.int4_catalog.Relation,
     priv owner: bloodpg.session.shared_owner.Owner,
     priv locks: bloodpg.session.row_locks.Book,
+    priv unique_wait_column: Option<storage.int4_heap.Column>,
     priv seed_complete: bool,
     priv seeded_rows: Vec<bloodpg.session.shared_owner.RowId>,
     priv sessions: Vec<SessionRecord>,
@@ -196,10 +197,17 @@ priv enum SessionPhase {
 priv struct PendingStatement {
     token: bloodpg.session.row_locks.WaitToken,
     ready: bool,
+    wait_kind: WaitKind,
     context: bloodpg.session.shared_owner.StatementContext,
     original: bloodpg.session.shared_owner.VisibleRow,
     predicate: Predicate,
     assignment: Assignment,
+}
+
+@derive(Copy, Eq)
+priv enum WaitKind {
+    StableRow,
+    UniqueInt4,
 }
 
 @derive(Copy, Eq)
@@ -220,7 +228,7 @@ pub fn Scheduler.new(
     history_capacity: u64,
     lock_limits: bloodpg.session.row_locks.Limits,
 ) -> Result<Scheduler, Error> {
-    construct_scheduler(book_id, relation, history_capacity, lock_limits, .None)
+    construct_scheduler(book_id, relation, history_capacity, lock_limits, .None, .None)
 }
 
 /// Create one scheduler lifetime with prepare-time uniqueness on one int4
@@ -232,7 +240,20 @@ pub fn Scheduler.new_with_unique_int4_column(
     lock_limits: bloodpg.session.row_locks.Limits,
     column: storage.int4_heap.Column,
 ) -> Result<Scheduler, Error> {
-    construct_scheduler(book_id, relation, history_capacity, lock_limits, .Some(column))
+    construct_scheduler(book_id, relation, history_capacity, lock_limits, .Some(column), .None)
+}
+
+/// Create one scheduler lifetime with a unique int4 constraint and explicit
+/// value-reservation waits before updates are staged. Prepare retains the
+/// owner's full candidate check as a final backstop.
+pub fn Scheduler.new_with_unique_int4_waits(
+    book_id: bloodpg.session.visibility.BookId,
+    relation: storage.int4_catalog.Relation,
+    history_capacity: u64,
+    lock_limits: bloodpg.session.row_locks.Limits,
+    column: storage.int4_heap.Column,
+) -> Result<Scheduler, Error> {
+    construct_scheduler(book_id, relation, history_capacity, lock_limits, .Some(column), .Some(column))
 }
 
 priv fn construct_scheduler(
@@ -241,6 +262,7 @@ priv fn construct_scheduler(
     history_capacity: u64,
     lock_limits: bloodpg.session.row_locks.Limits,
     unique_int4_column: Option<storage.int4_heap.Column>,
+    unique_wait_column: Option<storage.int4_heap.Column>,
 ) -> Result<Scheduler, Error> {
     let catalog = match storage.int4_catalog.create(
         storage.int4_catalog.empty(),
@@ -282,6 +304,7 @@ priv fn construct_scheduler(
         relation: fixed_relation,
         owner,
         locks,
+        unique_wait_column,
         seed_complete: false,
         seeded_rows: Vec.new<bloodpg.session.shared_owner.RowId>(),
         sessions: Vec.new<SessionRecord>(),
@@ -534,6 +557,7 @@ pub fn Scheduler.update_where(
             scheduler.sessions[index].pending = .Some(PendingStatement {
                 token,
                 ready: false,
+                wait_kind: .StableRow,
                 context,
                 original: observed,
                 predicate,
@@ -588,7 +612,7 @@ pub fn Scheduler.update_where(
         .Acquired { .. } => {
             scheduler.owner = owner
             scheduler.locks = acquired.book
-            match bloodpg.session.shared_owner.Owner.recheck_after_wait(
+            let rechecked = match bloodpg.session.shared_owner.Owner.recheck_after_wait(
                 scheduler.owner.clone(),
                 session,
                 context,
@@ -598,7 +622,7 @@ pub fn Scheduler.update_where(
                     .WriteConflict { row_id, expected, found } => {
                         let reason = FailureReason.SerializationConflict { row_id, expected, found }
                         scheduler.sessions[index].phase = .Failed { reason }
-                        Transition {
+                        return Transition {
                             scheduler,
                             result: .Err(.TransactionFailed {
                                 xid: bloodpg.session.row_locks.runtime_xid(transaction).value,
@@ -610,7 +634,7 @@ pub fn Scheduler.update_where(
                     .WriteAlreadyStaged { .. } => {
                         let reason = FailureReason.StatementError
                         scheduler.sessions[index].phase = .Failed { reason }
-                        Transition {
+                        return Transition {
                             scheduler,
                             result: .Err(.TransactionFailed {
                                 xid: bloodpg.session.row_locks.runtime_xid(transaction).value,
@@ -619,58 +643,38 @@ pub fn Scheduler.update_where(
                             events: [],
                         }
                     },
-                    .PublicationPending => Transition {
+                    .PublicationPending => return Transition {
                         scheduler: before,
                         result: .Err(.PublicationPending),
                         events: [],
                     },
-                    .OwnerFenced => Transition {
+                    .OwnerFenced => return Transition {
                         scheduler: before,
                         result: .Err(.OwnerFenced),
                         events: [],
                     },
-                    _ => Transition {
+                    _ => return Transition {
                         scheduler: before,
                         result: .Err(.Owner { error }),
                         events: [],
                     },
                 },
-                .Ok(.None) => Transition { scheduler, result: .Ok(.NoMatch), events: [] },
-                .Ok(.Some(rechecked)) => {
-                    let latest = bloodpg.session.shared_owner.RecheckedRow.visible(rechecked)
-                    if !predicate_matches(predicate, latest.row) {
-                        return Transition { scheduler, result: .Ok(.NoMatch), events: [] }
-                    }
-                    let replacement = apply_assignment(latest.row, assignment)
-                    let staged = bloodpg.session.shared_owner.Owner.update_rechecked(
-                        scheduler.owner.clone(),
-                        session,
-                        context,
-                        rechecked,
-                        replacement,
-                    )
-                    scheduler.owner = staged.owner
-                    match staged.result {
-                        .Ok(stage) => Transition {
-                            scheduler,
-                            result: .Ok(.Staged { row_id, stage }),
-                            events: [],
-                        },
-                        .Err(error) => {
-                            let reason = failure_reason(error)
-                            scheduler.sessions[index].phase = .Failed { reason }
-                            Transition {
-                                scheduler,
-                                result: .Err(.TransactionFailed {
-                                    xid: bloodpg.session.row_locks.runtime_xid(transaction).value,
-                                    reason,
-                                }),
-                                events: [],
-                            }
-                        },
-                    }
-                },
+                .Ok(.None) => return Transition { scheduler, result: .Ok(.NoMatch), events: [] },
+                .Ok(.Some(value)) => value,
             }
+            continue_after_recheck(
+                before,
+                scheduler,
+                index,
+                session,
+                context,
+                observed,
+                predicate,
+                assignment,
+                rechecked,
+                .None,
+                .None,
+            )
         },
     }
 }
@@ -732,92 +736,55 @@ pub fn Scheduler.resume(
         }
     }
 
-    match bloodpg.session.shared_owner.Owner.recheck_after_wait(
+    let rechecked = match bloodpg.session.shared_owner.Owner.recheck_after_wait(
         scheduler.owner.clone(),
         session,
         pending.context,
         pending.original,
     ) {
-        .Err(.PublicationPending) => Transition {
+        .Err(.PublicationPending) => return Transition {
             scheduler: before,
             result: .Err(.PublicationPending),
             events: [],
         },
-        .Err(.OwnerFenced) => Transition {
+        .Err(.OwnerFenced) => return Transition {
             scheduler: before,
             result: .Err(.OwnerFenced),
             events: [],
         },
-        .Err(.WriteConflict { row_id, expected, found }) => {
-            reject_conflicting_recheck(scheduler, index, token, row_id, expected, found)
-        },
-        .Err(error) => Transition {
+        .Err(.WriteConflict { row_id, expected, found }) => return reject_conflicting_recheck(
+            scheduler,
+            index,
+            token,
+            row_id,
+            expected,
+            found,
+        ),
+        .Err(error) => return Transition {
             scheduler: before,
             result: .Err(.Owner { error }),
             events: [],
         },
-        .Ok(.None) => reject_recheck(scheduler, index, pending, token),
-        .Ok(.Some(rechecked)) => {
-            let latest = bloodpg.session.shared_owner.RecheckedRow.visible(rechecked)
-            if !predicate_matches(pending.predicate, latest.row) {
-                return reject_recheck(scheduler, index, pending, token)
-            }
-            let accepted = match bloodpg.session.row_locks.finish_wake_recheck(
-                scheduler.locks.clone(),
-                token,
-                true,
-            ) {
-                .Ok(value) => value,
-                .Err(error) => return Transition {
-                    scheduler: before,
-                    result: .Err(.Locks { error }),
-                    events: [],
-                },
-            }
-            scheduler.locks = accepted.book
-            let replacement = apply_assignment(latest.row, pending.assignment)
-            let staged = bloodpg.session.shared_owner.Owner.update_rechecked(
-                scheduler.owner.clone(),
-                session,
-                pending.context,
-                rechecked,
-                replacement,
-            )
-            scheduler.owner = staged.owner
-            scheduler.sessions[index].pending = .None
-            match staged.result {
-                .Ok(stage) => Transition {
-                    scheduler,
-                    result: .Ok(.Staged { row_id: pending.original.row_id, stage }),
-                    events: [.RecheckAccepted { token, row_id: pending.original.row_id.value }],
-                },
-                .Err(.PublicationPending) => Transition {
-                    scheduler: before,
-                    result: .Err(.PublicationPending),
-                    events: [],
-                },
-                .Err(.OwnerFenced) => Transition {
-                    scheduler: before,
-                    result: .Err(.OwnerFenced),
-                    events: [],
-                },
-                .Err(error) => {
-                    let reason = failure_reason(error)
-                    scheduler.sessions[index].phase = .Failed { reason }
-                    Transition {
-                        scheduler,
-                        result: .Err(.TransactionFailed {
-                            xid: bloodpg.session.row_locks.runtime_xid(
-                                scheduler.sessions[index].transaction,
-                            ).value,
-                            reason,
-                        }),
-                        events: [.RecheckAccepted { token, row_id: pending.original.row_id.value }],
-                    }
-                },
-            }
-        },
+        .Ok(.None) => return reject_recheck(scheduler, index, pending, token),
+        .Ok(.Some(value)) => value,
     }
+    let latest = bloodpg.session.shared_owner.RecheckedRow.visible(rechecked)
+    if !predicate_matches(pending.predicate, latest.row) {
+        return reject_recheck(scheduler, index, pending, token)
+    }
+    continue_after_recheck(
+        before,
+        scheduler,
+        index,
+        session,
+        pending.context,
+        pending.original,
+        pending.predicate,
+        pending.assignment,
+        rechecked,
+        .Some(token),
+        .Some(pending.wait_kind),
+    )
 }
 
 /// Cancel one exact queued or handed-off request. A stale token never changes
@@ -1432,6 +1399,429 @@ fn apply_assignment(
     }
 }
 
+fn int4_column_value(
+    row: storage.int4_heap.Row,
+    column: storage.int4_heap.Column,
+) -> i32 {
+    match column {
+        .First => row.first,
+        .Second => row.second,
+    }
+}
+
+fn unique_reservation_key(
+    scheduler: Scheduler,
+    column: storage.int4_heap.Column,
+    value: i32,
+) -> Result<bloodpg.session.row_locks.UniqueInt4ReservationKey, Error> {
+    let relation = match bloodpg.session.row_locks.RelationId.new(
+        scheduler.book_id,
+        scheduler.relation.relation_oid,
+    ) {
+        .Ok(result) => result,
+        .Err(error) => return .Err(.Locks { error }),
+    }
+    .Ok(bloodpg.session.row_locks.UniqueInt4ReservationKey.new(relation, column, value))
+}
+
+fn continue_after_recheck(
+    rollback: Scheduler,
+    move scheduler: Scheduler,
+    index: u64,
+    session: bloodpg.session.shared_owner.SessionHandle,
+    context: bloodpg.session.shared_owner.StatementContext,
+    original: bloodpg.session.shared_owner.VisibleRow,
+    predicate: Predicate,
+    assignment: Assignment,
+    rechecked: bloodpg.session.shared_owner.RecheckedRow,
+    wake_token: Option<bloodpg.session.row_locks.WaitToken>,
+    wait_kind: Option<WaitKind>,
+) -> Transition<UpdateResult> {
+    let latest = bloodpg.session.shared_owner.RecheckedRow.visible(rechecked)
+    if !predicate_matches(predicate, latest.row) {
+        return Transition { scheduler, result: .Ok(.NoMatch), events: [] }
+    }
+    let replacement = apply_assignment(latest.row, assignment)
+    let events: Vec<Event> = []
+
+    match (wake_token, wait_kind) {
+        (.Some(token), .Some(.StableRow)) => {
+            let accepted = match bloodpg.session.row_locks.finish_wake_recheck(
+                scheduler.locks.clone(),
+                token,
+                true,
+            ) {
+                .Ok(value) => value,
+                .Err(error) => return Transition {
+                    scheduler: rollback.clone(),
+                    result: .Err(.Locks { error }),
+                    events: [],
+                },
+            }
+            scheduler.locks = accepted.book
+            scheduler.sessions[index].pending = .None
+            events.push(.RecheckAccepted { token, row_id: original.row_id.value })
+        },
+        (.Some(_), .Some(.UniqueInt4)) | (.None, .None) => (),
+        _ => return Transition {
+            scheduler: rollback.clone(),
+            result: .Err(.WakeWithoutPendingSession {
+                ticket: match wake_token {
+                    .Some(token) => bloodpg.session.row_locks.wait_ticket(token),
+                    .None => 0,
+                },
+            }),
+            events: [],
+        },
+    }
+
+    match scheduler.unique_wait_column {
+        .None => stage_rechecked_update(
+            rollback.clone(),
+            scheduler,
+            index,
+            session,
+            context,
+            original,
+            rechecked,
+            replacement,
+            wake_token,
+            wait_kind,
+            move events,
+        ),
+        .Some(column) => {
+            let value = int4_column_value(replacement, column)
+            let key = match unique_reservation_key(scheduler, column, value) {
+                .Ok(result) => result,
+                .Err(error) => return Transition { scheduler: rollback.clone(), result: .Err(error), events: [] },
+            }
+            match wait_kind {
+                .Some(.UniqueInt4) => match wake_token {
+                    .Some(token) => {
+                        if bloodpg.session.row_locks.wait_unique_int4_reservation(token) != .Some(key) {
+                            return Transition {
+                                scheduler: rollback.clone(),
+                                result: .Err(.StaleWaitToken {
+                                    ticket: bloodpg.session.row_locks.wait_ticket(token),
+                                }),
+                                events: [],
+                            }
+                        }
+                        validate_and_stage_unique_update(
+                        rollback.clone(),
+                            scheduler,
+                            index,
+                            session,
+                            context,
+                            original,
+                            rechecked,
+                            replacement,
+                            .Some(token),
+                            move events,
+                        )
+                    },
+                    .None => Transition {
+                        scheduler: rollback.clone(),
+                        result: .Err(.WakeWithoutPendingSession { ticket: 0 }),
+                        events: [],
+                    },
+                },
+                _ => {
+                    let transaction = scheduler.sessions[index].transaction
+                    let acquired = match bloodpg.session.row_locks.acquire_unique_int4_reservation(
+                        scheduler.locks.clone(),
+                        transaction,
+                        key,
+                    ) {
+                        .Ok(value) => value,
+                        .Err(error) => return Transition {
+                            scheduler: rollback.clone(),
+                            result: .Err(.Locks { error }),
+                            events: [],
+                        },
+                    }
+                    match acquired.kind {
+                        .Waiting { token, blocker, deadlock_victim } => {
+                            scheduler.locks = acquired.book
+                            scheduler.sessions[index].pending = .Some(PendingStatement {
+                                token,
+                                ready: false,
+                                wait_kind: .UniqueInt4,
+                                context,
+                                original,
+                                predicate,
+                                assignment,
+                            })
+                            let wait_key = bloodpg.session.row_locks.wait_key(token)
+                            events.push(.Blocked {
+                                token,
+                                waiter: transaction,
+                                blocker,
+                                key: wait_key,
+                                ticket: bloodpg.session.row_locks.wait_ticket(token),
+                            })
+                            match deadlock_victim {
+                                .None => Transition {
+                                    scheduler,
+                                    result: .Ok(.Waiting {
+                                        token,
+                                        blocker,
+                                        key: wait_key,
+                                        ticket: bloodpg.session.row_locks.wait_ticket(token),
+                                    }),
+                                    events,
+                                },
+                                .Some(victim) => {
+                                    let cleaned = cleanup_deadlock_victim(scheduler, victim)
+                                    match cleaned {
+                                        .Err(error) => Transition {
+                                            scheduler: rollback.clone(),
+                                            result: .Err(error),
+                                            events: [],
+                                        },
+                                        .Ok(value) => {
+                                            let scheduler = value.0
+                                            let events = append_events(events, value.1)
+                                            if victim == transaction {
+                                                Transition {
+                                                    scheduler,
+                                                    result: .Err(.TransactionFailed {
+                                                        xid: bloodpg.session.row_locks.runtime_xid(transaction).value,
+                                                        reason: .DeadlockVictim,
+                                                    }),
+                                                    events,
+                                                }
+                                            } else {
+                                                Transition {
+                                                    scheduler,
+                                                    result: .Ok(.Waiting {
+                                                        token,
+                                                        blocker,
+                                                        key: wait_key,
+                                                        ticket: bloodpg.session.row_locks.wait_ticket(token),
+                                                    }),
+                                                    events,
+                                                }
+                                            }
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                        .Acquired { .. } => {
+                            scheduler.locks = acquired.book
+                            validate_and_stage_unique_update(
+                                rollback.clone(),
+                                scheduler,
+                                index,
+                                session,
+                                context,
+                                original,
+                                rechecked,
+                                replacement,
+                                .None,
+                                move events,
+                            )
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+fn validate_and_stage_unique_update(
+    rollback: Scheduler,
+    move scheduler: Scheduler,
+    index: u64,
+    session: bloodpg.session.shared_owner.SessionHandle,
+    context: bloodpg.session.shared_owner.StatementContext,
+    original: bloodpg.session.shared_owner.VisibleRow,
+    rechecked: bloodpg.session.shared_owner.RecheckedRow,
+    replacement: storage.int4_heap.Row,
+    unique_wake: Option<bloodpg.session.row_locks.WaitToken>,
+    move events: Vec<Event>,
+) -> Transition<UpdateResult> {
+    match bloodpg.session.shared_owner.Owner.validate_unique_update_candidate(
+        scheduler.owner.clone(),
+        session,
+        context,
+        rechecked,
+        replacement,
+    ) {
+        .Ok(()) => (),
+        .Err(.UniqueViolation {
+            column: violation_column,
+            value,
+            existing_row_id,
+            conflicting_row_id,
+        }) => {
+            let error = bloodpg.session.shared_owner.Error.UniqueViolation {
+                column: violation_column,
+                value,
+                existing_row_id,
+                conflicting_row_id,
+            }
+            let events = match unique_wake {
+                .Some(token) => {
+                    let rejected = match finish_rejected_wake(scheduler, index, token) {
+                        .Ok(value) => value,
+                        .Err(failure) => return Transition {
+                            scheduler: rollback.clone(),
+                            result: .Err(failure),
+                            events: [],
+                        },
+                    }
+                    scheduler = rejected.0
+                    append_events(
+                        append_events(move events, rejected.1),
+                        [.RecheckRejected { token, row_id: original.row_id.value }],
+                    )
+                },
+                .None => events,
+            }
+            scheduler.sessions[index].phase = .Failed { reason: .StatementError }
+            return Transition {
+                scheduler,
+                result: .Err(.Owner { error }),
+                events,
+            }
+        },
+        .Err(.WriteConflict { row_id, expected, found }) => {
+            if unique_wake is .Some(token) {
+                let rejected = reject_conflicting_recheck(
+                    scheduler,
+                    index,
+                    token,
+                    row_id,
+                    expected,
+                    found,
+                )
+                return Transition {
+                    scheduler: rejected.scheduler,
+                    result: rejected.result,
+                    events: append_events(move events, rejected.events),
+                }
+            }
+            let reason = FailureReason.SerializationConflict { row_id, expected, found }
+            scheduler.sessions[index].phase = .Failed { reason }
+            return Transition {
+                scheduler,
+                result: .Err(.TransactionFailed {
+                    xid: bloodpg.session.shared_owner.SessionHandle.xid(session).value,
+                    reason,
+                }),
+                events,
+            }
+        },
+        .Err(.OwnerFenced) => return Transition {
+            scheduler: rollback.clone(),
+            result: .Err(.OwnerFenced),
+            events: [],
+        },
+        .Err(.PublicationPending) => return Transition {
+            scheduler: rollback.clone(),
+            result: .Err(.PublicationPending),
+            events: [],
+        },
+        .Err(error) => return Transition {
+            scheduler: rollback.clone(),
+            result: .Err(.Owner { error }),
+            events: [],
+        },
+    }
+
+    stage_rechecked_update(
+        rollback.clone(),
+        scheduler,
+        index,
+        session,
+        context,
+        original,
+        rechecked,
+        replacement,
+        unique_wake,
+        .Some(.UniqueInt4),
+        move events,
+    )
+}
+
+fn stage_rechecked_update(
+    rollback: Scheduler,
+    move scheduler: Scheduler,
+    index: u64,
+    session: bloodpg.session.shared_owner.SessionHandle,
+    context: bloodpg.session.shared_owner.StatementContext,
+    original: bloodpg.session.shared_owner.VisibleRow,
+    rechecked: bloodpg.session.shared_owner.RecheckedRow,
+    replacement: storage.int4_heap.Row,
+    wake_token: Option<bloodpg.session.row_locks.WaitToken>,
+    wait_kind: Option<WaitKind>,
+    move events: Vec<Event>,
+) -> Transition<UpdateResult> {
+    let events = match (wake_token, wait_kind) {
+        (.Some(token), .Some(.UniqueInt4)) => {
+            let accepted = match bloodpg.session.row_locks.finish_wake_recheck(
+                scheduler.locks.clone(),
+                token,
+                true,
+            ) {
+                .Ok(value) => value,
+                .Err(error) => return Transition {
+                    scheduler: rollback.clone(),
+                    result: .Err(.Locks { error }),
+                    events: [],
+                },
+            }
+            scheduler.locks = accepted.book
+            scheduler.sessions[index].pending = .None
+            append_events(move events, [.RecheckAccepted {
+                token,
+                row_id: original.row_id.value,
+            }])
+        },
+        _ => events,
+    }
+    let staged = bloodpg.session.shared_owner.Owner.update_rechecked(
+        scheduler.owner.clone(),
+        session,
+        context,
+        rechecked,
+        replacement,
+    )
+    scheduler.owner = staged.owner
+    scheduler.sessions[index].pending = .None
+    match staged.result {
+        .Ok(stage) => Transition {
+            scheduler,
+            result: .Ok(.Staged { row_id: original.row_id, stage }),
+            events,
+        },
+        .Err(.PublicationPending) => Transition {
+            scheduler: rollback.clone(),
+            result: .Err(.PublicationPending),
+            events: [],
+        },
+        .Err(.OwnerFenced) => Transition {
+            scheduler: rollback.clone(),
+            result: .Err(.OwnerFenced),
+            events: [],
+        },
+        .Err(error) => {
+            let reason = failure_reason(error)
+            scheduler.sessions[index].phase = .Failed { reason }
+            Transition {
+                scheduler,
+                result: .Err(.TransactionFailed {
+                    xid: bloodpg.session.shared_owner.SessionHandle.xid(session).value,
+                    reason,
+                }),
+                events,
+            }
+        },
+    }
+}
+
 fn failure_reason(error: bloodpg.session.shared_owner.Error) -> FailureReason {
     match error {
         .WriteConflict { row_id, expected, found } =>
@@ -1600,6 +1990,7 @@ fn mark_wakes(
         scheduler.sessions[index].pending = .Some(PendingStatement {
             token: pending.token,
             ready: true,
+            wait_kind: pending.wait_kind,
             context: pending.context,
             original: pending.original,
             predicate: pending.predicate,
