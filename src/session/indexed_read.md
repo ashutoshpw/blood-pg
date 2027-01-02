@@ -28,13 +28,21 @@ registration change was needed.
 
 ## Tests and limits
 
-The focused tests use real scheduler fixtures and independent `Scheduler.scan`
-results as their expected values. They cover both columns, repeated row
-values, duplicate first-column keys when the low-level scheduler permits them,
-second-column lookup across different first-column keys, signed int4 extrema,
-no matches, private updates and rollback, Read Committed refresh versus
-Repeatable Read retention across a committed update, failed and fenced
-sessions, and the defensive capacity path including state/event retention.
+The focused tests use real scheduler fixtures. For each equality assertion,
+the expected scan and `read_equal` start from cloned copies of the same
+scheduler state and session handle. The tests compare the complete returned
+scheduler and event vector to the independent `Scheduler.scan` branch, then
+compare row values to an independently filtered scan result. This rejects a
+lookup that returns its unadvanced input scheduler.
+
+Coverage includes both columns, repeated row values, duplicate first-column
+keys when the low-level scheduler permits them, second-column lookup across
+different first-column keys, signed int4 extrema, no matches, private updates
+and rollback, failed and fenced sessions, and the defensive capacity path
+including state/event retention. Isolation checks assert exact post-commit
+Read Committed and Repeatable Read result rows. Repeatable Read's first
+indexed lookup is a no-match for a value introduced by the later commit; its
+empty result pins the pre-commit snapshot.
 
 The index is rebuilt for each call and is not retained across statements. This
 is a bounded correctness slice, not an online index-maintenance strategy, SQL

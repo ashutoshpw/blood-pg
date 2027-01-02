@@ -103,16 +103,22 @@ fn assert_equal_matches_scan(
     session: bloodpg.session.shared_owner.SessionHandle,
     column: storage.int4_heap.Column,
     equals: i32,
-) -> bloodpg.session.row_scheduler.Scheduler {
-    let scan = bloodpg.session.row_scheduler.Scheduler.scan(scheduler, session)
+) -> (
+    bloodpg.session.row_scheduler.Scheduler,
+    Vec<storage.int4_heap.Row>,
+) {
+    let scan = bloodpg.session.row_scheduler.Scheduler.scan(scheduler.clone(), session)
+    let expected_scheduler = scan.scheduler
+    let expected_events = scan.events
     let expected = match scan.result {
         .Ok(rows) => expected_rows(rows, column, equals),
         .Err(_) => { assert false; Vec.new<storage.int4_heap.Row>() },
     }
-    let lookup = read_equal(scan.scheduler, session, column, equals)
-    assert lookup.result == .Ok(expected)
-    assert lookup.events.is_empty()
-    lookup.scheduler
+    let lookup = read_equal(scheduler, session, column, equals)
+    assert lookup.scheduler == expected_scheduler
+    assert lookup.events == expected_events
+    assert lookup.result == .Ok(expected.clone())
+    (lookup.scheduler, expected)
 }
 
 fn must_commit(
@@ -151,13 +157,20 @@ test "one-column equality index matches scan order and preserves duplicate value
         row(4, 20),
     ])
     let (scheduler, session) = must_begin(scheduler, .ReadCommitted)
-    let scheduler = assert_equal_matches_scan(scheduler, session, .First, 7)
-    let scheduler = assert_equal_matches_scan(scheduler, session, .Second, 20)
-    let scheduler = assert_equal_matches_scan(scheduler, session, .First, i32.MIN)
-    let scheduler = assert_equal_matches_scan(scheduler, session, .First, i32.MAX)
-    let scheduler = assert_equal_matches_scan(scheduler, session, .Second, i32.MIN)
-    let scheduler = assert_equal_matches_scan(scheduler, session, .Second, i32.MAX)
-    let scheduler = assert_equal_matches_scan(scheduler, session, .Second, 99)
+    let (scheduler, first_duplicates) = assert_equal_matches_scan(scheduler, session, .First, 7)
+    assert first_duplicates == [row(7, 20), row(7, 20)]
+    let (scheduler, unconstrained_first) = assert_equal_matches_scan(scheduler, session, .Second, 20)
+    assert unconstrained_first == [row(7, 20), row(7, 20), row(4, 20)]
+    let (scheduler, minimum_first) = assert_equal_matches_scan(scheduler, session, .First, i32.MIN)
+    assert minimum_first == [row(i32.MIN, i32.MAX)]
+    let (scheduler, maximum_first) = assert_equal_matches_scan(scheduler, session, .First, i32.MAX)
+    assert maximum_first == [row(i32.MAX, i32.MIN)]
+    let (scheduler, minimum_second) = assert_equal_matches_scan(scheduler, session, .Second, i32.MIN)
+    assert minimum_second == [row(i32.MAX, i32.MIN)]
+    let (scheduler, maximum_second) = assert_equal_matches_scan(scheduler, session, .Second, i32.MAX)
+    assert maximum_second == [row(i32.MIN, i32.MAX)]
+    let (scheduler, missing) = assert_equal_matches_scan(scheduler, session, .Second, 99)
+    assert missing.is_empty()
     let (scheduler, result) = must_commit(scheduler, session)
     assert result == .CommittedNoChange
     assert bloodpg.session.row_scheduler.Scheduler.observe(scheduler).tracked_sessions == 0
@@ -177,13 +190,17 @@ test "private updates appear in indexed reads and rollback removes the overlay" 
         bloodpg.session.row_scheduler.Assignment { column: .Second, value: 22 },
     )
     assert update.result is .Ok(.Staged { .. })
-    let scheduler = assert_equal_matches_scan(update.scheduler, writer, .Second, 22)
-    let scheduler = assert_equal_matches_scan(scheduler, writer, .First, 7)
+    let (scheduler, changed) = assert_equal_matches_scan(update.scheduler, writer, .Second, 22)
+    assert changed == [row(7, 22)]
+    let (scheduler, same_first) = assert_equal_matches_scan(scheduler, writer, .First, 7)
+    assert same_first == [row(7, 22), row(7, 21)]
     let rolled_back = bloodpg.session.row_scheduler.Scheduler.rollback(scheduler, writer)
     assert rolled_back.result == .Ok(())
     let (scheduler, observer) = must_begin(rolled_back.scheduler, .ReadCommitted)
-    let scheduler = assert_equal_matches_scan(scheduler, observer, .Second, 22)
-    let scheduler = assert_equal_matches_scan(scheduler, observer, .Second, 20)
+    let (scheduler, absent_after_rollback) = assert_equal_matches_scan(scheduler, observer, .Second, 22)
+    assert absent_after_rollback.is_empty()
+    let (scheduler, restored) = assert_equal_matches_scan(scheduler, observer, .Second, 20)
+    assert restored == [row(7, 20), row(9, 20)]
     let (scheduler, result) = must_commit(scheduler, observer)
     assert result == .CommittedNoChange
     assert bloodpg.session.row_scheduler.Scheduler.observe(scheduler).tracked_sessions == 0
@@ -193,8 +210,10 @@ test "read committed refreshes while repeatable read retains its pre-commit scan
     let (scheduler, ids) = must_seed([row(1, 10), row(2, 10)])
     let (scheduler, read_committed) = must_begin(scheduler, .ReadCommitted)
     let (scheduler, repeatable_read) = must_begin(scheduler, .RepeatableRead)
-    let scheduler = assert_equal_matches_scan(scheduler, read_committed, .Second, 10)
-    let scheduler = assert_equal_matches_scan(scheduler, repeatable_read, .Second, 10)
+    let (scheduler, before_commit_rc) = assert_equal_matches_scan(scheduler, read_committed, .Second, 10)
+    assert before_commit_rc == [row(1, 10), row(2, 10)]
+    let (scheduler, first_rr_no_match) = assert_equal_matches_scan(scheduler, repeatable_read, .Second, 11)
+    assert first_rr_no_match.is_empty()
 
     let (scheduler, writer) = must_begin(scheduler, .ReadCommitted)
     let update = bloodpg.session.row_scheduler.Scheduler.update_where(
@@ -212,8 +231,14 @@ test "read committed refreshes while repeatable read retains its pre-commit scan
     let .PublicationPending { token } = committed else { assert false }
     let scheduler = must_resolve(scheduler, token, .Committed)
 
-    let scheduler = assert_equal_matches_scan(scheduler, read_committed, .Second, 10)
-    let scheduler = assert_equal_matches_scan(scheduler, repeatable_read, .Second, 10)
+    let (scheduler, after_commit_rc_new) = assert_equal_matches_scan(scheduler, read_committed, .Second, 11)
+    assert after_commit_rc_new == [row(1, 11)]
+    let (scheduler, after_commit_rc_old) = assert_equal_matches_scan(scheduler, read_committed, .Second, 10)
+    assert after_commit_rc_old == [row(2, 10)]
+    let (scheduler, after_commit_rr_new) = assert_equal_matches_scan(scheduler, repeatable_read, .Second, 11)
+    assert after_commit_rr_new.is_empty()
+    let (scheduler, after_commit_rr_old) = assert_equal_matches_scan(scheduler, repeatable_read, .Second, 10)
+    assert after_commit_rr_old == [row(1, 10), row(2, 10)]
     let (scheduler, result) = must_commit(scheduler, read_committed)
     assert result == .CommittedNoChange
     let (scheduler, result) = must_commit(scheduler, repeatable_read)
