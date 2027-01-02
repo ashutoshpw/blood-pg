@@ -800,6 +800,75 @@ exclusive database lock and complete before admitting sessions. Concurrent
 online repair remains unverified. M4 step 2 remains open for the startup-repair
 and session-admission evidence; steps 3 through 6 remain open.
 
+### Linux multi-session repair interruption gate at `e80cd1b`
+
+At integration commit
+[`e80cd1ba9be1b80d61368144a38452f36f988d21`](https://github.com/ashutoshpw/blood-pg/commit/e80cd1ba9be1b80d61368144a38452f36f988d21),
+the Linux gate kept all four publication-only cases and added two distinct
+publication-to-repair cases. The four direct reopens begin from their
+post-publication files. Each repair case starts from its own published root,
+captures an independent clean reference, deliberately dirties the data file,
+stops recovery after its first capped write, checks lock refusal, and requires
+two clean reopens to match the reference. These repair cases repeat the
+`after_marker_sync` and `post_reply` publication boundaries to exercise a
+different recovery path; they do not replace the direct publication-only
+reopens.
+
+On Linux 5.15.0-198-generic x86-64, ext4 (`rw,relatime`), Python 3.14.5 and
+pinned Blood 0.0.26, the exact normal command
+`PG_BIN= BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check`
+exited 0 with PostgreSQL checks disabled. The single focused discovery passed
+67/67 tests: 10 publication builder controls, 38 publication controller
+controls, 9 repair builder controls and 10 repair controller controls. The
+10/38 publication counts recorded at #169 remain historical; the 67/67 result
+includes both repair suites at this revision.
+
+The gate reported these six cases separately:
+
+| Path | Event | Reopened rows | Certified WAL end | B3 acknowledged |
+|---|---|---|---:|---|
+| Publication only | `before_marker_write` | `(1,10), (2,200)` | 8304 | No |
+| Publication only | `after_marker_write` | `(1,10), (2,201)` | 12472 | No |
+| Publication only | `after_marker_sync` | `(1,10), (2,201)` | 12472 | No |
+| Publication only | `post_reply` | `(1,10), (2,201)` | 12472 | Yes |
+| Publication plus repair | `after_marker_sync` | `(1,10), (2,201)` | 12472 | No |
+| Publication plus repair | `post_reply` | `(1,10), (2,201)` | 12472 | Yes |
+
+The `after_marker_write` publication-only contract still allows either end
+8304 or 12472 if both locked reopens agree; this run observed 12472. Both
+publication-to-repair cases stopped at the 1,021-byte data write, rejected a
+concurrent opener while repair held the lock, and returned matching complete
+data images on two separate clean reopens. The uncommitted A row `(1,11)` was
+absent from every reported state.
+
+A separate local release companion built both release probes and passed all
+four publication-only cases and both publication-to-repair cases. The
+reproduction commands are in the [Linux testing guide](testing.md#m4-linux-publication-interruption)
+and the [repair guide](../tests/linux_multisession_interrupt/repair.md#manual-controller-commands).
+
+Normal evidence directories, in table order, were
+`/tmp/bloodpg-multisession-interrupt-_zt38ot6/`,
+`/tmp/bloodpg-multisession-interrupt-5sq80ovd/`,
+`/tmp/bloodpg-multisession-interrupt-cigiujjt/`,
+`/tmp/bloodpg-multisession-interrupt-gn8_ac7t/`,
+`/tmp/bloodpg-multisession-interrupt-4xiub1m3/`, and
+`/tmp/bloodpg-multisession-interrupt-vbv5d3ej/`. Release evidence directories
+were `/tmp/bloodpg-multisession-interrupt-1maxp3jk/`,
+`/tmp/bloodpg-multisession-interrupt-ebnu9dvl/`,
+`/tmp/bloodpg-multisession-interrupt-8hmdpn5l/`,
+`/tmp/bloodpg-multisession-interrupt-2e0tb7ng/`,
+`/tmp/bloodpg-multisession-interrupt-dub6ea64/`, and
+`/tmp/bloodpg-multisession-interrupt-_y6rvy7m/`. They are host-local temporary
+paths. The shared script removes its staged binaries on exit, and GitHub CI
+does not upload controller evidence.
+
+These are process interruptions with the Linux kernel and page cache running.
+The 1,021-byte cap stages a caller request boundary and does not model
+spontaneous short writes. The recovery-only entry does not test the normal
+server startup path or establish session-admission behavior. Online repair,
+host reset, power loss and production storage durability remain unverified;
+M4 step 2 remains open for normal startup and session-admission evidence.
+
 ### Dependent work and exit criteria
 
 1. **Shared transactions and waits.** After visibility tests, add a bounded
