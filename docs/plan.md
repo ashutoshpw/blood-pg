@@ -1189,13 +1189,15 @@ reference schedules and four PostgreSQL 18.6 unique-conflict reference cases.
 Those PostgreSQL runs establish reference behavior only. They do not execute
 the BloodPG scheduler through live SQL.
 
-The reservation and wait tests cover deterministic in-memory owner and scheduler
-transitions; #193 only opts a named fixed int4 binding into that scheduler mode.
-The #192 encoder constructs a bounded `23505` frame but is not connected to the
-SQL session path. This evidence does not establish live SQL uniqueness, durable
-unique-index behavior, reuse of an UPDATE's old value, concurrent recovery with
-sessions active, or performance. The M4 gates and exit criteria remain
-unchanged.
+Through #193, the reservation and wait tests covered deterministic in-memory
+owner and scheduler transitions. #193 opted a named fixed int4 binding into
+that mode. The #192 encoder had constructed a bounded `23505` frame but was
+still unconnected to the SQL session path at #193. #195 subsequently connected
+named `23505` replies to the in-memory `Shared` UPDATE adapter and added
+replacement wait-token handling. Live socket behavior remains unverified.
+This evidence does not establish live SQL uniqueness, durable unique-index
+behavior, reuse of an UPDATE's old value, concurrent recovery with sessions
+active, or performance. The M4 gates and exit criteria remain unchanged.
 
 ### Dependent work and exit criteria
 
