@@ -1255,6 +1255,80 @@ test "bounds missing-relation names and rejects invalid ErrorResponse positions"
     }
 }
 
+test "encodes a named unique violation with exact PostgreSQL-style fields and framing" {
+    let response = bloodpg.wire.encode_error_response(.UniqueViolation {
+        constraint_name: byte_vec(b"unique_items_value_key"),
+    })
+    let expected: [u8; 124] =
+        b"\x45\x00\x00\x00\x7bSERROR\x00VERROR\x00C23505\x00Mduplicate key value violates unique constraint \"unique_items_value_key\"\x00nunique_items_value_key\x00\x00"
+    assert match response {
+        .Ok(actual) => actual.len() == 124
+            && std.bytes.load_u32_be(actual, 1) == 123
+            && actual[actual.len() - 2] == 0
+            && actual[actual.len() - 1] == 0
+            && bytes_equal(actual, expected)
+        _ => false,
+    }
+}
+
+test "accepts a 63-byte UTF-8 constraint identifier and rejects malformed names" {
+    let max_name_bytes = std.bytes.Bytes.with_capacity(63)
+    for _ in 0..61 {
+        max_name_bytes.push_byte('c')
+    }
+    max_name_bytes.push_bytes(b"\xc3\xa9")
+    let max_name = max_name_bytes.into_vec()
+    assert max_name.len() == bloodpg.wire.MAX_ERROR_CONSTRAINT_NAME_BYTES
+    let max_name_response = bloodpg.wire.encode_error_response(.UniqueViolation {
+        constraint_name: max_name.clone(),
+    })
+    assert match max_name_response {
+        .Ok(actual) => actual.len() == 206
+            && std.bytes.load_u32_be(actual, 1) == 205
+            && actual[139] == 0
+            && actual[140] == 'n'
+            && bytes_equal(actual[141..204], max_name)
+            && actual[204] == 0
+            && actual[205] == 0
+        _ => false,
+    }
+
+    let too_long_name = std.bytes.Bytes.with_capacity(64)
+    for _ in 0..64 {
+        too_long_name.push_byte('c')
+    }
+    assert match bloodpg.wire.encode_error_response(.UniqueViolation {
+        constraint_name: byte_vec(b""),
+    }) {
+        .Err(.EmptyConstraintName) => true
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_error_response(.UniqueViolation {
+        constraint_name: too_long_name.into_vec(),
+    }) {
+        .Err(.ConstraintNameTooLong { length }) => length == 64
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_error_response(.UniqueViolation {
+        constraint_name: byte_vec(b"bad\x00name"),
+    }) {
+        .Err(.ConstraintNameContainsNul) => true
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_error_response(.UniqueViolation {
+        constraint_name: byte_vec(b"bad\xc3\x28"),
+    }) {
+        .Err(.InvalidConstraintNameUtf8) => true
+        _ => false,
+    }
+    assert match bloodpg.wire.encode_error_response(.UniqueViolation {
+        constraint_name: byte_vec(b"truncated\xc3"),
+    }) {
+        .Err(.InvalidConstraintNameUtf8) => true
+        _ => false,
+    }
+}
+
 test "encodes required structured syntax error fields and character positions" {
     let syntax = bloodpg.wire.encode_syntax_error(bloodpg.wire.SyntaxError {
         message: byte_vec(b"syntax error at end of input"),
