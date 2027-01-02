@@ -149,6 +149,54 @@ def require_final_select(result: dict[str, Any]) -> None:
         raise AssertionError(f"final SELECT fields were {fields!r}")
 
 
+def require_equality_select(
+    result: dict[str, Any],
+    column: str,
+    expected_rows: list[list[str]],
+    label: str,
+) -> None:
+    if result.get("error") is not None:
+        raise AssertionError(f"{label}: unexpected backend error {result['error']!r}")
+    expected_command = f"SELECT {len(expected_rows)}"
+    if result.get("command") != expected_command:
+        raise AssertionError(
+            f"{label}: command {result.get('command')!r}, expected {expected_command!r}"
+        )
+    if result.get("rows") != expected_rows:
+        raise AssertionError(
+            f"{label}: rows {result.get('rows')!r}, expected {expected_rows!r}"
+        )
+
+    protocol = result.get("protocol", {})
+    expected_kinds = ["T", *("D" for _ in expected_rows), "C", "Z"]
+    if protocol.get("message_kinds") != expected_kinds:
+        raise AssertionError(
+            f"{label}: message order {protocol.get('message_kinds')!r}, "
+            f"expected {expected_kinds!r}"
+        )
+    if protocol.get("ready_status") != "I":
+        raise AssertionError(
+            f"{label}: ReadyForQuery {protocol.get('ready_status')!r}, expected 'I'"
+        )
+
+    expected_descriptor = [
+        {
+            "name": column,
+            "table_oid": FIXTURE_RELATION_OID,
+            "attribute_number": {"id": 1, "value": 2}[column],
+            "type_oid": 23,
+            "type_size": 4,
+            "type_modifier": -1,
+            "format_code": 0,
+        }
+    ]
+    if result.get("descriptor") != expected_descriptor:
+        raise AssertionError(
+            f"{label}: descriptor {result.get('descriptor')!r}, "
+            f"expected {expected_descriptor!r}"
+        )
+
+
 def make_event(
     kind: Kind,
     actor: Peer,
@@ -189,7 +237,9 @@ def require_event(actual: Event, expected: Event, label: str) -> None:
 
 
 class RunningProbe:
-    def __init__(self, executable: Path) -> None:
+    def __init__(self, executable: Path, case: str | None = None) -> None:
+        if case is not None and case != "equality":
+            raise ValueError(f"unsupported fixed socket probe case {case!r}")
         self.a_client, a_child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self.b_client, b_child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self.event_client, event_child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -197,9 +247,12 @@ class RunningProbe:
         for child in children:
             child.setblocking(False)
         inherited = tuple(child.fileno() for child in children)
+        command = [str(executable), *(str(fd) for fd in inherited)]
+        if case is not None:
+            command.append(case)
         try:
             self.process = subprocess.Popen(
-                [str(executable), *(str(fd) for fd in inherited)],
+                command,
                 pass_fds=inherited,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -670,8 +723,96 @@ def run_smoke(executable: Path) -> None:
         probe.close()
 
 
+def run_equality_case(executable: Path) -> None:
+    probe = RunningProbe(executable, case="equality")
+    queries = (
+        (Peer.A, 1, "SELECT id FROM bloodpg_multisession.items WHERE value = -7", "id", []),
+        (Peer.B, 1, "SELECT value FROM bloodpg_multisession.items WHERE value = -7", "value", []),
+        (
+            Peer.A,
+            2,
+            "SELECT id FROM bloodpg_multisession.items WHERE value = 42",
+            "id",
+            [["9"], ["2"], ["7"]],
+        ),
+        (
+            Peer.B,
+            2,
+            "SELECT value FROM bloodpg_multisession.items WHERE value = 42",
+            "value",
+            [["42"], ["42"], ["42"]],
+        ),
+        (
+            Peer.A,
+            3,
+            "SELECT value FROM bloodpg_multisession.items WHERE value = 99",
+            "value",
+            [["99"]],
+        ),
+        (
+            Peer.B,
+            3,
+            "SELECT id FROM bloodpg_multisession.items WHERE value = 99",
+            "id",
+            [["8"]],
+        ),
+    )
+    if len(queries) != 6:
+        raise AssertionError(f"fixed equality case query count is {len(queries)}, expected 6")
+
+    try:
+        probe.startup()
+        for ticket, (peer, ordinal, sql, column, rows) in enumerate(queries, start=1):
+            label = f"{peer.name} equality query {ordinal}"
+            probe.query(peer, sql, label)
+            probe.expect_event(
+                dispatch_event(peer, ordinal, ticket, ticket),
+                f"{label} dispatch",
+            )
+            require_equality_select(
+                probe.next_response(peer, label),
+                column,
+                rows,
+                label,
+            )
+
+        probe.send_all(probe.a_client, TERMINATE, "A Terminate")
+        probe.send_all(probe.b_client, TERMINATE, "B Terminate")
+        probe.expect_event(
+            make_event(
+                Kind.RUN_END,
+                Peer.NONE,
+                Peer.NONE,
+                0,
+                7,
+                0,
+                records_before_end=6,
+            ),
+            "equality RUN_END",
+        )
+        while not probe.event_eof or not all(reader.eof for reader in probe.readers.values()):
+            probe.poll_once()
+        probe.require_clean_shutdown()
+
+        stdout, stderr = probe.process.communicate(timeout=probe._remaining())
+        if probe.process.returncode != 0:
+            raise AssertionError(
+                f"equality probe exited {probe.process.returncode}: "
+                f"stdout={stdout!r}, stderr={stderr!r}"
+            )
+        if stderr:
+            raise AssertionError(f"equality probe wrote unexpected stderr: {stderr!r}")
+        if stdout != b"MULTISESSION_EQUALITY_SOCKET_OK queries=6 events=7\n":
+            raise AssertionError(f"equality probe success marker differs: {stdout!r}")
+        print("Shared second-column equality case passed: 6 SQL queries, 7 sideband records")
+    finally:
+        probe.close()
+
+
 def main(executable: Path) -> None:
-    run_smoke(executable.resolve(strict=True))
+    resolved = executable.resolve(strict=True)
+    run_smoke(resolved)
+    run_equality_case(resolved)
 
 
 if __name__ == "__main__":

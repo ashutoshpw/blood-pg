@@ -1,4 +1,4 @@
-# Private Shared rollback socket smoke
+# Private Shared rollback and equality socket probes
 
 This focused live probe drives the merged `concurrent_session.Shared` adapter
 through two PostgreSQL wire connections. A third inherited private socket
@@ -99,19 +99,62 @@ The implicit final SELECT has an unrelated scheduler terminal. Version 1
 records only correlated wait-chain events, so the probe records the SELECT's
 actual dispatch and wire response while omitting that unrelated terminal.
 
+## Bounded second-column equality case
+
+The same controller also launches one separate fixed `equality` mode. It
+constructs a fresh `Shared` with rows `(9,42)`, `(2,42)`, `(7,42)`, `(8,99)`,
+and `(1,10)`. Both inherited PostgreSQL wire peers execute three literal
+queries against that same scheduler:
+
+| Peer/query | SQL | Expected rows |
+|---|---|---|
+| A1 | `SELECT id FROM bloodpg_multisession.items WHERE value = -7` | no rows |
+| B1 | `SELECT value FROM bloodpg_multisession.items WHERE value = -7` | no rows |
+| A2 | `SELECT id FROM bloodpg_multisession.items WHERE value = 42` | `9`, `2`, `7` |
+| B2 | `SELECT value FROM bloodpg_multisession.items WHERE value = 42` | `42`, `42`, `42` |
+| A3 | `SELECT value FROM bloodpg_multisession.items WHERE value = 99` | `99` |
+| B3 | `SELECT id FROM bloodpg_multisession.items WHERE value = 99` | `8` |
+
+Each query is checked as an implicit `SELECT` with the exact `SELECT n`
+command count, `ReadyForQuery` status `I`, `RowDescription` before every
+`DataRow`, and `CommandComplete` then `ReadyForQuery`. The descriptor must name
+the projected column and carry relation OID 16400, source attribute 1 for `id`
+or 2 for `value`, int4 type OID 23, four-byte length, typmod -1 and text format.
+The zero-match results still require their sourced descriptor and contain no
+`DataRow` frames. The controller checks every cell, so losing one of the three
+repeated `42` rows or changing the `SELECT n` count fails.
+
+The multi-row `id` projection deliberately returns `[9,2,7]`, reflecting this
+fixed seed's scheduler scan/RowId order and differing from signed-key order
+`[2,7,9]`. No SQL `ORDER BY` is present, and this does not establish a general
+ordering guarantee. The six `QUERY_DISPATCH` records must use per-peer
+ordinals 1 through 3 and global transport tickets 1 through 6, followed by
+`RUN_END` with six prior records. There are no explicit transactions or wait
+chains in this case. Both peers terminate, all three streams reach clean EOF,
+and the probe must exit with its exact success marker.
+
+The standard controller command above runs the original rollback case first,
+then the equality case. The existing `scripts/check` controller invocation
+therefore includes both without changing the shared gate or its fixed seven
+query rollback fixture. The equality seed, expected rows and event count are
+separate from that rollback fixture.
+
 ## Limits
 
-This proves one local in-process rollback wait and predicate recheck on the
-fixed int4 adapter. It does not prove a certified publisher, durability,
-recovery, commit wake behavior, production listener behavior, TLS, broad SQL,
-or the full five-schedule client/validator run. It does not apply the 82-record
-full-suite event schedule from `tests/live_multisession/events.md`; this probe
-uses the seven-query, one-wait smoke above. No benchmark or resource soak is
-part of this check. The controller's 200 ms observation is finite. It can
-reject bytes or EOF that arrive during its polls, but it does not prove the
-absence of a response after the observation window or establish atomic socket
-ordering. The server-side gate is responsible for preventing pre-grant
-release processing.
+This proves one local in-process rollback wait and predicate recheck plus one
+fixed second-column equality case on the int4 adapter. The equality case uses
+one statement-visible scheduler scan per query and does not prove
+transaction-level repeatable-read isolation. Neither case proves a certified
+publisher, durability, recovery, commit wake behavior, production listener
+behavior, TLS, broad SQL, or the full five-schedule client/validator run. It
+does not apply the 82-record full-suite event schedule from
+`tests/live_multisession/events.md`; the rollback probe retains its original
+seven-query, one-wait schedule and the equality run has six SELECTs plus
+`RUN_END`. No benchmark or resource soak is part of this check. The
+controller's 200 ms observation is finite. It can reject bytes or EOF that
+arrive during its polls, but it does not prove the absence of a response after
+the observation window or establish atomic socket ordering. The server-side
+gate is responsible for preventing pre-grant release processing.
 
 The local Python controller consumes the repository's v1 `EventDecoder` and
 uses the repository oracle parser for actual backend wire frames. The Blood
@@ -131,5 +174,35 @@ streams cleanly.
 `BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1
 PG_BIN=/tmp/bpg-ref/pg/bin scripts/check` passed with 366 Blood checks, 44
 Oracle checks, 19 offline multi-session controls, three lifecycle controls,
-five PostgreSQL reference schedules, and 31 benchmark contract checks. The
-standalone socket controller tests are not part of `scripts/check`.
+five PostgreSQL reference schedules, and 31 benchmark contract checks.
+
+On 2027-01-02, the focused normal and release runs each passed the unchanged
+rollback case (7 queries, 15 sideband records) and the equality case (6
+queries, 7 sideband records). The normal and release multiplex suites each
+passed 5/5, and `PYTHONDONTWRITEBYTECODE=1 python3
+tests/int4/multisession_socket_tests.py` passed 29/29.
+
+The full gate also passed with this exact command:
+
+```sh
+BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 PG_BIN=/tmp/bpg-ref/pg/bin scripts/check
+```
+
+It exited 0 on Linux 5.15.0-198-generic x86-64 with Python 3.14.5, Blood
+0.0.26 (`#9278c48e`, store vintage `#33f2e756`) and PostgreSQL 18.6. It passed
+400/400 Blood checks, the existing five PostgreSQL multi-session reference
+schedules, 29 controller regressions, and the original plus equality socket
+cases. The PostgreSQL schedules are separate oracle evidence; the equality
+case itself uses only the local `Shared` probe, hand-authored rows and private
+Unix socketpairs. It is not a PostgreSQL comparison or general server claim.
+
+The equality implementation calls the in-repository
+[`Shared.step`](../../src/session/concurrent_session.blood) path and the
+snapshot-scoped [`indexed_read.read_equal`](../../src/session/indexed_read.blood)
+implementation, whose [`int4_index` contract](../../src/storage/int4_index.md)
+preserves scan insertion order and duplicate multiplicity. The fixture and
+expected results are authored in this test; no third-party engine source,
+fixtures or generated translation were used. The controller uses Python's
+standard library plus the repository's event decoder, wire oracle and
+`multiplex_check` helpers. No production endpoint, user data or real secret is
+used.

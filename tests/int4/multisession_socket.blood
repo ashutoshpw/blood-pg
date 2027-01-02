@@ -16,6 +16,18 @@ const SQL_A_UPDATE: str = "UPDATE bloodpg_multisession.items SET value = 11 WHER
 const SQL_B_WAIT: str = "UPDATE bloodpg_multisession.items SET value = 20 WHERE id = 1 AND value = 10"
 const SQL_ROLLBACK: str = "ROLLBACK"
 const SQL_FINAL_SELECT: str = "SELECT value FROM bloodpg_multisession.items WHERE id = 1"
+const SQL_EQUAL_A_ZERO: str = "SELECT id FROM bloodpg_multisession.items WHERE value = -7"
+const SQL_EQUAL_A_MANY: str = "SELECT id FROM bloodpg_multisession.items WHERE value = 42"
+const SQL_EQUAL_A_ONE: str = "SELECT value FROM bloodpg_multisession.items WHERE value = 99"
+const SQL_EQUAL_B_ZERO: str = "SELECT value FROM bloodpg_multisession.items WHERE value = -7"
+const SQL_EQUAL_B_MANY: str = "SELECT value FROM bloodpg_multisession.items WHERE value = 42"
+const SQL_EQUAL_B_ONE: str = "SELECT id FROM bloodpg_multisession.items WHERE value = 99"
+
+@derive(Copy, Eq)
+enum ProbeCase {
+    Rollback
+    Equality
+}
 
 @derive(Show)
 enum ProbeError {
@@ -79,6 +91,7 @@ struct PendingRelease {
 }
 
 struct Probe {
+    case: ProbeCase,
     a: Peer,
     b: Peer,
     event_fd: i32,
@@ -125,14 +138,33 @@ fn limits() -> bloodpg.session.row_locks.Limits {
     }
 }
 
-fn new_shared() -> bloodpg.session.concurrent_session.Shared fails { ProbeError } {
+fn seed_rows(case: ProbeCase) -> Vec<storage.int4_heap.Row> {
+    let rows: Vec<storage.int4_heap.Row> = []
+    match case {
+        .Rollback => {
+            rows.push(row(1, 10))
+            rows.push(row(2, 200))
+        },
+        .Equality => {
+            // The three value=42 keys deliberately differ from signed-key order.
+            rows.push(row(9, 42))
+            rows.push(row(2, 42))
+            rows.push(row(7, 42))
+            rows.push(row(8, 99))
+            rows.push(row(1, 10))
+        },
+    }
+    rows
+}
+
+fn new_shared(case: ProbeCase) -> bloodpg.session.concurrent_session.Shared fails { ProbeError } {
     match bloodpg.session.concurrent_session.Shared.new(
         SCHEMA,
         relation(),
         bloodpg.session.visibility.BookId { value: FIXTURE_BOOK_ID },
         64,
         limits(),
-        [row(1, 10), row(2, 200)],
+        seed_rows(case),
     ) {
         .Ok(value) => value,
         .Err(_) => fail .SharedSetup,
@@ -154,20 +186,21 @@ fn Peer.new(fd: i32, actor: int4_probe.multisession_events.Actor) -> Peer {
     }
 }
 
-fn Probe.new(a_fd: i32, b_fd: i32, event_fd: i32) -> Probe fails { ProbeError } {
+fn Probe.new(a_fd: i32, b_fd: i32, event_fd: i32, case: ProbeCase) -> Probe fails { ProbeError } {
     if a_fd < 0 { fail .InvalidDescriptor { fd: a_fd } }
     if b_fd < 0 { fail .InvalidDescriptor { fd: b_fd } }
     if event_fd < 0 { fail .InvalidDescriptor { fd: event_fd } }
     if a_fd == b_fd || a_fd == event_fd || b_fd == event_fd {
         fail .DuplicateDescriptor
     }
-    let shared = new_shared()?
+    let shared = new_shared(case)?
     let row_id = match bloodpg.session.concurrent_session.Shared.seeded_row_id_for_key(shared, 1) {
         .Some(value) => value,
         .None => fail .SharedSetup,
     }
     let relation_oid = bloodpg.session.concurrent_session.Shared.relation(shared).relation_oid
     Probe {
+        case,
         a: Peer.new(a_fd, .A),
         b: Peer.new(b_fd, .B),
         event_fd,
@@ -361,7 +394,10 @@ fn record_reply_ready(
 
 fn record_finish(move probe: Probe) -> Probe fails { ProbeError } {
     let (recorder, bytes) = unwrap_recorder(
-        int4_probe.multisession_events.Recorder.finish(move probe.recorder, 1),
+        int4_probe.multisession_events.Recorder.finish(
+            move probe.recorder,
+            expected_wait_chain_count(probe.case),
+        ),
     )?
     probe.recorder = recorder
     probe.finish_queued = true
@@ -419,9 +455,26 @@ fn wait_context(
 }
 
 fn expected_sql(
+    case: ProbeCase,
     actor: int4_probe.multisession_events.Actor,
     ordinal: u32,
 ) -> str fails { ProbeError } {
+    if case == .Equality {
+        return match actor {
+            .A => match ordinal {
+                1 => SQL_EQUAL_A_ZERO,
+                2 => SQL_EQUAL_A_MANY,
+                3 => SQL_EQUAL_A_ONE,
+                _ => fail .UnexpectedQuery { actor, ordinal },
+            },
+            .B => match ordinal {
+                1 => SQL_EQUAL_B_ZERO,
+                2 => SQL_EQUAL_B_MANY,
+                3 => SQL_EQUAL_B_ONE,
+                _ => fail .UnexpectedQuery { actor, ordinal },
+            },
+        }
+    }
     match actor {
         .A => match ordinal {
             1 => SQL_BEGIN,
@@ -439,6 +492,20 @@ fn expected_sql(
     }
 }
 
+fn expected_query_count(case: ProbeCase) -> u64 {
+    match case {
+        .Rollback => 7,
+        .Equality => 6,
+    }
+}
+
+fn expected_wait_chain_count(case: ProbeCase) -> u64 {
+    match case {
+        .Rollback => 1,
+        .Equality => 0,
+    }
+}
+
 fn command_bytes(tag: str, status: u8) -> Vec<u8> {
     let bytes = std.bytes.Bytes.new()
     bytes.push_byte('C')
@@ -453,6 +520,21 @@ fn command_bytes(tag: str, status: u8) -> Vec<u8> {
 
 fn expect_command(bytes: [u8], tag: str, status: u8, operation: u8) fails { ProbeError } {
     if bytes != command_bytes(tag, status) { fail .WrongReply { operation } }
+}
+
+fn expect_select_tail(bytes: [u8], tag: str, operation: u8) fails { ProbeError } {
+    let tail = command_bytes(tag, 'I')
+    if bytes.len() < tail.len() {
+        fail .WrongReply { operation }
+    }
+    let start = bytes.len() - tail.len()
+    let index = 0u64
+    while index < tail.len() {
+        if bytes[start + index] != tail.view_of()[index] {
+            fail .WrongReply { operation }
+        }
+        index += 1
+    }
 }
 
 fn take_reply(
@@ -486,6 +568,44 @@ fn apply_shared(
     (probe, bytes, scheduler_events)
 }
 
+fn equality_command(
+    actor: int4_probe.multisession_events.Actor,
+    ordinal: u32,
+) -> str fails { ProbeError } {
+    match (actor, ordinal) {
+        (.A, 1) | (.B, 1) => "SELECT 0",
+        (.A, 2) | (.B, 2) => "SELECT 3",
+        (.A, 3) | (.B, 3) => "SELECT 1",
+        _ => fail .UnexpectedQuery { actor, ordinal },
+    }
+}
+
+fn process_equality_query(
+    move probe: Probe,
+    context: int4_probe.multisession_events.QueryContext,
+    query: str,
+) -> Probe fails { ProbeError } {
+    let actor = context.actor
+    let ordinal = context.query_ordinal
+    probe = record_dispatch(move probe, context)?
+    let transition = bloodpg.session.concurrent_session.Shared.step(
+        move probe.shared,
+        session_id(actor),
+        query,
+    )
+    probe.shared = transition.state
+    let scheduler_events = transition.events
+    let bytes = match transition.result {
+        .Ok(value) => take_reply(value, 8)?,
+        .Err(_) => fail .UnexpectedStep { operation: 8 },
+    }
+    expect_select_tail(bytes.view_of(), equality_command(actor, ordinal)?, 8)?
+    // v1 sideband carries correlated wait chains only; implicit read terminals
+    // are intentionally omitted just like the rollback smoke's final SELECT.
+    let _ = scheduler_events
+    queue_sql(move probe, actor, bytes.view_of())?
+}
+
 fn process_query(
     move probe: Probe,
     context: int4_probe.multisession_events.QueryContext,
@@ -493,8 +613,12 @@ fn process_query(
 ) -> Probe fails { ProbeError } {
     let actor = context.actor
     let ordinal = context.query_ordinal
-    if query != expected_sql(actor, ordinal)? {
+    let case = probe.case
+    if query != expected_sql(case, actor, ordinal)? {
         fail .UnexpectedQuery { actor, ordinal }
+    }
+    if case == .Equality {
+        return process_equality_query(move probe, context, query)?
     }
     if actor == .A && ordinal == 3 { fail .UnexpectedStep { operation: 3 } }
 
@@ -723,7 +847,8 @@ fn process_peer_input(
             if consumed != total {
                 fail .TrailingAfterTerminate { actor }
             }
-            if probe.next_ticket != 8 || probe.wait_token.is_some() || probe.release.is_some() {
+            if probe.next_ticket != expected_query_count(probe.case) + 1 ||
+                probe.wait_token.is_some() || probe.release.is_some() {
                 fail .PrematureTerminate
             }
             consume_peer_input(mut probe, actor, consumed)
@@ -742,13 +867,13 @@ fn process_peer_input(
             }
             let ordinal = peer_query_ordinal(probe, actor) + 1
             let sql = query.to_str()?
-            if sql != expected_sql(actor, ordinal)? {
+            if sql != expected_sql(probe.case, actor, ordinal)? {
                 fail .UnexpectedQuery { actor, ordinal }
             }
             let (next, context) = reserve_identity(move probe, actor)?
             probe = next
             consume_peer_input(mut probe, actor, consumed)
-            if actor == .A && ordinal == 3 {
+            if probe.case == .Rollback && actor == .A && ordinal == 3 {
                 if probe.release.is_some() { fail .UnexpectedStep { operation: 3 } }
                 probe.release = .Some(PendingRelease { context, query: sql.clone() })
                 (probe, true)
@@ -898,7 +1023,7 @@ fn enqueue_release_if_ready(move probe: Probe) -> (Probe, bool) fails { ProbeErr
     (process_release(move probe)?, true)
 }
 
-fn serve(a_fd: i32, b_fd: i32, event_fd: i32) needs {
+fn serve(a_fd: i32, b_fd: i32, event_fd: i32, case: ProbeCase) needs {
     std.sys.Clock,
     std.sys.Net,
     std.sys.Poll,
@@ -927,7 +1052,7 @@ fn serve(a_fd: i32, b_fd: i32, event_fd: i32) needs {
     }
     let poll = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poll)?
-    let probe = Probe.new(a_fd, b_fd, event_fd)?
+    let probe = Probe.new(a_fd, b_fd, event_fd, case)?
     let poll_events = std.Vec.with_capacity<std.sys.PollEvent>(8)
     let deadline = std.sys.Clock.now() + RUN_LIMIT_NS
     let start_with_a = true
@@ -983,7 +1108,10 @@ fn serve(a_fd: i32, b_fd: i32, event_fd: i32) needs {
             std.sys.Net.close(std.os.from_raw(probe.a.fd))?
             std.sys.Net.close(std.os.from_raw(probe.b.fd))?
             std.sys.Net.close(std.os.from_raw(probe.event_fd))?
-            std.sys.Stdio.write_out(b"MULTISESSION_SOCKET_OK queries=7 events=15\n")?
+            match probe.case {
+                .Rollback => std.sys.Stdio.write_out(b"MULTISESSION_SOCKET_OK queries=7 events=15\n")?,
+                .Equality => std.sys.Stdio.write_out(b"MULTISESSION_EQUALITY_SOCKET_OK queries=6 events=7\n")?,
+            }
             return
         }
 
@@ -1055,10 +1183,16 @@ pub fn main() fails {
         std.sys.SystemStdio,
     } {
         let args = std.os.args()
-        if args.len() != 3 { fail .Arguments { count: args.len() } }
+        let case: ProbeCase = if args.len() == 3 {
+            .Rollback
+        } else if args.len() == 4 && args[3] == "equality" {
+            .Equality
+        } else {
+            fail .Arguments { count: args.len() }
+        }
         let a_fd = std.num.parse_i32(args[0])?
         let b_fd = std.num.parse_i32(args[1])?
         let event_fd = std.num.parse_i32(args[2])?
-        serve(a_fd, b_fd, event_fd)?
+        serve(a_fd, b_fd, event_fd, case)?
     }
 }
