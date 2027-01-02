@@ -186,10 +186,13 @@ retained readers are blocked from taking the generation reserved for resolve.
 Capacity failures are followed by reads and rollback checks that preserve
 prior state. New unique-owner cases cover each int4 column, duplicate inserts,
 signed extrema, default-constructor duplicate controls, overlapping distinct
-row updates whose peer commits or definitely does not publish, update and
-delete key reuse while historical versions remain, exact owner preservation
-after duplicate failure, rollback, publication-order reuse, and uncertain
-publication fencing.
+row updates whose peer commits or definitely does not publish, and equal-value
+inserts staged by independently begun transactions before either prepare. The
+equal-insert cases resolve the higher RowId first for both columns and cover
+commit, definite nonpublication, and explicit rollback. They check exact
+column/value/RowId errors, full owner preservation after duplicate failure,
+fresh-observer winner rows, rollback, publication-order reuse, update and
+delete key reuse while historical versions remain, and uncertain fencing.
 
 ## Provenance and evidence
 
@@ -215,7 +218,8 @@ Environment: Linux x86-64, Blood 0.0.26 (#9278c48e, store vintage #33f2e756).
   the owner check reads the detached prepare candidate and reports typed
   RowIds.
 - At this implementation revision, the focused normal and release commands
-  above each passed 30/30 tests, including the new unique-owner cases.
+  above each passed 31/31 tests, including the equal-insert schedules for both
+  columns and all three peer outcomes.
   `blood check` passed, and
   `blood map src/session/shared_owner.blood --sig --all` confirmed the
   additive constructor and preserved legacy signature.
@@ -227,7 +231,7 @@ Environment: Linux x86-64, Blood 0.0.26 (#9278c48e, store vintage #33f2e756).
   ~~~
 
   It passed
-  406/406 Blood tests, 44 offline oracle checks, 30 multi-session checks, the
+  407/407 Blood tests, 44 offline oracle checks, 30 multi-session checks, the
   Linux socket, file, publication, repair, interruption, recovery, and
   capacity controls, and 31 benchmark contract checks. These are local Linux
   checks, not live PostgreSQL or durability evidence.

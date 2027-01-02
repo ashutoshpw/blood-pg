@@ -10,6 +10,13 @@ struct PendingFixture {
     row_id: RowId,
 }
 
+@derive(Copy, Eq)
+enum EqualInsertResolution {
+    Committed,
+    DefinitelyNotPublished,
+    Rollback,
+}
+
 fn test_row(first: i32, second: i32) -> storage.int4_heap.Row {
     storage.int4_heap.Row { first, second }
 }
@@ -172,4 +179,145 @@ test "unique preflight error preserves the complete owner and publication order"
     let prepared = Owner.prepare(inserted.owner, next_session)
     let .Ok(.Pending { token }) = prepared.result else { assert false }
     assert PublicationToken.publication_order(token).value == 1
+}
+
+fn assert_equal_insert_winner(
+    move owner: Owner,
+    row_id: RowId,
+    expected: storage.int4_heap.Row,
+) {
+    let started = Owner.begin(move owner)
+    let owner = started.owner
+    let .Ok(observer) = started.result else { assert false }
+    let rows = match Owner.scan(owner, observer) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; Vec.new<VisibleRow>() },
+    }
+    assert rows.len() == 1
+    assert rows[0].row_id == row_id
+    assert rows[0].row == expected
+}
+
+fn check_overlapping_equal_inserts(
+    book_id: u64,
+    column: storage.int4_heap.Column,
+    resolution: EqualInsertResolution,
+) {
+    let created = Owner.new_with_unique_int4_column(
+        bloodpg.session.visibility.BookId { value: book_id },
+        TEST_RELATION_OID,
+        64,
+        column,
+    )
+    let .Ok(owner) = created else { assert false }
+
+    let first_started = Owner.begin(owner)
+    let first_owner = first_started.owner
+    let .Ok(first) = first_started.result else { assert false }
+    let second_started = Owner.begin(first_owner)
+    let second_owner = second_started.owner
+    let .Ok(second) = second_started.result else { assert false }
+
+    let first_row = match column {
+        .First => test_row(77, 10),
+        .Second => test_row(10, 77),
+    }
+    let second_row = match column {
+        .First => test_row(77, 20),
+        .Second => test_row(20, 77),
+    }
+    let first_insert = Owner.insert(second_owner, first, first_row)
+    let owner = first_insert.owner
+    let .Ok(first_id) = first_insert.result else { assert false }
+    let second_insert = Owner.insert(owner, second, second_row)
+    let owner = second_insert.owner
+    let .Ok(second_id) = second_insert.result else { assert false }
+    assert first_id != second_id
+    assert first_id.value < second_id.value
+
+    match resolution {
+        .Rollback => {
+            let rolled_back = Owner.rollback(owner, second)
+            assert rolled_back.result.is_ok()
+            let prepared = Owner.prepare(rolled_back.owner, first)
+            let .Ok(.Pending { token }) = prepared.result else { assert false }
+            assert PublicationToken.publication_order(token).value == 1
+            let committed = Owner.resolve(prepared.owner, token, .Committed)
+            assert committed.result == .Ok(.Committed)
+            assert_equal_insert_winner(committed.owner, first_id, first_row)
+        },
+        .DefinitelyNotPublished => {
+            let prepared_second = Owner.prepare(owner, second)
+            let prepared_second_owner = prepared_second.owner
+            let .Ok(.Pending { token: second_token }) = prepared_second.result else { assert false }
+            assert PublicationToken.publication_order(second_token).value == 1
+            let resolved_second = Owner.resolve(
+                prepared_second_owner,
+                second_token,
+                .DefinitelyNotPublished,
+            )
+            assert resolved_second.result == .Ok(.Aborted)
+
+            let prepared_first = Owner.prepare(resolved_second.owner, first)
+            let prepared_first_owner = prepared_first.owner
+            let .Ok(.Pending { token: first_token }) = prepared_first.result else { assert false }
+            assert PublicationToken.publication_order(first_token) ==
+                PublicationToken.publication_order(second_token)
+            let committed = Owner.resolve(prepared_first_owner, first_token, .Committed)
+            assert committed.result == .Ok(.Committed)
+            assert_equal_insert_winner(committed.owner, first_id, first_row)
+        },
+        .Committed => {
+            let prepared_second = Owner.prepare(owner, second)
+            let prepared_second_owner = prepared_second.owner
+            let .Ok(.Pending { token: second_token }) = prepared_second.result else { assert false }
+            assert PublicationToken.publication_order(second_token).value == 1
+            let resolved_second = Owner.resolve(prepared_second_owner, second_token, .Committed)
+            assert resolved_second.result == .Ok(.Committed)
+            let owner_before_first_prepare = resolved_second.owner.clone()
+
+            let failed_first = Owner.prepare(resolved_second.owner, first)
+            assert match failed_first.result {
+                .Err(.UniqueViolation {
+                    column: found_column,
+                    value,
+                    existing_row_id,
+                    conflicting_row_id,
+                }) => found_column == column && value == 77 &&
+                    ((existing_row_id == first_id && conflicting_row_id == second_id) ||
+                    (existing_row_id == second_id && conflicting_row_id == first_id)),
+                _ => false,
+            }
+            assert failed_first.owner == owner_before_first_prepare
+            assert failed_first.owner.pending.is_none()
+            assert failed_first.owner.last_publication_order == 1
+
+            let rolled_back_first = Owner.rollback(failed_first.owner, first)
+            assert rolled_back_first.result.is_ok()
+            assert_equal_insert_winner(rolled_back_first.owner.clone(), second_id, second_row)
+
+            let next_started = Owner.begin(rolled_back_first.owner)
+            let next_owner = next_started.owner
+            let .Ok(next_session) = next_started.result else { assert false }
+            let next_row = match column {
+                .First => test_row(78, 30),
+                .Second => test_row(30, 78),
+            }
+            let next_insert = Owner.insert(next_owner, next_session, next_row)
+            let next_prepared = Owner.prepare(next_insert.owner, next_session)
+            let .Ok(.Pending { token: next_token }) = next_prepared.result else { assert false }
+            assert PublicationToken.publication_order(next_token).value == 2
+            let rejected = Owner.resolve(next_prepared.owner, next_token, .DefinitelyNotPublished)
+            assert rejected.result == .Ok(.Aborted)
+        },
+    }
+}
+
+test "overlapping equal inserts validate the merged candidate for both columns and outcomes" {
+    check_overlapping_equal_inserts(405, .First, .Committed)
+    check_overlapping_equal_inserts(406, .Second, .Committed)
+    check_overlapping_equal_inserts(407, .First, .DefinitelyNotPublished)
+    check_overlapping_equal_inserts(408, .Second, .DefinitelyNotPublished)
+    check_overlapping_equal_inserts(409, .First, .Rollback)
+    check_overlapping_equal_inserts(410, .Second, .Rollback)
 }
