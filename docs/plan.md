@@ -902,10 +902,10 @@ does not establish general listener, authentication or database startup
 behavior, production recovery, online repair, host-reset behavior or power-loss
 durability. M4 remains open.
 
-### Linux pending-startup repair gate on 2027-01-02
+### Pre-merge #177 pending-startup repair gate on 2027-01-02
 
-From merged main `9d977a3f2bec89f8a4fa720f8ab755747faecd23`, the normal Linux
-gate ran this exact command:
+The normal Linux gate ran on the #177 changes based on
+`9d977a3f2bec89f8a4fa720f8ab755747faecd23`, with this exact command:
 
 ```sh
 PG_BIN= BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 scripts/check
@@ -937,6 +937,74 @@ process-interruption observations ran with the Linux kernel and page cache
 active. They do not establish active-SQL repair, online repair, general
 listener or authentication behavior, host-reset behavior, power-loss behavior,
 media durability, production recovery, or performance. M4 remains open.
+
+### #177 reviewed and merged integration evidence on 2027-01-02
+
+The independent review of [#177](https://github.com/ashutoshpw/blood-pg/pull/177)
+recorded head `1d248ead840ba5aaed9afbd511fb0d82c14a6ca2` against base
+`9d977a3f2bec89f8a4fa720f8ab755747faecd23`. It merged into main commit
+`745b01444488de384e47f8a8b16cb1c92a0b5ebe`, whose tree is
+`0d95ee9daa6be89ff2750a844658a6ba95a37286`.
+
+The hosted Linux contract check passed on the reviewed PR head
+([run 53262553854](https://github.com/ashutoshpw/blood-pg/actions/runs/53262553854))
+and on merged main ([run 53263618293](https://github.com/ashutoshpw/blood-pg/actions/runs/53263618293)).
+The exact-head PG-enabled local check passed from a clean Git clone, recorded
+at `/tmp/bpg-177-check.tj3fQq17/check.log`. An earlier source archive lacked
+Git metadata, which the PG-enabled check requires, so that archive attempt is
+not counted as evidence.
+
+The separate post-merge local check ran on merged main with PostgreSQL 18.6:
+
+```sh
+PG_BIN=/tmp/bpg-ref/pg/bin BLOOD=$HOME/.blood/blood BLOOD_NO_VERDICT_CACHE=1 scripts/check
+```
+
+It passed with PostgreSQL checks enabled. The log is
+`/tmp/bpg-177-main.mDKbEFDT/check.log`. The two pending-startup repair
+manifests are `/tmp/bloodpg-multisession-interrupt-ww7ezyzh/manifest.json`
+and `/tmp/bloodpg-multisession-interrupt-nyndn0be/manifest.json`. They record
+the `after_marker_sync` and `post_reply` boundaries, respectively; both stop
+after the 1,021-byte repair write, capture no peer bytes, and record two clean
+reopens at certified WAL end 12472 with rows `(1,10), (2,201)`.
+
+### Remaining M4 step 2 boundary
+
+The #177 pending-startup case exercises PostgreSQL startup protocol state
+while recovery runs. Its `P`/`p` handoff is not active SQL: the candidate is
+stopped during the capped repair write, before `R`, either startup response,
+or any Query dispatch. Recovery is therefore observed before admission. The
+earlier fixed startup-admission candidate does execute its fixed SELECTs, but
+only after verified recovery in a synthetic preauthorized adapter. Existing
+matched five-schedule, deadlock, and holder-disconnect results above remain
+evidence within their recorded scopes. The #177 pending-repair test adds a
+stop during recovery before session admission; it does not exercise
+publication or repair interruption with active SQL peers, or the acknowledgment
+and reopen reconciliation required by the existing step 2 criteria. Step 2
+and M4 exit criteria are unchanged. These checks make no online-repair,
+production-recovery, or benchmark claim.
+
+A bounded step 3 read slice can proceed independently of step 2's startup and
+recovery gate: add equality lookup that returns all matching rows from one
+visible snapshot. The existing
+[`concurrent_binding`](../src/session/concurrent_binding.md) seed rejects
+duplicate first-column fixture keys and maps each accepted key to one
+scheduler-issued `RowId` (see the
+[seed source](../src/session/concurrent_binding.blood#L197-L246)). The existing
+[`concurrent_session`](../src/session/concurrent_session.md) executes
+`ReadOne` with `Scheduler.read` and `ScanOrderedTwo` with `Scheduler.scan`
+followed by projection
+([source paths](../src/session/concurrent_session.blood#L584-L639),
+[binding and execution](../src/session/concurrent_session.blood#L751-L897)).
+Those paths already bind and dispatch SQL through the shared scheduler; the
+missing slice is an all-matches equality lookup over the same visible
+snapshot, including duplicate values, rather than general owner dispatch.
+Use the pure [`int4_index`](../src/storage/int4_index.md) as the lookup
+contract: compare both-column results with the same-snapshot scan, preserve
+all matching rows and their order, and cover int4 extremes and updated or
+deleted snapshots. This can proceed without step 2's startup/recovery
+completion. Unique insert and conflicting-update races remain dependent on
+step 2 client evidence.
 
 ### Dependent work and exit criteria
 
