@@ -171,3 +171,67 @@ The implementation is original Blood code. No external engine code, generated
 translations, or third-party fixtures are used. The fixture and SQL schedule
 come from the repository's M4 plan and `tests/pg_multisession/README.md`; the
 descriptor values match the existing `concurrent_binding_tests.blood` fixture.
+
+## Named unique UPDATE adapter on 2027-01-02
+
+`Shared.new_with_unique_int4_waits(...)` accepts one
+`UniqueInt4ConstraintConfig` and delegates validation, scheduler creation, and
+seeding to the merged #193 `Binding.new_with_unique_int4_waits(...)` path. Both
+constructors share the same one-time seed handoff. `Shared.new(...)` continues
+to use the unconstrained binding, so repeated values remain legal there.
+
+The existing parsed UPDATE path recognizes a scheduler
+`Owner.UniqueViolation` only when its typed int4 column matches the validated
+constraint metadata retained by `SeededBinding`. It uses that metadata's
+constraint name with the #192 wire `UniqueViolation` encoder, which emits the
+stable SQLSTATE `23505` error fields and constraint-name field. Other scheduler
+errors and nonmatching owner errors stay typed adapter errors. An explicit
+statement returns the first conflict with ReadyForQuery `E`; the next supported
+statement returns `25P02`, and failed `COMMIT` performs rollback with the
+`ROLLBACK` tag and ReadyForQuery `I`. An implicit UPDATE rolls back and returns
+the named `23505` with ReadyForQuery `I`.
+
+Waiting UPDATEs retain their exact peer token. If a row-lock wake rechecks and
+then blocks on a unique-value reservation, `Shared.resume` stores the new token
+and carries forward whether the original statement was implicit. The old token
+is rejected, retryable not-ready errors retain the current token, and a
+terminal unique violation clears the peer pending marker. No reply is returned
+while waiting or while an implicit successful update awaits simulated
+publication.
+
+The focused tests use `unique_items(id, value)` with the named constraint
+`unique_items_value_key`. They check an immediate conflict, a blocked conflict
+after the holder commits, a successful blocked update after holder rollback,
+and a row-wait to value-wait token replacement. They compare the full literal
+`23505` frame and ReadyForQuery status, require `25P02` and failed-COMMIT
+cleanup, and verify fresh observer rows plus empty locks and pending state
+after terminal completion. A separate `Shared.new` schedule confirms duplicate
+update values remain allowed.
+
+On Linux x86-64 with Blood 0.0.26 (`#9278c48e`, store vintage `#33f2e756`),
+`BLOOD_NO_VERDICT_CACHE=1 /home/ashutosh/.blood/blood test
+src/session/concurrent_session_tests.blood` and the same command with
+`--release` each passed 18/18. `blood guide std` and
+`blood map src/session/concurrent_session.blood --sig --kind fn --limit 100`
+verified the standard-library reference and the constructor signature. The
+full command
+`PG_BIN=/tmp/bpg-ref/pg/bin BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 scripts/check`
+exited 0. It passed 449/449 Blood tests, the five PostgreSQL multi-session
+schedules, and the four PostgreSQL unique reference schedules. The PostgreSQL
+cases are reference evidence only; the new `Shared` schedules are deterministic
+in-memory adapter evidence.
+
+## Limits and next dependencies
+
+This remains a pure in-memory, fixed-relation adapter with two named peers. The
+option covers one named unique int4 column on the supplied descriptor. It does
+not add SQL DDL, persistent catalog metadata, INSERT binding, a new parser form,
+socket routing, durable index maintenance, or restart/recovery semantics. The
+simulated publication path in these tests is not certified storage publication
+or a power-loss guarantee.
+
+The next dependency is transport routing that sends both clients through the
+same `Shared` scheduler and resolves deferred writes through the reviewed
+certified publication handoff. Persistent constraint definitions and
+durability still require their own catalog, index, recovery, and live-process
+evidence before these in-memory results can support a database-level claim.

@@ -3,6 +3,8 @@ namespace bloodpg.session.concurrent_session
 const TEST_BOOK_ID: u64 = 9_401
 const SCHEMA: str = "bloodpg_multisession"
 const RELATION_OID: u32 = 16_400
+const UNIQUE_RELATION_OID: u32 = 16_401
+const UNIQUE_CONSTRAINT_NAME: str = "unique_items_value_key"
 const HEAP_PAGE_ID: u64 = 1
 
 fn row(first: i32, second: i32) -> storage.int4_heap.Row {
@@ -16,6 +18,35 @@ fn descriptor() -> storage.int4_catalog.Relation {
         second_column: "value".clone(),
         relation_oid: RELATION_OID,
         heap_page_id: HEAP_PAGE_ID,
+    }
+}
+
+fn unique_descriptor() -> storage.int4_catalog.Relation {
+    storage.int4_catalog.Relation {
+        name: "unique_items".clone(),
+        first_column: "id".clone(),
+        second_column: "value".clone(),
+        relation_oid: UNIQUE_RELATION_OID,
+        heap_page_id: HEAP_PAGE_ID,
+    }
+}
+
+fn new_unique_shared(book_id: u64) -> Shared {
+    match Shared.new_with_unique_int4_waits(
+        SCHEMA,
+        unique_descriptor(),
+        bloodpg.session.concurrent_binding.UniqueInt4ConstraintConfig {
+            relation_name: "unique_items".clone(),
+            constraint_name: UNIQUE_CONSTRAINT_NAME.clone(),
+            column_name: "value".clone(),
+        },
+        bloodpg.session.visibility.BookId { value: book_id },
+        64,
+        limits(8, 8, 8),
+        [row(1, 10), row(2, 20)],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; new_unique_shared(book_id + 1) },
     }
 }
 
@@ -179,6 +210,32 @@ fn expected_pair_select(
     output.into_vec()
 }
 
+fn expected_unique_rows(
+    first_a: i32,
+    second_a: i32,
+    first_b: i32,
+    second_b: i32,
+    status: bloodpg.wire.TransactionStatus,
+) -> Vec<u8> {
+    let output = std.bytes.Bytes.new()
+    let description = match bloodpg.wire.encode_int4_pair_row_description(
+        b"id",
+        b"value",
+        UNIQUE_RELATION_OID,
+        1,
+        2,
+    ) {
+        .Ok(bytes) => bytes,
+        .Err(_) => { assert false; Vec.new<u8>() },
+    }
+    output.push_bytes(description)
+    output.push_bytes(bloodpg.wire.encode_int4_pair_data_row(first_a, second_a))
+    output.push_bytes(bloodpg.wire.encode_int4_pair_data_row(first_b, second_b))
+    output.push_bytes(bloodpg.wire.encode_command_complete(.Select { rows: 2 }))
+    output.push_bytes(bloodpg.wire.encode_ready_for_query(status))
+    output.into_vec()
+}
+
 fn expect_reply(move transition: Transition<Step>, expected: Vec<u8>) -> Shared {
     let state = transition.state
     match transition.result {
@@ -208,6 +265,57 @@ fn command(
         Shared.step(move state, id, query),
         command_bytes(command_tag, status),
     )
+}
+
+fn unique_update(
+    move state: Shared,
+    id: SessionId,
+    key: i32,
+    value: i32,
+    status: bloodpg.wire.TransactionStatus,
+) -> Shared {
+    let query = "UPDATE ${SCHEMA}.unique_items SET value = ${value} WHERE id = ${key}"
+    command(move state, id, query, .Update { rows: 1 }, status)
+}
+
+fn unique_select_rows(
+    move state: Shared,
+    id: SessionId,
+    row1: i32,
+    row1_value: i32,
+    row2: i32,
+    row2_value: i32,
+    status: bloodpg.wire.TransactionStatus,
+) -> Shared {
+    expect_reply(
+        Shared.step(move state, id, "SELECT id, value FROM ${SCHEMA}.unique_items ORDER BY id"),
+        expected_unique_rows(row1, row1_value, row2, row2_value, status),
+    )
+}
+
+fn expected_unique_error(status: bloodpg.wire.TransactionStatus) -> Vec<u8> {
+    let output = std.bytes.Bytes.new()
+    output.push_bytes(
+        b"\x45\x00\x00\x00\x7bSERROR\x00VERROR\x00C23505\x00Mduplicate key value violates unique constraint \"unique_items_value_key\"\x00nunique_items_value_key\x00\x00",
+    )
+    match status {
+        .Idle => output.push_bytes(b"\x5a\x00\x00\x00\x05I"),
+        .InTransaction => output.push_bytes(b"\x5a\x00\x00\x00\x05T"),
+        .Failed => output.push_bytes(b"\x5a\x00\x00\x00\x05E"),
+    }
+    output.into_vec()
+}
+
+fn assert_no_session_resources(state: Shared) {
+    let observation = Shared.observe(state)
+    assert observation.tracked_sessions == 0
+    assert observation.active_transactions == 0
+    assert observation.live_keys == 0
+    assert observation.queued_requests == 0
+    assert observation.waiting_sessions == 0
+    assert observation.pending_rechecks == 0
+    assert observation.failed_sessions == 0
+    assert observation.publication_pending_sessions == 0
 }
 
 fn begin(move state: Shared, id: SessionId, isolation: str) -> Shared {
@@ -1070,4 +1178,211 @@ test "publication abort, token mismatch, and uncertainty never manufacture succe
     }
     assert Shared.session_status(state, .A) == .PublicationPending { token }
     assert Shared.session_status(abort_state, .A) == .Idle
+}
+
+test "named unique UPDATE returns exact 23505 fields then failed COMMIT cleans up" {
+    let state = new_unique_shared(TEST_BOOK_ID + 160)
+    let state = begin(state, .A, "READ COMMITTED")
+    let conflict = Shared.step(
+        state,
+        .A,
+        "UPDATE ${SCHEMA}.unique_items SET value = 10 WHERE id = 2",
+    )
+    let state = expect_reply(conflict, expected_unique_error(.Failed))
+    assert Shared.session_status(state, .A) == .Failed { reason: .StatementError }
+    assert Shared.observe(state).failed_sessions == 1
+
+    let failed_statement = Shared.step(
+        state,
+        .A,
+        "UPDATE ${SCHEMA}.unique_items SET value = 30 WHERE id = 2",
+    )
+    let state = expect_reply(failed_statement, expected_error(.FailedTransaction, .Failed))
+    let state = expect_reply(
+        Shared.step(state, .A, "COMMIT"),
+        command_bytes(.Rollback, .Idle),
+    )
+    assert Shared.session_status(state, .A) == .Idle
+    let state = unique_select_rows(state, .B, 1, 10, 2, 20, .Idle)
+    assert_no_session_resources(state)
+}
+
+test "named unique implicit UPDATE rolls back and reports ReadyForQuery idle" {
+    let state = new_unique_shared(TEST_BOOK_ID + 161)
+    let conflict = Shared.step(
+        state,
+        .A,
+        "UPDATE ${SCHEMA}.unique_items SET value = 10 WHERE id = 2",
+    )
+    let state = expect_reply(conflict, expected_unique_error(.Idle))
+    assert Shared.session_status(state, .A) == .Idle
+    let state = unique_select_rows(state, .B, 1, 10, 2, 20, .Idle)
+    assert_no_session_resources(state)
+}
+
+test "named unique wait after holder commit reports 23505 and failed-block cleanup" {
+    let state = new_unique_shared(TEST_BOOK_ID + 162)
+    let state = begin(state, .A, "READ COMMITTED")
+    let state = unique_update(state, .A, 1, 99, .InTransaction)
+    let state = begin(state, .B, "READ COMMITTED")
+    let holder_xid = session_xid(state, .A)
+    let waiter_xid = session_xid(state, .B)
+    let waiting = Shared.step(
+        state,
+        .B,
+        "UPDATE ${SCHEMA}.unique_items SET value = 99 WHERE id = 2",
+    )
+    let (state, wait_token, ticket, events) = must_wait(waiting)
+    assert_blocked(events, wait_token, ticket, waiter_xid, holder_xid)
+    assert Shared.session_status(state, .B) == .Waiting { token: wait_token }
+
+    let early_resume = Shared.resume(state, .B, wait_token)
+    assert match early_resume.result {
+        .Err(.Scheduler { error: .WaitNotReady { ticket: found } }) => found == ticket,
+        _ => false,
+    }
+    let state = early_resume.state
+    assert Shared.session_status(state, .B) == .Waiting { token: wait_token }
+
+    let commit = Shared.step(state, .A, "COMMIT")
+    let publication = match commit.result {
+        .Ok(.PendingPublication { token }) => token,
+        _ => { assert false; fallback_publication_token(TEST_BOOK_ID + 162) },
+    }
+    assert Shared.session_status(commit.state, .A) == .PublicationPending { token: publication }
+    let blocked_resume = Shared.resume(commit.state, .B, wait_token)
+    assert blocked_resume.result is .Err(.Scheduler { error: .PublicationPending })
+    assert Shared.session_status(blocked_resume.state, .B) == .Waiting { token: wait_token }
+
+    let (state, wake_events) = commit_published(
+        blocked_resume.state,
+        publication,
+        .Commit,
+    )
+    assert_terminal_wake(wake_events, wait_token, holder_xid, waiter_xid)
+    let conflict = Shared.resume(state, .B, wait_token)
+    let state = expect_reply(conflict, expected_unique_error(.Failed))
+    assert Shared.session_status(state, .B) == .Failed { reason: .StatementError }
+    assert Shared.observe(state).waiting_sessions == 0
+    assert Shared.observe(state).pending_rechecks == 0
+
+    let failed_statement = Shared.step(
+        state,
+        .B,
+        "SELECT value FROM ${SCHEMA}.unique_items WHERE id = 2",
+    )
+    let state = expect_reply(failed_statement, expected_error(.FailedTransaction, .Failed))
+    let state = expect_reply(
+        Shared.step(state, .B, "COMMIT"),
+        command_bytes(.Rollback, .Idle),
+    )
+    let state = unique_select_rows(state, .A, 1, 99, 2, 20, .Idle)
+    assert_no_session_resources(state)
+}
+
+test "named unique wait after holder rollback lets waiter commit the value" {
+    let state = new_unique_shared(TEST_BOOK_ID + 163)
+    let state = begin(state, .A, "READ COMMITTED")
+    let state = unique_update(state, .A, 1, 99, .InTransaction)
+    let state = begin(state, .B, "READ COMMITTED")
+    let waiting = Shared.step(
+        state,
+        .B,
+        "UPDATE ${SCHEMA}.unique_items SET value = 99 WHERE id = 2",
+    )
+    let (state, wait_token, ticket, events) = must_wait(waiting)
+    assert_blocked(
+        events,
+        wait_token,
+        ticket,
+        session_xid(state, .B),
+        session_xid(state, .A),
+    )
+
+    let rollback = Shared.step(state, .A, "ROLLBACK")
+    assert has_wake(rollback.events, wait_token)
+    let state = expect_reply(rollback, command_bytes(.Rollback, .Idle))
+    let resumed = Shared.resume(state, .B, wait_token)
+    let state = expect_reply(resumed, command_bytes(.Update { rows: 1 }, .InTransaction))
+    assert Shared.session_status(state, .B) == .Active
+
+    let commit = Shared.step(state, .B, "COMMIT")
+    let publication = match commit.result {
+        .Ok(.PendingPublication { token }) => token,
+        _ => { assert false; fallback_publication_token(TEST_BOOK_ID + 163) },
+    }
+    let (state, _) = commit_published(commit.state, publication, .Commit)
+    let state = unique_select_rows(state, .A, 1, 10, 2, 99, .Idle)
+    assert_no_session_resources(state)
+}
+
+test "row wait can become value wait with a replacement token and implicit completion" {
+    let state = new_unique_shared(TEST_BOOK_ID + 164)
+    let state = begin(state, .A, "READ COMMITTED")
+    let state = unique_update(state, .A, 2, 99, .InTransaction)
+    let waiting = Shared.step(
+        state,
+        .B,
+        "UPDATE ${SCHEMA}.unique_items SET value = 99 WHERE id = 2",
+    )
+    let (state, row_token, row_ticket, row_events) = must_wait(waiting)
+    assert_blocked(
+        row_events,
+        row_token,
+        row_ticket,
+        session_xid(state, .B),
+        session_xid(state, .A),
+    )
+
+    let retryable = Shared.resume(state, .B, row_token)
+    assert match retryable.result {
+        .Err(.Scheduler { error: .WaitNotReady { ticket } }) => ticket == row_ticket,
+        _ => false,
+    }
+    let state = retryable.state
+    assert Shared.session_status(state, .B) == .Waiting { token: row_token }
+
+    let rollback = Shared.step(state, .A, "ROLLBACK")
+    assert has_wake(rollback.events, row_token)
+    let state = expect_reply(rollback, command_bytes(.Rollback, .Idle))
+    let state = begin(state, .A, "READ COMMITTED")
+    let state = unique_update(state, .A, 1, 99, .InTransaction)
+
+    let value_wait = Shared.resume(state, .B, row_token)
+    let (state, value_token, _, _) = must_wait(value_wait)
+    assert value_token != row_token
+    assert Shared.session_status(state, .B) == .Waiting { token: value_token }
+    let unique_key = bloodpg.session.row_locks.wait_key(value_token)
+    let is_expected_unique_wait = match bloodpg.session.row_locks.as_unique_int4_reservation(unique_key) {
+        .Some(reservation) =>
+            bloodpg.session.row_locks.unique_int4_reservation_column(reservation) == storage.int4_heap.Column.Second &&
+            bloodpg.session.row_locks.unique_int4_reservation_value(reservation) == 99,
+        .None => false,
+    }
+    assert is_expected_unique_wait
+
+    let stale = Shared.resume(state, .B, row_token)
+    assert stale.result is .Err(.PendingTokenMismatch { session: .B })
+    let state = stale.state
+    assert Shared.session_status(state, .B) == .Waiting { token: value_token }
+
+    let rollback = Shared.step(state, .A, "ROLLBACK")
+    assert has_wake(rollback.events, value_token)
+    let state = expect_reply(rollback, command_bytes(.Rollback, .Idle))
+    let completed = Shared.resume(state, .B, value_token)
+    let publication = match completed.result {
+        .Ok(.PendingPublication { token }) => token,
+        _ => { assert false; fallback_publication_token(TEST_BOOK_ID + 164) },
+    }
+    assert Shared.session_status(completed.state, .B) == .PublicationPending { token: publication }
+    let (state, _) = commit_published(completed.state, publication, .Update { rows: 1 })
+    let state = unique_select_rows(state, .A, 1, 10, 2, 99, .Idle)
+    assert_no_session_resources(state)
+}
+
+test "Shared.new remains unconstrained for duplicate update values" {
+    let state = new_shared_rows(TEST_BOOK_ID + 165, [row(1, 10), row(2, 20)])
+    let state = implicit_update(state, .A, 2, 10)
+    let state = select_rows(state, .B, 1, 10, 2, 10, .Idle)
+    assert_no_session_resources(state)
 }
