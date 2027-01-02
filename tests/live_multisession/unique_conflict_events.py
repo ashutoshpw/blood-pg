@@ -727,10 +727,13 @@ class EventValidator:
         self._record_count = 0
         self._stream_bytes = 0
         self._ended = False
+        self._finished = False
         self._failed = False
 
     @property
     def progress(self) -> ValidationProgress:
+        if self._failed:
+            raise EventError("validator is failed after an earlier invalid event or EOF")
         if self._prefix_index < len(_EVENT_PREFIX):
             stage = _EVENT_PREFIX[self._prefix_index]
             next_kinds = (stage.kind,)
@@ -783,6 +786,9 @@ class EventValidator:
 
         if self._failed:
             raise EventError("validator is failed after an earlier invalid event")
+        if self._finished:
+            self._failed = True
+            raise EventError("event received after validator EOF")
         if self._ended:
             self._failed = True
             raise EventError("event received after RUN_END")
@@ -1101,8 +1107,12 @@ class EventValidator:
 
         if self._failed:
             raise EventError("validator is failed after an earlier invalid event")
+        if self._finished:
+            return
         if not self._ended:
+            self._failed = True
             raise EventError("trace is incomplete or missing RUN_END")
+        self._finished = True
 
 
 def validate_stream(data: bytes | bytearray | memoryview) -> EventValidator:

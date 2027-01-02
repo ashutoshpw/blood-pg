@@ -138,7 +138,10 @@ validator.finish()
 ```
 
 The example only shows the validator gate. No controller is present in this
-slice.
+slice. After an invalid event, `progress` raises instead of returning stale
+release, waiter-resume, or completion gates. Calling `validator.finish()` before
+`RUN_END` is terminal: it fails the validator, and later progress reads or
+accepts fail as well.
 
 ## Manual testing
 
@@ -163,13 +166,13 @@ the recorder.
 
 ## Verification results
 
-On 2027-01-02, the focused command above passed 15/15 tests. The requested
+On 2027-01-02, the focused command above passed 18/18 tests. The requested
 uncached `scripts/check` command exited 0 with Blood 0.0.26 and PostgreSQL
 18.6; the Blood suite reported 449/449 and the `tests/live_multisession` suite
-reported 268 passing tests. The gate also completed its PostgreSQL multi-session
+reported 271 passing tests. The gate also completed its PostgreSQL multi-session
 reference schedules and four unique-conflict reference cases. `git diff --check`
-passed. These gate results do not turn the Python fixtures into raw recorder
-evidence.
+passed. The gate results are separate from the private raw-recorder-byte
+validation below.
 
 ## Evidence limits and provenance
 
@@ -188,12 +191,23 @@ read-only inspection and was not merged into this worktree. The synthetic
 receipt values in Python tests are fixtures; they are not extracted runtime
 receipts.
 
-The #197 tests retain stream bytes in a test-local `ScheduleRun` value but do
-not emit a raw-byte artifact or provide a standalone export interface. This
-slice therefore did not validate raw recorder bytes in a private probe. Its
-synthetic layouts and expected sequence are checked against the #197 contract
-and source assertions. That is not evidence that the actual recorder emits a
-stream accepted by this decoder.
+The parent task supplied a disposable emitter based on the #197 recorder test
+at main commit `e408626c988ff27af307f34635d1af9600997a35`. Its recorder test
+namespace was renamed and an emitter entry point was appended. The probe ran
+under `/tmp/bpg-198-combined.sq6WWIbk/probe/tests/int4/emit.blood` and emitted
+the following raw recorder streams:
+
+| Stream | Bytes | SHA-256 | Decoder + validator | Split points | Truncated prefixes rejected |
+|---|---:|---|---|---:|---:|
+| Commit | 944 | `9227491c62ad87c38ef85faefabf0cd172ed74528ce022cba4203baa1ef5923e` | accepted | 945 | 944 |
+| Rollback | 876 | `dd0b80fce1332859b9dd022821420dfe4360389435ef055d92beac421c23a24e` | accepted | 877 | 876 |
+
+Every two-fragment split point, including offsets zero and end-of-stream, was
+validated. Every strict prefix shorter than each full trace failed at EOF.
+The probe and binary files remain in the private temporary directory and are
+not part of this PR. This proves these bytes from the real `Shared` plus WAL
+simulator recorder path pass this decoder. It does not prove socket framing,
+file-backed publication, or two live BloodPG connections.
 
 All new files use the Python standard library and project-owned fixtures.
 No pgrust code, fixtures, or generated translations were used. No

@@ -546,6 +546,63 @@ class UniqueConflictEventValidatorTests(unittest.TestCase):
         with self.assertRaisesRegex(EventError, "after RUN_END"):
             validator.accept(events[0])
 
+    def test_failed_accept_invalidates_release_and_resume_gates(self) -> None:
+        committed = build_trace(ReleaseOutcome.COMMITTED)
+
+        release_validator = EventValidator()
+        for event in committed[:10]:
+            release_progress = release_validator.accept(event)
+        self.assertTrue(release_progress.release_allowed)
+        with self.assertRaisesRegex(EventError, "event sequence"):
+            release_validator.accept(committed[11])
+        with self.assertRaisesRegex(EventError, "validator is failed"):
+            _ = release_validator.progress
+        # A caller that already observed this immutable prefix still has the
+        # historical snapshot; it cannot ask the failed validator to reissue it.
+        self.assertTrue(release_progress.release_allowed)
+
+        resume_validator = EventValidator()
+        for event in committed[:15]:
+            resume_progress = resume_validator.accept(event)
+        self.assertTrue(resume_progress.waiter_resume_allowed)
+        with self.assertRaisesRegex(EventError, "event sequence"):
+            resume_validator.accept(committed[16])
+        with self.assertRaisesRegex(EventError, "validator is failed"):
+            _ = resume_validator.progress
+        self.assertTrue(resume_progress.waiter_resume_allowed)
+
+    def test_failure_after_run_end_makes_complete_progress_unavailable(self) -> None:
+        events = build_trace(ReleaseOutcome.ABORTED)
+        validator = EventValidator()
+        for event in events:
+            complete_progress = validator.accept(event)
+        self.assertTrue(complete_progress.complete)
+        validator.finish()
+        with self.assertRaisesRegex(EventError, "after validator EOF"):
+            validator.accept(events[0])
+        with self.assertRaisesRegex(EventError, "validator is failed"):
+            _ = validator.progress
+        self.assertTrue(complete_progress.complete)
+
+        before_eof = EventValidator()
+        for event in events:
+            before_eof.accept(event)
+        with self.assertRaisesRegex(EventError, "after RUN_END"):
+            before_eof.accept(events[0])
+        with self.assertRaisesRegex(EventError, "validator is failed"):
+            _ = before_eof.progress
+
+    def test_incomplete_finish_is_terminal(self) -> None:
+        validator = EventValidator()
+        events = build_trace(ReleaseOutcome.ABORTED)
+        validator.accept(events[0])
+        with self.assertRaisesRegex(EventError, "incomplete or missing RUN_END"):
+            validator.finish()
+        with self.assertRaisesRegex(EventError, "validator is failed"):
+            _ = validator.progress
+        with self.assertRaisesRegex(EventError, "validator is failed"):
+            validator.accept(events[1])
+
     def test_end_to_end_and_direct_validator_both_reject_trailing_event(self) -> None:
         events = build_trace(ReleaseOutcome.ABORTED)
         encoded = encode_trace(events) + encode_event(replace(events[0], sequence=len(events) + 1))
