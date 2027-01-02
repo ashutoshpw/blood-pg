@@ -1,4 +1,4 @@
-"""Pure source-anchor and partial-image checks for the repair-only builder."""
+"""Pure source-contract, capability, and partial-image checks for repair staging."""
 
 from __future__ import annotations
 
@@ -163,9 +163,25 @@ class StagingTests(unittest.TestCase):
                 apply_body.index("let sync_result = try { std.os.Libc.fsync"),
             )
             self.assertIn("pub fn verify_recovery_locked(", staged_adapter)
+            self.assertIn("pub fn recover_verified_locked(", staged_adapter)
             self.assertIn("std.sys.Process, std.sys.Stdio", staged_adapter)
+            typed_recovery = build.declaration_text(
+                staged_adapter,
+                "pub fn recover_verified_locked(",
+                "test staged typed recovery helper",
+            )
+            self.assertIn("std.sys.Process", typed_recovery)
+            self.assertIn("std.sys.Stdio", typed_recovery)
             self.assertEqual(repair_build.REPAIR_ENTRY, "int4_probe.multisession_candidate.main")
             self.assertIn("fn publication_main()", staged_candidate)
+            staged_reopen = build.declaration_text(
+                staged_candidate,
+                "fn reopen_interrupted(",
+                "test staged typed recovery caller",
+            )
+            self.assertIn("recover_verified_locked(", staged_reopen)
+            self.assertIn("recovery.relation != relation()", staged_reopen)
+            self.assertIn("recovery.rows != expected_rows", staged_reopen)
             self.assertIn('if mode != "reopen-interrupt"', repair_entry)
             self.assertIn("reopen_interrupted(args[1])?", repair_entry)
             self.assertLess(
@@ -176,6 +192,74 @@ class StagingTests(unittest.TestCase):
             self.assertNotIn("interrupt(", repair_entry)
 
         self.assertEqual({path: path.read_bytes() for path in source_paths}, before)
+
+    def test_typed_recovery_source_returns_decoded_rows_and_keeps_wrapper_thin(self) -> None:
+        source = (
+            build.REPO_ROOT / "tests/int4/multisession_linux_publisher.blood"
+        ).read_text(encoding="utf-8")
+        result = build.declaration_text(
+            source,
+            "pub struct VerifiedRecovery {",
+            "verified recovery result type",
+        )
+        helper = build.declaration_text(
+            source,
+            "pub fn recover_verified_locked(",
+            "verified recovery implementation",
+        )
+        wrapper = build.declaration_text(
+            source,
+            "pub fn verify_recovery_locked(",
+            "end-only recovery wrapper",
+        )
+
+        self.assertIn("pub certified_end: u64", result)
+        self.assertIn("pub relation: storage.int4_catalog.Relation", result)
+        self.assertIn("pub rows: Vec<storage.int4_heap.Row>", result)
+        self.assertIn("let recovered_rows = storage.int4_heap.read_all(heap)", helper)
+        self.assertIn("relation: found_relation", helper)
+        self.assertIn("rows: recovered_rows", helper)
+        self.assertNotIn("rows: expected_rows", helper)
+        self.assertIn("recover_verified_locked(", wrapper)
+        self.assertIn("recovered.certified_end", wrapper)
+        self.assertNotIn("storage.linux_repair.apply(", wrapper)
+
+    def test_missing_typed_recovery_marker_fails_before_capability_rewrite(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bloodpg-msi-capability-test-") as temporary:
+            stage = Path(temporary)
+            build.stage_workspace(stage)
+            adapter = stage / "tests/int4/multisession_linux_publisher.blood"
+            source = adapter.read_text(encoding="utf-8")
+            marker = "pub fn recover_verified_locked("
+            self.assertEqual(source.count(marker), 1)
+            drifted = source.replace(marker, "pub fn recover_verified_locked_missing(", 1)
+            adapter.write_text(drifted, encoding="utf-8")
+            before = adapter.read_bytes()
+
+            with self.assertRaisesRegex(build.BuildError, "expected one top-level declaration"):
+                repair_build._patch_recovery_capabilities(stage)
+
+            self.assertEqual(adapter.read_bytes(), before)
+
+    def test_typed_reopen_patch_rejects_anchor_drift_without_rewriting_candidate(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bloodpg-msi-reopen-anchor-test-") as temporary:
+            stage = Path(temporary)
+            build.stage_workspace(stage)
+            candidate = stage / "tests/int4/multisession_candidate.blood"
+            source = candidate.read_text(encoding="utf-8")
+            marker = "fn reopen_interrupted("
+            start, end = build._declaration_bounds(source, marker, "test reopen declaration")
+            region = source[start:end]
+            anchor = "        expected_rows,\n    )?\n    if recovered_end != certified_end {"
+            self.assertEqual(region.count(anchor), 1)
+            drifted = region.replace(anchor, anchor.replace("expected_rows", "expected_rows.clone()"), 1)
+            candidate.write_text(source[:start] + drifted + source[end:], encoding="utf-8")
+            before = candidate.read_bytes()
+
+            with self.assertRaisesRegex(build.BuildError, "expected 1 exact anchors"):
+                repair_build._patch_verified_reopen(stage)
+
+            self.assertEqual(candidate.read_bytes(), before)
 
     def test_anchor_drift_fails_without_partially_rewriting_the_staged_repair(self) -> None:
         source = (build.REPO_ROOT / "src/storage/linux_repair.blood").read_text(

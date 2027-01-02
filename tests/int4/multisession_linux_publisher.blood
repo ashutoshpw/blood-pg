@@ -35,6 +35,13 @@ pub struct PublicationAttempt {
     pub publisher_error: Option<storage.linux_publish.PublishError>,
 }
 
+/// The fixture state decoded from the verified Linux recovery readback.
+pub struct VerifiedRecovery {
+    pub certified_end: u64,
+    pub relation: storage.int4_catalog.Relation,
+    pub rows: Vec<storage.int4_heap.Row>,
+}
+
 fn page_bytes(image: [u8], page_id: u64) -> [u8] {
     let start = page_id * storage.page_codec.PAGE_BYTES
     image[start..start + storage.page_codec.PAGE_BYTES]
@@ -142,8 +149,9 @@ pub fn seed_and_verify_locked(
 }
 
 /// Reopen the certified WAL prefix, repair and read back the derived data
-/// image, then decode the fixed catalog and heap fixture from those bytes.
-pub fn verify_recovery_locked(
+/// image, then return the catalog relation and heap rows decoded from that
+/// exact readback. The caller must keep the database lock held for this call.
+pub fn recover_verified_locked(
     database: str,
     lock_fd: std.os.Fd,
     control_fd: std.os.Fd,
@@ -151,7 +159,7 @@ pub fn verify_recovery_locked(
     data_fd: std.os.Fd,
     expected_relation: storage.int4_catalog.Relation,
     expected_rows: [storage.int4_heap.Row],
-) -> u64 needs { std.os.Libc, std.sys.Fs } fails {
+) -> VerifiedRecovery needs { std.os.Libc, std.sys.Fs } fails {
     std.sys.IoError,
     storage.linux_files.Error,
     storage.redo_apply.Error,
@@ -194,10 +202,47 @@ pub fn verify_recovery_locked(
         fail .WrongHeapPageKind
     }
     let heap = storage.int4_heap.decode(heap_page.payload, expected_relation.relation_oid)?
-    if storage.int4_heap.read_all(heap) != expected_rows {
+    let recovered_rows = storage.int4_heap.read_all(heap)
+    if recovered_rows != expected_rows {
         fail .RecoveredRowsMismatch
     }
-    verified.recovery.certified_end
+    VerifiedRecovery {
+        certified_end: verified.recovery.certified_end,
+        relation: found_relation,
+        rows: recovered_rows,
+    }
+}
+
+/// Preserve the original end-only API for callers that do not need the
+/// decoded recovery state.
+pub fn verify_recovery_locked(
+    database: str,
+    lock_fd: std.os.Fd,
+    control_fd: std.os.Fd,
+    wal_fd: std.os.Fd,
+    data_fd: std.os.Fd,
+    expected_relation: storage.int4_catalog.Relation,
+    expected_rows: [storage.int4_heap.Row],
+) -> u64 needs { std.os.Libc, std.sys.Fs } fails {
+    std.sys.IoError,
+    storage.linux_files.Error,
+    storage.redo_apply.Error,
+    storage.linux_repair.Error,
+    storage.page_codec.DecodeError,
+    storage.int4_catalog.DecodeError,
+    storage.int4_heap.Error,
+    FixtureError,
+} {
+    let recovered = recover_verified_locked(
+        database,
+        lock_fd,
+        control_fd,
+        wal_fd,
+        data_fd,
+        expected_relation,
+        expected_rows,
+    )?
+    recovered.certified_end
 }
 
 /// Prepare from a fresh locked file snapshot while using the retained
