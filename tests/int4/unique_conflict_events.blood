@@ -611,6 +611,9 @@ pub fn Recorder.record_reply(
     if recorder.finished {
         return Transition { recorder, result: .Err(.Finished) }
     }
+    if recorder.pending_begin_dispatch.is_some() {
+        return Transition { recorder, result: .Err(.WrongBegin) }
+    }
     match lookup_dispatch(recorder, context) {
         .Err(error) => return Transition { recorder, result: .Err(error) },
         .Ok(()) => (),
@@ -870,55 +873,47 @@ fn reply_matches(
 }
 
 fn decode_reply(bytes: [u8]) -> Result<ReplyInfo, Error> {
-    if bytes.len() < 6 { return .Err(.MalformedReply) }
+    if bytes.len() < 11 { return .Err(.MalformedReply) }
     let first_class = bytes[0]
     if first_class != 'C' && first_class != 'E' { return .Err(.MalformedReply) }
+    let first_length = read_u32_be(bytes, 1)
+    if first_length < 4 || first_length > bytes.len() - 1 {
+        return .Err(.MalformedReply)
+    }
+    let first_end = 1 + first_length
+    if bytes.len() - first_end != 6 || bytes[first_end] != 'Z' ||
+        read_u32_be(bytes, first_end + 1) != 5 {
+        return .Err(.MalformedReply)
+    }
+    let status = match bytes[first_end + 5] {
+        'I' => int4_probe.multisession_events.ReadyStatus.Idle,
+        'T' => int4_probe.multisession_events.ReadyStatus.InTransaction,
+        'E' => int4_probe.multisession_events.ReadyStatus.Failed,
+        _ => return .Err(.MalformedReply),
+    }
     let sqlstate = std.bytes.Bytes.zeroed(5).into_vec()
     let command_tag: Vec<u8> = []
-    let position = 0u64
-    while position < bytes.len() {
-        if bytes.len() - position < 5 { return .Err(.MalformedReply) }
-        let length = read_u32_be(bytes, position + 1)
-        if length < 4 || length > bytes.len() - position - 1 {
+    if first_class == 'C' {
+        if first_length < 5 || bytes[first_end - 1] != 0 || first_end - 1 <= 5 {
             return .Err(.MalformedReply)
         }
-        let end = position + 1 + length
-        let class = bytes[position]
-        if class == 'E' {
-            let found = match error_sqlstate(bytes, position + 5, end) {
-                .Ok(value) => value,
-                .Err(error) => return .Err(error),
-            }
-            if !sqlstate_is_zero(sqlstate.view_of()) {
-                return .Err(.MalformedReply)
-            }
-            sqlstate = found
+        let tag_end = first_end - 1
+        let position = 5u64
+        while position < tag_end {
+            if bytes[position] == 0 { return .Err(.MalformedReply) }
+            position += 1
         }
-        if class == 'C' {
-            if !command_tag.is_empty() || end <= position + 5 || bytes[end - 1] != 0 {
-                return .Err(.MalformedReply)
-            }
-            let tag = std.bytes.Bytes.with_capacity(end - position - 6)
-            tag.push_bytes(bytes[position + 5..end - 1])
-            command_tag = tag.into_vec()
+        let tag = std.bytes.Bytes.with_capacity(tag_end - 5)
+        tag.push_bytes(bytes[5..tag_end])
+        command_tag = tag.into_vec()
+    } else {
+        let found = match error_sqlstate(bytes, 5, first_end) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(error),
         }
-        if class == 'Z' {
-            if length != 5 || end != bytes.len() ||
-                (first_class == 'C' && command_tag.is_empty()) ||
-                (first_class == 'E' && !command_tag.is_empty()) {
-                return .Err(.MalformedReply)
-            }
-            let status = match bytes[position + 5] {
-                'I' => int4_probe.multisession_events.ReadyStatus.Idle,
-                'T' => int4_probe.multisession_events.ReadyStatus.InTransaction,
-                'E' => int4_probe.multisession_events.ReadyStatus.Failed,
-                _ => return .Err(.MalformedReply),
-            }
-            return .Ok(ReplyInfo { status, first_class, sqlstate, command_tag })
-        }
-        position += 1 + length
+        sqlstate = found
     }
-    .Err(.MalformedReply)
+    .Ok(ReplyInfo { status, first_class, sqlstate, command_tag })
 }
 
 fn error_sqlstate(bytes: [u8], initial_position: u64, end: u64) -> Result<Vec<u8>, Error> {

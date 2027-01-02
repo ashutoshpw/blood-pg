@@ -102,6 +102,14 @@ the holder's A3 reply use A3 as actor and B2 as other. The recheck and waiter's
 B2 reply use B2 as actor and A3 as other. Each dispatch and each reply also
 contains its global transport ticket in its payload.
 
+Each explicit `BEGIN` dispatch must be followed immediately by its `TXN_BEGIN`
+record. No reply may be recorded while that begin's transaction identity is
+pending. A reply payload is parsed as exactly one `CommandComplete` (`C`) or
+one `ErrorResponse` (`E`), followed by exactly one `ReadyForQuery` (`Z`). An
+unknown or extra backend frame, malformed message length, malformed command
+tag, or malformed error response rejects the reply without changing recorder
+state.
+
 ## Exact record order and bounds
 
 Both outcomes begin with these ten records: A1 dispatch, A1 begin, A1 reply,
@@ -134,13 +142,16 @@ cannot be reported as a terminal or used to resume the waiter.
 
 ## Negative controls and evidence limits
 
-The tests reject a foreign/stale transaction event, a wrong blocker identity,
-a mismatched wait ticket, a stable row-only key, and a different unique
-reservation value. They also reject a stale resume token, a wake before the
-terminal event, a recheck before release, a recheck when the wake is omitted,
-run end with an incomplete chain, and commit success while publication is
-still pending. Small stream capacity and an extra dispatch fail without
-changing recorder state.
+The tests reject a reply before either A1 or B1 has its `TXN_BEGIN`, an unknown
+backend frame between command and Ready, an extra frame after Ready, malformed
+Ready length, empty command tag, and an error reply without SQLSTATE. Each
+malformed reply leaves recorder state unchanged. Other negatives cover a
+foreign/stale transaction event, a wrong blocker identity, a mismatched wait
+ticket, a stable row-only key, a different unique reservation value, a stale
+resume token, a wake before terminal, a recheck before release, an omitted
+wake, incomplete run end, and commit success while publication is pending.
+Small stream capacity and an extra dispatch fail without changing recorder
+state.
 
 The suite proves the recorder against deterministic in-memory `Shared` state
 and the WAL byte simulator. The commit receipt is not a Linux filesystem
@@ -170,9 +181,8 @@ git diff --check
 ```
 
 On 2027-01-02 with Blood 0.0.26 (`9278c48e`, store `33f2e756`), the focused
-test passed 7/7 in both normal and release mode. The full command above exited
-0. Its workspace Blood run passed 456/456 tests, including this recorder
-suite. With PostgreSQL 18.6 configured at `/tmp/bpg-ref/pg/bin`, the project
-gate also passed its PostgreSQL reference schedules and existing multi-session,
-publication, recovery, and socket checks. Those PostgreSQL schedules are
+test passed 9/9 in normal and release mode. The PG-enabled project gate was
+rerun after these decoder and begin-order checks were added and exited 0; its
+workspace Blood run passed 458/458. The gate completed the PostgreSQL 18.6
+reference and existing multi-session checks. PostgreSQL schedules are
 reference-only and do not prove live BloodPG behavior for this unique wait.

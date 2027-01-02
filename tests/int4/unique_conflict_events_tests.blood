@@ -752,6 +752,127 @@ fn row_key(
     }
 }
 
+test "BEGIN transaction identity must precede A1 and B1 reply records" {
+    let a_begin = query_context(.A, 1, 1)
+    let a_begin_reply = command_bytes(.Begin, .InTransaction)
+    let recorder = int4_probe.unique_conflict_events.Recorder.new()
+    let (recorder, _) = dispatch(recorder, [], a_begin)
+    let early_a_reply = int4_probe.unique_conflict_events.Recorder.record_reply(
+        recorder.clone(),
+        a_begin,
+        a_begin_reply,
+    )
+    assert early_a_reply.result == .Err(.WrongBegin)
+    assert early_a_reply.recorder == recorder
+
+    let (recorder, _) = begin_record(recorder, [], a_begin, BOOK_ID, 1)
+    let (recorder, _) = reply_record(
+        recorder,
+        [],
+        a_begin,
+        command_bytes(.Begin, .InTransaction),
+    )
+    let a_update = query_context(.A, 2, 2)
+    let (recorder, _) = dispatch(recorder, [], a_update)
+    let (recorder, _) = reply_record(
+        recorder,
+        [],
+        a_update,
+        command_bytes(.Update { rows: 1 }, .InTransaction),
+    )
+
+    let b_begin = query_context(.B, 1, 3)
+    let b_begin_reply = command_bytes(.Begin, .InTransaction)
+    let (recorder, _) = dispatch(recorder, [], b_begin)
+    let early_b_reply = int4_probe.unique_conflict_events.Recorder.record_reply(
+        recorder.clone(),
+        b_begin,
+        b_begin_reply,
+    )
+    assert early_b_reply.result == .Err(.WrongBegin)
+    assert early_b_reply.recorder == recorder
+    let (recorder, _) = begin_record(recorder, [], b_begin, BOOK_ID, 2)
+    let (recorder, _) = reply_record(
+        recorder,
+        [],
+        b_begin,
+        command_bytes(.Begin, .InTransaction),
+    )
+    assert int4_probe.unique_conflict_events.Recorder.record_count(recorder) == 8
+}
+
+test "reply decoder rejects unknown extra and malformed backend frames atomically" {
+    let a_begin = query_context(.A, 1, 1)
+    let recorder = int4_probe.unique_conflict_events.Recorder.new()
+    let (recorder, _) = dispatch(recorder, [], a_begin)
+    let (recorder, _) = begin_record(recorder, [], a_begin, BOOK_ID, 1)
+    let (recorder, _) = reply_record(
+        recorder,
+        [],
+        a_begin,
+        command_bytes(.Begin, .InTransaction),
+    )
+    let a_update = query_context(.A, 2, 2)
+    let (recorder, _) = dispatch(recorder, [], a_update)
+    let before_reply = recorder.clone()
+
+    let unknown_between = std.bytes.Bytes.new()
+    unknown_between.push_bytes(bloodpg.wire.encode_command_complete(.Update { rows: 1 }))
+    unknown_between.push_bytes([88, 0, 0, 0, 4])
+    unknown_between.push_bytes(bloodpg.wire.encode_ready_for_query(.InTransaction))
+    let rejected_unknown = int4_probe.unique_conflict_events.Recorder.record_reply(
+        recorder.clone(),
+        a_update,
+        unknown_between.into_vec(),
+    )
+    assert rejected_unknown.result == .Err(.MalformedReply)
+    assert rejected_unknown.recorder == before_reply
+
+    let extra_after_ready = std.bytes.Bytes.new()
+    extra_after_ready.push_bytes(command_bytes(.Update { rows: 1 }, .InTransaction))
+    extra_after_ready.push_bytes([88, 0, 0, 0, 4])
+    let rejected_extra = int4_probe.unique_conflict_events.Recorder.record_reply(
+        recorder.clone(),
+        a_update,
+        extra_after_ready.into_vec(),
+    )
+    assert rejected_extra.result == .Err(.MalformedReply)
+    assert rejected_extra.recorder == before_reply
+
+    let bad_ready_length = std.bytes.Bytes.new()
+    bad_ready_length.push_bytes(bloodpg.wire.encode_command_complete(.Update { rows: 1 }))
+    bad_ready_length.push_bytes([90, 0, 0, 0, 4, 'T'])
+    let rejected_ready = int4_probe.unique_conflict_events.Recorder.record_reply(
+        recorder.clone(),
+        a_update,
+        bad_ready_length.into_vec(),
+    )
+    assert rejected_ready.result == .Err(.MalformedReply)
+    assert rejected_ready.recorder == before_reply
+
+    let empty_command_tag = std.bytes.Bytes.new()
+    empty_command_tag.push_bytes(['C', 0, 0, 0, 5, 0])
+    empty_command_tag.push_bytes(bloodpg.wire.encode_ready_for_query(.InTransaction))
+    let rejected_empty_tag = int4_probe.unique_conflict_events.Recorder.record_reply(
+        recorder.clone(),
+        a_update,
+        empty_command_tag.into_vec(),
+    )
+    assert rejected_empty_tag.result == .Err(.MalformedReply)
+    assert rejected_empty_tag.recorder == before_reply
+
+    let missing_error_code = std.bytes.Bytes.new()
+    missing_error_code.push_bytes(['E', 0, 0, 0, 5, 0])
+    missing_error_code.push_bytes(bloodpg.wire.encode_ready_for_query(.Failed))
+    let rejected_error = int4_probe.unique_conflict_events.Recorder.record_reply(
+        recorder,
+        a_update,
+        missing_error_code.into_vec(),
+    )
+    assert rejected_error.result == .Err(.MalformedReply)
+    assert rejected_error.recorder == before_reply
+}
+
 test "real Shared unique UPDATE commit publishes before rejected waiter reply" {
     let maybe_run = run_schedule(.Committed)
     assert maybe_run.is_some()
