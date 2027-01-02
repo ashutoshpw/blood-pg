@@ -1054,8 +1054,16 @@ has tree `3ef0bdf108163fd0f161868d2f302df3ebfbc9d1` and parent
 PostgreSQL-enabled `scripts/check` passed 28 offline multi-session controls,
 the five PostgreSQL schedules, the deadlock reference, and both
 holder-disconnect references. The log is
-`/tmp/bpg-182-main.JvaVPeR5/check.log`. Hosted Linux offline checks passed on
-the [#182 PR head](https://github.com/ashutoshpw/blood-pg/actions/runs/53274860139)
+`/tmp/bpg-182-main.JvaVPeR5/check.log`.
+
+The same run's [private BloodPG socket controller](../tests/int4/multisession_socket.md)
+passed 29 controller tests. On private BloodPG sockets, the original rollback
+wait completed 7 SQL queries with 15 sideband records; the second-column
+equality case completed 6 queries with 7 sideband records. This is candidate
+socket evidence, separate from the PostgreSQL reference results above.
+
+Hosted Linux offline checks passed on the
+[#182 PR head](https://github.com/ashutoshpw/blood-pg/actions/runs/53274860139)
 and [#182 merge](https://github.com/ashutoshpw/blood-pg/actions/runs/53276511853).
 
 The #183 unique-conflict reference PR head

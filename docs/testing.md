@@ -57,14 +57,16 @@ five-schedule trace validation. It creates a new private evidence directory
 and reports that path independently; the five-schedule `reference_dir` and
 `trace.jsonl` remain unchanged.
 
-To reproduce only this reference, create a private parent directory and pass
-a new child path to the harness:
+To reproduce only this reference, use the `PG_BIN` exported above, create a
+private parent directory, and pass a new child path to the harness. The guard
+stops before startup if `PG_BIN` is unset:
 
 ```sh
+: "${PG_BIN:?export PG_BIN to the private PostgreSQL 18.6 bin directory above}"
 evidence_parent=$(mktemp -d)
 unique_dir="$evidence_parent/unique-conflicts"
-PG_BIN=/tmp/bpg-ref/pg/bin python3 tests/pg_multisession/check.py \
-  --unique-conflicts --evidence-dir "$unique_dir"
+python3 tests/pg_multisession/check.py --unique-conflicts \
+  --evidence-dir "$unique_dir"
 ```
 
 The run retains `summary.json` and `unique-conflicts-trace.jsonl` with its
