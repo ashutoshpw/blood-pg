@@ -45,6 +45,13 @@ delete methods keep their signatures and use the selected snapshot in that
 record. Explicit-isolation sessions must begin a statement before those data
 operations; legacy sessions continue to use their begin-time snapshot.
 
+For the scheduler's unique-wait insert path, `Owner.reserve_insert` issues a
+typed `InsertReservation` with stable RowId and VersionId values bound to one
+book, xid, and statement. It consumes one bounded write-set slot but adds no
+write intent, so scans do not show the reserved row. IDs stay consumed after
+release or rollback. The ordinary `Owner.insert` API and its behavior remain
+available for the default and prepare-only paths.
+
 ReadCommitted captures a new snapshot at each begin_statement. Reads in that
 statement continue using that one snapshot. RepeatableRead captures its
 transaction snapshot at the first begin_statement, then reuses it. A later
@@ -122,6 +129,19 @@ publication order. `Owner.update_rechecked` still stages the write, and
 acquire a lock or wait for another transaction; the scheduler owns that
 ordering. An unconstrained owner returns `UniqueConstraintNotConfigured`.
 
+`Owner.stage_reserved_insert` validates the exact owner-issued reservation and
+the transaction's existing write bases, then checks the proposed value against
+latest committed heads merged with the transaction's own writes. It installs
+the insert intent only after that check succeeds. A duplicate returns the
+existing typed `UniqueViolation` using the reserved RowId as the attempted
+row's identity and leaves the reservation intact for scheduler cleanup.
+`Owner.release_insert_reservation` removes that exact un-staged slot without
+reusing its IDs. New statements, other writes, and prepare return
+`OutstandingInsertReservations` while a reservation remains, preventing an
+unresolved identity from being silently committed or bypassed. `Owner.prepare`
+continues to check the complete merged candidate after all reservations have
+been staged or released.
+
 A changed candidate enters pending state and returns a model
 PublicationToken bound to BookId, RuntimeXid, owner generation, and logical
 PublicationOrder. No row or visibility status changes until
@@ -151,7 +171,8 @@ SQL response eligibility.
 ## Bounds and limits
 
 - One fixed relation, with storage.int4_heap.Row values and no catalog DDL.
-- At most MAX_WRITE_SET (64) staged operations per session.
+- At most MAX_WRITE_SET (64) staged operations and outstanding insert
+  reservations combined per session.
 - At most MAX_VERSION_HISTORY (4,096) retained row versions per owner.
 - The live row count cannot exceed storage.int4_heap.MAX_ROWS (506).
 - The visibility book retains status entries up to its configured capacity,
@@ -162,7 +183,9 @@ SQL response eligibility.
   PostgreSQL isolation conformance or SQL predicate semantics.
 - Write-set, visibility-history, live-row, retained-version, and u64
   counter-sentinel bounds have tests. RowCapacity is checked at 506 live rows;
-  VersionCapacity is checked at 4,096 retained versions.
+  VersionCapacity is checked at 4,096 retained versions. Insert reservations
+  are bounded by the same per-session write-set limit and are not included in
+  visible-row scans until staged.
 - Lock queues, actual waits and wake scheduling, cancellation, disconnect,
   deadlock handling, SQL predicate evaluation and SQLSTATE mapping, catalog
   changes, durable index state, disk persistence, restart, and stable identity
@@ -208,6 +231,10 @@ delete key reuse while historical versions remain, and uncertain fencing.
 The read-only candidate-validation case stages a private update, observes a
 later peer commit through the current owner heads, and detects both that new
 committed value and the session's own staged value without mutating the owner.
+Insert-reservation tests check invisible owner-issued IDs, write-slot and
+statement blocking while a reservation is outstanding, latest-head conflicts
+through an older Read Committed statement, own-write conflicts on both columns,
+and fresh scans after release and rollback.
 
 ## Provenance and evidence
 

@@ -98,6 +98,23 @@ pub struct StatementContext {
     priv serial: u64,
 }
 
+/// Owner-issued identity reserved for one insert in an explicit statement.
+/// Reservation does not add a visible row or write intent. IDs stay consumed
+/// if the reservation is released or its transaction aborts.
+@derive(Copy, Eq)
+pub struct InsertReservation {
+    priv book_id: bloodpg.session.visibility.BookId,
+    priv xid: bloodpg.session.visibility.RuntimeXid,
+    priv statement_serial: u64,
+    priv row_id: RowId,
+    priv version_id: VersionId,
+}
+
+/// Read the stable RowId assigned by Owner when it created this reservation.
+pub fn InsertReservation.row_id(reservation: InsertReservation) -> RowId {
+    reservation.row_id
+}
+
 /// One latest target version returned by Owner.recheck_after_wait.
 /// It is bound to the session and statement that supplied the original row.
 @derive(Copy, Eq)
@@ -182,6 +199,8 @@ pub enum Error {
         conflicting_row_id: RowId,
     },
     UniqueConstraintNotConfigured,
+    InvalidInsertReservation,
+    OutstandingInsertReservations { count: u64 },
     WriteAlreadyStaged { row_id: u64 },
     WriteSetFull { capacity: u64 },
     RowCapacity { capacity: u64 },
@@ -226,6 +245,7 @@ priv struct TransactionRecord {
     statement_serial: u64,
     command_id: bloodpg.session.visibility.CommandId,
     writes: Vec<WriteIntent>,
+    insert_reservations: Vec<InsertReservation>,
     finished: bool,
 }
 
@@ -331,6 +351,7 @@ pub fn Owner.begin(move owner: Owner) -> Transition<SessionHandle> {
         statement_serial: 0,
         command_id: bloodpg.session.visibility.CommandId { value: 0 },
         writes: Vec.new<WriteIntent>(),
+        insert_reservations: Vec.new<InsertReservation>(),
         finished: false,
     })
     owner.generation = next_generation
@@ -365,6 +386,7 @@ pub fn Owner.begin_with_isolation(
         statement_serial: 0,
         command_id: bloodpg.session.visibility.CommandId { value: 0 },
         writes: Vec.new<WriteIntent>(),
+        insert_reservations: Vec.new<InsertReservation>(),
         finished: false,
     })
     owner.generation = next_generation
@@ -389,6 +411,14 @@ pub fn Owner.begin_statement(
         .Err(error) => return Transition { owner, result: .Err(error) },
     }
     let record = owner.transactions[index].clone()
+    if !record.insert_reservations.is_empty() {
+        return Transition {
+            owner,
+            result: .Err(.OutstandingInsertReservations {
+                count: record.insert_reservations.len(),
+            }),
+        }
+    }
     let next_generation = match checked_generation(owner.generation) {
         .Ok(value) => value,
         .Err(error) => return Transition { owner, result: .Err(error) },
@@ -474,13 +504,21 @@ pub fn Owner.insert(
         .Err(error) => return Transition { owner, result: .Err(error) },
     }
     let record = owner.transactions[index].clone()
+    if !record.insert_reservations.is_empty() {
+        return Transition {
+            owner,
+            result: .Err(.OutstandingInsertReservations {
+                count: record.insert_reservations.len(),
+            }),
+        }
+    }
     if record.snapshot.is_none() {
         return Transition {
             owner,
             result: .Err(.StatementRequired { xid: session.xid.value }),
         }
     }
-    if record.writes.len() >= MAX_WRITE_SET {
+    if write_slots(record) >= MAX_WRITE_SET {
         return Transition { owner, result: .Err(.WriteSetFull { capacity: MAX_WRITE_SET }) }
     }
     let next_command = match bloodpg.session.visibility.next_command_id(record.command_id) {
@@ -514,6 +552,163 @@ pub fn Owner.insert(
     Transition { owner, result: .Ok(row_id) }
 }
 
+/// Reserve stable row and version identities for a later unique-checked
+/// insert. The reservation consumes one write-set slot but adds no write
+/// intent, so scans cannot see the row while a scheduler waits for its key.
+pub fn Owner.reserve_insert(
+    move owner: Owner,
+    session: SessionHandle,
+    statement: StatementContext,
+) -> Transition<InsertReservation> {
+    match ready_error(owner) {
+        .Some(error) => return Transition { owner, result: .Err(error) },
+        .None => (),
+    }
+    if owner.unique_int4_column.is_none() {
+        return Transition { owner, result: .Err(.UniqueConstraintNotConfigured) }
+    }
+    let index = match validate_statement_context(owner, session, statement) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let record = owner.transactions[index].clone()
+    if write_slots(record) >= MAX_WRITE_SET {
+        return Transition { owner, result: .Err(.WriteSetFull { capacity: MAX_WRITE_SET }) }
+    }
+    let next_generation = match checked_generation(owner.generation) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let (row_value, next_row_id) = match allocate_id(owner.next_row_id, true) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let (version_value, next_version_id) = match allocate_id(owner.next_version_id, false) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let reservation = InsertReservation {
+        book_id: owner.book_id,
+        xid: session.xid,
+        statement_serial: statement.serial,
+        row_id: RowId { book_id: owner.book_id, value: row_value },
+        version_id: VersionId { book_id: owner.book_id, value: version_value },
+    }
+    owner.transactions[index].insert_reservations.push(reservation)
+    owner.next_row_id = next_row_id
+    owner.next_version_id = next_version_id
+    owner.generation = next_generation
+    Transition { owner, result: .Ok(reservation) }
+}
+
+/// Stage a reserved insert after checking its unique value against latest
+/// committed heads merged with this transaction's writes. A conflict leaves
+/// the reservation intact so the scheduler can release it with its wait key.
+pub fn Owner.stage_reserved_insert(
+    move owner: Owner,
+    session: SessionHandle,
+    statement: StatementContext,
+    reservation: InsertReservation,
+    row: storage.int4_heap.Row,
+) -> Transition<RowId> {
+    match ready_error(owner) {
+        .Some(error) => return Transition { owner, result: .Err(error) },
+        .None => (),
+    }
+    let column = match owner.unique_int4_column {
+        .Some(value) => value,
+        .None => return Transition { owner, result: .Err(.UniqueConstraintNotConfigured) },
+    }
+    let index = match validate_statement_context(owner, session, statement) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let record = owner.transactions[index].clone()
+    if reservation.book_id != owner.book_id ||
+        reservation.xid != session.xid ||
+        reservation.statement_serial != statement.serial ||
+        !record.insert_reservations.contains(reservation) {
+        return Transition { owner, result: .Err(.InvalidInsertReservation) }
+    }
+    match validate_write_set(owner, record.clone()) {
+        .Ok(_) => (),
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let candidate = match apply_write_set(owner, record.clone()) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let value = int4_column_value(row, column)
+    for version in candidate {
+        if !version.current || int4_column_value(version.row, column) != value { continue }
+        return Transition {
+            owner,
+            result: .Err(.UniqueViolation {
+                column,
+                value,
+                existing_row_id: version.row_id,
+                conflicting_row_id: reservation.row_id,
+            }),
+        }
+    }
+    let next_command = match bloodpg.session.visibility.next_command_id(record.command_id) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(.Visibility { error }) },
+    }
+    let next_generation = match checked_generation(owner.generation) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let retained: Vec<InsertReservation> = []
+    for existing in record.insert_reservations {
+        if existing != reservation { retained.push(existing) }
+    }
+    owner.transactions[index].insert_reservations = retained
+    owner.transactions[index].writes.push(WriteIntent {
+        row_id: reservation.row_id,
+        expected_version: .None,
+        command_id: record.command_id,
+        action: .Insert { row, version_id: reservation.version_id },
+    })
+    owner.transactions[index].command_id = next_command
+    owner.generation = next_generation
+    Transition { owner, result: .Ok(reservation.row_id) }
+}
+
+/// Release one exact reservation after cancellation or a failed uniqueness
+/// recheck. Its owner-issued identity remains consumed and cannot be reused.
+pub fn Owner.release_insert_reservation(
+    move owner: Owner,
+    session: SessionHandle,
+    reservation: InsertReservation,
+) -> Transition<()> {
+    match ready_error(owner) {
+        .Some(error) => return Transition { owner, result: .Err(error) },
+        .None => (),
+    }
+    let index = match transaction_index(owner, session) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let record = owner.transactions[index].clone()
+    if reservation.book_id != owner.book_id ||
+        reservation.xid != session.xid ||
+        !record.insert_reservations.contains(reservation) {
+        return Transition { owner, result: .Err(.InvalidInsertReservation) }
+    }
+    let next_generation = match checked_generation(owner.generation) {
+        .Ok(value) => value,
+        .Err(error) => return Transition { owner, result: .Err(error) },
+    }
+    let retained: Vec<InsertReservation> = []
+    for existing in record.insert_reservations {
+        if existing != reservation { retained.push(existing) }
+    }
+    owner.transactions[index].insert_reservations = retained
+    owner.generation = next_generation
+    Transition { owner, result: .Ok(()) }
+}
+
 /// Stage a replacement against the exact row version visible to this session.
 /// Commit preflight compares that base with the latest committed head.
 pub fn Owner.update(
@@ -541,6 +736,14 @@ pub fn Owner.update(
         .Err(error) => return Transition { owner, result: .Err(error) },
     }
     let record = owner.transactions[index].clone()
+    if !record.insert_reservations.is_empty() {
+        return Transition {
+            owner,
+            result: .Err(.OutstandingInsertReservations {
+                count: record.insert_reservations.len(),
+            }),
+        }
+    }
     if has_write(record.writes, observed.row_id) {
         return Transition {
             owner,
@@ -577,7 +780,7 @@ pub fn Owner.update(
         owner.generation = next_generation
         return Transition { owner, result: .Ok(.NoChange) }
     }
-    if record.writes.len() >= MAX_WRITE_SET {
+    if write_slots(record) >= MAX_WRITE_SET {
         return Transition { owner, result: .Err(.WriteSetFull { capacity: MAX_WRITE_SET }) }
     }
     let (version_value, next_version_id) = match allocate_id(owner.next_version_id, false) {
@@ -622,6 +825,14 @@ pub fn Owner.delete(
         .Err(error) => return Transition { owner, result: .Err(error) },
     }
     let record = owner.transactions[index].clone()
+    if !record.insert_reservations.is_empty() {
+        return Transition {
+            owner,
+            result: .Err(.OutstandingInsertReservations {
+                count: record.insert_reservations.len(),
+            }),
+        }
+    }
     if has_write(record.writes, observed.row_id) {
         return Transition {
             owner,
@@ -645,7 +856,7 @@ pub fn Owner.delete(
             result: .Err(.InvalidObservedRow { row_id: observed.row_id.value }),
         }
     }
-    if record.writes.len() >= MAX_WRITE_SET {
+    if write_slots(record) >= MAX_WRITE_SET {
         return Transition { owner, result: .Err(.WriteSetFull { capacity: MAX_WRITE_SET }) }
     }
     let next_command = match bloodpg.session.visibility.next_command_id(record.command_id) {
@@ -845,6 +1056,14 @@ pub fn Owner.update_rechecked(
         .Err(error) => return Transition { owner, result: .Err(error) },
     }
     let record = owner.transactions[index].clone()
+    if !record.insert_reservations.is_empty() {
+        return Transition {
+            owner,
+            result: .Err(.OutstandingInsertReservations {
+                count: record.insert_reservations.len(),
+            }),
+        }
+    }
     if has_write(record.writes, observed.visible.row_id) {
         return Transition {
             owner,
@@ -879,7 +1098,7 @@ pub fn Owner.update_rechecked(
         owner.generation = next_generation
         return Transition { owner, result: .Ok(.NoChange) }
     }
-    if record.writes.len() >= MAX_WRITE_SET {
+    if write_slots(record) >= MAX_WRITE_SET {
         return Transition { owner, result: .Err(.WriteSetFull { capacity: MAX_WRITE_SET }) }
     }
     let (version_value, next_version_id) = match allocate_id(owner.next_version_id, false) {
@@ -915,6 +1134,14 @@ pub fn Owner.delete_rechecked(
         .Err(error) => return Transition { owner, result: .Err(error) },
     }
     let record = owner.transactions[index].clone()
+    if !record.insert_reservations.is_empty() {
+        return Transition {
+            owner,
+            result: .Err(.OutstandingInsertReservations {
+                count: record.insert_reservations.len(),
+            }),
+        }
+    }
     if has_write(record.writes, observed.visible.row_id) {
         return Transition {
             owner,
@@ -936,7 +1163,7 @@ pub fn Owner.delete_rechecked(
             }),
         },
     }
-    if record.writes.len() >= MAX_WRITE_SET {
+    if write_slots(record) >= MAX_WRITE_SET {
         return Transition { owner, result: .Err(.WriteSetFull { capacity: MAX_WRITE_SET }) }
     }
     let next_command = match bloodpg.session.visibility.next_command_id(record.command_id) {
@@ -970,6 +1197,14 @@ pub fn Owner.prepare(move owner: Owner, session: SessionHandle) -> Transition<Pr
         .Err(error) => return Transition { owner, result: .Err(error) },
     }
     let record = owner.transactions[index].clone()
+    if !record.insert_reservations.is_empty() {
+        return Transition {
+            owner,
+            result: .Err(.OutstandingInsertReservations {
+                count: record.insert_reservations.len(),
+            }),
+        }
+    }
     let next_generation = match checked_generation(owner.generation) {
         .Ok(value) => value,
         .Err(error) => return Transition { owner, result: .Err(error) },
@@ -1131,6 +1366,10 @@ priv fn ready_error(owner: Owner) -> Option<Error> {
 priv fn checked_generation(current: u64) -> Result<u64, Error> {
     if current == std.u64.MAX { return .Err(.GenerationExhausted) }
     .Ok(current + 1)
+}
+
+priv fn write_slots(record: TransactionRecord) -> u64 {
+    record.writes.len() + record.insert_reservations.len()
 }
 
 priv fn next_statement_serial(current: u64) -> Result<u64, Error> {
@@ -1460,6 +1699,7 @@ priv fn finish_record(mut transactions: Vec<TransactionRecord>, xid: bloodpg.ses
         if transaction.xid.value == xid.value {
             transaction.finished = true
             transaction.writes.clear()
+            transaction.insert_reservations.clear()
             return
         }
     }
