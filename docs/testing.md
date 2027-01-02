@@ -90,16 +90,24 @@ services. Each guide includes standalone build and run commands.
 
 ## M4 Linux publication interruption
 
-On Linux, `scripts/check` runs the focused controls and a staged probe for all
-four two-client publication boundaries, regardless of `PG_BIN`. The builder
-copies the relevant workspace members to a private temporary directory,
-instruments exact source anchors there, and builds offline with pinned Blood
-0.0.26. The shared gate uses the normal profile. It does not run the separate
-startup-repair builder or controller.
+On Linux, `scripts/check` runs all four publication-only boundaries and both
+publication-to-repair cases, regardless of `PG_BIN`. It also runs one focused
+discovery over `test_*.py`, so the publication and repair controls run once each.
+The normal publication builder copies the relevant workspace members to a
+private temporary directory, instruments exact source anchors there, and builds
+offline with pinned Blood 0.0.26. A second recovery-only builder stages the
+repair probe with the same compiler and profile.
 
-The focused discovery names only the publication builder and controller tests.
-This keeps `test_repair_build.py` in the repair owner's separate scope. To
-repeat the normal gate alone from the repository root:
+The four `check.py` cases reopen each post-publication root directly. The two
+`repair_check.py` cases use separate roots after `after_marker_sync` and
+`post_reply`: they first create a clean reference, deliberately dirty the
+published data file, stop a repair process after its first capped write, then
+check lock refusal and two clean reopens of the actual root against that
+reference. These cases repeat two publication boundaries to exercise a
+different recovery path; they do not replace the direct publication-only
+reopens. Neither builder nor controller depends on PostgreSQL or `PG_BIN`.
+
+To repeat the normal gate alone from the repository root:
 
 ```sh
 set -eu
@@ -107,20 +115,31 @@ build_dir=$(mktemp -d /tmp/bloodpg-multisession-interrupt.XXXXXXXX)
 trap 'rm -rf "$build_dir"' EXIT
 export BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
-  -s tests/linux_multisession_interrupt -p 'test_build.py' -v
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
-  -s tests/linux_multisession_interrupt -p 'test_check.py' -v
+  -s tests/linux_multisession_interrupt -p 'test_*.py' -v
 BLOOD="$HOME/.blood/blood" PYTHONDONTWRITEBYTECODE=1 \
   python3 tests/linux_multisession_interrupt/build.py "$build_dir/probe"
+echo 'Running four publication-only multi-session interruption cases'
 python3 tests/linux_multisession_interrupt/check.py "$build_dir/probe"
+BLOOD="$HOME/.blood/blood" PYTHONDONTWRITEBYTECODE=1 \
+  python3 tests/linux_multisession_interrupt/repair_build.py "$build_dir/repair-probe"
+echo 'Running two publication-to-repair multi-session interruption cases'
+python3 tests/linux_multisession_interrupt/repair_check.py \
+  "$build_dir/probe" "$build_dir/repair-probe"
 ```
 
-To repeat the release companion as a separate local check, add:
+The first controller call retains the existing four publication-only cases. The
+repair controller defaults to both repair cases and prints a separate evidence
+directory for each. The shared gate uses only the normal profile. To run the
+release companion locally as a separate check, add:
 
 ```sh
 BLOOD="$HOME/.blood/blood" PYTHONDONTWRITEBYTECODE=1 \
   python3 tests/linux_multisession_interrupt/build.py --release "$build_dir/probe-release"
 python3 tests/linux_multisession_interrupt/check.py "$build_dir/probe-release"
+BLOOD="$HOME/.blood/blood" PYTHONDONTWRITEBYTECODE=1 \
+  python3 tests/linux_multisession_interrupt/repair_build.py --release "$build_dir/repair-probe-release"
+python3 tests/linux_multisession_interrupt/repair_check.py \
+  "$build_dir/probe-release" "$build_dir/repair-probe-release"
 ```
 
 The controller defaults to one run at each boundary:
@@ -137,6 +156,13 @@ second opener is refused while the stopped owner holds the exclusive lock,
 then verifies two locked reopens and stable control, WAL, and repaired data
 images. The recorded local run observed end 12472 after marker write; both
 allowed outcomes remain in the contract.
+
+The repair cases preserve the publication result before modifying its data
+file. `after_marker_sync` stops before a B3 reply; `post_reply` stops after the
+complete COMMIT and ReadyForQuery `I` reply. Both require certified end 12472
+and rows `(1,10), (2,201)`. The repair child then stops after a 1,021-byte data
+write. Two subsequent clean reopens must reproduce the independent clean
+reference image, while the uncommitted A row `(1,11)` remains absent.
 
 The controller captures private per-case evidence and prints its path. On a
 local failure it preserves the full run root and attempts a failure manifest.
