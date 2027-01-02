@@ -44,6 +44,32 @@ class FakeSocket:
 
 
 class MultiSessionSocketControllerTests(unittest.TestCase):
+    def equality_result(
+        self,
+        column: str,
+        rows: list[list[str]],
+    ) -> dict[str, object]:
+        return {
+            "command": f"SELECT {len(rows)}",
+            "descriptor": [
+                {
+                    "name": column,
+                    "table_oid": socket_check.FIXTURE_RELATION_OID,
+                    "attribute_number": {"id": 1, "value": 2}[column],
+                    "type_oid": 23,
+                    "type_size": 4,
+                    "type_modifier": -1,
+                    "format_code": 0,
+                }
+            ],
+            "rows": rows,
+            "error": None,
+            "protocol": {
+                "message_kinds": ["T", *("D" for _ in rows), "C", "Z"],
+                "ready_status": "I",
+            },
+        }
+
     def empty_probe(self) -> socket_check.RunningProbe:
         probe = object.__new__(socket_check.RunningProbe)
         probe.a_client = FakeSocket()
@@ -66,6 +92,103 @@ class MultiSessionSocketControllerTests(unittest.TestCase):
         probe.deadline = time.monotonic() + 1.0
         probe.poll_once = lambda timeout=None: None
         return probe
+
+    def test_equality_zero_matches_keep_descriptor_and_omit_data_rows(self) -> None:
+        result = self.equality_result("id", [])
+
+        socket_check.require_equality_select(result, "id", [], "zero-match SELECT")
+
+    def test_equality_preserves_repeated_values_and_scan_order(self) -> None:
+        values = self.equality_result("value", [["42"], ["42"], ["42"]])
+        ids = self.equality_result("id", [["9"], ["2"], ["7"]])
+
+        socket_check.require_equality_select(
+            values,
+            "value",
+            [["42"], ["42"], ["42"]],
+            "repeated projected values",
+        )
+        socket_check.require_equality_select(
+            ids,
+            "id",
+            [["9"], ["2"], ["7"]],
+            "scan order differs from signed-key order",
+        )
+
+    def test_equality_rejects_wrong_rows_and_sorted_reordering(self) -> None:
+        with self.assertRaisesRegex(AssertionError, "rows"):
+            socket_check.require_equality_select(
+                self.equality_result("id", [["9"], ["2"], ["8"]]),
+                "id",
+                [["9"], ["2"], ["7"]],
+                "wrong fixture row",
+            )
+
+        with self.assertRaisesRegex(AssertionError, "rows"):
+            socket_check.require_equality_select(
+                self.equality_result("id", [["2"], ["7"], ["9"]]),
+                "id",
+                [["9"], ["2"], ["7"]],
+                "unexpected sorted ordering",
+            )
+
+    def test_equality_rejects_lost_duplicate_rows(self) -> None:
+        result = self.equality_result("value", [["42"], ["42"]])
+        result["command"] = "SELECT 3"
+
+        with self.assertRaisesRegex(AssertionError, "rows"):
+            socket_check.require_equality_select(
+                result,
+                "value",
+                [["42"], ["42"], ["42"]],
+                "lost duplicate",
+            )
+
+    def test_equality_rejects_bad_command_count(self) -> None:
+        result = self.equality_result("id", [["9"], ["2"], ["7"]])
+        result["command"] = "SELECT 2"
+
+        with self.assertRaisesRegex(AssertionError, "command"):
+            socket_check.require_equality_select(
+                result,
+                "id",
+                [["9"], ["2"], ["7"]],
+                "bad SELECT count",
+            )
+
+    def test_equality_rejects_wrong_descriptor_source_metadata(self) -> None:
+        result = self.equality_result("value", [["42"]])
+        result["descriptor"][0]["attribute_number"] = 1
+
+        with self.assertRaisesRegex(AssertionError, "descriptor"):
+            socket_check.require_equality_select(
+                result,
+                "value",
+                [["42"]],
+                "wrong source attribute",
+            )
+
+    def test_equality_rejects_wrong_frame_order_and_ready_status(self) -> None:
+        result = self.equality_result("id", [["8"]])
+        result["protocol"]["message_kinds"] = ["T", "C", "D", "Z"]
+
+        with self.assertRaisesRegex(AssertionError, "message order"):
+            socket_check.require_equality_select(
+                result,
+                "id",
+                [["8"]],
+                "wrong frame order",
+            )
+
+        result = self.equality_result("id", [["8"]])
+        result["protocol"]["ready_status"] = "T"
+        with self.assertRaisesRegex(AssertionError, "ReadyForQuery"):
+            socket_check.require_equality_select(
+                result,
+                "id",
+                [["8"]],
+                "wrong ReadyForQuery",
+            )
 
     def test_waiter_bytes_before_release_fail_closed(self) -> None:
         probe = self.empty_probe()
