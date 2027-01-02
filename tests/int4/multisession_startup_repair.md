@@ -79,26 +79,26 @@ outputs. Do not mix normal and release executables in one runner invocation.
 
 ## Local verification on 2027-01-02
 
-The live runs used a private archive of the #175 builder head
-`fc6216f38c7dfd142a9ad30b5e0272b648092e39` with only this controller, its
-offline tests, and this guide overlaid. The pinned Blood 0.0.26 compiler built
-separate publication, recovery-only, and startup-repair probes in normal and
-release profiles. The focused controller passed both boundaries once per
-profile:
+The #175 builder commit `fc6216f38c7dfd142a9ad30b5e0272b648092e39` is included
+in merged main `afb2f43f651b50f19d1e90f794d8dfbc8be8900d`. After rebasing the
+controller branch onto that base, the pinned Blood 0.0.26 compiler built
+separate publication, recovery-only, and startup-repair probes directly from
+the rebased tree in normal and release profiles. The focused controller passed
+both boundaries once per profile:
 
 | Profile | Boundary | Recovered rows | Certified WAL end | Startup-repair reopens | Evidence |
 |---|---|---|---:|---:|---|
-| Normal | `after_marker_sync` | `((1, 10), (2, 201))` | 12472 | 2 | `/tmp/bloodpg-multisession-interrupt-balifhvu` |
-| Normal | `post_reply` | `((1, 10), (2, 201))` | 12472 | 2 | `/tmp/bloodpg-multisession-interrupt-s7_lvprm` |
-| Release | `after_marker_sync` | `((1, 10), (2, 201))` | 12472 | 2 | `/tmp/bloodpg-multisession-interrupt-sfyjsywm` |
-| Release | `post_reply` | `((1, 10), (2, 201))` | 12472 | 2 | `/tmp/bloodpg-multisession-interrupt-7j1si716` |
+| Normal | `after_marker_sync` | `((1, 10), (2, 201))` | 12472 | 2 | `/tmp/bloodpg-multisession-interrupt-14bwf_2c` |
+| Normal | `post_reply` | `((1, 10), (2, 201))` | 12472 | 2 | `/tmp/bloodpg-multisession-interrupt-2oud0sjb` |
+| Release | `after_marker_sync` | `((1, 10), (2, 201))` | 12472 | 2 | `/tmp/bloodpg-multisession-interrupt-41m25737` |
+| Release | `post_reply` | `((1, 10), (2, 201))` | 12472 | 2 | `/tmp/bloodpg-multisession-interrupt-eh5ra3f4` |
 
 Each run observed both complete startup packets before `P`, the exact
 1,021-byte repair marker, kernel `SIGSTOP`, no peer reply, sideband `P` only,
 held-lock refusal without file changes, child kill and reap, lock reacquisition,
 and two separate clean locked reopens matching the reference. The existing
-#170 handoff retained its two reopens in each run. `scripts/check` also passed
-with `PG_BIN=`; no live PostgreSQL checks ran.
+#170 handoff retained its two reopens in each run. `scripts/check` passed with
+389 Blood tests and `PG_BIN=`; no live PostgreSQL checks ran.
 
 ## Evidence and limits
 
