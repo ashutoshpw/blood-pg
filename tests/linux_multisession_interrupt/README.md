@@ -197,8 +197,12 @@ pinned Blood 0.0.26:
 
 * The 8/8 `test_build.py` result is historical for the initial builder commit
   `0f452ad`. Follow-up `0d93e94`, merged in #166, added two uncertain-marker
-  controls. The #166 tree has 10 builder controls; the controller evidence below
-  records 38 `test_check.py` controls and 48 combined.
+  controls. The #169 publication-gate baseline recorded 10 `test_build.py`
+  controls and 38 `test_check.py` controls, 48 combined, in the
+  [publication controller evidence](controller.md#phase-2b-observed-evidence).
+  Those are historical publication-only counts. The #170 repair-focused suites
+  are separate and their integrated gate evidence is recorded in
+  [repair.md](repair.md#integrated-linux-gate-evidence).
 * The staged normal and release binaries both built offline.
 * A disposable local socket controller exercised all four events in both
   profiles. All eight direct-child stops were confirmed as `SIGSTOP`; the

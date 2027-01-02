@@ -152,19 +152,36 @@ python3 tests/linux_multisession_interrupt/repair_check.py \
 ```
 
 The two `check.py` invocations retain the publication regressions across all
-four events. The two `repair_check.py` invocations run both required repair
-events in each profile, for four publication-to-repair cases. These focused
-commands stay separate from the default `scripts/check` gate.
+four events. Each `repair_check.py` invocation runs the distinct
+`after_marker_sync` and `post_reply` repair paths in that profile. The default
+Linux `scripts/check` runs the normal profile for all six cases: four
+publication-only cases followed by two publication-to-repair cases. The manual
+commands above add the separate release companion, producing six cases in each
+profile. The two repair cases start from fresh private roots and do not replace
+the direct publication-only reopen checks.
+
+## Integrated Linux gate evidence
+
+The normal and release-profile commands above were run from the exact source
+revision recorded in `docs/plan.md`. The standard Linux gate ran with
+`PG_BIN=` and pinned Blood 0.0.26. It reported the four publication-only cases
+and the two publication-to-repair cases separately. The repair cases each
+required certified end 12,472, rows `(1,10), (2,201)`, the expected B3 reply
+state, a stopped partial repair, held-lock refusal, and two clean reopens that
+matched the independent reference image. The source-defined focused suites
+contained 67 test methods in total at that revision; the exact passing counts
+and commands are recorded in the corresponding plan entry.
 
 ## Scope and evidence limits
 
-This tests locked startup recovery before session admission after a process
-kill. It makes no online repair or architecture claim. `SIGKILL` leaves the
-Linux kernel and page cache running. The 1,021-byte cap stages a caller request
-boundary; it does not model spontaneous short writes, power loss, or device
-failure. The expected image uses the merged local BloodPG recovery path and
-must be paired with the controller's independent publication and client
-acknowledgment evidence.
+This interrupts a recovery-only locked reopen after a process kill. It does not
+exercise the normal server startup path or establish session-admission behavior.
+It makes no online-repair or durability claim. `SIGKILL` leaves the Linux kernel
+and page cache running. The 1,021-byte cap stages a caller request boundary; it
+does not model spontaneous short writes, power loss, or device failure. The
+expected image uses the merged local BloodPG recovery path and must be paired
+with the controller's independent publication and client-acknowledgment
+evidence.
 
 The staged code and SQL schedule use original BloodPG sources. The builder
 uses Python's standard library, private temporary directories, local sockets,
