@@ -24,13 +24,20 @@ pub struct ProjectedValues {
 
 /// A call-ready plan for the bounded shared SQL adapter.
 ///
-/// Each plan maps to exactly one scheduler method call. Missing-key plans use
-/// one admission scan and then return SQL's zero-row or zero-update outcome.
+/// Each plan maps to exactly one session execution path and scheduler
+/// transition. Missing-key plans use one admission scan and then return SQL's
+/// zero-row or zero-update outcome.
 @derive(Copy, Eq)
 pub enum Plan {
     ReadOne {
         row_id: bloodpg.session.shared_owner.RowId,
         column: BoundColumn,
+    },
+    /// Performs one indexed equality lookup over one statement-visible scan
+    /// when the configured second/value column is filtered.
+    ReadSecondEqual {
+        column: BoundColumn,
+        equals: i32,
     },
     ScanOrderedTwo {
         projection: OrderedProjection,
@@ -98,10 +105,10 @@ pub enum Error {
     UnknownColumn { name: str },
     UnsupportedStatement,
     UnsupportedSelectShape,
+    UnsupportedOrdering,
     TwoColumnProjectionRequired,
     OrderedScanRequired,
     OrderByMustUseKey,
-    PredicateMustUseKey,
     MissingKeyPredicate,
     DuplicatePredicate { column: BoundColumn },
     KeyMutation,
@@ -340,17 +347,21 @@ fn bind_select(
                 .Some(value) => value,
                 .None => return .Err(.UnsupportedSelectShape),
             }
-            if bind_column(binding, predicate.column)? != .First {
-                return .Err(.PredicateMustUseKey)
+            let predicate_column = bind_column(binding, predicate.column)?
+            if predicate_column == .First {
+                match selected.order_by {
+                    .Some(order_by) => { bind_column(binding, order_by)?; },
+                    .None => (),
+                }
+                return match binding.key_to_row.lookup(predicate.value.value) {
+                    .Some(row_id) => .Ok(.ReadOne { row_id, column }),
+                    .None => .Ok(.ReadNoMatch { column, key: predicate.value.value }),
+                }
             }
-            match selected.order_by {
-                .Some(order_by) => { bind_column(binding, order_by)?; },
-                .None => (),
+            if selected.order_by.is_some() {
+                return .Err(.UnsupportedOrdering)
             }
-            match binding.key_to_row.lookup(predicate.value.value) {
-                .Some(row_id) => .Ok(.ReadOne { row_id, column }),
-                .None => .Ok(.ReadNoMatch { column, key: predicate.value.value }),
-            }
+            .Ok(.ReadSecondEqual { column, equals: predicate.value.value })
         },
         .Two { first, second } => {
             if selected.predicate.is_some() { return .Err(.UnsupportedSelectShape) }

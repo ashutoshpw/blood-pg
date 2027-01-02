@@ -51,6 +51,7 @@ construct row identities.
 | `Plan` | Scheduler operation | Accepted SQL shape |
 |---|---|---|
 | `ReadOne` | one `Scheduler.read` | One configured column, with `WHERE` equality on the configured first/key column |
+| `ReadSecondEqual` | one `indexed_read.read_equal` call, which takes one `Scheduler.scan` | One configured column, with `WHERE` equality on the configured second/value column and no `ORDER BY` |
 | `ScanOrderedTwo` | one `Scheduler.scan`, then `project_sorted_scan` on that result | Both configured columns, no predicate, `ORDER BY` the first/key column |
 | `UpdateOne` | one `Scheduler.update_where` | Assign the second/value column; require first/key equality and allow one second/value equality |
 | `ReadNoMatch` | one `Scheduler.scan` through `admit_no_match`; then return a typed empty result | A supported one-column key read whose key was absent from the immutable seed mapping and current scan |
@@ -89,11 +90,21 @@ scheduler error instead of a no-match result. No `update_where` call or
 second snapshot is made.
 
 The binder rejects transaction-control statements, other relations or
-schemas, unknown columns, non-key one-column predicates, two-column scans
-without `ORDER BY` the key, filtered two-column scans, other ordering,
+schemas, unknown columns, two-column scans without `ORDER BY` the key,
+filtered two-column scans, `ORDER BY` on the second-column equality form,
 duplicate update predicates, missing update key predicates, key mutation,
-and all other AST shapes. It does not infer a key constraint from a schema or
-from an ordinal.
+and all other AST shapes. First-column equality keeps the existing
+`ReadOne`/`ReadNoMatch` paths. It does not infer a key constraint from a
+schema or from an ordinal.
+
+`ReadSecondEqual` stores the projected descriptor column and equality value.
+The session passes the current live scheduler to `indexed_read.read_equal`
+once. That helper takes one statement-visible scan, derives the bounded
+heap/index from those rows, and returns all matching rows in scan order,
+including duplicates. The binding does not call `read_equal` or take a second
+scan. The session emits one sourced `RowDescription`, one `DataRow` for each
+matching projected value, the matching `SELECT n` count, and the normal
+transaction-status frame.
 
 ## Invariants and limits
 
@@ -109,6 +120,9 @@ from an ordinal.
 - Read and update plans resolve keys directly to scheduler-issued row IDs.
   The scan helper validates no-match keys against the same current scan result
   and uses one provided scheduler transition.
+- The new second-column equality plan is a scan-derived in-memory lookup over
+  one scheduler statement snapshot. It does not add a persistent index or a
+  uniqueness constraint; duplicate projected values remain duplicate rows.
 - The scheduler still owns transaction snapshots, row versions, wait queues,
   predicates, and publication fencing. This binder does not claim PostgreSQL
   execution or multi-connection behavior.
@@ -142,19 +156,26 @@ Read across a concurrent commit. Cross-fixture missing-key plans for both
 reads and updates are rejected when their key exists in the current scheduler
 snapshot, and the error path retains its admitted Repeatable Read snapshot.
 The admission checks also cover failed and fenced scheduler states.
+The second-column equality cases bind either configured projection, refuse
+ordering explicitly, and exercise the live `Shared.step` path with zero, one,
+and multiple matches, duplicate projected values, signed int4 extremes,
+private updates and rollback, Read Committed refresh, and a Repeatable Read
+snapshot established by an initial no-match. Exact backend bytes include the
+sourced descriptor, row count, and `ReadyForQuery` status.
 
 ## Provenance
 
 This is original BloodPG code using Blood 0.0.26 `Map`, `Vec`, `Option`, and
 `Result`, the merged `sql.ConcurrentStatement` AST, the merged
-`int4_catalog.Relation`, and public `row_scheduler.Scheduler` calls. Standard
-library signatures were checked with `blood guide std`; scheduler and
-descriptor signatures were checked with `blood map --sig`. The accepted SQL
-shapes and test strings follow the local `tests/pg_multisession/check.py`
-reference workload. PostgreSQL 18.6 remains the behavior reference; these
-focused Blood tests do not run that live SQL or establish BloodPG concurrency.
-No pgrust source, fixtures, translations, external services, production data,
-or secrets are used.
+`int4_catalog.Relation`, public `row_scheduler.Scheduler` calls, and the
+merged `indexed_read.read_equal` helper. Standard library signatures were
+checked with `blood guide std`; scheduler, descriptor, and indexed-read
+signatures were checked with `blood map --sig`. The accepted SQL shapes and
+test strings follow the local `tests/pg_multisession/check.py` reference
+workload. PostgreSQL 18.6 remains the behavior reference; these focused Blood
+tests do not run that live SQL or establish live transport concurrency. No
+pgrust source, fixtures, translations, external services, production data, or
+secrets are used.
 
 ## Local results
 
@@ -171,3 +192,20 @@ Linux/process checks, and 31 benchmark contract tests. `PG_BIN` was unset, so
 live PostgreSQL 18.6 schedules were not run. The focused scan and admission
 regressions use the merged in-memory scheduler; they do not establish
 multi-connection BloodPG execution.
+
+## Second-column equality extension on 2027-01-02
+
+The bounded one-column value-equality form uses `ReadSecondEqual` and the
+existing `indexed_read.read_equal` component from merged #179. Its operation
+is one scan of the current scheduler snapshot followed by the index lookup;
+the plan does not consult the seed key map, add uniqueness, or request SQL
+ordering. The focused binding suite passed 13/13 tests and the focused shared
+session suite passed 12/12 in both normal and release builds. The session
+cases verify the exact wire frames and transaction snapshots through
+`Shared.step`. `blood check`, the `blood map --sig` signature inventory, and
+the full `scripts/check` gate also passed; the concurrent-session guide records
+the command and environment.
+
+This remains a fixed-relation, in-memory adapter test. The result does not
+establish persistent-index maintenance, general SQL planning, a live socket
+path, PostgreSQL comparison for this new form, or performance.

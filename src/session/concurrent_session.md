@@ -40,9 +40,10 @@ matches `concurrent_binding_tests.blood`.
   read-only scheduler and peer observations for tests.
 
 The SQL subset supports `BEGIN` at Read Uncommitted, Read Committed, or
-Repeatable Read, `COMMIT`, `ROLLBACK`, the bound one-column and ordered two-column
-`SELECT` forms, and the bound conditional int4 `UPDATE` forms. Read Uncommitted
-uses the scheduler's Read Committed visibility policy. A Repeatable Read write
+Repeatable Read, `COMMIT`, `ROLLBACK`, one-column key equality reads, one-column
+second/value equality reads without `ORDER BY`, ordered two-column scans, and
+the bound conditional int4 `UPDATE` forms. Read Uncommitted uses the scheduler's
+Read Committed visibility policy. A Repeatable Read write
 conflict returns `40001` and ReadyForQuery `E`. A deadlock victim's first SQL
 error returns `40P01` and ReadyForQuery `E`, whether the victim is the current
 request or an earlier waiter resumed by its exact token. The scheduler has
@@ -63,6 +64,14 @@ handle before returning the typed error. Focused resource controls cover lock
 table and active-transaction capacity refusals. The two-peer fixture cannot
 fill a positive wait queue with multiple waiters, so it does not claim direct
 queue-capacity coverage.
+
+For second/value equality, the adapter passes the current scheduler to
+`indexed_read.read_equal` exactly once. It stores that transition's scheduler
+and events before handling its result. The indexed read builds its lookup from
+the rows in that one statement scan, so private writes participate and a
+Repeatable Read no-match can establish the first transaction snapshot. Results
+preserve scan order and duplicate rows. Any `ORDER BY` on this form is refused
+as a typed binding error before an implicit transaction begins.
 
 ## Publication boundary
 
@@ -96,6 +105,12 @@ twelve SQL `UPDATE` statements through the same adapter. The tests check:
   publication resolution, aborted-write exclusion, and final lock cleanup;
 - sourced relation descriptors, row values, command tags, and `I`, `T`, and `E`
   ReadyForQuery bytes;
+- second-column equality through `Shared.step`: exact zero, one, and multiple
+  row replies, repeated projected values, both configured projections, int4
+  extrema, private updates and rollback, Read Committed refresh, and a
+  Repeatable Read snapshot retained after its initial no-match;
+- explicit refusal of ordering on the second-column equality form and the
+  unchanged first-key no-match response;
 - withheld implicit-update and explicit-commit replies until simulated
   resolution, including explicit abort, uncertainty, token mismatch, publisher
   disconnect, wait cancellation, stale tokens, and disconnect cleanup.
@@ -119,8 +134,32 @@ Blood adapter evidence above is in-memory simulation.
 
 The signature inventory was checked with `blood guide std` and
 `blood map src/session/concurrent_session.blood
-src/session/concurrent_session_tests.blood`. `blood check` passed after the
+src/session/concurrent_session_tests.blood`. The `indexed_read.read_equal`
+signature was checked with `blood map --sig`; `blood check` passed after the
 adapter and tests were added.
+
+## Second-column equality extension on 2027-01-02
+
+On Linux 5.15.0-198-generic x86-64 with Python 3.14.5 and Blood 0.0.26
+(`#9278c48e`, store vintage `#33f2e756`), the focused binding suite passed
+13/13 and the focused shared-session suite passed 12/12 in both normal and
+release builds. `blood check` and the `blood map --sig` signature inventory
+passed. The wire cases call `Shared.step` and compare complete sourced
+RowDescription, DataRow, CommandComplete, and ReadyForQuery byte sequences.
+The new form uses the one-scan indexed read from merged #179; it does not
+change parser or wire code.
+
+The full gate
+`PG_BIN= BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 scripts/check`
+exited 0. It passed 400/400 Blood tests, 12 oracle fixtures, 3 extended
+exchanges, 20 transaction response checks, 44 protocol regressions, 28
+multi-session offline checks, and the Linux/process checks. `PG_BIN` was empty,
+so this run did not execute live PostgreSQL schedules. The local scheduler and
+wire tests exercise only the deterministic in-memory adapter.
+
+The result is limited to this in-memory fixed-relation scheduler adapter. It
+does not establish the live socket path, PostgreSQL execution of the new form,
+persistent index maintenance, or performance.
 
 These are deterministic in-memory adapter tests. PostgreSQL reference results,
 transport behavior, certified publication, filesystem durability, crash

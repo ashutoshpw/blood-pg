@@ -49,6 +49,7 @@ pub struct Transition<T> {
 /// Scheduler failures still return their replacement scheduler in `Transition`.
 pub enum Error {
     Binding { error: bloodpg.session.concurrent_binding.Error },
+    IndexedRead { error: bloodpg.session.indexed_read.Error },
     Scheduler { error: bloodpg.session.row_scheduler.Error },
     Wire { error: bloodpg.wire.EncodeError },
     UnsupportedStatement { position: u64 },
@@ -500,6 +501,31 @@ fn append_one_column_result(
     }
 }
 
+fn append_equal_column_result(
+    move output: std.bytes.Bytes,
+    relation: storage.int4_catalog.Relation,
+    column: bloodpg.session.concurrent_binding.BoundColumn,
+    rows: [storage.int4_heap.Row],
+) -> Result<Vec<u8>, Error> {
+    let description = match bloodpg.wire.encode_int4_sourced_row_description(
+        std.bytes.of_str(column_name(relation, column)),
+        relation.relation_oid,
+        column_attribute(column),
+    ) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(.Wire { error }),
+    }
+    output.push_bytes(description)
+    for row in rows {
+        let value = match column {
+            .First => row.first,
+            .Second => row.second,
+        }
+        output.push_bytes(bloodpg.wire.encode_int4_data_row(value))
+    }
+    .Ok(output.into_vec())
+}
+
 fn append_two_column_result(
     move output: std.bytes.Bytes,
     relation: storage.int4_catalog.Relation,
@@ -609,6 +635,39 @@ fn execute_plan(
                 },
                 .Err(error) => scheduler_error(move state, id, was_failed, implicit, error.clone(), move events),
             }
+        },
+        .ReadSecondEqual { column, equals } => {
+            let indexed = bloodpg.session.indexed_read.read_equal(
+                move state.scheduler,
+                handle,
+                storage.int4_heap.Column.Second,
+                equals,
+            )
+            state.scheduler = indexed.scheduler
+            let events = indexed.events
+            let rows = match indexed.result {
+                .Ok(value) => value,
+                .Err(.Scheduler { error }) =>
+                    return scheduler_error(move state, id, was_failed, implicit, error, move events),
+                .Err(error) => return statement_error(
+                    move state,
+                    id,
+                    implicit,
+                    .IndexedRead { error },
+                    move events,
+                ),
+            }
+            let row_count = rows.len()
+            let output = match append_equal_column_result(
+                move std.bytes.Bytes.new(),
+                state.relation,
+                column,
+                rows.view_of(),
+            ) {
+                .Ok(value) => value,
+                .Err(error) => return statement_error(move state, id, implicit, error, events),
+            }
+            finish_select(move state, id, output, row_count, implicit, events)
         },
         .ScanOrderedTwo { projection } => {
             let scanned = bloodpg.session.row_scheduler.Scheduler.scan(move state.scheduler, handle)
