@@ -1043,6 +1043,51 @@ value 10. These are supplemental temporary fixtures. They do not establish
 checked-in socket regression coverage, general socket behavior, persistence,
 or performance.
 
+### PostgreSQL reference and hosted CI records for #182 and #183 on 2027-01-02
+
+The #182 equality-read integration PR head `e781428df55054e0be4188e0bdec6018bb40f682`
+has tree `3ef0bdf108163fd0f161868d2f302df3ebfbc9d1` and parent
+`1626a7ed91131abd4c319fba659a0260743c2fd6`. Merged commit
+`1d89857c1edfcb3604769a2664d40ab2884b147c` has tree
+`8bc3ced14b5098e6b3074a46200ed13d22ae6c2f` and parents
+`ac72d78c671c07c2652fbf51d413e2b8bf7a1a51` and the PR head. Its local
+PostgreSQL-enabled `scripts/check` passed 28 offline multi-session controls,
+the five PostgreSQL schedules, the deadlock reference, and both
+holder-disconnect references. The log is
+`/tmp/bpg-182-main.JvaVPeR5/check.log`.
+
+The same run's [private BloodPG socket controller](../tests/int4/multisession_socket.md)
+passed 29 controller tests. On private BloodPG sockets, the original rollback
+wait completed 7 SQL queries with 15 sideband records; the second-column
+equality case completed 6 queries with 7 sideband records. This is candidate
+socket evidence, separate from the PostgreSQL reference results above.
+
+Hosted Linux offline checks passed on the
+[#182 PR head](https://github.com/ashutoshpw/blood-pg/actions/runs/53274860139)
+and [#182 merge](https://github.com/ashutoshpw/blood-pg/actions/runs/53276511853).
+
+The #183 unique-conflict reference PR head
+`9c074f8825f9751a2d8f86d29fb3fb5150a7eaf9` has tree
+`350feca4fc922a8ee40760e55e5122dc5e10368c` and parent
+`1d89857c1edfcb3604769a2664d40ab2884b147c`. Merged commit
+`55f97cfba1a2a83cd9176a76022df5b0bf45ae73` has that same tree and parents
+`1d89857c1edfcb3604769a2664d40ab2884b147c` and the PR head. Its local
+PostgreSQL-enabled `scripts/check` passed 30 offline multi-session controls,
+the five PostgreSQL schedules, the deadlock reference, and both
+holder-disconnect references. The log is
+`/tmp/bpg-183-main.anuIm6kW/check.log`. A separately invoked
+`--unique-conflicts` reference passed all four commit/rollback insert and
+update cases. Its summary and trace are
+`/tmp/bpg-183-main.anuIm6kW/unique/summary.json` and
+`/tmp/bpg-183-main.anuIm6kW/unique/unique-conflicts-trace.jsonl`. Hosted Linux
+offline checks passed on the [#183 PR head](https://github.com/ashutoshpw/blood-pg/actions/runs/53278289645)
+and [#183 merge](https://github.com/ashutoshpw/blood-pg/actions/runs/53279267206).
+
+The hosted runs above have no PostgreSQL service and cover only the offline
+path. Local PostgreSQL logs and the separately retained unique-conflict
+summary/trace are PostgreSQL 18.6 reference evidence only. They make no claim
+that BloodPG enforces uniqueness.
+
 ### Dependent work and exit criteria
 
 1. **Shared transactions and waits.** After visibility tests, add a bounded
