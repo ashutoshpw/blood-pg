@@ -2,7 +2,7 @@ namespace bloodpg.session.row_locks
 
 /// Maximum live transactions in one prototype lock book.
 pub const MAX_ACTIVE_TRANSACTIONS: u64 = 16
-/// Maximum distinct row keys with a holder or queued request.
+/// Maximum distinct stable-row or unique-int4 lock identities with a holder or queued request.
 pub const MAX_LIVE_KEYS: u64 = 512
 /// Maximum requests that remain in per-key FIFO queues across the whole book.
 pub const MAX_QUEUED_REQUESTS: u64 = 16
@@ -68,11 +68,22 @@ pub fn StableRowId.new(
     .Ok(StableRowId { book_id, value })
 }
 
-/// Opaque lock identity. It contains no heap ordinal or value-key fields.
+/// Private tag keeps stable row identities disjoint from value reservations.
+@derive(Copy, Eq)
+enum LockIdentity {
+    StableRow { relation: RelationId, row: StableRowId },
+    UniqueInt4Reservation {
+        relation: RelationId,
+        column: storage.int4_heap.Column,
+        value: i32,
+    },
+}
+
+/// Opaque lock identity. `RowKey.new` creates a stable-row identity; the
+/// reservation constructor uses a separate private tag in this same type.
 @derive(Copy, Eq)
 pub struct RowKey {
-    relation: RelationId,
-    row: StableRowId,
+    identity: LockIdentity,
 }
 
 pub fn RowKey.new(relation: RelationId, row: StableRowId) -> Result<RowKey, Error> {
@@ -82,11 +93,63 @@ pub fn RowKey.new(relation: RelationId, row: StableRowId) -> Result<RowKey, Erro
             found: row.book_id.value,
         })
     }
-    .Ok(RowKey { relation, row })
+    .Ok(RowKey { identity: .StableRow { relation, row } })
 }
 
-/// Recover the opaque key carried by a wake token so an owner can re-read it.
+/// Opaque unique-int4 value reservation scoped by book, relation, column and
+/// the exact signed int4 value. It is not a row identity.
+@derive(Copy, Eq)
+pub struct UniqueInt4ReservationKey {
+    relation: RelationId,
+    column: storage.int4_heap.Column,
+    value: i32,
+}
+
+pub fn UniqueInt4ReservationKey.new(
+    relation: RelationId,
+    column: storage.int4_heap.Column,
+    value: i32,
+) -> UniqueInt4ReservationKey {
+    UniqueInt4ReservationKey { relation, column, value }
+}
+
+pub fn unique_int4_reservation_relation(
+    key: UniqueInt4ReservationKey,
+) -> RelationId {
+    key.relation
+}
+
+pub fn unique_int4_reservation_column(
+    key: UniqueInt4ReservationKey,
+) -> storage.int4_heap.Column {
+    key.column
+}
+
+pub fn unique_int4_reservation_value(key: UniqueInt4ReservationKey) -> i32 {
+    key.value
+}
+
+/// Safely recognize a value reservation carried by a generic lock key.
+pub fn as_unique_int4_reservation(
+    key: RowKey,
+) -> Option<UniqueInt4ReservationKey> {
+    match key.identity {
+        .UniqueInt4Reservation { relation, column, value } =>
+            .Some(UniqueInt4ReservationKey { relation, column, value }),
+        .StableRow { .. } => .None,
+    }
+}
+
+/// Recover the opaque tagged key carried by a wake token. Existing row waits
+/// still return the exact `RowKey.new` identity. Use
+/// `wait_unique_int4_reservation` to safely recognize a value reservation.
 pub fn wait_key(token: WaitToken) -> RowKey { token.key }
+
+pub fn wait_unique_int4_reservation(
+    token: WaitToken,
+) -> Option<UniqueInt4ReservationKey> {
+    as_unique_int4_reservation(token.key)
+}
 
 pub fn wait_transaction(token: WaitToken) -> TxnRef { token.transaction }
 
@@ -176,7 +239,7 @@ enum TokenLocation {
     PendingRecheck { lock_index: u64 },
 }
 
-/// Bounded exclusive row-lock state for exactly one visibility-book lifetime.
+/// Bounded exclusive lock state for exactly one visibility-book lifetime.
 /// Runtime xids are supplied by the owner; this module never allocates xids.
 @derive(Eq)
 pub struct Book {
@@ -250,9 +313,37 @@ pub fn register_transaction(book: Book, transaction: TxnRef) -> Result<Book, Err
     .Ok(updated)
 }
 
-/// Acquire one exclusive row key, or queue the request in FIFO order.
-/// The returned blocker is observable state, not a scheduled wait.
+/// Acquire one stable row identity, or queue the request in FIFO order. The
+/// returned blocker is observable state, not a scheduled wait.
 pub fn acquire_exclusive(
+    book: Book,
+    transaction: TxnRef,
+    key: RowKey,
+) -> Result<AcquireResult, Error> {
+    acquire_key(book, transaction, key)
+}
+
+/// Acquire one unique-int4 value reservation in the same bounded FIFO book as
+/// stable row identities. Equal scoped values share one queue entry.
+pub fn acquire_unique_int4_reservation(
+    book: Book,
+    transaction: TxnRef,
+    key: UniqueInt4ReservationKey,
+) -> Result<AcquireResult, Error> {
+    acquire_key(
+        book,
+        transaction,
+        RowKey {
+            identity: .UniqueInt4Reservation {
+                relation: key.relation,
+                column: key.column,
+                value: key.value,
+            },
+        },
+    )
+}
+
+fn acquire_key(
     book: Book,
     transaction: TxnRef,
     key: RowKey,
@@ -509,11 +600,15 @@ fn validate_transaction_scope(book: Book, transaction: TxnRef) -> Result<(), Err
 }
 
 fn validate_key_scope(book: Book, key: RowKey) -> Result<(), Error> {
-    if key.relation.book_id.value != book.book_id.value {
-        return .Err(.ForeignBook { expected: book.book_id.value, found: key.relation.book_id.value })
+    let relation = match key.identity {
+        .StableRow { relation, .. } => relation,
+        .UniqueInt4Reservation { relation, .. } => relation,
     }
-    if key.row.book_id.value != book.book_id.value {
-        return .Err(.ForeignBook { expected: book.book_id.value, found: key.row.book_id.value })
+    if relation.book_id.value != book.book_id.value {
+        return .Err(.ForeignBook {
+            expected: book.book_id.value,
+            found: relation.book_id.value,
+        })
     }
     .Ok(())
 }
