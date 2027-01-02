@@ -196,6 +196,37 @@ fn must_update(
     (state, result)
 }
 
+fn must_insert(
+    move state: bloodpg.session.row_scheduler.Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+    row: storage.int4_heap.Row,
+) -> (
+    bloodpg.session.row_scheduler.Scheduler,
+    bloodpg.session.row_scheduler.InsertResult,
+) {
+    let before = state.clone()
+    let transition = bloodpg.session.row_scheduler.Scheduler.insert(state, session, row)
+    match transition.result {
+        .Ok(value) => (transition.scheduler, value),
+        .Err(_) => { assert false; must_insert(before, session, row) },
+    }
+}
+
+fn must_scan(
+    move state: bloodpg.session.row_scheduler.Scheduler,
+    session: bloodpg.session.shared_owner.SessionHandle,
+) -> (
+    bloodpg.session.row_scheduler.Scheduler,
+    Vec<bloodpg.session.shared_owner.VisibleRow>,
+) {
+    let before = state.clone()
+    let transition = bloodpg.session.row_scheduler.Scheduler.scan(state, session)
+    match transition.result {
+        .Ok(value) => (transition.scheduler, value),
+        .Err(_) => { assert false; must_scan(before, session) },
+    }
+}
+
 fn must_commit(
     move state: bloodpg.session.row_scheduler.Scheduler,
     session: bloodpg.session.shared_owner.SessionHandle,
@@ -628,6 +659,207 @@ enum UniqueWaitAbortAction {
     Rollback,
     DefinitelyNotPublished,
     Disconnect,
+}
+
+fn unique_row(
+    column: storage.int4_heap.Column,
+    value: i32,
+    other: i32,
+) -> storage.int4_heap.Row {
+    match column {
+        .First => row(value, other),
+        .Second => row(other, value),
+    }
+}
+
+fn run_equal_unique_inserts_commit(book_id: u64, column: storage.int4_heap.Column) {
+    let (state, seeded_ids) = must_seed_unique_wait(
+        book_id,
+        column,
+        [row(1, 10), row(2, 20)],
+        lock_limits(4, 8, 4),
+    )
+    let (state, holder) = must_begin(state, .ReadCommitted)
+    let (state, waiter) = must_begin(state, .ReadCommitted)
+    let (state, first_insert) = must_insert(state, holder, unique_row(column, 99, 3))
+    let .Staged { row_id: first_id } = first_insert else { assert false }
+    assert first_id.value == 3
+    let blocked = bloodpg.session.row_scheduler.Scheduler.insert(
+        state,
+        waiter,
+        unique_row(column, 99, 4),
+    )
+    let state = blocked.scheduler
+    let .Ok(.Waiting {
+        row_id: waiting_id,
+        token,
+        blocker,
+        key: wait_key,
+        ticket,
+    }) = blocked.result else { assert false }
+    assert waiting_id.value == 4
+    assert ticket == bloodpg.session.row_locks.wait_ticket(token)
+    let expected_blocker = match bloodpg.session.row_locks.TxnRef.new(
+        bloodpg.session.shared_owner.SessionHandle.book_id(holder),
+        bloodpg.session.shared_owner.SessionHandle.xid(holder),
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; blocker },
+    }
+    assert blocker == expected_blocker
+    let .Some(unique_key) = bloodpg.session.row_locks.as_unique_int4_reservation(wait_key) else { assert false }
+    assert bloodpg.session.row_locks.unique_int4_reservation_column(unique_key) == column
+    assert bloodpg.session.row_locks.unique_int4_reservation_value(unique_key) == 99
+    assert bloodpg.session.row_locks.wait_unique_int4_reservation(token) == .Some(unique_key)
+
+    let (state, observer) = must_begin(state, .ReadCommitted)
+    let (state, visible_before_holder_commit) = must_scan(state, observer)
+    assert visible_before_holder_commit.len() == 2
+    assert visible_before_holder_commit[0].row_id == seeded_ids[0]
+    assert visible_before_holder_commit[1].row_id == seeded_ids[1]
+    let (state, no_change) = must_commit(state, observer)
+    assert no_change == .CommittedNoChange
+
+    let committed = bloodpg.session.row_scheduler.Scheduler.commit(state, holder)
+    let state = committed.scheduler
+    let .Ok(.PublicationPending { token: publication }) = committed.result else { assert false }
+    assert bloodpg.session.shared_owner.PublicationToken.publication_order(publication).value == 2
+    let too_early = bloodpg.session.row_scheduler.Scheduler.resume_insert(
+        state.clone(),
+        waiter,
+        token,
+    )
+    assert too_early.result == .Err(.PublicationPending)
+    assert too_early.scheduler == state
+    let published = bloodpg.session.row_scheduler.Scheduler.resolve(state, publication, .Committed)
+    assert published.result == .Ok(.Committed)
+    assert published.events.contains(.WakePendingRecheck {
+        token,
+        transaction: bloodpg.session.row_locks.wait_transaction(token),
+    })
+    let resumed = bloodpg.session.row_scheduler.Scheduler.resume_insert(
+        published.scheduler,
+        waiter,
+        token,
+    )
+    assert match resumed.result {
+        .Err(.Owner { error: .UniqueViolation {
+            column: found_column,
+            value,
+            existing_row_id,
+            conflicting_row_id,
+        } }) => found_column == column && value == 99 &&
+            existing_row_id == first_id && conflicting_row_id == waiting_id,
+        _ => false,
+    }
+    assert resumed.events.contains(.RecheckRejected {
+        token,
+        row_id: waiting_id.value,
+    })
+    let state = resumed.scheduler
+    let failed = bloodpg.session.row_scheduler.Scheduler.observe(state)
+    assert failed.failed_sessions == 1
+    assert failed.waiting_sessions == 0
+    assert failed.pending_rechecks == 0
+    assert failed.queued_requests == 0
+    assert failed.live_keys == 0
+    let no_publish = bloodpg.session.row_scheduler.Scheduler.commit(state.clone(), waiter)
+    assert no_publish.result == .Err(.TransactionFailed {
+        xid: bloodpg.session.shared_owner.SessionHandle.xid(waiter).value,
+        reason: .StatementError,
+    })
+    assert no_publish.scheduler == state
+    let rolled_back = bloodpg.session.row_scheduler.Scheduler.rollback(state, waiter)
+    assert rolled_back.result.is_ok()
+    let (state, fresh_observer) = must_begin(rolled_back.scheduler, .ReadCommitted)
+    let (state, rows) = must_scan(state, fresh_observer)
+    assert rows.len() == 3
+    assert rows[0].row_id == seeded_ids[0]
+    assert rows[1].row_id == seeded_ids[1]
+    assert rows[2].row_id == first_id
+    assert rows[2].row == unique_row(column, 99, 3)
+    let (state, observer_commit) = must_commit(state, fresh_observer)
+    assert observer_commit == .CommittedNoChange
+    let final = bloodpg.session.row_scheduler.Scheduler.observe(state)
+    assert final.active_transactions == 0
+    assert final.live_keys == 0
+    assert final.queued_requests == 0
+}
+
+fn run_equal_unique_inserts_abort(
+    book_id: u64,
+    column: storage.int4_heap.Column,
+    action: UniqueWaitAbortAction,
+) {
+    let (state, seeded_ids) = must_seed_unique_wait(
+        book_id,
+        column,
+        [row(1, 10), row(2, 20)],
+        lock_limits(4, 8, 4),
+    )
+    let (state, holder) = must_begin(state, .ReadCommitted)
+    let (state, waiter) = must_begin(state, .ReadCommitted)
+    let (state, first_insert) = must_insert(state, holder, unique_row(column, 99, 3))
+    let .Staged { row_id: first_id } = first_insert else { assert false }
+    assert first_id.value == 3
+    let blocked = bloodpg.session.row_scheduler.Scheduler.insert(
+        state,
+        waiter,
+        unique_row(column, 99, 4),
+    )
+    let state = blocked.scheduler
+    let .Ok(.Waiting { row_id: waiting_id, token, .. }) = blocked.result else { assert false }
+    assert waiting_id.value == 4
+    let state = match action {
+        .Rollback => {
+            let ended = bloodpg.session.row_scheduler.Scheduler.rollback(state, holder)
+            assert ended.result.is_ok()
+            ended.scheduler
+        },
+        .Disconnect => {
+            let ended = bloodpg.session.row_scheduler.Scheduler.disconnect(state, holder)
+            assert ended.result.is_ok()
+            ended.scheduler
+        },
+        .DefinitelyNotPublished => {
+            let prepared = bloodpg.session.row_scheduler.Scheduler.commit(state, holder)
+            let state = prepared.scheduler
+            let .Ok(.PublicationPending { token: publication }) = prepared.result else { assert false }
+            let ended = bloodpg.session.row_scheduler.Scheduler.resolve(
+                state,
+                publication,
+                .DefinitelyNotPublished,
+            )
+            assert ended.result == .Ok(.Aborted)
+            ended.scheduler
+        },
+    }
+    let ready = bloodpg.session.row_scheduler.Scheduler.observe(state)
+    assert ready.pending_rechecks == 1
+    assert ready.waiting_sessions == 0
+    assert ready.queued_requests == 0
+    let resumed = bloodpg.session.row_scheduler.Scheduler.resume_insert(state, waiter, token)
+    assert resumed.result == .Ok(.Staged { row_id: waiting_id })
+    assert resumed.events.contains(.RecheckAccepted { token, row_id: waiting_id.value })
+    let committed = bloodpg.session.row_scheduler.Scheduler.commit(resumed.scheduler, waiter)
+    let state = committed.scheduler
+    let .Ok(.PublicationPending { token: publication }) = committed.result else { assert false }
+    assert bloodpg.session.shared_owner.PublicationToken.publication_order(publication).value == 2
+    let published = bloodpg.session.row_scheduler.Scheduler.resolve(state, publication, .Committed)
+    assert published.result == .Ok(.Committed)
+    let (state, observer) = must_begin(published.scheduler, .ReadCommitted)
+    let (state, rows) = must_scan(state, observer)
+    assert rows.len() == 3
+    assert rows[0].row_id == seeded_ids[0]
+    assert rows[1].row_id == seeded_ids[1]
+    assert rows[2].row_id == waiting_id
+    assert rows[2].row == unique_row(column, 99, 4)
+    let (state, observer_commit) = must_commit(state, observer)
+    assert observer_commit == .CommittedNoChange
+    let final = bloodpg.session.row_scheduler.Scheduler.observe(state)
+    assert final.active_transactions == 0
+    assert final.live_keys == 0
+    assert final.queued_requests == 0
 }
 
 fn run_unique_wait_abort(
@@ -2666,6 +2898,468 @@ test "uncertain unique wait publication fences without releasing reservations" {
         fenced.scheduler.clone(),
         waiter,
         wait_token,
+    )
+    assert blocked_resume.result == .Err(.OwnerFenced)
+    assert blocked_resume.scheduler == fenced.scheduler
+    assert blocked_resume.events.is_empty()
+}
+
+fn run_mixed_insert_update(
+    book_id: u64,
+    column: storage.int4_heap.Column,
+    insert_holds: bool,
+) {
+    let (state, seeded_ids) = must_seed_unique_wait(
+        book_id,
+        column,
+        [row(1, 10), row(2, 20)],
+        lock_limits(4, 8, 4),
+    )
+    let (state, holder) = must_begin(state, .ReadCommitted)
+    let (state, waiter) = must_begin(state, .ReadCommitted)
+    let (state, wait_token, holder_id) = if insert_holds {
+        let (state, result) = must_insert(state, holder, unique_row(column, 99, 3))
+        let .Staged { row_id: row_id } = result else { assert false }
+        let blocked = bloodpg.session.row_scheduler.Scheduler.update_where(
+            state,
+            waiter,
+            seeded_ids[1],
+            predicate(.Some(2), .Some(20)),
+            assignment(column, 99),
+        )
+        let state = blocked.scheduler
+        let .Ok(.Waiting { token, .. }) = blocked.result else { assert false }
+        (state, token, row_id)
+    } else {
+        let held = bloodpg.session.row_scheduler.Scheduler.update_where(
+            state,
+            holder,
+            seeded_ids[0],
+            predicate(.Some(1), .Some(10)),
+            assignment(column, 99),
+        )
+        let state = held.scheduler
+        assert held.result is .Ok(.Staged { row_id, stage: .Staged }) && row_id == seeded_ids[0]
+        let blocked = bloodpg.session.row_scheduler.Scheduler.insert(
+            state,
+            waiter,
+            unique_row(column, 99, 3),
+        )
+        let state = blocked.scheduler
+        let .Ok(.Waiting { row_id, token, .. }) = blocked.result else { assert false }
+        assert row_id.value == 3
+        (state, token, seeded_ids[0])
+    }
+    let committed = bloodpg.session.row_scheduler.Scheduler.commit(state, holder)
+    let state = committed.scheduler
+    let .Ok(.PublicationPending { token: publication }) = committed.result else { assert false }
+    let published = bloodpg.session.row_scheduler.Scheduler.resolve(state, publication, .Committed)
+    assert published.result == .Ok(.Committed)
+    let state = if insert_holds {
+        let resumed = bloodpg.session.row_scheduler.Scheduler.resume(
+            published.scheduler,
+            waiter,
+            wait_token,
+        )
+        assert match resumed.result {
+            .Err(.Owner { error: .UniqueViolation {
+                column: found_column,
+                value,
+                existing_row_id,
+                conflicting_row_id,
+            } }) => found_column == column && value == 99 &&
+                existing_row_id == holder_id && conflicting_row_id == seeded_ids[1],
+            _ => false,
+        }
+        resumed.scheduler
+    } else {
+        let resumed = bloodpg.session.row_scheduler.Scheduler.resume_insert(
+            published.scheduler,
+            waiter,
+            wait_token,
+        )
+        assert match resumed.result {
+            .Err(.Owner { error: .UniqueViolation {
+                column: found_column,
+                value,
+                existing_row_id,
+                conflicting_row_id,
+            } }) => found_column == column && value == 99 &&
+                existing_row_id == holder_id && conflicting_row_id.value == 3,
+            _ => false,
+        }
+        resumed.scheduler
+    }
+    let cleaned = bloodpg.session.row_scheduler.Scheduler.rollback(state, waiter)
+    assert cleaned.result.is_ok()
+    let (state, observer) = must_begin(cleaned.scheduler, .ReadCommitted)
+    let (state, rows) = must_scan(state, observer)
+    match (column, insert_holds) {
+        (.First, true) => {
+            assert rows.len() == 3
+            assert rows[2].row_id == holder_id
+            assert rows[2].row == row(99, 3)
+            assert rows[1].row == row(2, 20)
+        },
+        (.Second, true) => {
+            assert rows.len() == 3
+            assert rows[2].row_id == holder_id
+            assert rows[2].row == row(3, 99)
+            assert rows[1].row == row(2, 20)
+        },
+        (.First, false) => {
+            assert rows.len() == 2
+            assert rows[0].row == row(99, 10)
+        },
+        (.Second, false) => {
+            assert rows.len() == 2
+            assert rows[0].row == row(1, 99)
+        },
+    }
+    let (state, observer_commit) = must_commit(state, observer)
+    assert observer_commit == .CommittedNoChange
+    let final = bloodpg.session.row_scheduler.Scheduler.observe(state)
+    assert final.active_transactions == 0
+    assert final.live_keys == 0
+    assert final.queued_requests == 0
+}
+
+test "runtime unique inserts reserve owner IDs and fail after a committed winner" {
+    run_equal_unique_inserts_commit(580, .First)
+    run_equal_unique_inserts_commit(581, .Second)
+}
+
+test "runtime unique insert waiters stage after rollback, nonpublication, or disconnect" {
+    run_equal_unique_inserts_abort(582, .First, .Rollback)
+    run_equal_unique_inserts_abort(583, .First, .DefinitelyNotPublished)
+    run_equal_unique_inserts_abort(584, .First, .Disconnect)
+    run_equal_unique_inserts_abort(585, .Second, .Rollback)
+    run_equal_unique_inserts_abort(586, .Second, .DefinitelyNotPublished)
+    run_equal_unique_inserts_abort(587, .Second, .Disconnect)
+}
+
+test "runtime inserts preserve default and prepare-only uniqueness behavior" {
+    let (plain, plain_ids) = must_seed([row(1, 10), row(2, 20)])
+    let (plain, plain_writer) = must_begin(plain, .ReadCommitted)
+    let (plain, first) = must_insert(plain, plain_writer, row(3, 99))
+    assert first is .Staged { row_id } && row_id.value == 3
+    let (plain, second) = must_insert(plain, plain_writer, row(4, 99))
+    assert second is .Staged { row_id } && row_id.value == 4
+    let committed_plain = bloodpg.session.row_scheduler.Scheduler.commit(plain, plain_writer)
+    let plain = committed_plain.scheduler
+    let .Ok(.PublicationPending { token: plain_token }) = committed_plain.result else { assert false }
+    let published_plain = bloodpg.session.row_scheduler.Scheduler.resolve(plain, plain_token, .Committed)
+    let (plain, observer) = must_begin(published_plain.scheduler, .ReadCommitted)
+    let (plain, rows) = must_scan(plain, observer)
+    assert rows.len() == 4
+    assert rows[0].row_id == plain_ids[0]
+    assert rows[1].row_id == plain_ids[1]
+    assert rows[2].row == row(3, 99)
+    assert rows[3].row == row(4, 99)
+    let (plain, observer_commit) = must_commit(plain, observer)
+    assert observer_commit == .CommittedNoChange
+
+    let (prepared_only, _) = must_seed_unique(588, .First, [row(1, 10), row(2, 20)])
+    let (prepared_only, writer) = must_begin(prepared_only, .ReadCommitted)
+    let (prepared_only, first) = must_insert(prepared_only, writer, row(99, 3))
+    let .Staged { row_id: first_id } = first else { assert false }
+    let (prepared_only, second) = must_insert(prepared_only, writer, row(99, 4))
+    let .Staged { row_id: second_id } = second else { assert false }
+    assert first_id.value == 3 && second_id.value == 4
+    let failed = bloodpg.session.row_scheduler.Scheduler.commit(prepared_only, writer)
+    assert match failed.result {
+        .Err(.Owner { error: .UniqueViolation {
+            column: .First,
+            value: 99,
+            existing_row_id,
+            conflicting_row_id,
+        } }) => existing_row_id == first_id && conflicting_row_id == second_id,
+        _ => false,
+    }
+    assert bloodpg.session.row_scheduler.Scheduler.observe(failed.scheduler).failed_sessions == 1
+    let cleaned = bloodpg.session.row_scheduler.Scheduler.rollback(failed.scheduler, writer)
+    assert cleaned.result.is_ok()
+    let final = bloodpg.session.row_scheduler.Scheduler.observe(cleaned.scheduler)
+    assert final.active_transactions == 0
+    assert final.live_keys == 0
+    assert final.queued_requests == 0
+}
+
+test "runtime unique insert detects own duplicates and committed values before staging" {
+    let (state, _) = must_seed_unique_wait(
+        589,
+        .First,
+        [row(1, 10), row(2, 20)],
+        lock_limits(4, 8, 4),
+    )
+    let (state, writer) = must_begin(state, .ReadCommitted)
+    let (state, first) = must_insert(state, writer, row(99, 3))
+    let .Staged { row_id: first_id } = first else { assert false }
+    let duplicate = bloodpg.session.row_scheduler.Scheduler.insert(state, writer, row(99, 4))
+    assert match duplicate.result {
+        .Err(.Owner { error: .UniqueViolation {
+            column: .First,
+            value: 99,
+            existing_row_id,
+            conflicting_row_id,
+        } }) => existing_row_id == first_id && conflicting_row_id.value == 4,
+        _ => false,
+    }
+    assert bloodpg.session.row_scheduler.Scheduler.observe(duplicate.scheduler).failed_sessions == 1
+    let cleaned = bloodpg.session.row_scheduler.Scheduler.rollback(duplicate.scheduler, writer)
+    assert cleaned.result.is_ok()
+    let (state, writer) = must_begin(cleaned.scheduler, .ReadCommitted)
+    let conflict = bloodpg.session.row_scheduler.Scheduler.insert(state, writer, row(1, 30))
+    assert match conflict.result {
+        .Err(.Owner { error: .UniqueViolation {
+            column: .First,
+            value: 1,
+            existing_row_id,
+            conflicting_row_id,
+        } }) => existing_row_id.value == 1 && conflicting_row_id.value == 5,
+        _ => false,
+    }
+    assert bloodpg.session.row_scheduler.Scheduler.observe(conflict.scheduler).failed_sessions == 1
+    let cleaned = bloodpg.session.row_scheduler.Scheduler.rollback(conflict.scheduler, writer)
+    let (state, observer) = must_begin(cleaned.scheduler, .ReadCommitted)
+    let (state, rows) = must_scan(state, observer)
+    assert rows.len() == 2
+    let (state, observer_commit) = must_commit(state, observer)
+    assert observer_commit == .CommittedNoChange
+    let final = bloodpg.session.row_scheduler.Scheduler.observe(state)
+    assert final.active_transactions == 0
+    assert final.live_keys == 0
+    assert final.queued_requests == 0
+}
+
+test "insert waits use typed resume tokens and cancellation releases reservation identities" {
+    let (state, _) = must_seed_unique_wait(
+        590,
+        .Second,
+        [row(1, 10), row(2, 20)],
+        lock_limits(4, 8, 4),
+    )
+    let (state, holder) = must_begin(state, .ReadCommitted)
+    let (state, waiter) = must_begin(state, .ReadCommitted)
+    let (state, other_waiter) = must_begin(state, .ReadCommitted)
+    let (state, _) = must_insert(state, holder, row(3, 99))
+    let blocked = bloodpg.session.row_scheduler.Scheduler.insert(state, waiter, row(4, 99))
+    let state = blocked.scheduler
+    let .Ok(.Waiting { row_id, token, .. }) = blocked.result else { assert false }
+    assert row_id.value == 4
+    let other_blocked = bloodpg.session.row_scheduler.Scheduler.insert(state, other_waiter, row(5, 99))
+    let state = other_blocked.scheduler
+    let .Ok(.Waiting { row_id: other_id, token: other_token, .. }) = other_blocked.result else { assert false }
+    assert other_id.value == 5
+    let wrong_kind = bloodpg.session.row_scheduler.Scheduler.resume(state.clone(), waiter, token)
+    assert wrong_kind.result == .Err(.WaitTokenWrongKind {
+        ticket: bloodpg.session.row_locks.wait_ticket(token),
+    })
+    assert wrong_kind.scheduler == state
+    let wrong_session = bloodpg.session.row_scheduler.Scheduler.resume_insert(
+        state.clone(),
+        waiter,
+        other_token,
+    )
+    assert wrong_session.result == .Err(.WaitTokenSessionMismatch {
+        ticket: bloodpg.session.row_locks.wait_ticket(other_token),
+    })
+    assert wrong_session.scheduler == state
+    let other_cancelled = bloodpg.session.row_scheduler.Scheduler.cancel_wait(state, other_waiter, other_token)
+    assert other_cancelled.result.is_ok()
+    let cancelled = bloodpg.session.row_scheduler.Scheduler.cancel_wait(other_cancelled.scheduler, waiter, token)
+    assert cancelled.result.is_ok()
+    let stale = bloodpg.session.row_scheduler.Scheduler.resume_insert(
+        cancelled.scheduler.clone(),
+        waiter,
+        token,
+    )
+    assert stale.result == .Err(.StaleWaitToken {
+        ticket: bloodpg.session.row_locks.wait_ticket(token),
+    })
+    assert stale.scheduler == cancelled.scheduler
+    let (state, staged) = must_insert(cancelled.scheduler, waiter, row(5, 88))
+    let .Staged { row_id: new_id } = staged else { assert false }
+    assert new_id.value == 6
+    assert new_id.book_id.value == 590
+    let waiter_rollback = bloodpg.session.row_scheduler.Scheduler.rollback(state, waiter)
+    assert waiter_rollback.result.is_ok()
+    let holder_rollback = bloodpg.session.row_scheduler.Scheduler.rollback(waiter_rollback.scheduler, holder)
+    assert holder_rollback.result.is_ok()
+    let other_rollback = bloodpg.session.row_scheduler.Scheduler.rollback(holder_rollback.scheduler, other_waiter)
+    assert other_rollback.result.is_ok()
+    let observation = bloodpg.session.row_scheduler.Scheduler.observe(other_rollback.scheduler)
+    assert observation.active_transactions == 0
+    assert observation.live_keys == 0
+    assert observation.queued_requests == 0
+}
+
+test "insert queue capacity failure is atomic and later FIFO handoff succeeds" {
+    let (state, seeded_ids) = must_seed_unique_wait(
+        591,
+        .First,
+        [row(1, 10), row(2, 20)],
+        lock_limits(4, 1, 1),
+    )
+    let (state, holder) = must_begin(state, .ReadCommitted)
+    let (state, first_waiter) = must_begin(state, .ReadCommitted)
+    let (state, second_waiter) = must_begin(state, .ReadCommitted)
+    let (state, first) = must_insert(state, holder, row(99, 3))
+    assert first is .Staged { row_id } && row_id.value == 3
+    let blocked = bloodpg.session.row_scheduler.Scheduler.insert(state, first_waiter, row(99, 4))
+    let state = blocked.scheduler
+    let .Ok(.Waiting { row_id: first_wait_id, token, .. }) = blocked.result else { assert false }
+    assert first_wait_id.value == 4
+    let before_exhaustion = state.clone()
+    let exhausted = bloodpg.session.row_scheduler.Scheduler.insert(state, second_waiter, row(99, 5))
+    assert exhausted.result == .Err(.Locks {
+        error: .WaitQueueFull { capacity: 1 },
+    })
+    assert exhausted.scheduler == before_exhaustion
+    let observation = bloodpg.session.row_scheduler.Scheduler.observe(exhausted.scheduler)
+    assert observation.waiting_sessions == 1
+    assert observation.queued_requests == 1
+    let cancelled = bloodpg.session.row_scheduler.Scheduler.cancel_wait(
+        exhausted.scheduler,
+        first_waiter,
+        token,
+    )
+    assert cancelled.result.is_ok()
+    let second_wait = bloodpg.session.row_scheduler.Scheduler.insert(
+        cancelled.scheduler,
+        second_waiter,
+        row(99, 5),
+    )
+    let state = second_wait.scheduler
+    let .Ok(.Waiting { row_id: second_wait_id, token: second_token, .. }) = second_wait.result else { assert false }
+    assert second_wait_id.value == 5
+    let released = bloodpg.session.row_scheduler.Scheduler.rollback(state, holder)
+    assert released.result.is_ok()
+    let resumed = bloodpg.session.row_scheduler.Scheduler.resume_insert(
+        released.scheduler,
+        second_waiter,
+        second_token,
+    )
+    assert resumed.result == .Ok(.Staged { row_id: second_wait_id })
+    let committed = bloodpg.session.row_scheduler.Scheduler.commit(resumed.scheduler, second_waiter)
+    let state = committed.scheduler
+    let .Ok(.PublicationPending { token: publication }) = committed.result else { assert false }
+    let published = bloodpg.session.row_scheduler.Scheduler.resolve(state, publication, .Committed)
+    let (state, observer) = must_begin(published.scheduler, .ReadCommitted)
+    let (state, rows) = must_scan(state, observer)
+    assert rows.len() == 3
+    assert rows[0].row_id == seeded_ids[0]
+    assert rows[1].row_id == seeded_ids[1]
+    assert rows[2].row_id == second_wait_id
+    assert rows[2].row == row(99, 5)
+    let (state, observer_commit) = must_commit(state, observer)
+    assert observer_commit == .CommittedNoChange
+    let ended_waiter = bloodpg.session.row_scheduler.Scheduler.rollback(state, first_waiter)
+    assert ended_waiter.result.is_ok()
+    let final = bloodpg.session.row_scheduler.Scheduler.observe(ended_waiter.scheduler)
+    assert final.active_transactions == 0
+    assert final.live_keys == 0
+    assert final.queued_requests == 0
+}
+
+test "disjoint update progresses while an equal insert waits" {
+    let (state, seeded_ids) = must_seed_unique_wait(
+        592,
+        .First,
+        [row(1, 10), row(2, 20)],
+        lock_limits(4, 8, 4),
+    )
+    let (state, holder) = must_begin(state, .ReadCommitted)
+    let (state, waiter) = must_begin(state, .ReadCommitted)
+    let (state, independent) = must_begin(state, .ReadCommitted)
+    let (state, first) = must_insert(state, holder, row(99, 3))
+    assert first is .Staged { row_id } && row_id.value == 3
+    let blocked = bloodpg.session.row_scheduler.Scheduler.insert(state, waiter, row(99, 4))
+    let state = blocked.scheduler
+    let .Ok(.Waiting { row_id: waiting_id, token: wait_token, .. }) = blocked.result else { assert false }
+    let independent_update = bloodpg.session.row_scheduler.Scheduler.update_where(
+        state,
+        independent,
+        seeded_ids[1],
+        predicate(.Some(2), .Some(20)),
+        assignment(.Second, 21),
+    )
+    let state = independent_update.scheduler
+    assert independent_update.result is .Ok(.Staged { stage: .Staged, .. })
+    let independent_commit = bloodpg.session.row_scheduler.Scheduler.commit(state, independent)
+    let state = independent_commit.scheduler
+    let .Ok(.PublicationPending { token: independent_token }) = independent_commit.result else { assert false }
+    let independent_published = bloodpg.session.row_scheduler.Scheduler.resolve(
+        state,
+        independent_token,
+        .Committed,
+    )
+    assert independent_published.result == .Ok(.Committed)
+    let observation = bloodpg.session.row_scheduler.Scheduler.observe(independent_published.scheduler)
+    assert observation.active_transactions == 2
+    assert observation.waiting_sessions == 1
+    assert observation.queued_requests == 1
+    let (state, observer) = must_begin(independent_published.scheduler, .ReadCommitted)
+    let (state, rows) = must_scan(state, observer)
+    assert rows.len() == 2
+    assert rows[1].row == row(2, 21)
+    let (state, observer_commit) = must_commit(state, observer)
+    assert observer_commit == .CommittedNoChange
+    let released = bloodpg.session.row_scheduler.Scheduler.rollback(state, holder)
+    assert released.result.is_ok()
+    let resumed = bloodpg.session.row_scheduler.Scheduler.resume_insert(
+        released.scheduler,
+        waiter,
+        wait_token,
+    )
+    assert resumed.result == .Ok(.Staged { row_id: waiting_id })
+    let committed = bloodpg.session.row_scheduler.Scheduler.commit(resumed.scheduler, waiter)
+    let state = committed.scheduler
+    let .Ok(.PublicationPending { token }) = committed.result else { assert false }
+    let published = bloodpg.session.row_scheduler.Scheduler.resolve(state, token, .Committed)
+    let final = bloodpg.session.row_scheduler.Scheduler.observe(published.scheduler)
+    assert final.active_transactions == 0
+    assert final.live_keys == 0
+    assert final.queued_requests == 0
+}
+
+test "INSERT and UPDATE share unique reservations and reject mixed contention" {
+    run_mixed_insert_update(593, .First, true)
+    run_mixed_insert_update(594, .Second, true)
+    run_mixed_insert_update(595, .First, false)
+    run_mixed_insert_update(596, .Second, false)
+}
+
+test "uncertain insert publication fences with the waiter reservation retained" {
+    let (state, _) = must_seed_unique_wait(
+        597,
+        .Second,
+        [row(1, 10), row(2, 20)],
+        lock_limits(4, 8, 4),
+    )
+    let (state, holder) = must_begin(state, .ReadCommitted)
+    let (state, waiter) = must_begin(state, .ReadCommitted)
+    let (state, first) = must_insert(state, holder, row(3, 99))
+    assert first is .Staged { row_id } && row_id.value == 3
+    let blocked = bloodpg.session.row_scheduler.Scheduler.insert(state, waiter, row(4, 99))
+    let state = blocked.scheduler
+    let .Ok(.Waiting { token, row_id, .. }) = blocked.result else { assert false }
+    assert row_id.value == 4
+    let committed = bloodpg.session.row_scheduler.Scheduler.commit(state, holder)
+    let state = committed.scheduler
+    let .Ok(.PublicationPending { token: publication }) = committed.result else { assert false }
+    let fenced = bloodpg.session.row_scheduler.Scheduler.resolve(state, publication, .Uncertain)
+    assert fenced.result == .Err(.Owner { error: .UncertainPublication })
+    let observation = bloodpg.session.row_scheduler.Scheduler.observe(fenced.scheduler)
+    assert observation.fenced
+    assert observation.publication_pending_sessions == 1
+    assert observation.waiting_sessions == 1
+    assert observation.live_keys == 1
+    assert observation.queued_requests == 1
+    let blocked_resume = bloodpg.session.row_scheduler.Scheduler.resume_insert(
+        fenced.scheduler.clone(),
+        waiter,
+        token,
     )
     assert blocked_resume.result == .Err(.OwnerFenced)
     assert blocked_resume.scheduler == fenced.scheduler

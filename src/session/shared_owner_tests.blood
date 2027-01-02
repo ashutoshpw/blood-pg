@@ -50,6 +50,32 @@ fn begin(move value: bloodpg.session.shared_owner.Owner) -> TestSession {
     TestSession { owner: next_owner, handle }
 }
 
+fn begin_read_committed(move value: bloodpg.session.shared_owner.Owner) -> TestSession {
+    let transition = bloodpg.session.shared_owner.Owner.begin_with_isolation(
+        move value,
+        .ReadCommitted,
+    )
+    let result = transition.result
+    let next_owner = transition.owner
+    let .Ok(handle) = result else { assert false }
+    TestSession { owner: next_owner, handle }
+}
+
+fn must_begin_statement(
+    move value: bloodpg.session.shared_owner.Owner,
+    handle: bloodpg.session.shared_owner.SessionHandle,
+) -> (
+    bloodpg.session.shared_owner.Owner,
+    bloodpg.session.shared_owner.StatementContext,
+) {
+    let before = value.clone()
+    let transition = bloodpg.session.shared_owner.Owner.begin_statement(value, handle)
+    match transition.result {
+        .Ok(context) => (transition.owner, context),
+        .Err(_) => { assert false; must_begin_statement(before, handle) },
+    }
+}
+
 fn insert(
     move value: bloodpg.session.shared_owner.Owner,
     handle: bloodpg.session.shared_owner.SessionHandle,
@@ -953,4 +979,181 @@ test "the 4097th retained row version fails preflight without publishing an over
     assert after_rollback == before
     assert after_rollback[0].row == row(63, 63)
     assert after_rollback[0].version_id == previous.version_id
+}
+
+fn run_reserved_insert_checks(book_id: u64, column: storage.int4_heap.Column) {
+    let seeded = seed_unique(book_id, column, [row(1, 10), row(2, 20)])
+    let holder = begin_read_committed(seeded.owner)
+    let waiter = begin_read_committed(holder.owner)
+    let (owner, holder_statement) = must_begin_statement(waiter.owner, holder.handle)
+    let (owner, waiter_statement) = must_begin_statement(owner, waiter.handle)
+    let holder_reservation = bloodpg.session.shared_owner.Owner.reserve_insert(
+        owner,
+        holder.handle,
+        holder_statement,
+    )
+    let owner = holder_reservation.owner
+    let .Ok(holder_token) = holder_reservation.result else { assert false }
+    let holder_id = bloodpg.session.shared_owner.InsertReservation.row_id(holder_token)
+    assert holder_id.value == 3
+    let waiter_reservation = bloodpg.session.shared_owner.Owner.reserve_insert(
+        owner,
+        waiter.handle,
+        waiter_statement,
+    )
+    let owner = waiter_reservation.owner
+    let .Ok(waiter_token) = waiter_reservation.result else { assert false }
+    let waiter_id = bloodpg.session.shared_owner.InsertReservation.row_id(waiter_token)
+    assert waiter_id.value == 4
+
+    let still_invisible = match bloodpg.session.shared_owner.Owner.scan(owner, waiter.handle) {
+        .Ok(rows) => rows,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.VisibleRow>() },
+    }
+    assert still_invisible.len() == 2
+    let prepare_while_reserved = bloodpg.session.shared_owner.Owner.prepare(owner.clone(), waiter.handle)
+    assert prepare_while_reserved.result == .Err(.OutstandingInsertReservations { count: 1 })
+    assert prepare_while_reserved.owner == owner
+    let second_statement = bloodpg.session.shared_owner.Owner.begin_statement(owner.clone(), waiter.handle)
+    assert second_statement.result == .Err(.OutstandingInsertReservations { count: 1 })
+    assert second_statement.owner == owner
+    let normal_insert = bloodpg.session.shared_owner.Owner.insert(owner.clone(), waiter.handle, row(9, 90))
+    assert normal_insert.result == .Err(.OutstandingInsertReservations { count: 1 })
+    assert normal_insert.owner == owner
+
+    let holder_row = match column {
+        .First => row(99, 3),
+        .Second => row(3, 99),
+    }
+    let staged_holder = bloodpg.session.shared_owner.Owner.stage_reserved_insert(
+        owner,
+        holder.handle,
+        holder_statement,
+        holder_token,
+        holder_row,
+    )
+    assert staged_holder.result == .Ok(holder_id)
+    let committed = must_commit(staged_holder.owner, holder.handle)
+
+    let still_old_snapshot = match bloodpg.session.shared_owner.Owner.scan(committed.clone(), waiter.handle) {
+        .Ok(rows) => rows,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.VisibleRow>() },
+    }
+    assert still_old_snapshot.len() == 2
+    let waiter_row = match column {
+        .First => row(99, 4),
+        .Second => row(4, 99),
+    }
+    let before_conflict = committed.clone()
+    let rejected = bloodpg.session.shared_owner.Owner.stage_reserved_insert(
+        committed,
+        waiter.handle,
+        waiter_statement,
+        waiter_token,
+        waiter_row,
+    )
+    assert rejected.result == .Err(.UniqueViolation {
+        column,
+        value: 99,
+        existing_row_id: holder_id,
+        conflicting_row_id: waiter_id,
+    })
+    assert rejected.owner == before_conflict
+    let released = bloodpg.session.shared_owner.Owner.release_insert_reservation(
+        rejected.owner,
+        waiter.handle,
+        waiter_token,
+    )
+    assert released.result.is_ok()
+    let after_waiter = must_rollback(released.owner, waiter.handle)
+    let observer = begin_read_committed(after_waiter)
+    let (observed_owner, fresh_statement) = must_begin_statement(observer.owner, observer.handle)
+    let _ = fresh_statement
+    let fresh_rows = match bloodpg.session.shared_owner.Owner.scan(observed_owner, observer.handle) {
+        .Ok(rows) => rows,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.VisibleRow>() },
+    }
+    assert fresh_rows.len() == 3
+    assert fresh_rows[2].row_id == holder_id
+    assert fresh_rows[2].row == holder_row
+    let after_observer = must_rollback(observed_owner, observer.handle)
+
+    let own_writer = begin_read_committed(after_observer)
+    let (owner, own_statement) = must_begin_statement(own_writer.owner, own_writer.handle)
+    let first_reservation = bloodpg.session.shared_owner.Owner.reserve_insert(
+        owner,
+        own_writer.handle,
+        own_statement,
+    )
+    let owner = first_reservation.owner
+    let .Ok(first_token) = first_reservation.result else { assert false }
+    let first_id = bloodpg.session.shared_owner.InsertReservation.row_id(first_token)
+    assert first_id.value == 5
+    let first_row = match column {
+        .First => row(88, 5),
+        .Second => row(5, 88),
+    }
+    let first_staged = bloodpg.session.shared_owner.Owner.stage_reserved_insert(
+        owner,
+        own_writer.handle,
+        own_statement,
+        first_token,
+        first_row,
+    )
+    assert first_staged.result == .Ok(first_id)
+    let second_reservation = bloodpg.session.shared_owner.Owner.reserve_insert(
+        first_staged.owner,
+        own_writer.handle,
+        own_statement,
+    )
+    let owner = second_reservation.owner
+    let .Ok(second_token) = second_reservation.result else { assert false }
+    let second_id = bloodpg.session.shared_owner.InsertReservation.row_id(second_token)
+    assert second_id.value == 6
+    let second_row = match column {
+        .First => row(88, 6),
+        .Second => row(6, 88),
+    }
+    let own_duplicate = bloodpg.session.shared_owner.Owner.stage_reserved_insert(
+        owner,
+        own_writer.handle,
+        own_statement,
+        second_token,
+        second_row,
+    )
+    assert own_duplicate.result == .Err(.UniqueViolation {
+        column,
+        value: 88,
+        existing_row_id: first_id,
+        conflicting_row_id: second_id,
+    })
+    let released_own = bloodpg.session.shared_owner.Owner.release_insert_reservation(
+        own_duplicate.owner,
+        own_writer.handle,
+        second_token,
+    )
+    assert released_own.result.is_ok()
+    let own_scan = match bloodpg.session.shared_owner.Owner.scan(released_own.owner, own_writer.handle) {
+        .Ok(rows) => rows,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.VisibleRow>() },
+    }
+    assert own_scan.len() == 4
+    assert own_scan[3].row_id == first_id
+    assert own_scan[3].row == first_row
+    let finished = must_rollback(released_own.owner, own_writer.handle)
+    let final = begin_read_committed(finished)
+    let (final_owner, final_statement) = must_begin_statement(final.owner, final.handle)
+    let _ = final_statement
+    let rows = match bloodpg.session.shared_owner.Owner.scan(final_owner, final.handle) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; Vec.new<bloodpg.session.shared_owner.VisibleRow>() },
+    }
+    assert rows.len() == 3
+    let done = must_rollback(final_owner, final.handle)
+    let _ = done
+}
+
+test "owner insert reservations keep IDs invisible and recheck latest plus own writes" {
+    run_reserved_insert_checks(130, .First)
+    run_reserved_insert_checks(131, .Second)
 }
