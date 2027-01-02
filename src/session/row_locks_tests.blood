@@ -165,6 +165,68 @@ test "identity constructors reject zero, mixed book scope, and foreign transacti
         .Err(.ForeignBook { expected: 9, found: 10 })
 }
 
+test "key and token validation reject every foreign identity scope atomically" {
+    let book = new_book(9, limits(2, 2, 1))
+    let transaction = txn(9, 1)
+    let book = register(book, transaction)
+
+    let .Ok(local_relation) = bloodpg.session.row_locks.RelationId.new(
+        bloodpg.session.visibility.BookId { value: 9 }, 16_384,
+    ) else { assert false }
+    let .Ok(foreign_row) = bloodpg.session.row_locks.StableRowId.new(
+        bloodpg.session.visibility.BookId { value: 10 }, 1,
+    ) else { assert false }
+    let mixed = bloodpg.session.row_locks.RowKey {
+        identity: .StableRow { relation: local_relation, row: foreign_row },
+    }
+
+    let before = book.clone()
+    assert bloodpg.session.row_locks.acquire_exclusive(
+        book.clone(), transaction, mixed,
+    ) == .Err(.ForeignBook { expected: 9, found: 10 })
+    assert book == before
+
+    let .Ok(foreign_relation) = bloodpg.session.row_locks.RelationId.new(
+        bloodpg.session.visibility.BookId { value: 11 }, 16_385,
+    ) else { assert false }
+    let .Ok(other_foreign_row) = bloodpg.session.row_locks.StableRowId.new(
+        bloodpg.session.visibility.BookId { value: 12 }, 2,
+    ) else { assert false }
+    let foreign_relation_key = bloodpg.session.row_locks.RowKey {
+        identity: .StableRow { relation: foreign_relation, row: other_foreign_row },
+    }
+    assert bloodpg.session.row_locks.acquire_exclusive(
+        book.clone(), transaction, foreign_relation_key,
+    ) == .Err(.ForeignBook { expected: 9, found: 11 })
+    assert book == before
+
+    let mixed_token = bloodpg.session.row_locks.WaitToken {
+        transaction,
+        key: mixed,
+        ticket: 1,
+    }
+    assert bloodpg.session.row_locks.finish_wake_recheck(
+        book.clone(), mixed_token, true,
+    ) == .Err(.ForeignBook { expected: 9, found: 10 })
+    assert book == before
+    assert bloodpg.session.row_locks.cancel_wait(book.clone(), mixed_token) ==
+        .Err(.ForeignBook { expected: 9, found: 10 })
+    assert book == before
+
+    let foreign_relation_token = bloodpg.session.row_locks.WaitToken {
+        transaction,
+        key: foreign_relation_key,
+        ticket: 2,
+    }
+    assert bloodpg.session.row_locks.finish_wake_recheck(
+        book.clone(), foreign_relation_token, true,
+    ) == .Err(.ForeignBook { expected: 9, found: 11 })
+    assert book == before
+    assert bloodpg.session.row_locks.cancel_wait(book.clone(), foreign_relation_token) ==
+        .Err(.ForeignBook { expected: 9, found: 11 })
+    assert book == before
+}
+
 test "book bounds and xid registration are checked and failure atomic" {
     assert bloodpg.session.row_locks.Book.new(
         bloodpg.session.visibility.BookId { value: 9 }, limits(0, 1, 1),

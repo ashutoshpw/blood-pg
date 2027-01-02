@@ -25,6 +25,14 @@ must retain a row ID across updates and must not reuse it while an old
 transaction, snapshot, or request could still refer to it. Heap positions are
 not row identities.
 
+Identity payload fields on `TxnRef`, `RelationId`, `StableRowId`, `RowKey`, and
+`UniqueInt4ReservationKey` are explicitly `priv`. Callers keep using their
+public constructors and typed accessors; they cannot assemble tagged
+identities with struct literals. Lock-book validation checks a key's relation
+book first, then its stable-row book. If both are foreign, the relation's
+`ForeignBook` error remains first. Acquisition, wake recheck, and cancellation
+all run this validation before changing lock-book state.
+
 `UniqueInt4ReservationKey.new(relation, column, value)` creates an opaque
 reservation identity from the same book-scoped relation, one typed int4 heap
 column, and the exact signed `i32` value. A private tag keeps this identity
@@ -105,12 +113,14 @@ worker, scheduler, or wall-clock wait in this model.
 ## Focused tests
 
 `row_locks_tests.blood` checks identity and scope rejection, monotonically
-registered xids, bounded capacities and failure atomicity, exclusive and
-reentrant acquisition, distinct stable row IDs, FIFO order, current blocker
-updates, mandatory pending recheck, false-recheck handoff, queued and pending
-cancellation, stale-token rejection, queued/held transaction cleanup, a
-multi-key deadlock victim release, cycle-only victim choice, active, queue,
-and key exhaustion, and atomic wait-ticket exhaustion without wraparound.
+registered xids, forged mixed row-key scope rejection with relation-first
+precedence, foreign scope rejection on acquisition and malformed token paths,
+bounded capacities and failure atomicity, exclusive and reentrant acquisition,
+distinct stable row IDs, FIFO order, current blocker updates, mandatory pending
+recheck, false-recheck handoff, queued and pending cancellation, stale-token
+rejection, queued/held transaction cleanup, a multi-key deadlock victim
+release, cycle-only victim choice, active, queue, and key exhaustion, and
+atomic wait-ticket exhaustion without wraparound.
 Unique-int4 cases check signed extrema and zero, row/value tag separation,
 relation and column scope, foreign books, idempotency, mixed-domain FIFO
 handoff, accepted and rejected predicate rechecks, cancellation, stale tokens,
@@ -188,3 +198,27 @@ dependency: construct keys from the configured relation, column, and exact
 the unique check after each accepted wake before exposing a SQL result. The
 M4 two-client commit/abort reference schedules remain required for behavior
 claims.
+
+## Row-key scope correction evidence
+
+On 2027-01-02, branch `fix/validate-row-key-scopes` started from merged main
+`13e0b3576ad4e3d48cf1213bc2f921779e076aad`. Before the implementation change,
+the new internal mixed-key regression failed at its first acquisition
+assertion: a local relation paired with a foreign stable row was accepted.
+After the change, the focused normal and release suites each passed 17/17
+tests. The regression also checks unchanged book state, foreign relation
+precedence, and `finish_wake_recheck` and `cancel_wait` with malformed mixed
+keys.
+
+The external scheduler probe was compiled against the updated lock module.
+Its direct `RowKey { identity: .StableRow { ... } }` literal was refused with
+Blood's `privacy_violation`: a `priv` struct literal is sealed to its own
+package and namespace. Public constructors, reservation accessors, wait-key
+accessors, and their signatures remain available.
+
+`BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 scripts/check` passed
+with 417/417 Blood tests, 44 oracle regressions, 30 multi-session offline
+tests, 31 benchmark contract checks, and the Linux process, recovery, socket,
+interruption, and restart checks. `PG_BIN` was unset, so live PostgreSQL
+reference checks did not run. No performance trial or hosted CI run was
+performed.
