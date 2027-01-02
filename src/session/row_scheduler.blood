@@ -220,6 +220,28 @@ pub fn Scheduler.new(
     history_capacity: u64,
     lock_limits: bloodpg.session.row_locks.Limits,
 ) -> Result<Scheduler, Error> {
+    construct_scheduler(book_id, relation, history_capacity, lock_limits, .None)
+}
+
+/// Create one scheduler lifetime with prepare-time uniqueness on one int4
+/// column. The legacy constructor remains unconstrained.
+pub fn Scheduler.new_with_unique_int4_column(
+    book_id: bloodpg.session.visibility.BookId,
+    relation: storage.int4_catalog.Relation,
+    history_capacity: u64,
+    lock_limits: bloodpg.session.row_locks.Limits,
+    column: storage.int4_heap.Column,
+) -> Result<Scheduler, Error> {
+    construct_scheduler(book_id, relation, history_capacity, lock_limits, .Some(column))
+}
+
+priv fn construct_scheduler(
+    book_id: bloodpg.session.visibility.BookId,
+    relation: storage.int4_catalog.Relation,
+    history_capacity: u64,
+    lock_limits: bloodpg.session.row_locks.Limits,
+    unique_int4_column: Option<storage.int4_heap.Column>,
+) -> Result<Scheduler, Error> {
     let catalog = match storage.int4_catalog.create(
         storage.int4_catalog.empty(),
         relation.clone(),
@@ -231,13 +253,24 @@ pub fn Scheduler.new(
         .Some(value) => value,
         .None => return .Err(.DescriptorMissing { name: relation.name.clone() }),
     }
-    let owner = match bloodpg.session.shared_owner.Owner.new(
-        book_id,
-        fixed_relation.relation_oid,
-        history_capacity,
-    ) {
-        .Ok(value) => value,
-        .Err(error) => return .Err(.Owner { error }),
+    let owner = match unique_int4_column {
+        .Some(column) => match bloodpg.session.shared_owner.Owner.new_with_unique_int4_column(
+            book_id,
+            fixed_relation.relation_oid,
+            history_capacity,
+            column,
+        ) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(.Owner { error }),
+        },
+        .None => match bloodpg.session.shared_owner.Owner.new(
+            book_id,
+            fixed_relation.relation_oid,
+            history_capacity,
+        ) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(.Owner { error }),
+        },
     }
     let locks = match bloodpg.session.row_locks.Book.new(book_id, lock_limits) {
         .Ok(value) => value,
