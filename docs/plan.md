@@ -1199,6 +1199,41 @@ This evidence does not establish live SQL uniqueness, durable unique-index
 behavior, reuse of an UPDATE's old value, concurrent recovery with sessions
 active, or performance. The M4 gates and exit criteria remain unchanged.
 
+### M4 unique-conflict candidate evidence on 2027-01-02
+
+The merged PR heads and main commits are verified against GitHub and the local
+main history. Each listed hosted `checks` run completed successfully on a push
+to `main`; the `contracts` job uses `ubuntu-24.04`.
+
+| PR | Scope | Reviewed head | Main merge | Hosted Linux main run | Release tests | `scripts/check` | Parent log |
+|---|---|---|---|---|---:|---:|---|
+| [#195](https://github.com/ashutoshpw/blood-pg/pull/195) | Shared named unique UPDATE waits | [`ca152fddd3a4152af534183243de83b5188aaf50`](https://github.com/ashutoshpw/blood-pg/commit/ca152fddd3a4152af534183243de83b5188aaf50) | [`d27824f58988a84f3cccf915fbaaa27c36a833b2`](https://github.com/ashutoshpw/blood-pg/commit/d27824f58988a84f3cccf915fbaaa27c36a833b2) | [53315140546](https://github.com/ashutoshpw/blood-pg/actions/runs/53315140546) success | 449/449 | 449/449 | `/tmp/bpg-195-main.Unxpagn3/check.log` |
+| [#196](https://github.com/ashutoshpw/blood-pg/pull/196) | PostgreSQL 18.6 unique-conflict reference extractor | [`faebf9d44d0bd74bfdd9d254fe9b00e4d08fa4eb`](https://github.com/ashutoshpw/blood-pg/commit/faebf9d44d0bd74bfdd9d254fe9b00e4d08fa4eb) | [`8ddce8dfaeaf8e76bbee64675bf0083b87e15127`](https://github.com/ashutoshpw/blood-pg/commit/8ddce8dfaeaf8e76bbee64675bf0083b87e15127) | [53324017220](https://github.com/ashutoshpw/blood-pg/actions/runs/53324017220) success | 449/449 | 449/449 | `/tmp/bpg-196-main.dZaaH9DY/check.log` |
+| [#197](https://github.com/ashutoshpw/blood-pg/pull/197) | Typed v3 Shared event recorder | [`ab7030034c917bec04682706a1688de671f2f530`](https://github.com/ashutoshpw/blood-pg/commit/ab7030034c917bec04682706a1688de671f2f530) | [`e408626c988ff27af307f34635d1af9600997a35`](https://github.com/ashutoshpw/blood-pg/commit/e408626c988ff27af307f34635d1af9600997a35) | [53326262768](https://github.com/ashutoshpw/blood-pg/actions/runs/53326262768) success | 458/458 | 458/458 | `/tmp/bpg-197-main.vxwTFZol/check.log` |
+| [#198](https://github.com/ashutoshpw/blood-pg/pull/198) | v3 unique-conflict stream validator | [`830cdcccd37b8973b582e5a6eeff8498c5fd29ce`](https://github.com/ashutoshpw/blood-pg/commit/830cdcccd37b8973b582e5a6eeff8498c5fd29ce) | [`5acc9541abe4aae425016a257c1db16b714b2432`](https://github.com/ashutoshpw/blood-pg/commit/5acc9541abe4aae425016a257c1db16b714b2432) | [53330044110](https://github.com/ashutoshpw/blood-pg/actions/runs/53330044110) success | 458/458 | 458/458 | `/tmp/bpg-198-main.TViekRQX/check.log` |
+| [#199](https://github.com/ashutoshpw/blood-pg/pull/199) | Linux locked unique-conflict candidate | [`e5a55e365f0d10177469d1076fa4c23f0301c0bd`](https://github.com/ashutoshpw/blood-pg/commit/e5a55e365f0d10177469d1076fa4c23f0301c0bd) | [`1bdcb4e7dd29f91c497c908a28c0c76a18ab25b7`](https://github.com/ashutoshpw/blood-pg/commit/1bdcb4e7dd29f91c497c908a28c0c76a18ab25b7) | [53335512691](https://github.com/ashutoshpw/blood-pg/actions/runs/53335512691) success | 463/463 | 463/463 | `/tmp/bpg-199-main.uq4uzruq/check.log` |
+| [#200](https://github.com/ashutoshpw/blood-pg/pull/200) | Reject inconsistent `RUN_END` outcome copies | [`ad57abcc214b1b4d7ecdc0fb64684dbfa4cfc613`](https://github.com/ashutoshpw/blood-pg/commit/ad57abcc214b1b4d7ecdc0fb64684dbfa4cfc613) | [`fde7708b6ce7d6bc1ee4b67f872a7f2d3a59f5c8`](https://github.com/ashutoshpw/blood-pg/commit/fde7708b6ce7d6bc1ee4b67f872a7f2d3a59f5c8) | [53336322306](https://github.com/ashutoshpw/blood-pg/actions/runs/53336322306) success | 463/463 | 463/463 | `/tmp/bpg-200-main.5xm3xRW5/check.log` |
+
+On each merge root, the parent separately ran the pinned release tests and
+`BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 PG_BIN=/tmp/bpg-ref/pg/bin scripts/check`.
+The table gives distinct release and `scripts/check` counts; the latter
+includes PostgreSQL 18.6 reference checks. The hosted runs are separate CI
+evidence.
+
+The [#199 manual guide](../tests/int4/unique_conflict_candidate.md) records the
+local Linux probe. Both holder outcomes rejected 18 pregrant mutations,
+validated typed v3 wait linkage, and passed two independent locked clean
+reopens at the certified end. In a separate parent-run comparison,
+`/tmp/bpg-199-main.uq4uzruq/compare.py` compared 15 captured replies (eight
+commit, seven rollback) with a fresh PostgreSQL 18.6 trace. All matched SQL,
+command tags, rows, ReadyForQuery states, SQLSTATE values, and constraint names.
+That comparison was manual; it is not an automated gate.
+
+These are local probe and reference results plus hosted Linux check runs. They
+do not establish live INSERT, durable index or uniqueness behavior, recovery
+with sessions active, deterministic server-side short writes, or performance.
+No #201 evidence is included.
+
 ### Dependent work and exit criteria
 
 1. **Shared transactions and waits.** After visibility tests, add a bounded
