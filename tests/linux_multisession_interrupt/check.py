@@ -113,6 +113,9 @@ _PRE_REPLY_BOUNDARIES = frozenset(
         Boundary.MARKER_SYNCED_REPLY_LOST,
     )
 )
+_REPAIR_HANDOFF_BOUNDARIES = frozenset(
+    (Boundary.MARKER_SYNCED_REPLY_LOST, Boundary.COMMIT_ACKNOWLEDGED)
+)
 
 
 def baseline_rows() -> Rows:
@@ -254,6 +257,13 @@ class ControllerTrace:
     evidence_dir: Path | None = None
     private_root: Path | None = None
     private_root_preserved: bool = False
+    publication_child_reaped: bool = False
+    owner_prefix_validated: bool = False
+    post_kill_captures: list[tuple[str, CommandCapture]] = field(default_factory=list)
+    post_kill_metadata: dict[str, object] = field(default_factory=dict)
+
+
+PostKillRepairHook: TypeAlias = Callable[[Path, Path, Boundary, ControllerTrace], Path]
 
 
 @dataclass(frozen=True)
@@ -808,6 +818,66 @@ def validate_post_interrupt_images(
         raise CheckError("repaired data image changed across the two clean reopens")
 
 
+def validate_independent_reference_reopens(
+    reference: check_linux.FileSnapshot,
+    first_reopen: check_linux.FileSnapshot,
+    second_reopen: check_linux.FileSnapshot,
+) -> None:
+    """Require both real original-root reopens to match a separate clean image."""
+
+    if type(reference) is not check_linux.FileSnapshot:
+        raise CheckError("independent repair reference is not a FileSnapshot")
+    if type(reference.data) is not bytes or len(reference.data) != check_linux.DATA_BYTES:
+        raise CheckError("independent repair reference has an invalid data image")
+    for pass_number, snapshot in ((1, first_reopen), (2, second_reopen)):
+        if type(snapshot) is not check_linux.FileSnapshot:
+            raise CheckError(f"original-root reopen {pass_number} is not a FileSnapshot")
+        if snapshot.data != reference.data:
+            raise CheckError(
+                f"original-root reopen {pass_number} differs from the independent clean reference image"
+            )
+
+
+def _invoke_post_kill_repair(
+    hook: PostKillRepairHook,
+    executable: Path,
+    root: Path,
+    boundary: Boundary,
+    trace: ControllerTrace,
+) -> check_linux.FileSnapshot:
+    """Run the repair handoff only after kill/reap and validated event EOF."""
+
+    if not trace.publication_child_reaped:
+        raise CheckError("post-kill repair hook cannot run before the publication child is reaped")
+    if not trace.owner_prefix_validated:
+        raise CheckError("post-kill repair hook cannot run before the owner prefix is validated")
+    if trace.private_root is None:
+        raise CheckError("post-kill repair hook has no private run root")
+
+    reference_root = hook(executable, root, boundary, trace)
+    if not isinstance(reference_root, Path) or not reference_root.is_absolute():
+        raise CheckError("post-kill repair hook must return an absolute independent reference root")
+    try:
+        resolved_reference = reference_root.resolve(strict=True)
+        resolved_private_root = trace.private_root.resolve(strict=True)
+        resolved_original_root = root.resolve(strict=True)
+    except OSError as error:
+        raise CheckError(f"post-kill repair reference root is unavailable: {error}") from error
+    if resolved_reference.parent != resolved_private_root or resolved_reference == resolved_original_root:
+        raise CheckError("post-kill repair reference root must be a separate child of the private run root")
+
+    reference = check_linux.read_layout(resolved_reference)
+    stopped = trace.snapshots.get("stopped-child")
+    if type(stopped) is not check_linux.FileSnapshot:
+        raise CheckError("publication stopped-child snapshot is missing before repair handoff")
+    if reference.control != stopped.control:
+        raise CheckError("independent reference control differs from the published original root")
+    if reference.wal != stopped.wal:
+        raise CheckError("independent reference WAL differs from the published original root")
+    trace.snapshots["independent-reference"] = reference
+    return reference
+
+
 def validate_builder_output(
     event: str,
     stdout: bytes,
@@ -1114,6 +1184,8 @@ def _trace_manifest(trace: ControllerTrace, files: Mapping[str, bytes]) -> dict[
         "event": trace.event,
         "private_root": str(trace.private_root) if trace.private_root is not None else None,
         "private_root_preserved": trace.private_root_preserved,
+        "publication_child_reaped": trace.publication_child_reaped,
+        "owner_prefix_validated": trace.owner_prefix_validated,
         "evidence_dir": str(trace.evidence_dir) if trace.evidence_dir is not None else None,
         "stop_signal": trace.stop_signal,
         "stop_source": trace.stop_source,
@@ -1141,6 +1213,15 @@ def _trace_manifest(trace: ControllerTrace, files: Mapping[str, bytes]) -> dict[
             }
             for capture in trace.reopen_captures
         ],
+        "post_kill_commands": [
+            {
+                "label": label,
+                "command": list(capture.command),
+                "returncode": capture.returncode,
+            }
+            for label, capture in trace.post_kill_captures
+        ],
+        "post_kill_metadata": trace.post_kill_metadata,
     }
 
 
@@ -1168,6 +1249,9 @@ def _persist_trace(trace: ControllerTrace) -> Path:
     for index, capture in enumerate(trace.reopen_captures, start=1):
         files[f"reopen-{index}-stdout.bin"] = capture.stdout
         files[f"reopen-{index}-stderr.bin"] = capture.stderr
+    for label, capture in trace.post_kill_captures:
+        files[f"{label}-stdout.bin"] = capture.stdout
+        files[f"{label}-stderr.bin"] = capture.stderr
     for label, snapshot in trace.snapshots.items():
         for component in ("control", "wal", "data"):
             files[f"{label}-{component}.bin"] = getattr(snapshot, component)
@@ -1193,9 +1277,12 @@ def _verify_held_lock_rejection(
     executable: Path,
     root: Path,
     trace: ControllerTrace,
+    *,
+    snapshot_prefix: str = "",
 ) -> None:
+    prefix = f"{snapshot_prefix}-" if snapshot_prefix else ""
     before = check_linux.read_layout(root)
-    trace.snapshots["before-refused-reopen"] = before
+    trace.snapshots[f"{prefix}before-refused-reopen"] = before
     command = (str(executable), "reopen-interrupt", str(root))
     capture = _run_bounded_command(command, root, REOPEN_TIMEOUT_SECONDS, trace)
     if capture.returncode == 0:
@@ -1210,22 +1297,35 @@ def _verify_held_lock_rejection(
             f"{capture.stderr!r}"
         )
     after = check_linux.read_layout(root)
-    trace.snapshots["after-refused-reopen"] = after
-    trace.snapshots["stopped-child"] = after
+    trace.snapshots[f"{prefix}after-refused-reopen"] = after
+    if not snapshot_prefix:
+        trace.snapshots["stopped-child"] = after
     if before != after:
         raise CheckError("database file images changed across the refused locked reopen")
 
 
-def run_controller(binary: Path, boundary: Boundary) -> ControllerResult:
+def run_controller(
+    binary: Path,
+    boundary: Boundary,
+    *,
+    post_kill_repair: PostKillRepairHook | None = None,
+) -> ControllerResult:
     """Run one bounded Linux two-peer interruption scenario.
 
     The staged executable is an input and is never built or modified here.
     Each call runs exactly one event with its one permitted recovered state set.
+    An optional post-kill hook may run a repair experiment and return a separate
+    reference root. The controller still performs both original-root reopens.
     """
 
     contract = _require_builder_diagnostics()
     if type(boundary) is not Boundary:
         raise CheckError("boundary must be a supported Boundary value")
+    if post_kill_repair is not None:
+        if not callable(post_kill_repair):
+            raise CheckError("post-kill repair hook must be callable")
+        if boundary not in _REPAIR_HANDOFF_BOUNDARIES:
+            raise CheckError("post-kill repair hook supports only after-marker-sync and post-reply")
     if platform.system() != "Linux":
         raise CheckError("two-peer interruption controller requires Linux waitid semantics")
     executable = _validate_binary_path(binary)
@@ -1420,6 +1520,7 @@ def run_controller(binary: Path, boundary: Boundary) -> ControllerResult:
 
         returncode, killed = _kill_and_reap(process, pipes, INTERRUPT_TIMEOUT_SECONDS)
         child_reaped = True
+        trace.publication_child_reaped = True
         trace.child_returncode = returncode
         trace.child_stdout[:] = pipes.stdout
         trace.child_stderr[:] = pipes.stderr
@@ -1428,6 +1529,16 @@ def run_controller(binary: Path, boundary: Boundary) -> ControllerResult:
         validate_builder_output(event, bytes(trace.child_stdout), bytes(trace.child_stderr), contract)
         _drain_event_socket(controller_events, trace.event_bytes, require_eof=True)
         events = validate_owner_prefix(bytes(trace.event_bytes), boundary)
+        trace.owner_prefix_validated = True
+        independent_reference: check_linux.FileSnapshot | None = None
+        if post_kill_repair is not None:
+            independent_reference = _invoke_post_kill_repair(
+                post_kill_repair,
+                executable,
+                root,
+                boundary,
+                trace,
+            )
         reopened: list[VerifiedReopenObservation] = []
         recovered_ends: list[int] = []
         for pass_number in (1, 2):
@@ -1459,6 +1570,12 @@ def run_controller(binary: Path, boundary: Boundary) -> ControllerResult:
             trace.snapshots["reopen-1"],
             trace.snapshots["reopen-2"],
         )
+        if independent_reference is not None:
+            validate_independent_reference_reopens(
+                independent_reference,
+                trace.snapshots["reopen-1"],
+                trace.snapshots["reopen-2"],
+            )
         report = validate_scenario(
             boundary,
             acknowledgments,

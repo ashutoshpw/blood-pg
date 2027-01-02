@@ -60,9 +60,19 @@ mode.
 ## Controller handoff
 
 The publication controller owns the two client streams, event stream, child
-supervision, and retained failure artifacts. It should use the existing
-`after_marker_sync` and `post_reply` publication cases, then invoke the repair
-probe only after killing and reaping the original process.
+supervision, and retained failure artifacts. `check.run_controller` accepts an
+optional `post_kill_repair` hook for this slice. It invokes the hook only after
+the publication child has been killed and reaped and the complete owner event
+prefix has been drained and validated. The hook returns a separate reference
+root path. It cannot provide synthetic `VerifiedReopenObservation` values or
+replace the controller's two clean publication-probe reopens of the original
+root. Without the hook, publication-controller behavior stays unchanged.
+
+Run the repair controller only for the existing `after_marker_sync` and
+`post_reply` publication cases. The repair-only executable is launched once per
+case, stops at the first capped data write, and is killed and reaped. The clean
+publication executable handles the reference reopen, refusal while repair
+holds the lock, and both clean reopens of the original root.
 
 For `after_marker_sync`, stop after A1 through A4 and B1 through B2, then send
 B3 and require no COMMIT response. The existing pending evidence must show A
@@ -79,10 +89,13 @@ end 12,472, and validate the same exact rows.
 Before modifying the actual derived data file, make a clean reference in a
 separate private root. Byte-copy the published lock, control, WAL, and data
 files into distinct files; verify that none shares an inode with the original
-root. Keep the control and WAL bytes identical. Run the clean publication probe
-as `probe reopen-interrupt <reference-root>`. Require end 12,472 and retain its
-fully repaired 65,536-byte data image as the expected image. The locked Blood
-validator checks the catalog and exact B-committed rows in this reference run.
+root. Require mode `0700` on both directories and `0600` on each file, one link
+per file, and distinct inodes within and across roots. Keep control and WAL
+bytes identical. Run the clean publication probe as
+`probe reopen-interrupt <reference-root>`. Require end 12,472 and retain its
+fully repaired 65,536-byte data image as the independent reference. The locked
+Blood validator checks the catalog and exact B-committed rows in this reference
+run.
 
 Seed the actual root's data file with the bitwise complement of every expected
 byte. Read it back and verify all 65,536 bytes before starting the repair
@@ -104,13 +117,44 @@ The pure validator also rejects a no-op prefix, a complete image, changed tail
 bytes, a hole in the prefix, incorrect image lengths, or a marker count other
 than 1,021.
 
-Then launch two distinct clean `probe reopen-interrupt <actual-root>` child
-processes. Each must acquire the lock independently, return exactly
-`MSL_RECOVERED_END=12472\n`, and pass the locked catalog and heap row checks.
-Control and WAL must remain byte-identical to their post-publication snapshots.
-The complete data images after both reopens must equal each other and the
-separate clean reference image. Preserve raw output, return codes, wait status,
-lock-probe results, and pre/post file snapshots on any failure.
+The hook then returns the independent reference root path to the publication
+controller. The controller launches two distinct clean publication-probe
+`reopen-interrupt <actual-root>` children. Each must acquire the lock
+independently, return exactly `MSL_RECOVERED_END=12472\n`, and pass the locked
+catalog and heap row checks. Control and WAL must remain byte-identical to their
+post-publication snapshots. Both full data images must match each other and the
+independent clean reference image. Preserve raw output, return codes, wait
+status, lock-probe results, and pre/post file snapshots on any failure.
+
+## Manual controller commands
+
+From the repository root on Linux with pinned Blood 0.0.26:
+
+```sh
+set -eu
+build_dir="$(mktemp -d /tmp/bloodpg-msi-repair.XXXXXXXX)"
+BLOOD="$HOME/.blood/blood" PYTHONDONTWRITEBYTECODE=1 \
+  python3 tests/linux_multisession_interrupt/build.py "$build_dir/probe"
+BLOOD="$HOME/.blood/blood" PYTHONDONTWRITEBYTECODE=1 \
+  python3 tests/linux_multisession_interrupt/build.py --release "$build_dir/probe-release"
+BLOOD="$HOME/.blood/blood" PYTHONDONTWRITEBYTECODE=1 \
+  python3 tests/linux_multisession_interrupt/repair_build.py "$build_dir/repair-probe"
+BLOOD="$HOME/.blood/blood" PYTHONDONTWRITEBYTECODE=1 \
+  python3 tests/linux_multisession_interrupt/repair_build.py --release "$build_dir/repair-probe-release"
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s tests/linux_multisession_interrupt -p 'test_*.py' -v
+python3 tests/linux_multisession_interrupt/check.py "$build_dir/probe"
+python3 tests/linux_multisession_interrupt/check.py "$build_dir/probe-release"
+python3 tests/linux_multisession_interrupt/repair_check.py \
+  "$build_dir/probe" "$build_dir/repair-probe"
+python3 tests/linux_multisession_interrupt/repair_check.py \
+  "$build_dir/probe-release" "$build_dir/repair-probe-release"
+```
+
+The two `check.py` invocations retain the publication regressions across all
+four events. The two `repair_check.py` invocations run both required repair
+events in each profile, for four publication-to-repair cases. These focused
+commands stay separate from the default `scripts/check` gate.
 
 ## Scope and evidence limits
 
