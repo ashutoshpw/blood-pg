@@ -69,19 +69,24 @@ Read Committed.
 | 5 | A3 | `COMMIT` or `ROLLBACK` |
 
 A2 reserves unique int4 value `99`; B2 must return the actual scheduler wait on
-that reservation. The controller reads the complete framed `BLOCKED` record
-and verifies its peer, relation, column, value, transaction identities, and
-wait ticket before sending one `R` byte. The holder Query is fragmented around
-that grant. The server buffers the grant and does not execute A3 until the
-whole Query is present. A clock deadline only fails a stuck run; it never
-releases the holder.
+that reservation. Before sending one `R` byte, the controller validates the
+entire ten-record prefix through the merged #198 `EventDecoder` and
+`EventValidator`. That check includes every dispatch and ticket, both explicit
+transaction identities and their BEGIN tickets, all preceding replies, and
+the typed BLOCKED identities, relation OID, column, value, and nonzero wait
+ticket. Mutation controls alter those fields and require rejection before the
+grant. A clock deadline only fails a stuck run; it never releases the holder.
+
+The two schedule processes cover both release write orders. The commit case
+sends the whole A3 Query before `R`. The rollback case splits A3 around `R`;
+the server must retain the grant and wait for the full Query before executing it.
 
 The two outcomes then diverge:
 
 | Holder outcome | B2 response | Further B SQL outside the five-ticket event chain | Final rows |
 |---|---|---|---|
-| A3 `COMMIT` | Named unique violation `23505`, Ready `E` | Failed `SELECT` returns `25P02`, Ready `E`; `ROLLBACK` returns Ready `I`; select final rows | `(1, 99)`, `(2, 20)` |
-| A3 `ROLLBACK` | Actual wake and resume returns `UPDATE 1`, Ready `T` | B `COMMIT` publishes under the database lock and resolves before its reply; select final rows | `(1, 10)`, `(2, 99)` |
+| A3 `COMMIT` | Named unique violation `23505`, Ready `E` | `SELECT id, value FROM bloodpg_multisession.unique_items ORDER BY id` returns `25P02`, Ready `E`; `ROLLBACK` returns Ready `I`; the same SELECT then returns final rows | `(1, 99)`, `(2, 20)` |
+| A3 `ROLLBACK` | Actual wake and resume returns `UPDATE 1`, Ready `T` | B `COMMIT` publishes under the database lock and resolves before its reply; `SELECT id, value FROM bloodpg_multisession.unique_items ORDER BY id` returns final rows | `(1, 10)`, `(2, 99)` |
 
 The runner parses the final SQL result, including the relation OID and int4
 descriptor, and checks exact row order and values. The candidate then verifies
@@ -115,20 +120,31 @@ The recorder enforces 17 records and 876 bytes for rollback, or 18 records and
 944 bytes for commit. B's failed `SELECT`, rollback or commit, and final SQL
 verification occur after `RUN_END` and do not enter the fixed ticket stream.
 
-The controller validates the whole v3 stream, then requires EOF with no trailing
-bytes. The candidate closes the inherited event descriptor only after the
-complete `RUN_END` frame has drained. Both SQL sockets handle fragmented
-startup and Query packets, bounded reads, partial writes, EOF, and a 180 second
-monotonic deadline. Input, output, event stream, records, queries, and polling
-are capped; malformed or unexpected traffic fails closed.
+The controller validates the whole v3 stream with the merged #198 validator,
+then requires EOF with no trailing bytes. The candidate closes the inherited
+event descriptor only after the complete `RUN_END` frame has drained. In the
+commit schedule, the first B followup repeats the final-row SELECT text while
+the transaction is failed; it must return `25P02` and must not satisfy the
+candidate's final-row completion flag. The candidate accepts B Terminate only
+after the true final followup ordinal: B3 for rollback or B5 for commit. Both
+SQL sockets handle fragmented startup and Query packets, bounded reads,
+partial writes, EOF, and a 180 second monotonic deadline. Input, output, event
+stream, records, queries, and polling are capped; malformed or unexpected
+traffic fails closed.
 
 ## Negative controls and retained evidence
 
 The Blood tests check that holder release requires all three facts: the full
 `BLOCKED` frame drained, the reverse `R` received, and the complete holder
-Query buffered. They also check that the event descriptor stays open until
-`RUN_END` output drains. The live smoke mutates its actual event stream and
-requires rejection of each of these cases:
+Query buffered. They check that the repeated failed SELECT cannot satisfy the
+final-row flag and that B cannot terminate before its true final followup. They
+also check that the event descriptor stays open until `RUN_END` output drains.
+Before granting `R`, the live smoke mutates its ten-record prefix and requires
+the merged validator to reject mismatched dispatch tickets, a reused BEGIN
+identity, a mismatched BEGIN ticket, a mismatched reply ticket, altered
+BLOCKED waiter or holder identities, a wrong B2 ordinal, and altered
+reservation relation, column, value, or wait ticket. It also mutates the
+completed stream and requires rejection of each of these cases:
 
 - truncated `RUN_END`;
 - bytes after `RUN_END`;
@@ -142,13 +158,14 @@ and stderr, final SQL reply frames, and two independent reopen captures. The
 top-level `summary.json` records both results. A failed run also retains its
 partial event stream and SQL timeline.
 
-The local Python controller uses only the standard library. It does not import
-the in-flight decoder or comparison controller and does not run PostgreSQL.
+The local Python controller uses only the standard library and the merged
+project-owned #198 event contract module. It does not import the in-flight
+comparison controller and does not run PostgreSQL.
 The `scripts/check` PostgreSQL reference cases remain separate behavioral
 references; they do not prove this candidate matches PostgreSQL. There are no
 engine, CI, existing-mode, benchmark, or shared-document changes in this slice.
 
-## Local verification on 2027-01-02
+## Initial local verification on 2027-01-02
 
 With Blood 0.0.26 (`9278c48e`, store `33f2e756`):
 
@@ -163,11 +180,67 @@ With Blood 0.0.26 (`9278c48e`, store `33f2e756`):
   PostgreSQL 18.6 reference checks and existing Linux and multi-session suites
   completed. This full gate did not execute the new candidate controller.
 
-The retained local candidate artifacts were printed under
+The initial retained local candidate artifacts were printed under
 `/tmp/bloodpg-unique-conflict-a2jvlyqi/`. The retained full-check log is
 `/tmp/bloodpg-ucc-full-check.log`. Those paths are host-local and are not
 committed. The candidate stream evidence and reopen captures stay in the
 outcome subdirectories under the printed candidate artifact root.
+
+## Repair verification on 2027-01-02
+
+The repair branch merged `origin/main` at #198 (`5acc954`) so the controller
+could use the merged v3 decoder and validator. With Blood 0.0.26, the focused
+candidate tests passed 5/5 in normal and release mode. The controller used
+Python's standard library plus the merged project-owned event contract module.
+
+The focused commands were:
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --offline \
+  tests/int4/unique_conflict_candidate_tests.blood --show-output
+BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" test --release --offline \
+  tests/int4/unique_conflict_candidate_tests.blood --show-output
+build_dir=$(mktemp -d /tmp/bloodpg-unique-conflict-build.XXXXXX)
+BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/blood" build \
+  int4_probe.unique_conflict_candidate.main --offline \
+  -o "$build_dir/unique-conflict"
+PYTHONDONTWRITEBYTECODE=1 python3 -B \
+  tests/int4/unique_conflict_candidate_check.py "$build_dir/unique-conflict"
+```
+
+The controller retained its repair run under
+`/tmp/bloodpg-unique-conflict-kng6gacm/`. Both release write orders passed:
+
+| Outcome | A3 and `R` order | v3 records / bytes | Certified end | Final rows | Clean reopens |
+|---|---|---:|---:|---|---:|
+| Commit | complete A3 sent before `R` | 18 / 944 | 12472 | `(1, 99)`, `(2, 20)` | 2 |
+| Rollback | A3 fragmented around `R` | 17 / 876 | 12472 | `(1, 10)`, `(2, 99)` | 2 |
+
+For each schedule, the controller validated all ten prefix records before the
+grant and rejected 18 prefix mutations covering all four dispatch tickets,
+both BEGIN identities and tickets, all three initial reply tickets, BLOCKED
+waiter/holder identity and B2 ordinal, and reservation relation/column/value
+and wait ticket. The completed stream also
+passed the merged validator and rejected all six retained full-stream
+mutations. The commit case's failed B3 SELECT used the exact final SELECT SQL
+and returned `25P02`/Ready `E`; the subsequent rollback returned Ready `I`, and
+the true final SELECT returned the expected rows.
+
+The retained evidence includes raw v3 streams, query/reply frames, mutation
+results, process output, and two independent locked reopen captures per
+outcome. The paths are local artifacts, not committed files.
+
+The requested full check also passed with:
+
+```sh
+BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 \
+  PG_BIN=/tmp/bpg-ref/pg/bin scripts/check
+```
+
+It exited 0 with 463/463 workspace Blood checks and the PostgreSQL 18.6
+reference and existing multi-session checks. The retained log is
+`/tmp/bloodpg-ucc-repair-final-full-check.log`. The candidate controller was
+run separately as shown above; `scripts/check` does not invoke this candidate.
 
 ## Provenance
 
@@ -177,5 +250,7 @@ The implementation uses project-owned BloodPG `Shared`, recorder, publisher,
 Linux file, and protocol modules. The low-level bounded socket and poll helpers
 are exposed from `multisession_candidate` for reuse. `blood guide std` and
 `blood map` were used to check the pinned standard-library I/O signatures and
-the unique `Shared` constructor. No pgrust source, fixture, generated
+the unique `Shared` constructor. Pregrant and completed-stream validation reuse
+the merged #198 `tests/live_multisession/unique_conflict_events.py` contract.
+No pgrust source, fixture, generated
 translation, production endpoint, or third-party code is used.

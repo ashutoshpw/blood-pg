@@ -14,6 +14,24 @@ test "RUN_END output must drain before the event descriptor closes" {
     assert int4_probe.unique_conflict_candidate.event_close_ready(true, 0)
 }
 
+test "the repeated failed SELECT cannot satisfy the final rows followup" {
+    let rows_sql = "SELECT id, value FROM bloodpg_multisession.unique_items ORDER BY id"
+    assert !int4_probe.unique_conflict_candidate.is_final_followup(.Committed, 1, rows_sql)
+    assert int4_probe.unique_conflict_candidate.is_final_followup(.Committed, 3, rows_sql)
+    assert !int4_probe.unique_conflict_candidate.is_final_followup(.Aborted, 1, rows_sql)
+    assert int4_probe.unique_conflict_candidate.is_final_followup(.Aborted, 2, rows_sql)
+    assert !int4_probe.unique_conflict_candidate.is_final_followup(.Aborted, 3, rows_sql)
+}
+
+test "B cannot terminate before its true final rows followup" {
+    assert !int4_probe.unique_conflict_candidate.termination_ready(.B, true, true, 5, false)
+    assert !int4_probe.unique_conflict_candidate.termination_ready(.B, false, true, 5, true)
+    assert !int4_probe.unique_conflict_candidate.termination_ready(.B, true, false, 5, true)
+    assert !int4_probe.unique_conflict_candidate.termination_ready(.B, true, true, 4, true)
+    assert int4_probe.unique_conflict_candidate.termination_ready(.B, true, true, 5, true)
+    assert int4_probe.unique_conflict_candidate.termination_ready(.A, true, true, 5, false)
+}
+
 test "the Linux candidate fixture binds the #197 unique relation" {
     let rows = [
         storage.int4_heap.Row { first: 1, second: 10 },

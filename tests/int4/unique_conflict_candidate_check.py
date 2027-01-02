@@ -2,9 +2,9 @@
 """Run both isolated Linux unique-conflict schedules and retain local evidence.
 
 This controller uses only Python's standard library. It does not import the
-in-flight comparison controller or a shared event decoder, and it does not
-start PostgreSQL. The supplied Blood executable is driven over private local
-AF_UNIX socketpairs.
+in-flight comparison controller. It reuses the merged project-owned #198
+event contract and does not start PostgreSQL. The supplied Blood executable
+is driven over private local AF_UNIX socketpairs.
 """
 
 from __future__ import annotations
@@ -16,9 +16,16 @@ from pathlib import Path
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any
+
+TESTS_DIR = Path(__file__).resolve().parents[1]
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+
+from live_multisession import unique_conflict_events as event_contract
 
 
 EVENT_VERSION = 3
@@ -34,11 +41,15 @@ SQL_UPDATE_A = f"UPDATE {SCHEMA}.unique_items SET value = 99 WHERE id = 1"
 SQL_UPDATE_B = f"UPDATE {SCHEMA}.unique_items SET value = 99 WHERE id = 2"
 SQL_COMMIT = "COMMIT"
 SQL_ROLLBACK = "ROLLBACK"
-SQL_FAILED_SELECT = f"SELECT value FROM {SCHEMA}.unique_items WHERE id = 2"
 SQL_FINAL_SELECT = f"SELECT id, value FROM {SCHEMA}.unique_items ORDER BY id"
+SQL_FAILED_SELECT = SQL_FINAL_SELECT
 CLIENT_TIMEOUT_SECONDS = 30.0
 FRAGMENT_SIZES = (1, 2, 3, 5, 8, 13)
 BODY_LENGTHS = {1: 32, 2: 48, 3: 76, 4: 64, 5: 76, 6: 76, 7: 84, 8: 40, 9: 40}
+RELEASE_ARRANGEMENT = {
+    "commit": "A3 fully sent before R",
+    "rollback": "A3 fragmented around R",
+}
 
 
 class CandidateError(RuntimeError):
@@ -437,6 +448,100 @@ def _read_event_frame(sock: socket.socket, expected_sequence: int, label: str) -
     return frame
 
 
+def _validate_pregrant_prefix(data: bytes) -> tuple[event_contract.Event, ...]:
+    """Require the entire ten-record v3 prefix before the controller grants R."""
+
+    decoder = event_contract.EventDecoder()
+    validator = event_contract.EventValidator()
+    try:
+        events = tuple(decoder.feed(data))
+        if len(events) != 10:
+            _fail(f"pregrant prefix has {len(events)} records, expected ten")
+        progress = None
+        for event in events:
+            progress = validator.accept(event)
+    except event_contract.EventError as error:
+        raise CandidateError(f"pregrant v3 validation failed: {error}") from error
+    if (
+        progress is None
+        or progress.record_count != 10
+        or not progress.blocked_validated
+        or not progress.release_allowed
+    ):
+        _fail("complete ten-record prefix did not authorize release after validated BLOCKED")
+    if events[-1].kind != event_contract.Kind.BLOCKED:
+        _fail("pregrant prefix did not end on BLOCKED")
+    return events
+
+
+def _prefix_frame_offsets(data: bytes) -> list[int]:
+    offsets: list[int] = []
+    position = 0
+    while position < len(data):
+        if position + 4 > len(data):
+            _fail("pregrant mutation input has a truncated frame prefix")
+        body_length, = struct.unpack_from("!I", data, position)
+        end = position + 4 + body_length
+        if end > len(data):
+            _fail("pregrant mutation input has a truncated frame body")
+        offsets.append(position)
+        position = end
+    return offsets
+
+
+def _validate_pregrant_negative_controls(prefix: bytes) -> list[str]:
+    """Prove pregrant validation rejects mutations across the complete prefix."""
+
+    events = _validate_pregrant_prefix(prefix)
+    offsets = _prefix_frame_offsets(prefix)
+    if len(offsets) != 10:
+        _fail(f"pregrant mutation controls need ten frames, got {len(offsets)}")
+    payload_at = lambda index: offsets[index] + 4 + 24
+    cases: list[tuple[str, bytes]] = []
+
+    def changed(name: str, absolute: int, format_string: str, value: int) -> None:
+        result = bytearray(prefix)
+        struct.pack_into(format_string, result, absolute, value)
+        cases.append((name, bytes(result)))
+
+    for name, index in (
+        ("A1 dispatch ticket", 0),
+        ("A2 dispatch ticket", 3),
+        ("B1 dispatch ticket", 5),
+        ("B2 dispatch ticket", 8),
+    ):
+        changed(name, payload_at(index), "!Q", 99)
+    holder_xid = events[1].transaction.xid if events[1].transaction is not None else 0
+    waiter_xid = events[6].transaction.xid if events[6].transaction is not None else 0
+    changed("A1 BEGIN zero XID", payload_at(1) + 8, "!Q", 0)
+    changed("A1 BEGIN dispatch ticket", payload_at(1) + 16, "!Q", 99)
+    changed("B1 BEGIN reused XID", payload_at(6) + 8, "!Q", holder_xid)
+    changed("B1 begin dispatch ticket", payload_at(6) + 16, "!Q", 99)
+    for name, index in (
+        ("A1 reply ticket", 2),
+        ("A2 reply ticket", 4),
+        ("B1 reply ticket", 7),
+    ):
+        changed(name, payload_at(index), "!Q", 99)
+    changed("BLOCKED waiter identity", payload_at(9) + 8, "!Q", waiter_xid + 1)
+    changed("BLOCKED holder identity", payload_at(9) + 24, "!Q", holder_xid + 1)
+    changed("BLOCKED query ordinal", offsets[9] + 4 + 16, "!I", 3)
+    changed("BLOCKED reservation relation", payload_at(9) + 32, "!I", FIXTURE_RELATION_OID + 1)
+    changed("BLOCKED reservation column", payload_at(9) + 36, "!B", 1)
+    changed("BLOCKED reservation value", payload_at(9) + 40, "!i", 98)
+    changed("BLOCKED wait ticket", payload_at(9) + 44, "!Q", 0)
+
+    rejected: list[str] = []
+    for name, corrupted in cases:
+        try:
+            _validate_pregrant_prefix(corrupted)
+        except CandidateError:
+            rejected.append(name)
+        else:
+            _fail(f"pregrant negative control was accepted: {name}")
+    return rejected
+
+
 def _capture_json(path: Path, payload: object) -> None:
     path.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8")
     os.chmod(path, 0o600)
@@ -547,16 +652,23 @@ def _run_schedule(server: Path, evidence: Path, outcome: str) -> dict[str, objec
             _fail(f"pre-release stream does not end at actual BLOCKED: {[r['kind'] for r in prefix_records]!r}")
         if prefix_records[-1]["actor"] != 2 or prefix_records[-1]["other"] != 1:
             _fail("controller refused to grant: BLOCKED did not identify waiter B and holder A")
+        pregrant_prefix = b"".join(fixed_frames)
+        _validate_pregrant_prefix(pregrant_prefix)
+        pregrant_controls = _validate_pregrant_negative_controls(pregrant_prefix)
 
-        # R is sent only after the complete BLOCKED frame has been read and
-        # checked. The holder Query is split around R so the server must retain
-        # the grant until it has the complete SQL packet too.
+        # R is sent only after the complete ten-record prefix, including the
+        # typed BLOCKED reservation and all dispatch/identity/reply links, has
+        # passed the merged #198 validator.
         release_sql = SQL_COMMIT if outcome == "commit" else SQL_ROLLBACK
         release_packet = _query_packet(release_sql)
-        split = max(1, len(release_packet) // 2)
-        _send_fragmented(a_parent, release_packet[:split], "A3 partial holder Query")
-        _send_fragmented(event_parent, b"R", "single release grant")
-        _send_fragmented(a_parent, release_packet[split:], "A3 remaining holder Query")
+        if outcome == "commit":
+            _send_fragmented(a_parent, release_packet, "A3 complete holder Query before R")
+            _send_fragmented(event_parent, b"R", "single release grant after complete A3")
+        else:
+            split = max(1, len(release_packet) // 2)
+            _send_fragmented(a_parent, release_packet[:split], "A3 partial holder Query")
+            _send_fragmented(event_parent, b"R", "single release grant between A3 fragments")
+            _send_fragmented(a_parent, release_packet[split:], "A3 remaining holder Query")
 
         holder_reply = _read_backend_reply(a_parent, f"A3 {release_sql}")
         _store_query(query_log, "A", release_sql, holder_reply)
@@ -584,6 +696,17 @@ def _run_schedule(server: Path, evidence: Path, outcome: str) -> dict[str, objec
         if trailing:
             _fail(f"event stream has bytes after RUN_END: {trailing!r}")
         records = _decode_event_stream(bytes(event_stream), outcome)
+        try:
+            validated_stream = event_contract.validate_stream(bytes(event_stream))
+        except event_contract.EventError as error:
+            raise CandidateError(f"merged #198 v3 validation failed: {error}") from error
+        expected_event_outcome = (
+            event_contract.ReleaseOutcome.COMMITTED
+            if outcome == "commit"
+            else event_contract.ReleaseOutcome.ABORTED
+        )
+        if validated_stream.progress.outcome != expected_event_outcome or not validated_stream.progress.complete:
+            _fail("merged #198 validator did not complete the expected release outcome")
         negative_controls = _validate_event_negative_controls(bytes(event_stream), outcome)
         event_path = evidence / "events.v3.bin"
         event_path.write_bytes(event_stream)
@@ -665,6 +788,9 @@ def _run_schedule(server: Path, evidence: Path, outcome: str) -> dict[str, objec
                 "event_kinds": [record["kind"] for record in records],
                 "event_stream_hex": bytes(event_stream).hex(),
                 "negative_controls_rejected": negative_controls,
+                "pregrant_records": 10,
+                "pregrant_mutations_rejected": pregrant_controls,
+                "release_arrangement": RELEASE_ARRANGEMENT[outcome],
                 "sql_rows": actual_rows,
                 "independent_reopens": reopen_results,
                 "queries": query_log,
@@ -726,7 +852,9 @@ def main() -> int:
     for item in outcomes:
         print(
             f"{item['outcome']}: {item['event_records']} v3 records/{item['event_bytes']} bytes, "
-            f"certified_end={item['certified_end']}, two independent clean reopens"
+            f"pregrant controls={len(item['pregrant_mutations_rejected'])}, "
+            f"release={item['release_arrangement']}, certified_end={item['certified_end']}, "
+            "two independent clean reopens"
         )
     return 0
 

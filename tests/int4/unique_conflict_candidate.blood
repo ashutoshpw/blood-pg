@@ -16,8 +16,8 @@ const SQL_UPDATE_A: str = "UPDATE bloodpg_multisession.unique_items SET value = 
 const SQL_UPDATE_B: str = "UPDATE bloodpg_multisession.unique_items SET value = 99 WHERE id = 2"
 const SQL_COMMIT: str = "COMMIT"
 const SQL_ROLLBACK: str = "ROLLBACK"
-const SQL_FAILED_SELECT: str = "SELECT value FROM bloodpg_multisession.unique_items WHERE id = 2"
 const SQL_FINAL_SELECT: str = "SELECT id, value FROM bloodpg_multisession.unique_items ORDER BY id"
+const SQL_FAILED_SELECT: str = SQL_FINAL_SELECT
 
 @derive(Show)
 enum ProbeError {
@@ -497,6 +497,29 @@ fn expected_followup(probe: Probe, ordinal: u32) -> str fails { ProbeError } {
     }
 }
 
+pub fn is_final_followup(
+    outcome: int4_probe.unique_conflict_events.ReleaseOutcome,
+    ordinal: u32,
+    query: str,
+) -> bool {
+    let final_ordinal = match outcome {
+        .Committed => 3,
+        .Aborted => 2,
+    }
+    ordinal == final_ordinal && query == SQL_FINAL_SELECT
+}
+
+pub fn termination_ready(
+    actor: int4_probe.multisession_events.Actor,
+    event_closed: bool,
+    finish_queued: bool,
+    fixed_queries: u32,
+    final_rows_queried: bool,
+) -> bool {
+    event_closed && finish_queued && fixed_queries == 5 &&
+        (actor == .A || final_rows_queried)
+}
+
 fn expected_final_rows(
     outcome: int4_probe.unique_conflict_events.ReleaseOutcome,
 ) -> Vec<storage.int4_heap.Row> {
@@ -803,7 +826,9 @@ fn process_followup(
         .Ok(.Disconnected) | .Err(_) => fail .UnexpectedStep { operation: ordinal.to_u8() },
     }
     probe.followup_queries = expected_ordinal
-    if query == SQL_FINAL_SELECT { probe.final_rows_queried = true }
+    if is_final_followup(probe.outcome, expected_ordinal, query) {
+        probe.final_rows_queried = true
+    }
     probe
 }
 
@@ -878,9 +903,13 @@ fn process_peer_input(
         .Error { .. } => fail .InvalidFrontend { actor },
         .Terminate { consumed } => {
             if consumed != input.len() { fail .TrailingAfterTerminate { actor } }
-            let can_terminate = probe.event_closed && probe.finish_queued &&
-                probe.fixed_queries == 5 && probe.release.is_none() &&
-                (if actor == .B { probe.final_rows_queried } else { true })
+            let can_terminate = termination_ready(
+                actor,
+                probe.event_closed,
+                probe.finish_queued,
+                probe.fixed_queries,
+                probe.final_rows_queried,
+            ) && probe.release.is_none()
             if !can_terminate { fail .PrematureTerminate }
             consume_peer_input(mut probe, actor, consumed)
             match actor {
