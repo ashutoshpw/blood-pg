@@ -15,7 +15,11 @@ The staged child command is `interrupt <event> <fd_A> <fd_B> <fd_event>
 <empty_root>`. The four hook names are `before_marker_write`,
 `after_marker_write`, `after_marker_sync`, and `post_reply`. The first three
 must stop themselves. For `post_reply`, the controller sends `SIGSTOP` only
-after it has captured the complete B3 `COMMIT` and ReadyForQuery `I` reply.
+after it has captured the complete B3 `COMMIT` and ReadyForQuery `I` reply,
+observed the exact `MSI_POST_REPLY` diagnostic, and received and validated the
+complete nine-record owner prefix. The bounded prefix wait accepts fragmented
+frames and fails closed on EOF, malformed or extra frames, timeout, or child
+exit. It does not use a delay to infer that dispatch was flushed.
 
 The child CLI and diagnostic records were read from a private archive of
 BloodPG commit `0f452ad5cc5570bcd87c3d5fd27450df5194ff39` (the builder change
@@ -35,14 +39,15 @@ kernel `SIGSTOP`, probes the held exclusive file lock, then sends `SIGKILL`
 and verifies the direct child was reaped with that signal. For `post_reply`,
 it receives B3 completely before issuing the same kernel stop and kill check.
 
-The owner prefix ends at B3 dispatch and has nine records: seven ordered query
-dispatches and the A/B transaction begins. The shared v1 decoder and semantic
-validator check framing, sequence, dispatch order, transport tickets, shared
-book identity, and transaction identities A xid 4 and B xid 5. This is a
-prefix check, so the full-stream `finish()` method is not called and no
-`RUN_END` is expected. A remains active through B3. Before B3's complete reply,
-B's captured ReadyForQuery status remains `T`; the acknowledged case requires
-the full B3 reply with status `I`.
+The self-stop prefix ends before B3 dispatch and has eight records: seven
+ordered query dispatches and the A/B transaction begins. After the B3 reply,
+`post_reply` waits for the ninth record, B3's dispatch, before it stops the
+child. The shared v1 decoder and semantic validator check framing, sequence,
+dispatch order, transport tickets, shared book identity, and transaction
+identities A xid 4 and B xid 5. This is a prefix check, so the full-stream
+`finish()` method is not called and no `RUN_END` is expected. A remains active
+through B3. Before B3's complete reply, B's captured ReadyForQuery status
+remains `T`; the acknowledged case requires the full B3 reply with status `I`.
 
 ## Fixed schedule ledger
 
@@ -99,9 +104,13 @@ requires actual nonempty, correctly sized files and a zero-length lock file.
 `test_check.py` covers all four semantic boundaries, both permitted outcomes
 for the uncertain marker, exact status/tag frames, reset acknowledgment order,
 partial/trailing backend response frames, partial/wrong owner event prefixes,
-wrong xid and end markers, hybrid row states, changed reopen images, a
-mismatched synthetic stop record, a wrong stop signal, a direct-child stop and
-kill/reap, and the no-stop timeout cleanup. These deterministic controls use
+wrong xid and end markers, hybrid row states, changed reopen images, delayed
+and fragmented ninth-event delivery, missing-event timeout, event EOF, invalid
+and extra frames, early child exit, a mismatched synthetic stop record, a
+wrong stop signal, a direct-child stop and kill/reap, and the no-stop timeout
+cleanup. A fake early-failing child verifies that its root file bytes remain
+available after failure; a forced evidence-write error also verifies root
+retention and best-effort manifest recording. These deterministic controls use
 local synthetic records and Python subprocesses. Passing them is not evidence
 that the Blood child reached a publication hook or that a live database
 reopened under a lock.
@@ -109,13 +118,14 @@ reopened under a lock.
 ## Phase 2b observed evidence
 
 On Linux 5.15.0-198-generic x86-64 with Python 3.14.5 and pinned Blood 0.0.26,
-the staged normal and release build commands from commit `0f452ad` each ran all
-four events. All eight controller runs completed with no recorded failure.
-Each first-three-event stop was emitted by the builder and observed with
-`waitid` as `CLD_STOPPED` plus `SIGSTOP`. Each `post_reply` stop was sent by the
-controller after the full B3 reply and observed with the same wait status. The
-controller then sent `SIGKILL` and reaped each direct child with return code
-`-9`.
+normal and release probes built in a private archive of combined base
+`a4970f2496d31328e08a299e76366f6f8792d7d4`, with only the three owned files
+overlaid. Both probes ran all four events. All eight controller runs completed
+with no recorded failure. Each self-stop observed the builder's exact marker
+and a kernel `SIGSTOP` with the eight-record pre-B3 prefix. Each `post_reply`
+case received the complete nine-record prefix after the exact B3 reply and
+diagnostic, then the controller sent `SIGSTOP`. All stopped children were
+reaped after controller `SIGKILL` with return code `-9`.
 
 Every run rejected a concurrent `reopen-interrupt` while the stopped owner
 held its lock. The refusal exited 1 with exact stderr
@@ -133,63 +143,82 @@ on this host. Their build modes were requested separately by the archived
 builder; byte identity is recorded as an observation, not evidence that the
 modes produce different machine code.
 
-The focused `test_check.py` suite passed 31/31. The requested uncached,
-PostgreSQL-enabled `scripts/check` command also completed with exit code 0
-using `/tmp/bpg-ref/pg/bin` (PostgreSQL 18.6). That repository gate remains
-separate from the explicit controller commands below.
+The focused `test_check.py` suite passed 38/38, and the combined
+`test_build.py` plus `test_check.py` package suite passed 48/48. The requested
+uncached, PostgreSQL-enabled `scripts/check` command completed with exit code
+0 using `/tmp/bpg-ref/pg/bin` (PostgreSQL 18.6). Its first archive run stopped
+at the Linux history differential because `git archive` omits `.git`; the
+repeat attached temporary Git metadata to the local object store with `HEAD`
+at the stated combined base, then the full gate passed.
 
 The successful run evidence directories are:
 
 | Profile | Event | Private evidence directory |
 |---|---|---|
-| normal | `before_marker_write` | `/tmp/bloodpg-multisession-interrupt-orgtc2su/` |
-| normal | `after_marker_write` | `/tmp/bloodpg-multisession-interrupt-h__i7f06/` |
-| normal | `after_marker_sync` | `/tmp/bloodpg-multisession-interrupt-n9vgvqdn/` |
-| normal | `post_reply` | `/tmp/bloodpg-multisession-interrupt-ydiub5jf/` |
-| release | `before_marker_write` | `/tmp/bloodpg-multisession-interrupt-kt7y_uyr/` |
-| release | `after_marker_write` | `/tmp/bloodpg-multisession-interrupt-gpe2eyqm/` |
-| release | `after_marker_sync` | `/tmp/bloodpg-multisession-interrupt-ww4eaux8/` |
-| release | `post_reply` | `/tmp/bloodpg-multisession-interrupt-xo67h2tp/` |
+| normal | `before_marker_write` | `/tmp/bloodpg-multisession-interrupt-61fq5csg/` |
+| normal | `after_marker_write` | `/tmp/bloodpg-multisession-interrupt-mc34tgkk/` |
+| normal | `after_marker_sync` | `/tmp/bloodpg-multisession-interrupt-w22ys14e/` |
+| normal | `post_reply` | `/tmp/bloodpg-multisession-interrupt-l0qvxu6z/` |
+| release | `before_marker_write` | `/tmp/bloodpg-multisession-interrupt-i58ja2s5/` |
+| release | `after_marker_write` | `/tmp/bloodpg-multisession-interrupt-xuaipasz/` |
+| release | `after_marker_sync` | `/tmp/bloodpg-multisession-interrupt-61_u8zt4/` |
+| release | `post_reply` | `/tmp/bloodpg-multisession-interrupt-wrs4fh8c/` |
 
-Failed runs also retain exact wire, event, child, reopener, and file-image
-captures in private temporary evidence directories. Offline negative controls
-cover a mismatched stop record, a reported stop without kernel `SIGSTOP`, a
-wrong stop signal, an early child exit, partial frames, hybrid rows,
-reopen-image changes, and no-stop or stalled-peer timeouts with cleanup and
-reaping.
+Failed runs retain the full private run root, including any child-created
+database files, and report its path in the raised error. A manifest records
+the retained root path and failure when evidence persistence succeeds; if an
+evidence write itself fails, the controller attempts a manifest write to the
+private evidence directory and still reports the retained run-root path.
+Successful runs remove the private run root after evidence capture. Offline
+negative controls also cover a mismatched stop record, a reported stop
+without kernel `SIGSTOP`, a wrong stop signal, an early child exit, partial
+frames, hybrid rows, reopen-image changes, and no-stop or stalled-peer
+timeouts with cleanup and reaping.
 
 ## Reproduce locally
 
-From a checkout that has commit `0f452ad5cc5570bcd87c3d5fd27450df5194ff39`
-in its Git object store, extract and build the staged probe in a private
-archive. The builder requires pinned Blood 0.0.26, a new absolute output path,
-and an existing output parent:
+From a checkout that has combined validation base
+`a4970f2496d31328e08a299e76366f6f8792d7d4` into a private archive and overlay
+only `check.py`, `test_check.py`, and `controller.md` from this branch. The
+builder requires pinned Blood 0.0.26, a new absolute output path, and an
+existing output parent:
 
 ```sh
 set -eu
-archive_dir=$(mktemp -d /tmp/bloodpg-pr166.XXXXXXXX)
-git archive 0f452ad5cc5570bcd87c3d5fd27450df5194ff39 | tar -x -C "$archive_dir"
+archive_dir=$(mktemp -d /tmp/bloodpg-msi-combined-archive.XXXXXXXX)
+git archive a4970f2496d31328e08a299e76366f6f8792d7d4 | tar -x -C "$archive_dir"
+cp tests/linux_multisession_interrupt/check.py "$archive_dir/tests/linux_multisession_interrupt/check.py"
+cp tests/linux_multisession_interrupt/test_check.py "$archive_dir/tests/linux_multisession_interrupt/test_check.py"
+cp tests/linux_multisession_interrupt/controller.md "$archive_dir/tests/linux_multisession_interrupt/controller.md"
 build_dir=$(mktemp -d /tmp/bloodpg-msi-build.XXXXXXXX)
 BLOOD="$HOME/.blood/blood" PYTHONDONTWRITEBYTECODE=1 \
   python3 "$archive_dir/tests/linux_multisession_interrupt/build.py" "$build_dir/probe"
 BLOOD="$HOME/.blood/blood" PYTHONDONTWRITEBYTECODE=1 \
   python3 "$archive_dir/tests/linux_multisession_interrupt/build.py" --release "$build_dir/probe-release"
-python3 -m unittest discover -s tests/linux_multisession_interrupt -p 'test_check.py' -v
-python3 tests/linux_multisession_interrupt/check.py "$build_dir/probe"
-python3 tests/linux_multisession_interrupt/check.py "$build_dir/probe-release"
+python3 -m unittest discover -s "$archive_dir/tests/linux_multisession_interrupt" -v
+python3 "$archive_dir/tests/linux_multisession_interrupt/check.py" "$build_dir/probe"
+python3 "$archive_dir/tests/linux_multisession_interrupt/check.py" "$build_dir/probe-release"
 ```
 
 The event argument can select one boundary for diagnosis. The controller
 creates its database root, sockets, and capture files under private temporary
-directories. On failure it prints the private evidence path. It kills and
-reaps the direct child and removes the private database root on exit.
+directories. On failure it prints both the evidence directory and the retained
+private run-root path, and it kills and reaps the direct child. Successful
+runs remove the private run root after evidence capture.
 
 The current `scripts/check` does not invoke this controller, so run the focused
-unit and live commands above separately. The repository gate is also run
-uncached with PostgreSQL 18.6 by setting `BLOOD_NO_VERDICT_CACHE=1` and
-`PG_BIN` to that installation's `bin` directory:
+unit and live commands above separately. The full gate also needs Git revision
+metadata for its Linux history differential. In the private archive, attach
+the temporary Git metadata to the local object store and set `HEAD` to the
+validation base before running it:
 
 ```sh
+common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+git -C "$archive_dir" init -q
+printf '%s\n' "$common_dir/objects" > "$archive_dir/.git/objects/info/alternates"
+git -C "$archive_dir" update-ref refs/heads/validation a4970f2496d31328e08a299e76366f6f8792d7d4
+git -C "$archive_dir" symbolic-ref HEAD refs/heads/validation
+cd "$archive_dir"
 BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 \
   PG_BIN="${PG_BIN:?set the PostgreSQL 18.6 bin directory}" scripts/check
 ```

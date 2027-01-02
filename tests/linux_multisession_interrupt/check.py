@@ -73,6 +73,7 @@ STARTUP_TIMEOUT_SECONDS: Final = 10.0
 QUERY_TIMEOUT_SECONDS: Final = 15.0
 STOP_TIMEOUT_SECONDS: Final = 10.0
 REOPEN_TIMEOUT_SECONDS: Final = 20.0
+OWNER_PREFIX_TIMEOUT_SECONDS: Final = 10.0
 MAX_SOCKET_READ_BYTES: Final = 4096
 MAX_CHILD_OUTPUT_BYTES: Final = 65_536
 MAX_PEER_CAPTURE_BYTES: Final = 1_048_576
@@ -251,6 +252,8 @@ class ControllerTrace:
     child_returncode: int | None = None
     failure: str | None = None
     evidence_dir: Path | None = None
+    private_root: Path | None = None
+    private_root_preserved: bool = False
 
 
 @dataclass(frozen=True)
@@ -688,6 +691,18 @@ def validate_owner_prefix(
     except owner_events.EventError as error:
         raise CheckError(f"invalid v1 owner event prefix: {error}") from error
 
+    _, expected_next_dispatch = _expected_owner_prefix(boundary)
+    _validate_owner_event_identities(decoded, boundary, complete=True)
+    if validator.progress.next_dispatch_operation != expected_next_dispatch:
+        raise CheckError("owner validator ended at the wrong dispatch boundary")
+    if validator.progress.complete:
+        raise CheckError("owner event prefix unexpectedly claims a complete run")
+    return tuple(decoded)
+
+
+def _expected_owner_prefix(
+    boundary: Boundary,
+) -> tuple[tuple[tuple[owner_events.Kind, owner_events.Peer, int], ...], str]:
     expected = (
         (owner_events.Kind.QUERY_DISPATCH, owner_events.Peer.A, 1),
         (owner_events.Kind.QUERY_DISPATCH, owner_events.Peer.A, 2),
@@ -702,28 +717,35 @@ def validate_owner_prefix(
     if boundary is Boundary.COMMIT_ACKNOWLEDGED:
         expected = (*expected, (owner_events.Kind.QUERY_DISPATCH, owner_events.Peer.B, 3))
         expected_next_dispatch = "disjoint.verify_during_a"
-    if len(decoded) != len(expected):
+    return expected, expected_next_dispatch
+
+
+def _validate_owner_event_identities(
+    decoded: Sequence[owner_events.Event],
+    boundary: Boundary,
+    *,
+    complete: bool,
+) -> None:
+    expected, _ = _expected_owner_prefix(boundary)
+    if len(decoded) > len(expected):
+        raise CheckError(f"owner event prefix contains more than {len(expected)} records")
+    if complete and len(decoded) != len(expected):
         raise CheckError(f"owner event prefix must contain exactly {len(expected)} records")
-    for index, (event, wanted) in enumerate(zip(decoded, expected, strict=True), start=1):
+    for index, (event, wanted) in enumerate(zip(decoded, expected), start=1):
         actual = (event.kind, event.actor_peer, event.actor_query_ordinal)
         if actual != wanted:
             raise CheckError(
                 f"owner event {index} identity differs: expected {wanted!r}, got {actual!r}"
             )
-
-    begin_a, begin_b = decoded[3], decoded[6]
-    if (begin_a.actor_xid, begin_b.actor_xid) != (4, 5):
-        raise CheckError(
-            f"owner BEGIN identities must be A xid 4 and B xid 5; got "
-            f"A xid {begin_a.actor_xid}, B xid {begin_b.actor_xid}"
-        )
-    if begin_a.actor_book_id == 0 or begin_a.actor_book_id != begin_b.actor_book_id:
-        raise CheckError("A and B BEGIN identities must use the same nonzero owner book")
-    if validator.progress.next_dispatch_operation != expected_next_dispatch:
-        raise CheckError("owner validator ended at the wrong dispatch boundary")
-    if validator.progress.complete:
-        raise CheckError("owner event prefix unexpectedly claims a complete run")
-    return tuple(decoded)
+    if len(decoded) >= 7:
+        begin_a, begin_b = decoded[3], decoded[6]
+        if (begin_a.actor_xid, begin_b.actor_xid) != (4, 5):
+            raise CheckError(
+                f"owner BEGIN identities must be A xid 4 and B xid 5; got "
+                f"A xid {begin_a.actor_xid}, B xid {begin_b.actor_xid}"
+            )
+        if begin_a.actor_book_id == 0 or begin_a.actor_book_id != begin_b.actor_book_id:
+            raise CheckError("A and B BEGIN identities must use the same nonzero owner book")
 
 
 def parse_recovered_end(raw: bytes) -> int:
@@ -924,6 +946,71 @@ def _wait_for_builder_output(
         pipes.drain(min(remaining, 0.01))
 
 
+def _wait_for_owner_prefix(
+    peer: socket.socket,
+    target: bytearray,
+    boundary: Boundary,
+    process: subprocess.Popen[bytes],
+    pipes: _PipeCollector,
+    timeout: float,
+) -> tuple[owner_events.Event, ...]:
+    """Wait for the exact owner prefix, preserving incomplete stream frames."""
+
+    expected, _ = _expected_owner_prefix(boundary)
+    decoder = owner_events.EventDecoder()
+    validator = owner_events.EventValidator()
+    decoded: list[owner_events.Event] = []
+    try:
+        for event in decoder.feed(target):
+            validator.accept(event)
+            decoded.append(event)
+        _validate_owner_event_identities(decoded, boundary, complete=False)
+    except owner_events.EventError as error:
+        raise CheckError(f"invalid v1 owner event prefix before barrier: {error}") from error
+
+    if len(decoded) == len(expected):
+        return validate_owner_prefix(bytes(target), boundary)
+
+    deadline = time.monotonic() + timeout
+    while True:
+        if process.poll() is not None:
+            raise CheckError(
+                f"direct child exited before the complete {len(expected)}-record owner prefix"
+            )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CheckError(
+                f"owner event prefix did not reach {len(expected)} records before the deadline"
+            )
+        readable, _, _ = select.select([peer], [], [], min(remaining, 0.01))
+        if not readable:
+            pipes.drain(0)
+            continue
+        remaining_bytes = owner_events.MAX_STREAM_BYTES - len(target)
+        try:
+            chunk = peer.recv(min(MAX_SOCKET_READ_BYTES, remaining_bytes + 1))
+        except BlockingIOError:
+            continue
+        if not chunk:
+            raise CheckError(
+                f"owner event socket reached EOF before the complete {len(expected)}-record prefix"
+            )
+        if len(target) + len(chunk) > owner_events.MAX_STREAM_BYTES:
+            raise CheckError("owner event stream exceeded its v1 byte budget before the stop")
+        target.extend(chunk)
+        try:
+            batch = decoder.feed(chunk)
+            for event in batch:
+                validator.accept(event)
+                decoded.append(event)
+            _validate_owner_event_identities(decoded, boundary, complete=False)
+        except owner_events.EventError as error:
+            raise CheckError(f"invalid v1 owner event prefix before barrier: {error}") from error
+
+        if len(decoded) == len(expected):
+            return validate_owner_prefix(bytes(target), boundary)
+
+
 def _kill_and_reap(
     process: subprocess.Popen[bytes],
     pipes: _PipeCollector,
@@ -1021,30 +1108,13 @@ def _write_private_file(directory: Path, name: str, data: bytes) -> None:
         raise
 
 
-def _persist_trace(trace: ControllerTrace) -> Path:
-    directory = Path(tempfile.mkdtemp(prefix="bloodpg-multisession-interrupt-"))
-    directory.chmod(0o700)
-    trace.evidence_dir = directory
-    files: dict[str, bytes] = {
-        "peer-A-frontend.bin": bytes(trace.peer_sent["A"]),
-        "peer-A-backend.bin": bytes(trace.peer_received["A"]),
-        "peer-B-frontend.bin": bytes(trace.peer_sent["B"]),
-        "peer-B-backend.bin": bytes(trace.peer_received["B"]),
-        "owner-events.bin": bytes(trace.event_bytes),
-        "child-stdout.bin": bytes(trace.child_stdout),
-        "child-stderr.bin": bytes(trace.child_stderr),
-    }
-    for index, capture in enumerate(trace.reopen_captures, start=1):
-        files[f"reopen-{index}-stdout.bin"] = capture.stdout
-        files[f"reopen-{index}-stderr.bin"] = capture.stderr
-    for label, snapshot in trace.snapshots.items():
-        for component in ("control", "wal", "data"):
-            files[f"{label}-{component}.bin"] = getattr(snapshot, component)
-    for name, data in files.items():
-        _write_private_file(directory, name, data)
-    manifest = {
+def _trace_manifest(trace: ControllerTrace, files: Mapping[str, bytes]) -> dict[str, object]:
+    return {
         "boundary": trace.boundary.value,
         "event": trace.event,
+        "private_root": str(trace.private_root) if trace.private_root is not None else None,
+        "private_root_preserved": trace.private_root_preserved,
+        "evidence_dir": str(trace.evidence_dir) if trace.evidence_dir is not None else None,
         "stop_signal": trace.stop_signal,
         "stop_source": trace.stop_source,
         "waitid_observation": (
@@ -1072,11 +1142,38 @@ def _persist_trace(trace: ControllerTrace) -> Path:
             for capture in trace.reopen_captures
         ],
     }
-    _write_private_file(
-        directory,
-        "manifest.json",
-        (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-    )
+
+
+def _write_private_manifest(directory: Path, manifest: Mapping[str, object]) -> None:
+    path = directory / "manifest.json"
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "wb", closefd=True) as handle:
+        handle.write((json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        handle.flush()
+
+
+def _persist_trace(trace: ControllerTrace) -> Path:
+    directory = Path(tempfile.mkdtemp(prefix="bloodpg-multisession-interrupt-"))
+    directory.chmod(0o700)
+    trace.evidence_dir = directory
+    files: dict[str, bytes] = {
+        "peer-A-frontend.bin": bytes(trace.peer_sent["A"]),
+        "peer-A-backend.bin": bytes(trace.peer_received["A"]),
+        "peer-B-frontend.bin": bytes(trace.peer_sent["B"]),
+        "peer-B-backend.bin": bytes(trace.peer_received["B"]),
+        "owner-events.bin": bytes(trace.event_bytes),
+        "child-stdout.bin": bytes(trace.child_stdout),
+        "child-stderr.bin": bytes(trace.child_stderr),
+    }
+    for index, capture in enumerate(trace.reopen_captures, start=1):
+        files[f"reopen-{index}-stdout.bin"] = capture.stdout
+        files[f"reopen-{index}-stderr.bin"] = capture.stderr
+    for label, snapshot in trace.snapshots.items():
+        for component in ("control", "wal", "data"):
+            files[f"{label}-{component}.bin"] = getattr(snapshot, component)
+    for name, data in files.items():
+        _write_private_file(directory, name, data)
+    _write_private_manifest(directory, _trace_manifest(trace, files))
     return directory
 
 
@@ -1135,20 +1232,26 @@ def run_controller(binary: Path, boundary: Boundary) -> ControllerResult:
     event = EVENT_FOR_BOUNDARY[boundary]
     trace = ControllerTrace(boundary, event)
     private_parent = Path(tempfile.mkdtemp(prefix="bloodpg-multisession-run-"))
-    private_parent.chmod(0o700)
+    trace.private_root = private_parent
     root = private_parent / "empty-root"
-    root.mkdir(mode=0o700)
-    root.chmod(0o700)
-    if any(root.iterdir()):
-        shutil.rmtree(private_parent, ignore_errors=True)
-        raise CheckError("private empty root contains entries before the child starts")
-    client_a, child_a = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-    client_b, child_b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-    controller_events, child_events = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    client_a: socket.socket | None = None
+    child_a: socket.socket | None = None
+    client_b: socket.socket | None = None
+    child_b: socket.socket | None = None
+    controller_events: socket.socket | None = None
+    child_events: socket.socket | None = None
     process: subprocess.Popen[bytes] | None = None
     pipes: _PipeCollector | None = None
     child_reaped = False
     try:
+        private_parent.chmod(0o700)
+        root.mkdir(mode=0o700)
+        root.chmod(0o700)
+        if any(root.iterdir()):
+            raise CheckError("private empty root contains entries before the child starts")
+        client_a, child_a = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        client_b, child_b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        controller_events, child_events = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         command = (
             str(executable),
             "interrupt",
@@ -1279,6 +1382,14 @@ def run_controller(binary: Path, boundary: Boundary) -> ControllerResult:
             if commit_bytes != expected_response("B3"):
                 raise CheckError("B3 reply differs from exact COMMIT and ReadyForQuery-I frames")
             _wait_for_builder_output(process, pipes, event, contract, STOP_TIMEOUT_SECONDS)
+            _wait_for_owner_prefix(
+                controller_events,
+                trace.event_bytes,
+                boundary,
+                process,
+                pipes,
+                OWNER_PREFIX_TIMEOUT_SECONDS,
+            )
             os.kill(process.pid, signal.SIGSTOP)
             trace.stop_source = "controller-after-complete-B3"
             trace.waitid_observation = _wait_for_kernel_sigstop(
@@ -1359,6 +1470,7 @@ def run_controller(binary: Path, boundary: Boundary) -> ControllerResult:
         return ControllerResult(report, evidence_dir, events, trace)
     except BaseException as error:
         trace.failure = f"{type(error).__name__}: {error}"
+        trace.private_root_preserved = True
         if process is not None and pipes is not None and not child_reaped:
             try:
                 returncode, _ = _kill_and_reap(process, pipes, INTERRUPT_TIMEOUT_SECONDS)
@@ -1369,26 +1481,40 @@ def run_controller(binary: Path, boundary: Boundary) -> ControllerResult:
             except BaseException as reap_error:
                 trace.failure += f"; cleanup failed: {type(reap_error).__name__}: {reap_error}"
         try:
-            evidence_dir = _persist_trace(trace)
+            _persist_trace(trace)
         except BaseException as artifact_error:
-            evidence_dir = None
             trace.failure += f"; evidence write failed: {type(artifact_error).__name__}: {artifact_error}"
+            if trace.evidence_dir is not None:
+                try:
+                    _write_private_manifest(trace.evidence_dir, _trace_manifest(trace, {}))
+                except BaseException as manifest_error:
+                    trace.failure += (
+                        f"; failure manifest write failed: "
+                        f"{type(manifest_error).__name__}: {manifest_error}"
+                    )
         if isinstance(error, CheckError):
             message = str(error)
         else:
             message = f"controller failed: {error}"
-        if evidence_dir is not None:
-            message += f"; private evidence: {evidence_dir}"
+        if "evidence write failed:" in trace.failure:
+            message += f"; {trace.failure[trace.failure.index('evidence write failed:'):]}"
+        trace.private_root_preserved = True
+        if trace.evidence_dir is not None:
+            message += f"; private evidence directory: {trace.evidence_dir}"
+        message += f"; retained private run root: {private_parent}"
         raise CheckError(message) from error
     finally:
         if pipes is not None:
             pipes.close()
         for peer in (client_a, child_a, client_b, child_b, controller_events, child_events):
+            if peer is None:
+                continue
             try:
                 peer.close()
             except OSError:
                 pass
-        shutil.rmtree(private_parent, ignore_errors=True)
+        if not trace.private_root_preserved:
+            shutil.rmtree(private_parent, ignore_errors=True)
 
 
 def main(argv: list[str] | None = None) -> int:

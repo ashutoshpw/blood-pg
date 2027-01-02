@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import signal
 import socket
 import struct
@@ -11,8 +13,10 @@ import sys
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import check
 
@@ -447,6 +451,93 @@ class LivePrefixContractTests(unittest.TestCase):
             check.validate_post_interrupt_images(stopped, first, changed_data)
 
 
+class OwnerPrefixBarrierTests(unittest.TestCase):
+    class ScriptedSocket:
+        def __init__(self, chunks: tuple[bytes, ...]) -> None:
+            self.chunks = list(chunks)
+            self.receives = 0
+
+        def recv(self, limit: int) -> bytes:
+            self.receives += 1
+            if not self.chunks:
+                return b""
+            chunk = self.chunks.pop(0)
+            if len(chunk) <= limit:
+                return chunk
+            self.chunks.insert(0, chunk[limit:])
+            return chunk[:limit]
+
+    def run_barrier(
+        self,
+        target: bytearray,
+        chunks: tuple[bytes, ...],
+        *,
+        first_select_empty: bool = False,
+        child_exit: bool = False,
+        timeout: float = 1.0,
+    ) -> tuple[tuple[check.owner_events.Event, ...] | None, int]:
+        peer = self.ScriptedSocket(chunks)
+        selections = 0
+
+        def scripted_select(readers: list[object], _write: object, _error: object, _timeout: float):
+            nonlocal selections
+            selections += 1
+            if first_select_empty and selections == 1:
+                return [], [], []
+            return (readers, [], []) if peer.chunks else ([], [], [])
+
+        process = SimpleNamespace(poll=lambda: 0 if child_exit else None)
+        pipes = SimpleNamespace(drain=lambda _timeout: None)
+        with mock.patch.object(check.select, "select", side_effect=scripted_select):
+            events = check._wait_for_owner_prefix(
+                peer,
+                target,
+                check.Boundary.COMMIT_ACKNOWLEDGED,
+                process,
+                pipes,
+                timeout,
+            )
+        return events, selections
+
+    def test_waits_for_delayed_fragmented_ninth_event(self) -> None:
+        prefix = owner_prefix()
+        final_frame = owner_prefix(include_b3=True)[len(prefix) :]
+        pieces = (final_frame[:1], final_frame[1:4], final_frame[4:])
+        events, selections = self.run_barrier(
+            bytearray(prefix),
+            pieces,
+            first_select_empty=True,
+        )
+        self.assertIsNotNone(events)
+        self.assertEqual(len(events), 9)
+        self.assertEqual(selections, 4)
+
+    def test_missing_ninth_event_times_out(self) -> None:
+        with self.assertRaisesRegex(check.CheckError, "did not reach 9 records before the deadline"):
+            self.run_barrier(bytearray(owner_prefix()), (), timeout=0.0)
+
+    def test_eof_before_ninth_event_fails(self) -> None:
+        with self.assertRaisesRegex(check.CheckError, "reached EOF before the complete 9-record prefix"):
+            self.run_barrier(bytearray(owner_prefix()), (b"",))
+
+    def test_invalid_and_extra_frames_fail_before_the_stop(self) -> None:
+        with self.assertRaisesRegex(check.CheckError, "invalid v1 owner event prefix"):
+            self.run_barrier(bytearray(owner_prefix()), (b"\x00\x00\x00\x01",))
+
+        complete = owner_prefix(include_b3=True)
+        final_event = check.validate_owner_prefix(
+            complete,
+            check.Boundary.COMMIT_ACKNOWLEDGED,
+        )[-1]
+        duplicate = replace(final_event, sequence=final_event.sequence + 1)
+        with self.assertRaisesRegex(check.CheckError, "invalid v1 owner event prefix"):
+            self.run_barrier(bytearray(), (complete + check.owner_events.encode_event(duplicate),))
+
+    def test_early_child_exit_fails_before_the_ninth_event(self) -> None:
+        with self.assertRaisesRegex(check.CheckError, "direct child exited before the complete 9-record"):
+            self.run_barrier(bytearray(owner_prefix()), (), child_exit=True)
+
+
 class DiagnosticAndStopTests(unittest.TestCase):
     @staticmethod
     def diagnostic_contract() -> check.BuilderDiagnosticContract:
@@ -459,6 +550,88 @@ class DiagnosticAndStopTests(unittest.TestCase):
     def test_live_launch_requires_a_staged_executable(self) -> None:
         with self.assertRaisesRegex(check.CheckError, "cannot stat Blood binary"):
             check.run_controller(Path("/not-launched"), check.Boundary.PRE_MARKER)
+
+    @staticmethod
+    def failing_probe(directory: Path) -> Path:
+        probe = directory / "early-failure-probe"
+        probe.write_text(
+            f"#!{sys.executable}\n"
+            "from pathlib import Path\n"
+            "import sys\n"
+            "Path(sys.argv[6], 'child-created.bin').write_bytes(b'early-child-state\\x00kept')\n",
+            encoding="utf-8",
+        )
+        probe.chmod(0o700)
+        return probe
+
+    @staticmethod
+    def failure_paths(message: str) -> tuple[Path, Path]:
+        root_marker = "; retained private run root: "
+        evidence_marker = "; private evidence directory: "
+        if root_marker not in message or evidence_marker not in message:
+            raise AssertionError(f"failure did not report both private paths: {message}")
+        root = Path(message.split(root_marker, 1)[1])
+        evidence = Path(message.split(evidence_marker, 1)[1].split(root_marker, 1)[0])
+        return root, evidence
+
+    def test_early_child_failure_retains_the_private_run_root_and_manifest(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="multisession-child-failure-test-") as temporary:
+            probe = self.failing_probe(Path(temporary))
+            try:
+                with self.assertRaises(check.CheckError) as raised:
+                    check.run_controller(probe, check.Boundary.COMMIT_ACKNOWLEDGED)
+                root, evidence = self.failure_paths(str(raised.exception))
+                child_file = root / "empty-root" / "child-created.bin"
+                self.assertEqual(child_file.read_bytes(), b"early-child-state\x00kept")
+                manifest = json.loads((evidence / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(manifest["private_root"], str(root))
+                self.assertTrue(manifest["private_root_preserved"])
+                self.assertIn("failure", manifest)
+            finally:
+                message = str(raised.exception) if "raised" in locals() else ""
+                if message:
+                    root, evidence = self.failure_paths(message)
+                    shutil.rmtree(root, ignore_errors=True)
+                    shutil.rmtree(evidence, ignore_errors=True)
+
+    def test_evidence_write_failure_still_reports_and_retains_the_run_root(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="multisession-evidence-failure-test-") as temporary:
+            probe = self.failing_probe(Path(temporary))
+            original_write = check._write_private_file
+            failed = False
+
+            def fail_one_evidence_file(directory: Path, name: str, data: bytes) -> None:
+                nonlocal failed
+                if name == "peer-A-frontend.bin" and not failed:
+                    failed = True
+                    raise OSError("synthetic evidence write failure")
+                original_write(directory, name, data)
+
+            try:
+                with mock.patch.object(
+                    check,
+                    "_write_private_file",
+                    side_effect=fail_one_evidence_file,
+                ):
+                    with self.assertRaises(check.CheckError) as raised:
+                        check.run_controller(probe, check.Boundary.COMMIT_ACKNOWLEDGED)
+                message = str(raised.exception)
+                self.assertIn("evidence write failed", message)
+                root, evidence = self.failure_paths(message)
+                self.assertEqual(
+                    (root / "empty-root" / "child-created.bin").read_bytes(),
+                    b"early-child-state\x00kept",
+                )
+                manifest = json.loads((evidence / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(manifest["private_root"], str(root))
+                self.assertTrue(manifest["private_root_preserved"])
+                self.assertIn("evidence write failed", manifest["failure"])
+            finally:
+                message = str(raised.exception) if "raised" in locals() else ""
+                if message:
+                    root, evidence = self.failure_paths(message)
+                    shutil.rmtree(root, ignore_errors=True)
+                    shutil.rmtree(evidence, ignore_errors=True)
 
     def test_archived_builder_records_are_exact_and_post_reply_has_no_stop_line(self) -> None:
         contract = check._require_builder_diagnostics()
