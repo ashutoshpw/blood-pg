@@ -66,6 +66,15 @@ startup candidate on a separate private byte-copy of the partial-repair root,
 and returns the independent clean reference. The original root still receives
 both clean reopens required by the #170 repair handoff.
 
+Startup traffic uses separate sent and received buffers for each candidate run
+and peer. The controller persists these as labeled `peer_sent_hex` and
+`peer_received_hex` fields under `post_kill_metadata.startup_candidate_runs`.
+It snapshots the original publication trace buffers before the handoff and
+checks byte-for-byte stability after repair, the positive candidate, and each
+negative candidate. It also reads the final manifest back, verifies every
+positive and negative run is present, and checks that the per-peer hex can be
+reconstructed exactly.
+
 The normal `after_marker_sync` run also exercises malformed and incomplete
 startup packets; wrong, duplicate, and early grants; an unsupported query; a
 corrupted byte inside the published WAL prefix; and an extra final grant byte.
@@ -90,6 +99,9 @@ Environment: Linux 5.15.0-198-generic x86-64, Python 3.14.5, Blood 0.0.26
 - The startup controller passed all four positive publication-boundary runs.
   It retained the original pair of clean reopens for each run. Its eight
   negative controls passed in the normal `after_marker_sync` run.
+- Publication trace captures remained unchanged through the handoff, including
+  every negative run. The persisted startup capture metadata separately
+  reconstructed both peers' sent and received bytes for all candidate runs.
 - `BLOOD=/home/ashutosh/.blood/blood BLOOD_NO_VERDICT_CACHE=1 PG_BIN= scripts/check`
   passed. The Blood workspace check and test suite reported 389/389; the local
   Linux and offline integration checks completed successfully.

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import json
 import os
 from pathlib import Path
 import platform
@@ -40,6 +41,8 @@ POSITIVE_BOUNDARIES: Final = (
 SQL_SELECT: Final = "SELECT id, value FROM bloodpg_multisession.items ORDER BY id"
 EXPECTED_ROWS: Final = ((1, b"10"), (2, b"201"))
 EXPECTED_END: Final = 12_472
+PEER_IDS: Final = ("A", "B")
+NEGATIVE_CONTROL_COUNT: Final = 8
 P_MARKER: Final = b"P"
 R_MARKER: Final = b"R"
 Q_MARKER: Final = b"Q"
@@ -47,7 +50,6 @@ P_GRANT: Final = b"p"
 R_GRANT: Final = b"r"
 Q_GRANT: Final = b"q"
 MAX_EVENT_BYTES: Final = 8
-MAX_SOCKET_READ_BYTES: Final = 4096
 CANDIDATE_TIMEOUT_SECONDS: Final = 15.0
 OUTPUT_TIMEOUT_SECONDS: Final = 5.0
 
@@ -58,6 +60,99 @@ class CandidateCheckError(RuntimeError):
 
 def fail(message: str) -> None:
     raise CandidateCheckError(message)
+
+
+def _new_peer_capture() -> dict[str, bytearray]:
+    return {peer: bytearray() for peer in PEER_IDS}
+
+
+def _peer_capture_metadata(
+    sent: dict[str, bytearray],
+    received: dict[str, bytearray],
+) -> dict[str, dict[str, str]]:
+    metadata = {
+        "peer_sent_hex": {peer: bytes(sent[peer]).hex() for peer in PEER_IDS},
+        "peer_received_hex": {peer: bytes(received[peer]).hex() for peer in PEER_IDS},
+    }
+    for field, captures in (("peer_sent_hex", sent), ("peer_received_hex", received)):
+        encoded = metadata[field]
+        for peer in PEER_IDS:
+            raw = bytes.fromhex(encoded[peer])
+            if raw != bytes(captures[peer]) or raw.hex() != encoded[peer]:
+                fail(f"{field} {peer} capture is not separately reconstructible")
+    return metadata
+
+
+def _publication_capture_snapshot(
+    trace: interrupt_check.ControllerTrace,
+) -> tuple[dict[str, bytes], dict[str, bytes]]:
+    return (
+        {peer: bytes(trace.peer_sent[peer]) for peer in PEER_IDS},
+        {peer: bytes(trace.peer_received[peer]) for peer in PEER_IDS},
+    )
+
+
+def _assert_publication_capture_unchanged(
+    trace: interrupt_check.ControllerTrace,
+    expected: tuple[dict[str, bytes], dict[str, bytes]],
+    label: str,
+) -> None:
+    observed = _publication_capture_snapshot(trace)
+    if observed != expected:
+        for field, expected_values, observed_values in zip(
+            ("frontend", "backend"), expected, observed, strict=True
+        ):
+            for peer in PEER_IDS:
+                if expected_values[peer] != observed_values[peer]:
+                    fail(
+                        f"{label}: publication peer-{peer} {field} capture changed "
+                        "during the startup handoff"
+                    )
+        fail(f"{label}: publication peer captures changed during the startup handoff")
+
+
+def _verify_persisted_startup_captures(
+    result: interrupt_check.ControllerResult,
+    expected_run_count: int,
+) -> None:
+    if result.trace.evidence_dir != result.evidence_dir:
+        fail("startup capture evidence directory differs from the controller result")
+    manifest_path = result.evidence_dir / "manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        fail(f"cannot read persisted startup capture manifest: {error}")
+    persisted_metadata = manifest.get("post_kill_metadata")
+    persisted_runs = (
+        persisted_metadata.get("startup_candidate_runs")
+        if isinstance(persisted_metadata, dict)
+        else None
+    )
+    in_memory_runs = result.trace.post_kill_metadata.get("startup_candidate_runs")
+    if not isinstance(persisted_runs, dict) or persisted_runs != in_memory_runs:
+        fail("persisted startup capture metadata differs from the candidate runs")
+    if len(persisted_runs) != expected_run_count:
+        fail(
+            f"persisted {len(persisted_runs)} startup captures, "
+            f"expected {expected_run_count}"
+        )
+    for label, run in persisted_runs.items():
+        if not isinstance(run, dict):
+            fail(f"{label}: persisted startup capture is not a mapping")
+        for field in ("peer_sent_hex", "peer_received_hex"):
+            captures = run.get(field)
+            if not isinstance(captures, dict) or set(captures) != set(PEER_IDS):
+                fail(f"{label}: persisted {field} does not contain both peers")
+            for peer in PEER_IDS:
+                encoded = captures.get(peer)
+                if not isinstance(encoded, str):
+                    fail(f"{label}: persisted {field} for peer {peer} is not hex text")
+                try:
+                    raw = bytes.fromhex(encoded)
+                except ValueError as error:
+                    fail(f"{label}: persisted {field} for peer {peer} is invalid hex: {error}")
+                if raw.hex() != encoded:
+                    fail(f"{label}: persisted {field} for peer {peer} is not canonical hex")
 
 
 def expected_select_reply() -> bytes:
@@ -312,6 +407,7 @@ def _launch_candidate(
     trace: interrupt_check.ControllerTrace,
     label: str,
     *,
+    peer_sent: dict[str, bytearray],
     startup_a: bytes,
     startup_b: bytes,
     preloaded_event: bytes = b"",
@@ -334,14 +430,14 @@ def _launch_candidate(
         startup_a,
         CANDIDATE_TIMEOUT_SECONDS,
         f"{label} A startup input",
-        capture=trace.peer_sent["A"],
+        capture=peer_sent["A"],
     )
     interrupt_check._send_bytes(
         peer_b,
         startup_b,
         CANDIDATE_TIMEOUT_SECONDS,
         f"{label} B startup input",
-        capture=trace.peer_sent["B"],
+        capture=peer_sent["B"],
     )
     if preloaded_event:
         _send_control(event_peer, preloaded_event, f"{label} preloaded sideband")
@@ -430,6 +526,8 @@ def run_positive_candidate(
     trace.snapshots[f"{label}-startup-before"] = candidate_before
     expected_startup = interrupt_check._wire_backend_frames(socket_wire.startup_response())
     expected_query = expected_select_reply()
+    peer_sent = _new_peer_capture()
+    peer_received = _new_peer_capture()
     event_capture = bytearray()
     process: subprocess.Popen[bytes] | None = None
     pipes: interrupt_check._PipeCollector | None = None
@@ -444,6 +542,7 @@ def run_positive_candidate(
             root,
             trace,
             label,
+            peer_sent=peer_sent,
             startup_a=socket_wire.startup(),
             startup_b=socket_wire.startup(),
         )
@@ -470,14 +569,14 @@ def run_positive_candidate(
             peer_a,
             OUTPUT_TIMEOUT_SECONDS,
             f"{label} A startup response",
-            capture=trace.peer_received["A"],
+            capture=peer_received["A"],
             pump=pump,
         )
         startup_b = interrupt_check._read_ready_response(
             peer_b,
             OUTPUT_TIMEOUT_SECONDS,
             f"{label} B startup response",
-            capture=trace.peer_received["B"],
+            capture=peer_received["B"],
             pump=pump,
         )
         if startup_a != expected_startup or startup_b != expected_startup:
@@ -485,14 +584,14 @@ def run_positive_candidate(
         _send_frontend(
             peer_a,
             socket_wire.frontend_query(SQL_SELECT),
-            trace.peer_sent["A"],
+            peer_sent["A"],
             f"{label} A fixed SELECT",
             pump,
         )
         _send_frontend(
             peer_b,
             socket_wire.frontend_query(SQL_SELECT),
-            trace.peer_sent["B"],
+            peer_sent["B"],
             f"{label} B fixed SELECT",
             pump,
         )
@@ -500,14 +599,14 @@ def run_positive_candidate(
             peer_a,
             OUTPUT_TIMEOUT_SECONDS,
             f"{label} A SELECT response",
-            capture=trace.peer_received["A"],
+            capture=peer_received["A"],
             pump=pump,
         )
         reply_b = interrupt_check._read_ready_response(
             peer_b,
             OUTPUT_TIMEOUT_SECONDS,
             f"{label} B SELECT response",
-            capture=trace.peer_received["B"],
+            capture=peer_received["B"],
             pump=pump,
         )
         if reply_a != expected_query or reply_b != expected_query:
@@ -550,6 +649,7 @@ def run_positive_candidate(
                 "select_A_hex": reply_a.hex(),
                 "select_B_hex": reply_b.hex(),
                 "lock_probes": ["P:contended", "R:contended", "Q:contended", "post-exit:acquired"],
+                **_peer_capture_metadata(peer_sent, peer_received),
             }
         )
         _record_candidate(
@@ -576,6 +676,7 @@ def run_positive_candidate(
                     **run_metadata,
                     "failure_returncode": returncode,
                     "events_hex": bytes(event_capture).hex(),
+                    **_peer_capture_metadata(peer_sent, peer_received),
                 },
             )
         if pipes is not None:
@@ -598,6 +699,8 @@ def _run_failure_candidate(
     preloaded_event: bytes = b"",
     corrupt_wal: bool = False,
 ) -> None:
+    peer_sent = _new_peer_capture()
+    peer_received = _new_peer_capture()
     event_capture = bytearray()
     process: subprocess.Popen[bytes] | None = None
     pipes: interrupt_check._PipeCollector | None = None
@@ -640,6 +743,7 @@ def _run_failure_candidate(
             root,
             trace,
             label,
+            peer_sent=peer_sent,
             startup_a=startup_a,
             startup_b=startup_b,
             preloaded_event=preloaded_event,
@@ -678,14 +782,14 @@ def _run_failure_candidate(
                 peer_a,
                 OUTPUT_TIMEOUT_SECONDS,
                 f"{label} A startup response",
-                capture=trace.peer_received["A"],
+                capture=peer_received["A"],
                 pump=pump,
             )
             startup_reply_b = interrupt_check._read_ready_response(
                 peer_b,
                 OUTPUT_TIMEOUT_SECONDS,
                 f"{label} B startup response",
-                capture=trace.peer_received["B"],
+                capture=peer_received["B"],
                 pump=pump,
             )
             if startup_reply_a != expected_startup or startup_reply_b != expected_startup:
@@ -693,14 +797,14 @@ def _run_failure_candidate(
             _send_frontend(
                 peer_a,
                 socket_wire.frontend_query(SQL_SELECT),
-                trace.peer_sent["A"],
+                peer_sent["A"],
                 f"{label} A valid SELECT",
                 pump,
             )
             _send_frontend(
                 peer_b,
                 socket_wire.frontend_query(query_b),
-                trace.peer_sent["B"],
+                peer_sent["B"],
                 f"{label} B unsupported SELECT",
                 pump,
             )
@@ -717,14 +821,14 @@ def _run_failure_candidate(
                 peer_a,
                 OUTPUT_TIMEOUT_SECONDS,
                 f"{label} A startup response",
-                capture=trace.peer_received["A"],
+                capture=peer_received["A"],
                 pump=pump,
             )
             startup_reply_b = interrupt_check._read_ready_response(
                 peer_b,
                 OUTPUT_TIMEOUT_SECONDS,
                 f"{label} B startup response",
-                capture=trace.peer_received["B"],
+                capture=peer_received["B"],
                 pump=pump,
             )
             if startup_reply_a != expected_startup or startup_reply_b != expected_startup:
@@ -732,14 +836,14 @@ def _run_failure_candidate(
             _send_frontend(
                 peer_a,
                 socket_wire.frontend_query(SQL_SELECT),
-                trace.peer_sent["A"],
+                peer_sent["A"],
                 f"{label} A fixed SELECT",
                 pump,
             )
             _send_frontend(
                 peer_b,
                 socket_wire.frontend_query(SQL_SELECT),
-                trace.peer_sent["B"],
+                peer_sent["B"],
                 f"{label} B fixed SELECT",
                 pump,
             )
@@ -748,14 +852,14 @@ def _run_failure_candidate(
                 peer_a,
                 OUTPUT_TIMEOUT_SECONDS,
                 f"{label} A SELECT response",
-                capture=trace.peer_received["A"],
+                capture=peer_received["A"],
                 pump=pump,
             )
             reply_b = interrupt_check._read_ready_response(
                 peer_b,
                 OUTPUT_TIMEOUT_SECONDS,
                 f"{label} B SELECT response",
-                capture=trace.peer_received["B"],
+                capture=peer_received["B"],
                 pump=pump,
             )
             if reply_a != expected_query or reply_b != expected_query:
@@ -822,6 +926,7 @@ def _run_failure_candidate(
                 "stderr_hex": bytes(pipes.stderr).hex(),
                 "events_hex": bytes(event_capture).hex(),
                 "post_exit_lock": "acquired",
+                **_peer_capture_metadata(peer_sent, peer_received),
             }
         )
         _record_candidate(trace, label, command, bytes(pipes.stdout), bytes(pipes.stderr), returncode, metadata)
@@ -836,7 +941,12 @@ def _run_failure_candidate(
                 bytes(pipes.stdout),
                 bytes(pipes.stderr),
                 returncode,
-                {**metadata, "failure_returncode": returncode, "events_hex": bytes(event_capture).hex()},
+                {
+                    **metadata,
+                    "failure_returncode": returncode,
+                    "events_hex": bytes(event_capture).hex(),
+                    **_peer_capture_metadata(peer_sent, peer_received),
+                },
             )
         if pipes is not None:
             pipes.close()
@@ -861,6 +971,7 @@ def _negative_controls(
     partial: check_linux.FileSnapshot,
     clean: check_linux.FileSnapshot,
     trace: interrupt_check.ControllerTrace,
+    publication_capture: tuple[dict[str, bytes], dict[str, bytes]],
 ) -> None:
     valid = socket_wire.startup()
     malformed = b"\x00\x00\x00\x07\x00\x03\x00"
@@ -877,20 +988,23 @@ def _negative_controls(
     )
     for name, start_a, start_b, gate_action, preload, corrupt in scenarios:
         root = _copy_candidate_root(partial_root, trace, f"startup-negative-{name}")
-        _run_failure_candidate(
-            executable,
-            root,
-            partial,
-            clean,
-            trace,
-            name,
-            startup_a=start_a,
-            startup_b=start_b,
-            gate_action=gate_action,
-            query_b="SELECT 42" if gate_action == "unsupported-query" else SQL_SELECT,
-            preloaded_event=preload,
-            corrupt_wal=corrupt,
-        )
+        try:
+            _run_failure_candidate(
+                executable,
+                root,
+                partial,
+                clean,
+                trace,
+                name,
+                startup_a=start_a,
+                startup_b=start_b,
+                gate_action=gate_action,
+                query_b="SELECT 42" if gate_action == "unsupported-query" else SQL_SELECT,
+                preloaded_event=preload,
+                corrupt_wal=corrupt,
+            )
+        finally:
+            _assert_publication_capture_unchanged(trace, publication_capture, name)
 
 
 def run_case(
@@ -912,43 +1026,60 @@ def run_case(
         selected_boundary: CandidateBoundary,
         trace: interrupt_check.ControllerTrace,
     ) -> Path:
-        if executable != publication:
-            fail("candidate handoff received a different publication executable")
-        reference_root = repair_check.run_post_kill_repair(
-            publication,
-            repair,
-            root,
-            selected_boundary,
-            trace,
-        )
-        partial = check_linux.read_layout(root)
-        clean = check_linux.read_layout(reference_root)
-        trace.snapshots[f"{mode}-{selected_boundary.value}-startup-partial"] = partial
-        trace.snapshots[f"{mode}-{selected_boundary.value}-startup-clean"] = clean
-        if partial.control != clean.control or partial.wal != clean.wal:
-            fail("partial-repair root changed control or WAL before startup candidate copy")
-        candidate_root = _copy_candidate_root(
-            root,
-            trace,
-            f"startup-positive-{mode}-{selected_boundary.value}",
-        )
-        run_positive_candidate(
-            candidate,
-            candidate_root,
-            partial,
-            clean,
-            trace,
-            f"positive-{mode}-{selected_boundary.value}",
-        )
-        if include_negative_controls:
-            _negative_controls(candidate, root, partial, clean, trace)
-        return reference_root
+        publication_capture = _publication_capture_snapshot(trace)
+        try:
+            if executable != publication:
+                fail("candidate handoff received a different publication executable")
+            reference_root = repair_check.run_post_kill_repair(
+                publication,
+                repair,
+                root,
+                selected_boundary,
+                trace,
+            )
+            _assert_publication_capture_unchanged(trace, publication_capture, "#170 repair handoff")
+            partial = check_linux.read_layout(root)
+            clean = check_linux.read_layout(reference_root)
+            trace.snapshots[f"{mode}-{selected_boundary.value}-startup-partial"] = partial
+            trace.snapshots[f"{mode}-{selected_boundary.value}-startup-clean"] = clean
+            if partial.control != clean.control or partial.wal != clean.wal:
+                fail("partial-repair root changed control or WAL before startup candidate copy")
+            candidate_root = _copy_candidate_root(
+                root,
+                trace,
+                f"startup-positive-{mode}-{selected_boundary.value}",
+            )
+            run_positive_candidate(
+                candidate,
+                candidate_root,
+                partial,
+                clean,
+                trace,
+                f"positive-{mode}-{selected_boundary.value}",
+            )
+            _assert_publication_capture_unchanged(
+                trace,
+                publication_capture,
+                f"positive {mode} {selected_boundary.value}",
+            )
+            if include_negative_controls:
+                _negative_controls(candidate, root, partial, clean, trace, publication_capture)
+            return reference_root
+        finally:
+            _assert_publication_capture_unchanged(
+                trace,
+                publication_capture,
+                f"final {mode} {selected_boundary.value} handoff",
+            )
 
-    return interrupt_check.run_controller(
+    result = interrupt_check.run_controller(
         publication,
         boundary,
         post_kill_repair=handoff,
     )
+    expected_run_count = 1 + (NEGATIVE_CONTROL_COUNT if include_negative_controls else 0)
+    _verify_persisted_startup_captures(result, expected_run_count)
+    return result
 
 
 def _require_linux() -> None:
