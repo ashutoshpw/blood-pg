@@ -30,6 +30,10 @@ if [[ -n ${PG_BIN:-} ]]; then
   reference_dir=$(mktemp -d)/reference
   python3 tests/pg_multisession/check.py --live --evidence-dir "$reference_dir"
   python3 tests/live_multisession/reference_trace.py --trace "$reference_dir/trace.jsonl"
+  echo 'Running separate PostgreSQL unique-conflict reference schedules'
+  unique_dir=$(mktemp -d)/unique-conflicts
+  python3 tests/pg_multisession/check.py --unique-conflicts --evidence-dir "$unique_dir"
+  echo "Unique-conflict reference evidence: $unique_dir"
 fi
 python3 -m unittest discover -s tests/transaction
 python3 -m unittest discover -s tests/process_ledger

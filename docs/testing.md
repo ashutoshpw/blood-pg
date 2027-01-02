@@ -49,6 +49,32 @@ Check that cleanup completed without errors and `data/postmaster.pid` is absent.
 The reference trace describes PostgreSQL. The Linux comparison below runs
 the same schedules on BloodPG.
 
+## M4 unique-conflict PostgreSQL reference
+
+With `PG_BIN` set to the private PostgreSQL 18.6 build above,
+`scripts/check` runs the separate unique-conflict reference after the existing
+five-schedule trace validation. It creates a new private evidence directory
+and reports that path independently; the five-schedule `reference_dir` and
+`trace.jsonl` remain unchanged.
+
+To reproduce only this reference, create a private parent directory and pass
+a new child path to the harness:
+
+```sh
+evidence_parent=$(mktemp -d)
+unique_dir="$evidence_parent/unique-conflicts"
+PG_BIN=/tmp/bpg-ref/pg/bin python3 tests/pg_multisession/check.py \
+  --unique-conflicts --evidence-dir "$unique_dir"
+```
+
+The run retains `summary.json` and `unique-conflicts-trace.jsonl` with its
+stopped private cluster. It covers equal-value inserts and updates against the
+named PostgreSQL unique constraint, with holder commit and rollback cases,
+plus duplicate equal values in the unconstrained control relation. This is
+PostgreSQL 18.6 reference evidence only; it does not establish unique
+constraint enforcement by BloodPG. The hosted Linux checks run without
+`PG_BIN` and do not execute this live reference.
+
 ## M4 response comparison
 
 Run `python3 -m unittest discover -s tests/matched_multisession -v` to
