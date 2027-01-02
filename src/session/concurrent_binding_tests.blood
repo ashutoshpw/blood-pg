@@ -314,6 +314,49 @@ test "reference multi-session SQL forms bind to their one-call scheduler plans" 
     }
 }
 
+test "one-column value equality binds either projection and rejects ordering" {
+    let seeded = must_seed(BOOK_ID + 30, [row(1, 10), row(2, 10), row(3, -7)])
+    assert must_plan(
+        seeded,
+        "SELECT id FROM bloodpg_multisession.items WHERE value = 10",
+    ) == bloodpg.session.concurrent_binding.Plan.ReadSecondEqual {
+        column: .First,
+        equals: 10,
+    }
+    assert must_plan(
+        seeded,
+        "SELECT value FROM bloodpg_multisession.items WHERE value = -7",
+    ) == bloodpg.session.concurrent_binding.Plan.ReadSecondEqual {
+        column: .Second,
+        equals: -7,
+    }
+    assert match expect_error(
+        seeded,
+        "SELECT id FROM bloodpg_multisession.items WHERE value = 10 ORDER BY id",
+    ) {
+        .UnsupportedOrdering => true,
+        _ => false,
+    }
+
+    let ids = bloodpg.session.row_scheduler.Scheduler.seeded_row_ids(
+        bloodpg.session.concurrent_binding.SeededBinding.scheduler(seeded),
+    )
+    assert must_plan(
+        seeded,
+        "SELECT id FROM bloodpg_multisession.items WHERE id = 1",
+    ) == bloodpg.session.concurrent_binding.Plan.ReadOne {
+        row_id: ids[0],
+        column: .First,
+    }
+    assert must_plan(
+        seeded,
+        "SELECT value FROM bloodpg_multisession.items WHERE id = 999",
+    ) == bloodpg.session.concurrent_binding.Plan.ReadNoMatch {
+        column: .Second,
+        key: 999,
+    }
+}
+
 test "configured relation and bounded SQL shapes fail closed" {
     let seeded = must_seed(BOOK_ID + 3, [row(1, 10), row(2, 200)])
     assert match expect_error(

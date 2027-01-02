@@ -52,6 +52,23 @@ fn new_shared_with_limits(
     }
 }
 
+fn new_shared_rows(
+    book_id: u64,
+    rows: [storage.int4_heap.Row],
+) -> Shared {
+    match Shared.new(
+        SCHEMA,
+        descriptor(),
+        bloodpg.session.visibility.BookId { value: book_id },
+        64,
+        limits(8, 8, 8),
+        rows,
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; new_shared_rows(book_id + 1, rows) },
+    }
+}
+
 fn fallback_wait_token(book_id: u64) -> bloodpg.session.row_locks.WaitToken {
     let state = new_shared(book_id)
     let state = begin(state, .A, "READ COMMITTED")
@@ -98,6 +115,30 @@ fn expected_value_select(
     output.push_bytes(description)
     output.push_bytes(bloodpg.wire.encode_int4_data_row(value))
     output.push_bytes(bloodpg.wire.encode_command_complete(.Select { rows: 1 }))
+    output.push_bytes(bloodpg.wire.encode_ready_for_query(status))
+    output.into_vec()
+}
+
+fn expected_equal_select(
+    name: str,
+    attribute: u16,
+    values: [i32],
+    status: bloodpg.wire.TransactionStatus,
+) -> Vec<u8> {
+    let output = std.bytes.Bytes.new()
+    let description = match bloodpg.wire.encode_int4_sourced_row_description(
+        std.bytes.of_str(name),
+        RELATION_OID,
+        attribute,
+    ) {
+        .Ok(bytes) => bytes,
+        .Err(_) => { assert false; Vec.new<u8>() },
+    }
+    output.push_bytes(description)
+    for value in values {
+        output.push_bytes(bloodpg.wire.encode_int4_data_row(value))
+    }
+    output.push_bytes(bloodpg.wire.encode_command_complete(.Select { rows: values.len() }))
     output.push_bytes(bloodpg.wire.encode_ready_for_query(status))
     output.into_vec()
 }
@@ -219,6 +260,34 @@ fn select_rows(
     expect_reply(
         Shared.step(move state, id, "SELECT id, value FROM ${SCHEMA}.items ORDER BY id"),
         expected_pair_select(row1, row1_value, row2, row2_value, status),
+    )
+}
+
+fn select_equal_first(
+    move state: Shared,
+    id: SessionId,
+    equals: i32,
+    values: [i32],
+    status: bloodpg.wire.TransactionStatus,
+) -> Shared {
+    let query = "SELECT id FROM ${SCHEMA}.items WHERE value = ${equals}"
+    expect_reply(
+        Shared.step(move state, id, query),
+        expected_equal_select("id", 1, values, status),
+    )
+}
+
+fn select_equal_second(
+    move state: Shared,
+    id: SessionId,
+    equals: i32,
+    values: [i32],
+    status: bloodpg.wire.TransactionStatus,
+) -> Shared {
+    let query = "SELECT value FROM ${SCHEMA}.items WHERE value = ${equals}"
+    expect_reply(
+        Shared.step(move state, id, query),
+        expected_equal_select("value", 2, values, status),
     )
 }
 
@@ -387,6 +456,83 @@ fn has_accepted_recheck(
         }
     }
     false
+}
+
+test "one-column value equality emits exact zero one and many row wire results" {
+    let state = new_shared_rows(TEST_BOOK_ID + 30, [
+        row(i32.MIN, 5),
+        row(0, 5),
+        row(i32.MAX, i32.MIN),
+        row(4, i32.MAX),
+    ])
+
+    let state = select_equal_first(state, .A, 5, [i32.MIN, 0], .Idle)
+    // The projected value repeats once for every matching row.
+    let state = select_equal_second(state, .A, 5, [5, 5], .Idle)
+    let state = select_equal_first(state, .A, 77, [], .Idle)
+    let state = select_equal_first(state, .A, i32.MIN, [i32.MAX], .Idle)
+    let state = select_equal_second(state, .A, i32.MAX, [i32.MAX], .Idle)
+    let state = select_equal_second(state, .A, i32.MIN, [i32.MIN], .Idle)
+    let state = expect_reply(
+        Shared.step(state, .A, "SELECT id FROM ${SCHEMA}.items WHERE id = 77"),
+        expected_equal_select("id", 1, [], .Idle),
+    )
+    assert Shared.session_status(state, .A) == .Idle
+    assert Shared.observe(state).tracked_sessions == 0
+}
+
+test "value equality with ORDER BY is refused before opening a transaction" {
+    let rejected = Shared.step(
+        new_shared(TEST_BOOK_ID + 34),
+        .A,
+        "SELECT id FROM ${SCHEMA}.items WHERE value = 10 ORDER BY id",
+    )
+    let state = rejected.state
+    assert match rejected.result {
+        .Err(.Binding { error: .UnsupportedOrdering }) => true,
+        _ => false,
+    }
+    assert Shared.session_status(state, .A) == .Idle
+    assert Shared.observe(state).tracked_sessions == 0
+}
+
+test "value equality sees a private update and rollback removes it" {
+    let state = new_shared_rows(TEST_BOOK_ID + 31, [
+        row(1, 10),
+        row(2, 20),
+        row(3, 10),
+    ])
+    let state = begin(state, .A, "READ COMMITTED")
+    let state = update(state, .A, 2, 99, .None, .InTransaction)
+    let state = select_equal_first(state, .A, 99, [2], .InTransaction)
+    let state = expect_reply(
+        Shared.step(state, .A, "ROLLBACK"),
+        command_bytes(.Rollback, .Idle),
+    )
+    let state = select_equal_first(state, .A, 99, [], .Idle)
+    let state = select_equal_second(state, .A, 10, [10, 10], .Idle)
+    assert Shared.session_status(state, .A) == .Idle
+    assert Shared.observe(state).tracked_sessions == 0
+}
+
+test "value equality follows Read Committed and Repeatable Read no-match snapshots" {
+    let read_committed = new_shared_rows(TEST_BOOK_ID + 32, [row(1, 10)])
+    let read_committed = begin(read_committed, .A, "READ COMMITTED")
+    let read_committed = select_equal_first(read_committed, .A, 99, [], .InTransaction)
+    let read_committed = implicit_update(read_committed, .B, 1, 99)
+    let read_committed = select_equal_first(read_committed, .A, 99, [1], .InTransaction)
+    let (read_committed, _) = commit_explicit(read_committed, .A)
+    assert Shared.session_status(read_committed, .A) == .Idle
+
+    let repeatable_read = new_shared_rows(TEST_BOOK_ID + 33, [row(1, 10)])
+    let repeatable_read = begin(repeatable_read, .A, "REPEATABLE READ")
+    // This empty lookup is the first statement and fixes the transaction snapshot.
+    let repeatable_read = select_equal_first(repeatable_read, .A, 99, [], .InTransaction)
+    let repeatable_read = implicit_update(repeatable_read, .B, 1, 99)
+    let repeatable_read = select_equal_first(repeatable_read, .A, 99, [], .InTransaction)
+    let (repeatable_read, _) = commit_explicit(repeatable_read, .A)
+    assert Shared.session_status(repeatable_read, .A) == .Idle
+    assert Shared.observe(repeatable_read).tracked_sessions == 0
 }
 
 test "current deadlock victim gets 40P01, failed COMMIT rolls back, and survivor commits" {
