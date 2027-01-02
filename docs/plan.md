@@ -1161,17 +1161,33 @@ review is recorded separately from GitHub approvals.
 | [#192](https://github.com/ashutoshpw/blood-pg/pull/192) | Named unique-violation `23505` wire subset | [`03b6400`](https://github.com/ashutoshpw/blood-pg/commit/03b640041e30a64830a7a44b4317cfa9cb3f0e36) | [`c07388a`](https://github.com/ashutoshpw/blood-pg/commit/c07388a0175bf9b3c8a0fff9dfc6791d3301a51f) / `44b2a18b5f2d63bd61ea5c9961c1a8bb6534aa2c` | [53308695671](https://github.com/ashutoshpw/blood-pg/actions/runs/53308695671) / [53310212113](https://github.com/ashutoshpw/blood-pg/actions/runs/53310212113) |
 | [#193](https://github.com/ashutoshpw/blood-pg/pull/193) | Opt-in named unique-int4 binding | [`479e422`](https://github.com/ashutoshpw/blood-pg/commit/479e42203f8f9e0645ffe06ca09f5d201637bcb0) | [`02d47d6`](https://github.com/ashutoshpw/blood-pg/commit/02d47d6a568fc9b73327115df14c017d3ab540f6) / `a149c4414ccb22e17691b7066733d99c67b0707d` | [53309568491](https://github.com/ashutoshpw/blood-pg/actions/runs/53309568491) / [53310770151](https://github.com/ashutoshpw/blood-pg/actions/runs/53310770151) |
 
-All hosted Linux offline `checks` runs passed. On each merged main tree, local
-normal and release Blood runs passed respectively 416/416, 417/417, 427/427,
-438/438, 440/440 and 443/443 tests. The PostgreSQL-enabled
-`PG_BIN=/tmp/bpg-ref/pg/bin BLOOD=$HOME/.blood/blood BLOOD_NO_VERDICT_CACHE=1 scripts/check`
-logs `/tmp/bpg-188-main.UZ6em3rB/check.log`,
-`/tmp/bpg-189-main.ljUd7DAM/check.log`, `/tmp/bpg-190-main.ZVis0GUG/check.log`,
-`/tmp/bpg-191-main.UYNGZn3L/check.log`, `/tmp/bpg-192-main.dkPD5aK8/check.log`
-and `/tmp/bpg-193-main.NTG0MXBA/check.log` report those test counts and pass
-five PostgreSQL 18.6 multi-session reference schedules plus four PostgreSQL
-18.6 unique-conflict reference cases. Those PostgreSQL runs establish reference
-behavior only; they do not execute the BloodPG scheduler through live SQL.
+All hosted Linux offline `checks` runs passed. From each merged main root, the
+local checks ran in this order:
+
+```sh
+export BLOOD="$HOME/.blood/blood" BLOOD_NO_VERDICT_CACHE=1 PG_BIN=/tmp/bpg-ref/pg/bin
+"$BLOOD" test --release
+scripts/check
+```
+
+Both outputs were appended to that tree's `check.log` after its Git metadata
+line. Line 1 records the merge commit, first parent, reviewed head and merged
+tree SHAs. Lines 2 through 5 record the full release result, Blood version,
+`ok: check`, and the normal `scripts/check` result, respectively.
+
+| PR | Release tests | Normal `scripts/check` tests | Log |
+|---|---:|---:|---|
+| #188 | 416/416 | 416/416 | `/tmp/bpg-188-main.UZ6em3rB/check.log` |
+| #189 | 417/417 | 417/417 | `/tmp/bpg-189-main.ljUd7DAM/check.log` |
+| #190 | 427/427 | 427/427 | `/tmp/bpg-190-main.ZVis0GUG/check.log` |
+| #191 | 438/438 | 438/438 | `/tmp/bpg-191-main.UYNGZn3L/check.log` |
+| #192 | 440/440 | 440/440 | `/tmp/bpg-192-main.dkPD5aK8/check.log` |
+| #193 | 443/443 | 443/443 | `/tmp/bpg-193-main.NTG0MXBA/check.log` |
+
+Each normal `scripts/check` run also passed five PostgreSQL 18.6 multi-session
+reference schedules and four PostgreSQL 18.6 unique-conflict reference cases.
+Those PostgreSQL runs establish reference behavior only. They do not execute
+the BloodPG scheduler through live SQL.
 
 The reservation and wait tests cover deterministic in-memory owner and scheduler
 transitions; #193 only opts a named fixed int4 binding into that scheduler mode.
