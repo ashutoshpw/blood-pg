@@ -93,13 +93,17 @@ The synthetic trace is built locally from encoded PostgreSQL protocol frames;
 it is not copied from a retained PostgreSQL trace or a third-party fixture.
 The tests reject a single startup event cleanly at both the Python API and CLI,
 altered fixture rows, summary-only duplicate evidence,
-changed waiter SQL, wrong blocker identity, a missing open holder, release
-before blocker proof, a frame/diagnostic mismatch, the wrong unique constraint,
-the wrong failed-block SQLSTATE, and the wrong ReadyForQuery status. They also
-move the final observer SELECT before A's release dispatch, before B's
-failed-transaction rollback, and before B's commit after a holder rollback.
-One synthetic commit case deliberately puts B's error completion before A's
-release completion to keep the cross-session completion order unconstrained.
+changed waiter SQL, wrong blocker identity, a final blocker poll whose raw
+wait event disagrees with unchanged blocker details despite the copied event
+response matching that raw result, a missing open holder, release before
+blocker proof, a frame/diagnostic mismatch, the wrong unique constraint, the
+wrong failed-block SQLSTATE, and the wrong ReadyForQuery status. The wait-event
+mutation is rebuilt from protocol frames for all four cases; preliminary
+polling remains valid. The tests also move the final observer SELECT before A's
+release dispatch, before B's failed-transaction rollback, and before B's commit
+after a holder rollback. One synthetic commit case deliberately puts B's error
+completion before A's release completion to keep the cross-session completion
+order unconstrained.
 
 ## Provenance and limits
 
@@ -129,7 +133,7 @@ to the extractor. These are PostgreSQL reference results only.
 
 With `PG_BIN=/tmp/bpg-ref/pg/bin`,
 `BLOOD=/home/ashutosh/.blood/blood`, and
-`BLOOD_NO_VERDICT_CACHE=1`, the focused suite passed all 16 tests, including a
+`BLOOD_NO_VERDICT_CACHE=1`, the focused suite passed all 17 tests, including a
 fresh private PostgreSQL run. The requested full `scripts/check` command also
 passed: Blood reported 449/449 checks, the live multi-session suite passed,
 and the five PostgreSQL schedules, deadlock, both holder-disconnect methods,
@@ -137,4 +141,5 @@ and all four unique-conflict cases completed successfully. The chronology
 mutation tests reject the reported early-final-SELECT trace shape. These
 checks do not add BloodPG uniqueness evidence. The single-event mutation also
 returns the adapter's validation error without exposing an `IndexError` or
-traceback from the CLI.
+traceback from the CLI. The wait-event mutation rejects traces where the final
+raw blocker poll reports a different wait event than the blocker proof.

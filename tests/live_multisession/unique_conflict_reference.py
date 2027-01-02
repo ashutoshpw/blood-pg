@@ -569,6 +569,8 @@ def _validate_trace(trace_path: Path) -> UniqueConflictReference:
                         waiter_pid=waiter_pid,
                         expected_sql=expected_waiter_sql,
                     )
+                    if row[3] != expected_blocker_details["wait_event"]:
+                        _fail(f"{case_key}: final blocker poll wait event differs from blocker proof")
                 elif row[0] != str(waiter_pid) or blockers not in (set(), {holder_pid}) or not (
                     (row[1] == "active" and row[4] == expected_waiter_sql and row[2] in {"", "Lock"})
                     or (

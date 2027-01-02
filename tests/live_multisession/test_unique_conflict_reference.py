@@ -497,6 +497,46 @@ class UniqueConflictReferenceTests(unittest.TestCase):
         with self.assertRaisesRegex(unique_reference.UniqueConflictReferenceError, "exact waiter and direct holder"):
             self.extract(events)
 
+    def test_rejects_final_blocker_wait_event_mismatch_for_every_case(self) -> None:
+        for operation, release in CASE_ORDER:
+            with self.subTest(operation=operation, release=release):
+                events = _synthetic_trace()
+                sample_name = f"{operation}_{release}_before_holder_release"
+                blocker_event = next(
+                    event
+                    for event in events
+                    if event.get("event") == "blocker_verified"
+                    and event.get("details", {}).get("sample_name") == sample_name
+                )
+                blocker_details = blocker_event["details"]
+                self.assertEqual(blocker_details["wait_event"], "transactionid")
+                poll_sql = blocker_event["sql"]
+                waiter_sql = blocker_details["query"]
+                final_poll_result = max(
+                    (
+                        event
+                        for event in events
+                        if event.get("event") == "query_result"
+                        and event.get("session") == "O"
+                        and event.get("sql") == poll_sql
+                        and event["sequence"] < blocker_event["sequence"]
+                    ),
+                    key=lambda event: event["sequence"],
+                )
+                changed_capture = _select_capture(
+                    [[str(PIDS["B"]), "active", "Lock", "tuple", waiter_sql, f"{{{PIDS['A']}}}"]],
+                    unique_reference._ACTIVITY_COLUMNS,
+                )
+                final_poll_result["response"] = deepcopy(changed_capture)
+                blocker_event["response"] = deepcopy(changed_capture)
+                self.assertEqual(blocker_event["details"]["wait_event"], "transactionid")
+
+                with self.assertRaisesRegex(
+                    unique_reference.UniqueConflictReferenceError,
+                    "final blocker poll wait event",
+                ):
+                    self.extract(events)
+
     def test_rejects_holder_release_before_blocker_evidence(self) -> None:
         events = _synthetic_trace()
         blocker_index = next(i for i, event in enumerate(events) if event.get("event") == "blocker_verified")
